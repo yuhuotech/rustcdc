@@ -2,54 +2,54 @@
 
 # RustCDC
 
-**新一代 Rust 原生、高性能、低资源占用的异构数据集成与实时同步（CDC）平台**
+**基于 Rust 开发的异构数据集成与实时同步（CDC）平台，高性能、低内存占用、单文件即可运行**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg?logo=rust)](https://www.rust-lang.org/)
-[![Frontend](https://img.shields.io/badge/Console-React%2019%20%2B%20Ant%20Design%205-1677ff.svg?logo=antdesign)](./web)
-[![Connectors](https://img.shields.io/badge/Connectors-11%20Pure--Rust-2ea44f.svg)](#连接器生态矩阵)
-[![Zero JVM](https://img.shields.io/badge/Runtime-Zero%20JVM%20%2F%20Single%20Binary-blueviolet.svg)](#快速开始)
+[![Rust](https://img.shields.io/badge/Rust-2021_Edition-orange.svg)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-React_19_Ant_Design_5-1677ff.svg)](./web)
+[![Connectors](https://img.shields.io/badge/Connectors-11_Pure--Rust-2ea44f.svg)](#支持的数据源与目标端)
+[![Runtime](https://img.shields.io/badge/Runtime-Single_Binary-blueviolet.svg)](#快速开始)
 
-[核心优势](#为什么选择-rustcdc) · [连接器矩阵](#连接器生态矩阵) · [系统架构](#系统架构) · [功能全景](#核心能力全景) · [快速开始](#快速开始) · [CLI 与运维](#cli-与-gitops-运维工具) · [开发与测试](#本地开发与测试)
+[设计特点](#与传统方案对比) · [支持引擎](#支持的数据源与目标端) · [系统架构](#系统架构) · [主要功能](#主要功能) · [快速开始](#快速开始) · [命令行工具](#常用命令行工具) · [本地开发](#本地开发与测试)
 
 </div>
 
 ---
 
-**RustCDC** 是一个完全独立的企业级异构数据同步与集成平台，**控制面、任务引擎、分布式 Agent、11 大异构连接器均采用 100% 纯 Rust 实现**，并将基于 React 19 + Ant Design 5 + ECharts 6 构建的现代化 Web 控制台直接内嵌进单二进制文件。
+**RustCDC** 是一个独立部署的异构数据同步平台。**服务端、同步引擎、分布式 Agent 以及 11 个连接器全部使用纯 Rust 编写**，前端管理控制台基于 React 19 + Ant Design 5 + ECharts 6 开发，编译后会直接打包进单个可执行文件。
 
-无需部署 JVM、ZooKeeper、Kafka 或独立外部调度集群，即可在 `< 60 MB` 空载内存下开箱即用地完成 **实时 CDC 捕获、离线高并发批同步、在线 DDL 演进、流式数据清洗、跨引擎数据对账与企业级权限告警治理**。
+不依赖 JVM、ZooKeeper、Kafka 或外部调度框架，服务端空载内存低于 `60 MB`，即可完成**实时 CDC 同步、离线并发导数、DDL 自动同步、字段转换过滤、数据对账修复，以及账号权限、监控告警和审计日志管理**。
 
 ---
 
-## 为什么选择 RustCDC？
+## 与传统方案对比
 
-| 维度 | 传统 Java/JVM 系方案（Debezium + Connect / Flink CDC / SeaTunnel） | **RustCDC** |
+| 对比项 | 常见 Java 方案（Debezium + Connect / Flink CDC / SeaTunnel） | **RustCDC** |
 | :--- | :--- | :--- |
-| **资源占用** | 动辄数 GB JVM 堆内存 + GC 停顿抖动 | **全栈 Rust 原生**，控制面空载 `< 60 MB`，单任务 Worker 空载约 `15 MB`，无 GC 停顿 |
-| **部署复杂度** | 依赖 ZooKeeper / Kafka / Flink / 独立前后端多组件拼装 | **单二进制 All-in-One**（内置 SQLite + 内嵌 Agent + 内嵌 Web UI），亦可一键平滑扩展为分布式 HA 集群 |
-| **故障与凭据安全** | 多任务同 JVM 共享内存，单任务 OOM 易引发雪崩 | **OS 进程级隔离**（每任务独立 Worker 子进程）；凭据通过一次性匿名 `stdin` 管道注入并 `zeroize` 清零内存，零明文落盘 |
-| **协议与依赖** | 依赖 JDBC 驱动包或 C/C++ 动态库（librdkafka / libpq 等） | **11 大连接器 100% 纯 Rust Wire Protocol**，零 C 动态库依赖，跨平台静态分发极简 |
-| **独立平台治理** | 多为纯引擎，需自行二开用户、RBAC、告警、对账与前端 | **开箱即用独立控制台**：多项目隔离、RBAC + OIDC SSO + 资源级 ACL、6 渠道告警、数据对账修复、Prometheus/Grafana 与审计日志 |
+| **内存与性能** | JVM 堆内存占用大，存在 GC 停顿 | **纯 Rust 实现**，服务端空载 `< 60 MB`，单任务进程约 `15 MB`，无 GC 停顿 |
+| **部署方式** | 通常需要组合部署 ZooKeeper / Kafka / Flink / 前后端服务 | **单文件即可运行**（内置 SQLite、本地 Agent 和 Web 控制台），也支持多节点集群部署 |
+| **任务隔离与安全** | 多任务共用一个 JVM，单个任务 OOM 容易拖垮整个进程 | **每个任务独立 OS 子进程运行**；账号密码通过一次性 `stdin` 管道传入并立即清零内存，不落盘 |
+| **外部驱动依赖** | 依赖 JDBC 驱动包或 C/C++ 动态库（如 librdkafka、libpq） | **11 个连接器均为纯 Rust 协议实现**，无 C 动态库依赖，部署迁移简单 |
+| **后台管理功能** | 多偏向同步引擎，需要自行开发用户权限、告警、对账和界面 | **自带完整 Web 控制台**：多项目管理、RBAC / OIDC 登录 / 资源级 ACL、6 种告警渠道、数据对账修复和审计日志 |
 
 ---
 
-## 连接器生态矩阵
+## 支持的数据源与目标端
 
-RustCDC 内置 **11 个纯 Rust 原生连接器**，基于统一的 `CatalogClient` / `BatchSource` / `BatchSink` / `StreamingSource` trait 与 **2N 规范类型映射中心**实现任意异构组合同步：
+内置 **11 个纯 Rust 连接器**，通过统一读写接口和跨库类型映射支持异构库表互相同步：
 
-| 引擎 | 分类 | 离线源 / 目标 | 实时源 / 目标 | 实时同步机制 | 自动建表 (DDL) | 离线原子换表 | 数据对账 | 核心特性 |
+| 引擎 | 类型 | 离线源 / 目标 | 实时源 / 目标 | 实时同步方式 | 自动建表 | 离线原子换表 | 数据对账 | 说明 |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
-| **MySQL / MariaDB / TiDB** | RDBMS | ✅ / ✅ | ✅ / ✅ | Binlog ROW / GTID | ✅ | ✅ | ✅ (行/MD5/抽样) | 无锁分片快照、在线 DDL 翻译、`gh-ost` 兼容、在线动态加表 |
-| **PostgreSQL** | RDBMS | ✅ / ✅ | ✅ / ✅ | `pgoutput` WAL 逻辑复制 / 水印游标 | ✅ | ✅ | ✅ (行/MD5/抽样) | **全量前锚定复制槽+LSN 零丢数**、事务级 `RENAME` 原子换表、在线 DDL |
-| **Apache Doris / StarRocks** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印轮询 / Binlog | ✅ | ✅ | ✅ (行/CRC32/MD5/抽样) | Stream Load + **2PC Exactly-Once**、Group Commit、Unique MOW 自动建表 |
-| **ClickHouse** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印游标轮询 | ✅ | ✅ | ✅ (行/MD5/抽样) | HTTP `JSONEachRow` + GZIP、`ReplacingMergeTree`、软删列、`EXCHANGE TABLES` 原子换表 |
-| **Apache HDFS / Hive** | DataLake | ✅ / ✅ | ❌ / ✅ | 仅目标端流式落湖 | ❌ | ❌ | ✅ (行数) | **WebHDFS / HttpFS**、NameNode HA 自动切主、307 直连 DataNode、Parquet/JSONL/CSV、Hive 分区列解析 |
-| **Snowflake** | CloudDW | ✅ / ✅ | ❌ / ✅ | 仅目标端流式入仓 | ✅ | ❌ | ✅ (行数) | **SQL REST API v2**、PAT/OAuth/JWT、`202` 异步轮询、多 Partition 读取、`MERGE INTO` 幂等 Upsert |
-| **Elasticsearch / OpenSearch** | Search | ✅ / ✅ | ✅ / ✅ | PIT + 水印游标 | ❌ | ❌ | ✅ (行数) | 共享 PIT 切片并发读取、Bulk 批写入与脏数据隔离 |
-| **Apache Kafka / Redpanda / CKafka** | MQ | ✅ / ✅ | ✅ / ✅ | 原生消费组 / 分区流 | ❌ | ❌ | ❌ | 纯 Rust Kafka 协议、SASL SCRAM/PLAIN、Flat / Debezium / Canal JSON、Snappy/LZ4/Zstd |
-| **MongoDB** | NoSQL | ✅ / ✅ | ✅ / ✅ | Change Streams | ❌ | ❌ | ✅ (行数) | **全量前锚定 `operationTime` 零丢数**、`ResumeToken` 断点、ReplicaSet/SRV、批量 Upsert/Delete |
-| **S3 / 腾讯云 COS / MinIO** | ObjectStore | ✅ / ✅ | ❌ / ❌ | 离线对象湖同步 | ❌ | ❌ | ❌ | SigV4 签名、Snappy Parquet / CSV / TSV / JSONL / GZIP 读写 |
+| **MySQL / MariaDB / TiDB** | RDBMS | ✅ / ✅ | ✅ / ✅ | Binlog ROW / GTID | ✅ | ✅ | ✅ (行数/MD5/抽样) | 无锁分片全量快照、DDL 同步、`gh-ost` 切表兼容、运行中动态加表 |
+| **PostgreSQL** | RDBMS | ✅ / ✅ | ✅ / ✅ | `pgoutput` 逻辑复制 / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 全量前先建复制槽记 LSN 防丢数、事务内 `RENAME` 原子换表、在线 DDL |
+| **Apache Doris / StarRocks** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印轮询 / Binlog | ✅ | ✅ | ✅ (行数/CRC32/MD5/抽样) | Stream Load + **2PC Exactly-Once**、Group Commit、Unique MOW 自动建表 |
+| **ClickHouse** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印游标轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | HTTP `JSONEachRow` + GZIP、`ReplacingMergeTree`、软删标记列、`EXCHANGE TABLES` 原子换表 |
+| **Apache HDFS / Hive** | DataLake | ✅ / ✅ | ❌ / ✅ | 仅目标端流式写入 | ❌ | ❌ | ✅ (行数) | WebHDFS / HttpFS、NameNode HA 自动切主、307 直连 DataNode、Parquet/JSONL/CSV、Hive 分区列解析 |
+| **Snowflake** | CloudDW | ✅ / ✅ | ❌ / ✅ | 仅目标端流式写入 | ✅ | ❌ | ✅ (行数) | SQL REST API v2、PAT/OAuth/JWT、`202` 异步查询轮询、多 Partition 拉取、`MERGE INTO` Upsert |
+| **Elasticsearch / OpenSearch** | Search | ✅ / ✅ | ✅ / ✅ | PIT + 水印游标 | ❌ | ❌ | ✅ (行数) | 共享 PIT 分片并发读取、Bulk 批写入与脏数据隔离 |
+| **Apache Kafka / Redpanda / CKafka** | MQ | ✅ / ✅ | ✅ / ✅ | 消费组 / 分区流 | ❌ | ❌ | ❌ | 纯 Rust Kafka 协议、SASL SCRAM/PLAIN、Flat / Debezium / Canal JSON、Snappy/LZ4/Zstd |
+| **MongoDB** | NoSQL | ✅ / ✅ | ✅ / ✅ | Change Streams | ❌ | ❌ | ✅ (行数) | 全量前先记 `operationTime` 防丢数、`ResumeToken` 断点、ReplicaSet/SRV、批量 Upsert/Delete |
+| **S3 / 腾讯云 COS / MinIO** | ObjectStore | ✅ / ✅ | ❌ / ❌ | 离线对象存储读写 | ❌ | ❌ | ❌ | SigV4 签名、Snappy Parquet / CSV / TSV / JSONL / GZIP 读写 |
 | **Redis** | KV | ❌ / ✅ | ❌ / ✅ | 仅目标端流式写入 | ❌ | ❌ | ❌ | String / Hash / Set 写入、字段占位符 Key 模板、TTL 与 Delete 同步 |
 
 ---
@@ -58,60 +58,60 @@ RustCDC 内置 **11 个纯 Rust 原生连接器**，基于统一的 `CatalogClie
 
 ```mermaid
 flowchart TB
-    subgraph CP["控制面 Control Plane（rustcdc server · 100% Rust）"]
-        UI["内嵌 Ant Design 5 + ECharts 6 控制台<br/>(rust-embed 打包进单二进制)"]
-        API["Axum REST / SSE 日志流 / OpenAPI 3.1 / Prometheus /metrics"]
-        IAM["安全与治理：JWT / PAT / OIDC SSO / 三级 RBAC / 资源级 ACL / 审计日志"]
-        SCHED["高可用调度引擎：Leader 选主 / Cron 定时 / 历史补数 / 告警评估 / 定时对账"]
-        META[("元数据库（三方言 29 张表对称迁移）<br/>SQLite · PostgreSQL · MySQL 8.0")]
+    subgraph SRV["管理服务端（rustcdc server · 100% Rust）"]
+        UI["内嵌 Web 控制台<br/>(React 19 + Ant Design 5 + ECharts 6)"]
+        API["Axum REST API / SSE 实时日志 / OpenAPI 3.1 / Prometheus /metrics"]
+        AUTH["账号与权限：JWT / PAT / OIDC SSO / RBAC / 资源级 ACL / 审计日志"]
+        SCHED["调度与监控：多实例选主 / Cron 定时 / 补数 / 告警检测 / 定时对账"]
+        META[("元数据库（29 张表）<br/>支持 SQLite · PostgreSQL · MySQL 8.0")]
         UI --> API
-        API --> IAM
+        API --> AUTH
         API --> SCHED
-        IAM --> META
+        AUTH --> META
         SCHED --> META
     end
 
-    subgraph AGENT["分布式执行集群（rustcdc agent · 跨 VPC 纯出站部署）"]
-        MGR["Agent 守护进程 Manager<br/>心跳上报 · 槽位管理 · 跨节点测通 · 滚动维护排空"]
-        W1["隔离 Worker 子进程 #1<br/>Tokio 运行时 · Fencing Token 防脑裂<br/>匿名 stdin 凭据注入(zeroize) · SHA-256 本地 WAL"]
-        W2["隔离 Worker 子进程 #2<br/>独立进程故障隔离 · 令牌桶限流 · 脏数据隔离"]
+    subgraph AGENT["分布式执行节点（rustcdc agent · 跨 VPC 仅需出站网络）"]
+        MGR["Agent 守护进程<br/>心跳上报 · 槽位管理 · 节点代测连通 · 维护排空"]
+        W1["独立任务子进程 Worker #1<br/>Tokio 运行时 · Fencing Token 防重复跑<br/>stdin 传密文(zeroize) · SHA-256 本地断点 WAL"]
+        W2["独立任务子进程 Worker #2<br/>OS 进程级故障隔离 · 令牌桶限流 · 脏数据隔离"]
         MGR --> W1
         MGR --> W2
     end
 
-    SRC[("11 大异构数据源<br/>MySQL · PG · Doris · ClickHouse<br/>HDFS/Hive · Snowflake · MongoDB<br/>ES · Kafka · S3/COS · Redis")]
-    DST[("11 大异构目标端<br/>实时 CDC 入仓 · 离线批同步 · 数据湖落盘")]
+    SRC[("11 种源端数据源<br/>MySQL · PG · Doris · ClickHouse<br/>HDFS/Hive · Snowflake · MongoDB<br/>ES · Kafka · S3/COS · Redis")]
+    DST[("11 种目标端存储<br/>实时入仓 · 离线导数 · 数据湖写入")]
 
-    MGR <== "纯出站 HTTP(S) + HMAC-SHA256 双向防重放认证" ==> API
+    MGR <== "出站 HTTP(S) + HMAC-SHA256 签名防重放" ==> API
     SRC --> W1 --> DST
     SRC --> W2 --> DST
 ```
 
 ---
 
-## 核心能力全景
+## 主要功能
 
-### 1. 实时 CDC 与零丢数架构
-- **MySQL 生产级 CDC**：无锁主键分片快照（支持倾斜表/雪花 ID 采样切分与断点续传）+ Binlog ROW/GTID 增量无缝切换；支持运行中**在线动态加表**、在线 DDL 翻译（Add/Drop/Modify/Rename 列与表）及 **`gh-ost` 无损切表识别**。
-- **PostgreSQL & MongoDB 全量前锚点零丢数**：在初始全量扫描启动前先锚定逻辑复制槽 LSN 或 ReplicaSet `operationTime` 并落盘 WAL，即使快照中途崩溃重启也能从原始锚点续跑，并发写入 100% 幂等回放不丢数。
-- **防脑裂与端到端可靠性**：单调递增 `fencing_token` + 控制面租约自熔断；本地 SHA-256 校验原子 WAL；Doris Stream Load 2PC 崩溃恢复。
+### 1. 实时同步（CDC）
+- **MySQL 实时同步**：无锁主键分片全量快照（支持主键倾斜表和雪花 ID 采样切分）+ Binlog ROW/GTID 增量衔接；支持任务运行中**动态加表**、在线 DDL 转换（加减列、改列、重命名）以及 `gh-ost` 切表识别。
+- **PostgreSQL & MongoDB 全量转增量不丢数**：全量读取开始前先记录位点（PG 逻辑复制槽 LSN / MongoDB ReplicaSet `operationTime`）并写入本地断点文件，即便全量中途重启也能沿用原位点续跑，期间并发写入通过幂等 Upsert 补齐。
+- **稳定性保障**：使用单调递增 `fencing_token` 和心跳租约防止同一个任务被两个节点同时执行；本地断点 WAL 带 SHA-256 校验；Doris 写入支持 Stream Load 2PC 事务恢复。
 
-### 2. 离线批量同步与调度编排
-- **高并发分片流水线**：主键区间自动分片并发读取、令牌桶限流（行/秒或 MB/秒）、可配脏数据容错阈值与样本落库。
-- **零中断离线原子换表（`sink.atomic-swap=true`）**：支持 **MySQL / Doris / PostgreSQL / ClickHouse** 先写入临时表再原子切表，失败/取消/脏数据超阈自动清理临时表，保障线上查询零空窗。
-- **独立定时调度**：内置 6 位 Cron 表达式、时区支持、`${biz_date}` 等日期宏变量、自依赖串行控制、历史区间一键补数、终态 **Webhook 回调通知（含 HMAC 签名）**。
+### 2. 离线同步与定时调度
+- **并发与限流**：按主键区间自动拆片并行读取，支持按行/秒或 MB/秒令牌桶限流，脏数据超阈值可告警或中止并保留错误样本。
+- **离线原子换表（`sink.atomic-swap=true`）**：支持 **MySQL / Doris / PostgreSQL / ClickHouse** 先写入临时表再原子切表，失败或取消时自动清理临时表，不影响线上业务查询。
+- **定时调度与补数**：支持 6 位 Cron 表达式、时区设置、`${biz_date}` 等日期变量、任务自依赖串行、历史区间一键补数，以及任务结束后的 **Webhook 回调通知（支持 HMAC 签名）**。
 
-### 3. 数据清洗、预览与质量对账
-- **内置轻量级 Transform**：SQL 三值逻辑行过滤（`WHERE`）、字段映射/重命名/常量/脱敏/正则替换/表达式模板，提供 **`POST /transform/preview` 实时试运行演练 API** 与前端试跑抽屉。
-- **跨引擎对账与定向修复**：支持 `RowCount`（行数）、`Checksum`（跨 MySQL/Doris/PG/ClickHouse 一致性 MD5 校验和）、`SampleRowDiff`（首尾抽样行级内容摘要对比），并支持一键**定向差异主键重拉修复**与定时对账策略。
+### 3. 数据转换、试跑与质量对账
+- **字段转换与过滤**：支持 SQL `WHERE` 行过滤、字段映射、重命名、常量赋值、脱敏、正则替换与模板拼接，内置 **`POST /transform/preview` 接口**与控制台实时试跑功能。
+- **数据对账与差异修复**：支持 `RowCount`（行数核对）、`Checksum`（跨 MySQL/Doris/PG/ClickHouse 一致性 MD5 校验和）、`SampleRowDiff`（首尾抽样行内容比对），发现差异主键后可直接一键重拉修复，也支持按计划定时对账。
 
-### 4. 企业级安全、权限与可观测性
-- **认证与细粒度授权**：内置多工作空间（Project）、`Owner / Operator / Viewer` 三级 RBAC、**OIDC / OAuth2 SSO 单点登录（含 JIT 自动建号）**、**资源级细粒度 ACL（`deny > allow > RBAC`）**、项目级 Personal Access Token（`rcdc_pat_*`）。
-- **凭据安全与合规**：所有数据源、节点、告警与 SSO 密钥均采用 **AES-256-GCM 信封加密**存储；提供 `rustcdc rotate-master-key`（含 `--dry-run` 两阶段校验）实现主密钥无损轮换；全量写操作写入不可篡改审计日志。
-- **监控告警与实时诊断**：
-  - 独立告警中心：内置 **飞书 / 钉钉 / 企业微信 / Slack / Webhook / Email (SMTP)** 6 种通知渠道与延迟/失败/节点离线告警规则。
-  - 实时诊断：数据源一键 CDC 前置体检、跨 VPC 指定 Agent 节点代测连通性、统一元数据浏览器、SSE 毫秒级实时运行日志流、任务版本对比与回滚、任务/数据源模板导入导出。
-  - 可观测导出：细粒度 Prometheus `/metrics`（支持 `RUSTCDC_METRICS_TOKEN` Bearer 保护），内置开箱即用 [Grafana 仪表盘模板](./deploy/grafana/rustcdc-dashboard.json)。
+### 4. 权限安全、监控告警与运维诊断
+- **多项目与细粒度权限**：支持多项目隔离、`Owner / Operator / Viewer` 三级角色、**OIDC / OAuth2 单点登录（首次登录自动建号）**、**资源级 ACL 规则（`deny > allow > 角色权限`）**，以及项目级 API Token（`rcdc_pat_*`）。
+- **密文管理与审计**：数据源密码、节点密钥、告警密钥与 SSO 密钥均使用 **AES-256-GCM 加密存储**；提供 `rustcdc rotate-master-key`（支持 `--dry-run` 演练）在线轮换主密钥；所有写操作记录操作审计日志。
+- **告警与排障工具**：
+  - 告警通知：内置 **飞书 / 钉钉 / 企业微信 / Slack / Webhook / Email (SMTP)** 6 种渠道，支持任务失败、延迟超限、节点离线等告警规则。
+  - 排障辅助：数据源 CDC 环境一键检查、跨 VPC 指定 Agent 节点测通、库表结构浏览器、SSE 实时运行日志、任务配置版本对比与回滚、任务/数据源 JSON 批量导入导出。
+  - 监控对接：内置 Prometheus `/metrics` 接口（可配置 `RUSTCDC_METRICS_TOKEN` 鉴权），仓库自带 [Grafana 面板模板](./deploy/grafana/rustcdc-dashboard.json)。
 
 ---
 
@@ -119,39 +119,39 @@ flowchart TB
 
 ### 环境要求
 
-- **源码构建**：Rust `1.82+`（Cargo Workspace）、Node.js `20+`（仅首次构建内嵌 Web 前端需要）。
-- **Docker 部署**：Docker & Docker Compose（无需本地安装 Rust/Node）。
+- **源码编译**：Rust `1.82+`，Node.js `20+`（仅编译前端时需要）。
+- **Docker 运行**：Docker & Docker Compose。
 
-### 方式一：单二进制 All-in-One 一键体验（最快）
+### 方式一：单机快速启动（内置 SQLite）
 
 ```bash
-# 1. 构建内嵌 Ant Design 5 控制台
+# 1. 构建内嵌 Web 控制台
 cd web && npm install && npm run build && cd ..
 
-# 2. 编译单二进制 CLI（内含控制面、调度器、Agent、Worker 与 Web UI）
+# 2. 编译单二进制文件（包含服务端、调度器、Agent、Worker 和前端页面）
 cargo build --release -p rustcdc-cli
 
-# 3. 一键启动（内置 SQLite + 内嵌本地 Agent + 内嵌 Web 控制台）
+# 3. 启动服务（内置 SQLite 元数据库 + 本地 Agent + Web 控制台）
 ./target/release/rustcdc server \
   --listen 0.0.0.0:8080 \
   --db "sqlite://./rustcdc.db?mode=rwc" \
   --embedded-agent
 ```
 
-浏览器打开 **`http://127.0.0.1:8080`**，按首次初始化引导创建超级管理员账号后即可开始使用。
+浏览器访问 **`http://127.0.0.1:8080`**，首次进入按页面引导创建管理员账号即可使用。
 
-### 方式二：Docker Compose 启动（PostgreSQL 16 + RustCDC）
+### 方式二：Docker Compose 启动（PostgreSQL 16）
 
 ```bash
 cd deploy
 docker compose up -d --build
 ```
 
-服务就绪后访问 `http://127.0.0.1:8080`（生产环境请务必修改 [deploy/docker-compose.yml](./deploy/docker-compose.yml) 中的 `RUSTCDC_MASTER_KEY` 与数据库密码）。
+启动后访问 `http://127.0.0.1:8080`。用于生产环境前，请修改 [deploy/docker-compose.yml](./deploy/docker-compose.yml) 中的 `RUSTCDC_MASTER_KEY` 和数据库密码。
 
-### 方式三：生产高可用分布式部署（多控制面 + 跨网纯出站 Agent）
+### 方式三：分布式部署（多管理端 + 独立执行节点）
 
-1. **启动控制面集群**（支持 PostgreSQL 或 MySQL 8.0 元数据库，多实例自动 Leader 选主，无需外部协调器）：
+1. **启动管理服务端**（使用 PostgreSQL 或 MySQL 8.0 作为元数据库，多实例自动选主）：
 
 ```bash
 export RUSTCDC_MASTER_KEY="replace-with-strong-32byte-random-secret"
@@ -161,10 +161,10 @@ export RUSTCDC_METRICS_TOKEN="optional-prometheus-bearer-token"
   --listen 0.0.0.0:8080 \
   --db "postgres://rustcdc:strong_pass@10.0.0.5:5432/rustcdc" \
   --public-url "https://cdc.example.com"
-# 亦支持 MySQL 8.0 元数据库：--db "mysql://rustcdc:strong_pass@10.0.0.6:3306/rustcdc"
+# 使用 MySQL 8.0：--db "mysql://rustcdc:strong_pass@10.0.0.6:3306/rustcdc"
 ```
 
-2. **部署分布式执行节点**（在控制台「执行节点」页面注册节点获取 `NODE_KEY` 与 `NODE_SECRET`，Agent 全程仅发起出站 HTTPS 请求，无需开放任何入站端口）：
+2. **启动执行节点 Agent**（在控制台「执行节点」页面新增节点获取 `NODE_KEY` 和 `NODE_SECRET`，节点只需能出站访问服务端，无需暴露入站端口）：
 
 ```bash
 RUSTCDC_API_URL="https://cdc.example.com" \
@@ -175,29 +175,29 @@ RUSTCDC_WAL_DIR="/var/lib/rustcdc/wal" \
 ./target/release/rustcdc agent
 ```
 
-> 生产环境 systemd 服务配置模板可参考 [deploy/systemd/](./deploy/systemd/)。
+> Linux 生产环境 systemd 配置示例见 [deploy/systemd/](./deploy/systemd/)。
 
 ---
 
-## CLI 与 GitOps 运维工具
+## 常用命令行工具
 
-`rustcdc` 单二进制除 `server` 与 `agent` 外，还提供完整的生产运维与 CI/CD 校验命令：
+除 `server` 和 `agent` 外，`rustcdc` 还内置了日常运维与 CI 校验命令：
 
 ```bash
-# 仅执行元数据库建表/版本迁移（支持 sqlite:// / postgres:// / mysql://）
+# 单独执行元数据库初始化与版本升级（支持 sqlite:// / postgres:// / mysql://）
 rustcdc migrate --db "postgres://user:pass@host:5432/rustcdc"
 
-# 静态校验导出的任务 JSON 配置（适用于 CI/CD GitOps 流水线门禁）
+# 校验导出的任务 JSON 配置是否合法（适合接入 CI 流水线）
 rustcdc validate ./exports/orders-mysql-to-clickhouse.json
 
-# 主密钥无损轮换（先 --dry-run 验证全部数据源/节点/告警/SSO 密文可正常解密）
+# 轮换加密主密钥（先加 --dry-run 检查所有已存密文都能正常解密，再正式写入）
 rustcdc rotate-master-key --db "postgres://..." --old-key "$OLD" --new-key "$NEW" --dry-run
 rustcdc rotate-master-key --db "postgres://..." --old-key "$OLD" --new-key "$NEW"
 
-# 验证 Agent 节点与控制面的网络连通性及 HMAC 鉴权
+# 检查 Agent 节点与服务端的连通性及 HMAC 签名配置
 rustcdc check --api-url "https://cdc.example.com" --node-key "$KEY" --node-secret "$SECRET"
 
-# 滚动升级前将节点置入维护排空窗口（平滑排水避免误报失联告警）
+# 节点重启升级前开启维护排空窗口，避免误报节点失联告警
 rustcdc maintenance --api-url "https://cdc.example.com" --node-key "$KEY" --node-secret "$SECRET" --action enter --ttl-secs 180
 ```
 
@@ -205,33 +205,33 @@ rustcdc maintenance --api-url "https://cdc.example.com" --node-key "$KEY" --node
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `RUSTCDC_LISTEN` | `0.0.0.0:8080` | 控制面 HTTP 监听地址 |
-| `RUSTCDC_DATABASE_URL` | `sqlite://./rustcdc.db` | 元数据库连接串（支持 `sqlite://`、`postgres://`、`mysql://`） |
-| `RUSTCDC_MASTER_KEY` | 开发默认值 | AES-256-GCM 信封加密与 JWT 签名主密钥（**生产必填高强度随机串**） |
-| `RUSTCDC_PUBLIC_URL` | `http://127.0.0.1:8080` | 供 Agent 回调与 OIDC SSO 跳转使用的外部访问地址 |
-| `RUSTCDC_EMBEDDED_AGENT` | `false` | 设为 `true` 时在控制面进程内同时拉起本地 Agent |
-| `RUSTCDC_METRICS_TOKEN` | 未设置 | 可选；设置后抓取 `/metrics` 需携带 `Authorization: Bearer <token>` |
-| `RUSTCDC_WAL_DIR` | `./wal` | 本地 Checkpoint WAL 落盘目录 |
+| `RUSTCDC_LISTEN` | `0.0.0.0:8080` | 服务端 HTTP 监听地址 |
+| `RUSTCDC_DATABASE_URL` | `sqlite://./rustcdc.db` | 元数据库连接地址（支持 `sqlite://`、`postgres://`、`mysql://`） |
+| `RUSTCDC_MASTER_KEY` | 开发默认值 | AES-256-GCM 密文加密与 JWT 签名密钥（**生产环境务必替换为强随机串**） |
+| `RUSTCDC_PUBLIC_URL` | `http://127.0.0.1:8080` | 供 Agent 回调和 OIDC 登录跳转使用的外部访问地址 |
+| `RUSTCDC_EMBEDDED_AGENT` | `false` | 设为 `true` 时在服务端进程内一并启动本地 Agent |
+| `RUSTCDC_METRICS_TOKEN` | 未设置 | 可选；设置后拉取 `/metrics` 需携带 `Authorization: Bearer <token>` |
+| `RUSTCDC_WAL_DIR` | `./wal` | 本地断点 WAL 存储目录 |
 
 ---
 
-## 可观测性（Prometheus & Grafana）
+## 监控与接口对接
 
-- **Prometheus 指标端点**：`GET /metrics`，导出平台概览、各执行节点 CPU / 内存 / 槽位占用，以及每个实时任务的吞吐（`rustcdc_task_rps` / `rustcdc_task_bps`）、业务延迟、传输延迟、背压与 Worker RSS 内存。
-- **Grafana 仪表盘**：直接导入仓库内置的 [deploy/grafana/rustcdc-dashboard.json](./deploy/grafana/rustcdc-dashboard.json)，或从运行中的控制面下载 `GET /api/v1/grafana-dashboard.json`。
-- **OpenAPI 3.1 规范**：控制面内置 `GET /api/v1/openapi.json`，便于与外部编排系统、Terraform 或内部数据中台集成。
+- **Prometheus 指标**：`GET /metrics`，提供平台任务统计、各执行节点 CPU / 内存 / 槽位使用率，以及实时任务吞吐（`rustcdc_task_rps` / `rustcdc_task_bps`）、延迟、背压和 Worker 内存指标。
+- **Grafana 仪表盘**：直接导入 [deploy/grafana/rustcdc-dashboard.json](./deploy/grafana/rustcdc-dashboard.json)，或通过接口 `GET /api/v1/grafana-dashboard.json` 下载。
+- **OpenAPI 3.1**：服务端自带 `GET /api/v1/openapi.json`，方便与外部调度系统或内部平台对接。
 
 ---
 
-## 工程目录结构
+## 项目目录结构
 
 ```text
 rustcdc/
 ├── Cargo.toml                              # 18-Crate Rust Workspace
 ├── crates/
-│   ├── rustcdc-protocol/                   # 强类型任务配置、Checkpoint WAL、控制面/Agent 通信契约
-│   ├── rustcdc-schema/                     # 2N 跨引擎类型映射中心、多方言 DDL 生成与在线 DDL 翻译器
-│   ├── rustcdc-connector-api/              # 统一 Catalog / Batch / Streaming / AtomicSwap 连接器 trait
+│   ├── rustcdc-protocol/                   # 任务配置、断点 WAL 与服务端/Agent 通信协议定义
+│   ├── rustcdc-schema/                     # 跨库类型映射、自动建表 DDL 与在线 DDL 翻译
+│   ├── rustcdc-connector-api/              # 统一 Catalog / Batch / Streaming / AtomicSwap 连接器接口
 │   ├── rustcdc-connector-mysql/            # MySQL / MariaDB / TiDB (Binlog/GTID + 无锁快照 + 批写)
 │   ├── rustcdc-connector-postgres/         # PostgreSQL (pgoutput WAL + 水印 + 事务级原子换表)
 │   ├── rustcdc-connector-doris/            # Apache Doris / StarRocks (Stream Load + 2PC + Group Commit)
@@ -243,13 +243,13 @@ rustcdc/
 │   ├── rustcdc-connector-mongodb/          # MongoDB (Change Streams operationTime/ResumeToken + Bulk)
 │   ├── rustcdc-connector-objectstore/      # S3 / COS / MinIO (SigV4 + Snappy Parquet / JSONL / CSV)
 │   ├── rustcdc-connector-redis/            # Redis (Hash / String / Set + Key 模板 + TTL)
-│   ├── rustcdc-engine/                     # 实时/离线核心管道、Transform、令牌桶限流与跨引擎对账引擎
-│   ├── rustcdc-agent/                      # 分布式守护进程 Manager 与独立 OS Worker 执行器
-│   ├── rustcdc-server/                     # Axum 控制面、三方言 SQLx 迁移、IAM/OIDC/ACL、调度与告警中心
-│   └── rustcdc-cli/                        # 统一 CLI 入口（server / agent / migrate / validate / rotate-master-key）
-├── web/                                    # React 19 + TypeScript + Ant Design 5 + ECharts 6 Web 控制台
-├── deploy/                                 # Dockerfile、docker-compose.yml、systemd 与 Grafana Dashboard
-└── docs/                                   # 架构设计、产品规划与路线图文档
+│   ├── rustcdc-engine/                     # 实时/离线同步核心管道、字段转换、限流与跨库对账
+│   ├── rustcdc-agent/                      # 分布式守护进程与独立子进程 Worker 管理
+│   ├── rustcdc-server/                     # Axum 服务端、三方言数据库迁移、权限认证、调度与告警
+│   └── rustcdc-cli/                        # 统一命令行入口（server / agent / migrate / validate / rotate-master-key）
+├── web/                                    # React 19 + TypeScript + Ant Design 5 + ECharts 6 前端控制台
+├── deploy/                                 # Dockerfile、docker-compose.yml、systemd 与 Grafana 面板
+└── docs/                                   # 设计文档与开发路线图
 ```
 
 ---
@@ -257,33 +257,33 @@ rustcdc/
 ## 本地开发与测试
 
 ```bash
-# 1. 前端类型检查与构建（控制面编译时会通过 rust-embed 内嵌 web/dist）
+# 1. 前端类型检查与构建（编译服务端时会通过 rust-embed 打入 web/dist）
 cd web && npm ci && npm run build && cd ..
 
-# 2. 运行全工作区 Rust 单元测试（覆盖协议、Schema、11 大连接器、引擎、Agent 与服务端）
+# 2. 运行全工作区 Rust 单元测试
 cargo test --workspace --lib
 
-# 3. 运行控制面完整端到端 API 集成测试（IAM/RBAC/ACL/OIDC/数据源/任务/Agent 协议/Metrics）
+# 3. 运行服务端完整 API 集成测试（涵盖登录权限、OIDC、ACL、数据源、任务、Agent 协议与指标接口）
 cargo test -p rustcdc-server --test api_integration
 ```
 
 ---
 
-## 文档与路线图
+## 更多文档
 
-完整的产品设计、技术架构决策、核心表结构与分阶段演进路线请参阅 **[文档中心](./docs/README.md)**：
+详细设计文档、表结构与阶段规划见 **[docs/README.md](./docs/README.md)**：
 
-- [01 - 产品全景规划与功能规格（PRD）](./docs/01-product-design.md)
-- [02 - 系统技术架构与核心设计](./docs/02-system-architecture.md)
-- [03 - 引擎架构与迁移改造说明](./docs/03-migration-and-refactoring.md)
-- [04 - 实施路线图与里程碑](./docs/04-roadmap-and-milestones.md)
+- [01 - 产品功能设计](./docs/01-product-design.md)
+- [02 - 系统架构设计](./docs/02-system-architecture.md)
+- [03 - 引擎迁移与重构说明](./docs/03-migration-and-refactoring.md)
+- [04 - 开发里程碑与路线图](./docs/04-roadmap-and-milestones.md)
 
 ---
 
 ## 参与贡献
 
-欢迎提交 Issue 与 Pull Request！无论是新增异构连接器（如 Oracle、SQL Server、Apache Iceberg / Paimon）、补充真实集群集成测试，还是优化控制台交互体验，都非常欢迎参与共建。
+欢迎提 Issue 或 Pull Request，一起完善更多数据源连接器（如 Oracle、SQL Server、Apache Iceberg / Paimon）、真实集群测试和控制台体验。
 
 ## 开源协议
 
-本项目基于 **[Apache License 2.0](./LICENSE)** 开源，可自由用于商业与非商业场景。
+本项目采用 **[Apache License 2.0](./LICENSE)** 开源。
