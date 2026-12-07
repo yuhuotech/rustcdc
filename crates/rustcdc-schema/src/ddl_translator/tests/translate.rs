@@ -1,0 +1,576 @@
+use crate::ddl_translator::lexer::strip_leading_sql_comments;
+use crate::ddl_translator::partition_rename::try_translate_partition_ddl;
+use crate::ddl_translator::{
+    evaluate_ddl_error, evolve_source_schema_from_mysql_ddl, translate_mysql_ddl,
+    translate_mysql_ddl_with_context, DdlErrorDecision, DdlEventKind,
+};
+use crate::types::{ColumnSchema, TableSchema};
+use rustcdc_protocol::{
+    CaseStrategy, DdlAction, DdlErrorPolicy, DdlPolicyConfig, EngineType, RealtimeTargetConfig,
+};
+
+#[test]
+fn translates_alter_add_drop_rename_modify_for_doris() {
+    let policy = DdlPolicyConfig::default();
+    let sql = "ALTER TABLE `xjdw_ddp`.`orders` \
+               ADD COLUMN `buyer_note` varchar(255) NULL COMMENT '买家备注', \
+               DROP COLUMN `legacy_flag`, \
+               MODIFY COLUMN `amount` decimal(20, 4) NOT NULL, \
+               CHANGE COLUMN `old_col` `new_col` int(10) unsigned NULL";
+
+    let ops = translate_mysql_ddl(
+        sql,
+        "xjdw_ddp",
+        "ods_ddp",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ops.len(), 5);
+    assert_eq!(ops[0].kind, DdlEventKind::AddColumn);
+    assert!(ops[0]
+        .target_sql
+        .as_deref()
+        .unwrap()
+        .contains("ADD COLUMN `buyer_note` VARCHAR(1020) NULL"));
+    assert_eq!(ops[1].kind, DdlEventKind::DropColumn);
+    assert!(ops[1]
+        .target_sql
+        .as_deref()
+        .unwrap()
+        .contains("DROP COLUMN `legacy_flag`"));
+    assert_eq!(ops[2].kind, DdlEventKind::ModifyColumn);
+    assert!(ops[2]
+        .target_sql
+        .as_deref()
+        .unwrap()
+        .contains("MODIFY COLUMN `amount` DECIMALV3(20, 4) NOT NULL"));
+    assert_eq!(ops[3].kind, DdlEventKind::RenameColumn);
+    assert!(ops[3]
+        .target_sql
+        .as_deref()
+        .unwrap()
+        .contains("RENAME COLUMN `old_col` `new_col`"));
+    assert_eq!(ops[4].kind, DdlEventKind::ModifyColumn);
+    assert!(ops[4]
+        .target_sql
+        .as_deref()
+        .unwrap()
+        .contains("MODIFY COLUMN `new_col` BIGINT NULL"));
+}
+#[test]
+fn detects_ghost_cutover_and_evaluates_error_policies() {
+    let policy = DdlPolicyConfig::default();
+    let ops = translate_mysql_ddl(
+        "RENAME TABLE `ec`.`orders` TO `ec`.`_orders_del`, `ec`.`_orders_gho` TO `ec`.`orders`",
+        "ec",
+        "ods_ec",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].kind, DdlEventKind::GhostCutOver);
+    assert_eq!(ops[0].source_table, "orders");
+
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::AllError, "Duplicate column name 'a'"),
+        DdlErrorDecision::Fail
+    );
+    assert_eq!(
+        evaluate_ddl_error(
+            DdlErrorPolicy::IgnoreIfConsistent,
+            "Duplicate column name 'a'"
+        ),
+        DdlErrorDecision::Ignore
+    );
+    assert_eq!(
+        evaluate_ddl_error(
+            DdlErrorPolicy::IgnoreIfCompatible,
+            "Can not shorten varchar length"
+        ),
+        DdlErrorDecision::Ignore
+    );
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::IgnoreAll, "Any arbitrary error"),
+        DdlErrorDecision::Ignore
+    );
+
+    // Leading comment + multiline RENAME TABLE for gh-ost cutover
+    let commented_ops = translate_mysql_ddl(
+        "/* gh-ost cutover */ RENAME\nTABLE `ec`.`orders` TO `ec`.`_orders_del`, `ec`.`_orders_gho` TO `ec`.`orders`",
+        "ec",
+        "ods_ec",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(commented_ops.len(), 1);
+    assert_eq!(commented_ops[0].kind, DdlEventKind::GhostCutOver);
+
+    // Online DDL clauses (ALGORITHM=INPLACE, LOCK=NONE) & MODIFY COLUMN AFTER reposition
+    let online_sql = "ALTER TABLE `ec`.`orders` ADD COLUMN `ext_id` BIGINT NULL AFTER `id`, ALGORITHM=INPLACE, LOCK=NONE";
+    let online_ops = translate_mysql_ddl(
+        online_sql,
+        "ec",
+        "ods_ec",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(online_ops.len(), 1);
+    assert_eq!(online_ops[0].kind, DdlEventKind::AddColumn);
+
+    let mut schema = TableSchema {
+        database: "ec".into(),
+        table: "orders".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("a", "int"),
+            ColumnSchema::from_raw_type("b", "int"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    assert!(evolve_source_schema_from_mysql_ddl(
+        &mut schema,
+        "ALTER TABLE `ec`.`orders` MODIFY COLUMN `b` BIGINT NOT NULL FIRST, ALGORITHM=INPLACE",
+        "ec"
+    ));
+    let cols: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(cols, vec!["b", "id", "a"]);
+
+    // Quote-safe preprocessing: COMMENT 'LOCK=NONE ALGORITHM=COPY' must remain intact
+    let quoted_sql = "ALTER TABLE `ec`.`orders` ADD COLUMN `note` VARCHAR(32) NULL COMMENT 'LOCK=NONE ALGORITHM=COPY', LOCK=NONE";
+    let quoted_ops = translate_mysql_ddl(
+        quoted_sql,
+        "ec",
+        "ods_ec",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(quoted_ops.len(), 1);
+    assert!(quoted_ops[0]
+        .target_sql
+        .as_deref()
+        .unwrap()
+        .contains("LOCK=NONE ALGORITHM=COPY"));
+
+    // Partition DROP / TRUNCATE governed by truncate_table policy
+    let mut part_policy = DdlPolicyConfig::default();
+    part_policy.truncate_table = DdlAction::AutoApply;
+    let part_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` DROP PARTITION `p202601`, `p202602`",
+        "ec",
+        "ods_ec",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &part_policy,
+        None,
+    );
+    assert_eq!(part_ops.len(), 2);
+    assert_eq!(part_ops[0].kind, DdlEventKind::DropPartition);
+    assert!(part_ops[0]
+        .target_sql
+        .as_deref()
+        .unwrap()
+        .contains("DROP PARTITION IF EXISTS `p202601`"));
+
+    // VIRTUAL generated column ADD COLUMN must be skipped so source binlog ordinals stay intact
+    let virt_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` ADD COLUMN `v` INT GENERATED ALWAYS AS (id + 1) VIRTUAL",
+        "ec",
+        "ods_ec",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert!(virt_ops.is_empty());
+
+    // Truly unparsed ALTER TABLE returns UnparsedAlter instead of silent Other
+    let unparsed_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` EXCHANGE PARTITION `p1` WITH TABLE `ec`.`orders_old`",
+        "ec",
+        "ods_ec",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(unparsed_ops.len(), 1);
+    assert_eq!(unparsed_ops[0].kind, DdlEventKind::UnparsedAlter);
+}
+#[test]
+fn translates_alter_ddl_for_postgres_with_double_quotes_and_alter_column_type() {
+    let policy = DdlPolicyConfig::default();
+    let sql = "ALTER TABLE `ec`.`orders` \
+               ADD COLUMN `note` varchar(64) NULL, \
+               DROP COLUMN `old_col`, \
+               MODIFY COLUMN `amount` decimal(20, 4) NOT NULL, \
+               RENAME COLUMN `a` TO `b`";
+    let ops = translate_mysql_ddl(
+        sql,
+        "ec",
+        "public",
+        "orders",
+        EngineType::Postgres,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ops.len(), 4);
+    assert_eq!(
+        ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE \"public\".\"orders\" ADD COLUMN \"note\" VARCHAR(64)")
+    );
+    assert_eq!(
+        ops[1].target_sql.as_deref(),
+        Some("ALTER TABLE \"public\".\"orders\" DROP COLUMN \"old_col\"")
+    );
+    assert_eq!(
+        ops[2].target_sql.as_deref(),
+        Some("ALTER TABLE \"public\".\"orders\" ALTER COLUMN \"amount\" TYPE NUMERIC(20, 4)")
+    );
+    assert_eq!(
+        ops[3].target_sql.as_deref(),
+        Some("ALTER TABLE \"public\".\"orders\" RENAME COLUMN \"a\" TO \"b\"")
+    );
+}
+#[test]
+fn handles_virtual_expr_with_stored_word_doris_modify_key_and_change_col_without_rename() {
+    let policy = DdlPolicyConfig::default();
+
+    // 1. VIRTUAL column whose expression contains literal "STORED" must STILL be skipped (AST match)
+    let v_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` ADD COLUMN `v_flag` VARCHAR(32) GENERATED ALWAYS AS (CONCAT(status, '_STORED')) VIRTUAL",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert!(v_ops.is_empty(), "ops={:?}", v_ops);
+
+    // 2. ModifyColumn / ChangeColumn on VIRTUAL generated column must also be skipped
+    let v_mod = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` MODIFY COLUMN `v_flag` VARCHAR(64) AS (CONCAT(status, '_STORED')) VIRTUAL, CHANGE COLUMN `v_old` `v_new` INT AS (id + 1) VIRTUAL",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert!(v_mod.is_empty(), "ops={:?}", v_mod);
+
+    // 3. Doris MODIFY COLUMN on a KEY column must emit `KEY` keyword
+    let key_ops = translate_mysql_ddl_with_context(
+        "ALTER TABLE `ec`.`orders` MODIFY COLUMN `order_id` VARCHAR(128) NOT NULL",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &["order_id".to_string()],
+    );
+    assert_eq!(key_ops.len(), 1);
+    assert_eq!(
+        key_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `order_id` VARCHAR(512) KEY NOT NULL")
+    );
+
+    // 4. CHANGE COLUMN when rename_column != AutoApply must target `old_c`, not `new_c`
+    let mut no_rename_policy = DdlPolicyConfig::default();
+    no_rename_policy.rename_column = DdlAction::Ignore;
+    let chg_ops = translate_mysql_ddl_with_context(
+        "ALTER TABLE `ec`.`orders` CHANGE COLUMN `old_id` `new_id` VARCHAR(128) NOT NULL",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &no_rename_policy,
+        None,
+        None,
+        &["old_id".to_string()],
+    );
+    assert_eq!(chg_ops.len(), 2);
+    assert_eq!(chg_ops[0].kind, DdlEventKind::RenameColumn);
+    assert!(chg_ops[0].target_sql.is_none());
+    assert_eq!(chg_ops[1].kind, DdlEventKind::ModifyColumn);
+    assert_eq!(
+        chg_ops[1].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `old_id` VARCHAR(512) KEY NOT NULL")
+    );
+}
+#[test]
+fn fixes_online_partition_ddl_truncate_all_defaults_comments_and_doris_cross_db_rename() {
+    use std::collections::BTreeMap;
+    use rustcdc_protocol::{NameMatchStrategy, SystemMetadataConfig, WriteMode};
+
+    let policy = DdlPolicyConfig {
+        truncate_table: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    // 1. Leading ALGORITHM=..., comma before ADD COLUMN + # comment
+    let lead_ops = translate_mysql_ddl(
+        "# migration\nALTER TABLE `ec`.`orders` ALGORITHM=INPLACE, LOCK=NONE, ADD COLUMN `tag` VARCHAR(32) NULL",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(lead_ops.len(), 1);
+    assert_eq!(lead_ops[0].kind, DdlEventKind::AddColumn);
+
+    // 2. Partition DDL with trailing ALGORITHM=INPLACE, LOCK=NONE
+    let part_online = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` DROP PARTITION `p1`, ALGORITHM=INPLACE, LOCK=NONE",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(part_online.len(), 1);
+    assert_eq!(part_online[0].kind, DdlEventKind::DropPartition);
+    assert_eq!(
+        part_online[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` DROP PARTITION IF EXISTS `p1`")
+    );
+
+    // 3. TRUNCATE PARTITION ALL must NOT backtick `ALL`
+    let trunc_all_mysql = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` TRUNCATE PARTITION ALL",
+        "ec",
+        "tgt",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(
+        trunc_all_mysql[0].target_sql.as_deref(),
+        Some("ALTER TABLE `tgt`.`orders` TRUNCATE PARTITION ALL")
+    );
+    let trunc_all_doris = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` TRUNCATE PARTITION ALL",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(
+        trunc_all_doris[0].target_sql.as_deref(),
+        Some("TRUNCATE TABLE `ods`.`orders`")
+    );
+
+    // 4. DEFAULT NULL, DEFAULT b'0', DEFAULT 'it''s', DEFAULT '"abc"'
+    let def_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` \
+         ADD COLUMN `a` VARCHAR(32) NULL DEFAULT NULL, \
+         ADD COLUMN `b` BIT(1) NOT NULL DEFAULT b'0', \
+         ADD COLUMN `c` VARCHAR(32) NOT NULL DEFAULT 'it''s', \
+         ADD COLUMN `d` VARCHAR(32) NOT NULL DEFAULT '\"abc\"'",
+        "ec",
+        "tgt",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(def_ops.len(), 4);
+    assert!(
+        def_ops[0].target_sql.as_deref().unwrap().ends_with("NULL DEFAULT NULL"),
+        "sql={:?}",
+        def_ops[0].target_sql
+    );
+    assert!(
+        def_ops[1].target_sql.as_deref().unwrap().contains("DEFAULT b'0'"),
+        "sql={:?}",
+        def_ops[1].target_sql
+    );
+    assert!(
+        def_ops[2].target_sql.as_deref().unwrap().contains("DEFAULT 'it''s'"),
+        "sql={:?}",
+        def_ops[2].target_sql
+    );
+    assert!(
+        def_ops[3].target_sql.as_deref().unwrap().contains("DEFAULT '\"abc\"'"),
+        "sql={:?}",
+        def_ops[3].target_sql
+    );
+
+    // 5. Cross-DB RENAME TABLE targeting Doris must be explicitly rejected (ErrorStop, target_sql=None)
+    let tgt_cfg = RealtimeTargetConfig {
+        engine_type: EngineType::Doris,
+        data_source_id: 2,
+        write_mode: WriteMode::Upsert,
+        db_match_strategy: NameMatchStrategy::SameAsSource,
+        custom_db_name: None,
+        table_match_strategy: NameMatchStrategy::SameAsSource,
+        custom_table_template: None,
+        case_strategy: CaseStrategy::KeepSource,
+        system_metadata: SystemMetadataConfig::default(),
+        table_overrides: vec![],
+        field_mappings: vec![],
+        advanced_params: BTreeMap::new(),
+    };
+    let mut rename_policy = DdlPolicyConfig::default();
+    rename_policy.rename_table = DdlAction::AutoApply;
+    let xdb = translate_mysql_ddl_with_context(
+        "RENAME TABLE `db1`.`orders` TO `db2`.`orders_v2`",
+        "db1",
+        "db1",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &rename_policy,
+        None,
+        Some(&tgt_cfg),
+        &[],
+    );
+    assert_eq!(xdb.len(), 1);
+    assert_eq!(xdb[0].action, DdlAction::ErrorStop);
+    assert!(xdb[0].target_sql.is_none());
+    assert!(xdb[0].description.contains("FATAL_POLICY_ERROR"));
+
+    // 6. strip_leading_sql_comments preserves /*! ... */ conditional comments
+    assert_eq!(
+        strip_leading_sql_comments("# c1\n/* c2 */ /*!50000 ALTER TABLE t ADD COLUMN x INT */"),
+        "/*!50000 ALTER TABLE t ADD COLUMN x INT */"
+    );
+}
+#[test]
+fn partition_ddl_does_not_swallow_following_add_column_and_mysql_change_col_honors_modify_policy() {
+    let policy = DdlPolicyConfig {
+        truncate_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    // 1. Multi-action DROP PARTITION + ADD COLUMN must NOT swallow ADD COLUMN as partition name
+    let multi = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` DROP PARTITION `p1`, `p2`, ADD COLUMN `tag` VARCHAR(32) NULL",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(multi.len(), 3, "ops={:?}", multi);
+    assert_eq!(multi[0].kind, DdlEventKind::DropPartition);
+    assert!(multi[0].target_sql.as_deref().unwrap().contains("`p1`"));
+    assert_eq!(multi[1].kind, DdlEventKind::DropPartition);
+    assert!(multi[1].target_sql.as_deref().unwrap().contains("`p2`"));
+    assert_eq!(multi[2].kind, DdlEventKind::AddColumn);
+    assert!(multi[2]
+        .target_sql
+        .as_deref()
+        .unwrap()
+        .contains("ADD COLUMN `tag` VARCHAR(128) NULL"));
+
+    // Direct try_translate_partition_ddl rejects non-identifier tail
+    assert!(try_translate_partition_ddl(
+        "ALTER TABLE `ec`.`orders` DROP PARTITION `p1`, ADD COLUMN `tag` VARCHAR(32)",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    )
+    .is_none());
+
+    // 2. MySQL CHANGE COLUMN when rename=AutoApply & modify_column_type=ErrorStop MUST NOT emit CHANGE COLUMN
+    let p_err = DdlPolicyConfig {
+        rename_column: DdlAction::AutoApply,
+        modify_column_type: DdlAction::ErrorStop,
+        ..Default::default()
+    };
+    let ops_err = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` CHANGE COLUMN `amt` `total` TINYINT NOT NULL",
+        "ec",
+        "tgt",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &p_err,
+        None,
+    );
+    assert!(
+        ops_err.iter().all(|o| o.target_sql.is_none()),
+        "ErrorStop modify_column_type must block SQL emission: {:?}",
+        ops_err
+    );
+    assert!(
+        ops_err
+            .iter()
+            .any(|o| o.kind == DdlEventKind::ModifyColumn && o.action == DdlAction::ErrorStop),
+        "must emit ModifyColumn ErrorStop op: {:?}",
+        ops_err
+    );
+
+    // 3. MySQL CHANGE COLUMN when rename=AutoApply & modify_column_type=Ignore emits rename-only RENAME COLUMN
+    let p_ign = DdlPolicyConfig {
+        rename_column: DdlAction::AutoApply,
+        modify_column_type: DdlAction::Ignore,
+        ..Default::default()
+    };
+    let ops_ign = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` CHANGE COLUMN `amt` `total` TINYINT NOT NULL",
+        "ec",
+        "tgt",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &p_ign,
+        None,
+    );
+    assert_eq!(ops_ign.len(), 2, "ops={:?}", ops_ign);
+    assert_eq!(ops_ign[0].kind, DdlEventKind::RenameColumn);
+    assert_eq!(
+        ops_ign[0].target_sql.as_deref(),
+        Some("ALTER TABLE `tgt`.`orders` RENAME COLUMN `amt` TO `total`")
+    );
+    assert_eq!(ops_ign[1].kind, DdlEventKind::ModifyColumn);
+    assert_eq!(ops_ign[1].action, DdlAction::Ignore);
+    assert!(ops_ign[1].target_sql.is_none());
+}

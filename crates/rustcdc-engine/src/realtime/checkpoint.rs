@@ -1,0 +1,658 @@
+use super::*;
+
+pub(super) fn table_schema_to_saved_cols(schema: &TableSchema) -> (Vec<SavedColumnSchema>, Vec<String>) {
+    let cols = schema
+        .columns
+        .iter()
+        .map(|c| SavedColumnSchema {
+            name: c.name.clone(),
+            data_type: c.data_type.clone(),
+            column_type: c.raw_column_type.clone(),
+            nullable: c.nullable,
+            default_value: c.default_value.clone(),
+            is_primary_key: c.is_primary_key,
+            pk_ordinal: c.pk_ordinal.unwrap_or(0),
+            auto_increment: c.auto_increment,
+            comment: c.comment.clone(),
+            char_max_len: c.char_max_len,
+            numeric_precision: c.numeric_precision,
+            numeric_scale: c.numeric_scale,
+            datetime_precision: c.datetime_precision,
+            is_unsigned: c.is_unsigned,
+        })
+        .collect();
+    (cols, schema.primary_keys.clone())
+}
+
+pub(super) fn saved_cols_to_table_schema(
+    db: &str,
+    table: &str,
+    saved: &[SavedColumnSchema],
+    pks: &[String],
+) -> TableSchema {
+    let columns = saved
+        .iter()
+        .map(|s| ColumnSchema {
+            name: s.name.clone(),
+            raw_column_type: s.column_type.clone(),
+            data_type: s.data_type.clone(),
+            char_max_len: s.char_max_len,
+            numeric_precision: s.numeric_precision,
+            numeric_scale: s.numeric_scale,
+            datetime_precision: s.datetime_precision,
+            is_unsigned: s.is_unsigned,
+            nullable: s.nullable,
+            default_value: s.default_value.clone(),
+            default_is_expr: false,
+            comment: s.comment.clone(),
+            is_primary_key: s.is_primary_key,
+            pk_ordinal: if s.pk_ordinal > 0 {
+                Some(s.pk_ordinal)
+            } else {
+                None
+            },
+            auto_increment: s.auto_increment,
+            is_generated: false,
+        })
+        .collect();
+    // Legacy checkpoints created before `source_primary_keys` existed still carry per-column
+    // `is_primary_key` / `pk_ordinal` markers; backfill `primary_keys` so intra-chunk PK pagination
+    // and downstream key matching never degrade to PK-less fallbacks on restart.
+    let primary_keys: Vec<String> = if !pks.is_empty() {
+        pks.to_vec()
+    } else {
+        let mut derived: Vec<(u32, usize, String)> = saved
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_primary_key)
+            .map(|(idx, s)| {
+                (
+                    if s.pk_ordinal > 0 {
+                        s.pk_ordinal
+                    } else {
+                        u32::MAX
+                    },
+                    idx,
+                    s.name.clone(),
+                )
+            })
+            .collect();
+        derived.sort_by_key(|(ord, idx, _)| (*ord, *idx));
+        derived.into_iter().map(|(_, _, name)| name).collect()
+    };
+    TableSchema {
+        database: db.to_string(),
+        table: table.to_string(),
+        columns,
+        primary_keys,
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    }
+}
+
+/// Enforces worker-side lease self-fencing BEFORE any target write when connected to a control plane (P0-6).
+pub(super) fn ensure_lease_valid(control_plane: Option<&ControlPlaneClient>) -> Result<()> {
+    if let Some(api) = control_plane {
+        if api.is_lease_expired() {
+            return Err(anyhow!(
+                "FENCING_CONFLICT [LOCAL_LEASE_EXPIRED]: 控制面连接失联已超本地租约截止时间 (lease_ttl={}s)，主动停止写入以防双机脑裂",
+                api.lease_ttl_secs()
+            ));
+        }
+    }
+    Ok(())
+}
+
+
+pub(super) fn is_doris_2pc_already_committed_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not visible") || lower.contains("become visible") {
+        return false;
+    }
+    lower.contains("already committed")
+        || lower.contains("is committed")
+        || lower.contains("already visible")
+        || lower.contains("is visible")
+        || lower.contains("already finished")
+}
+
+pub(super) async fn finish_doris_2pc_commit_one(
+    loader: &DorisStreamLoader,
+    target_db: &str,
+    target_table: &str,
+    txn_id: i64,
+    label: &str,
+    lease_deadline_secs: Option<u64>,
+) -> Result<()> {
+    let fut = async {
+        if txn_id > 0 {
+            loader.finish_2pc(target_db, txn_id, true).await
+        } else if !label.trim().is_empty() {
+            if !target_table.trim().is_empty() {
+                loader
+                    .finish_2pc_by_label_for_table(target_db, target_table, label, true)
+                    .await
+            } else {
+                loader.finish_2pc_by_label(target_db, label, true).await
+            }
+        } else {
+            Err(anyhow!(
+                "Doris 2PC commit missing both txn_id and label on db={}",
+                target_db
+            ))
+        }
+    };
+    let res = if let Some(secs) = lease_deadline_secs {
+        let clamped = secs.max(1);
+        match tokio::time::timeout(Duration::from_secs(clamped), fut).await {
+            Ok(r) => r,
+            Err(_) => {
+                return Err(anyhow!(
+                    "FENCING_CONFLICT: Doris 2PC COMMIT 超出剩余租约窗口 ({}s, db={}, table={}, txn_id={}, label={})",
+                    clamped,
+                    target_db,
+                    target_table,
+                    txn_id,
+                    label
+                ));
+            }
+        }
+    } else {
+        fut.await
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if is_doris_2pc_already_committed_error(&e.to_string()) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) async fn finish_doris_2pc_abort_one(
+    loader: &DorisStreamLoader,
+    target_db: &str,
+    target_table: &str,
+    txn_id: i64,
+    label: &str,
+) {
+    if txn_id > 0 {
+        let _ = loader.finish_2pc(target_db, txn_id, false).await;
+    } else if !label.trim().is_empty() {
+        if !target_table.trim().is_empty() {
+            let _ = loader
+                .finish_2pc_by_label_for_table(target_db, target_table, label, false)
+                .await;
+        } else {
+            let _ = loader.finish_2pc_by_label(target_db, label, false).await;
+        }
+    }
+}
+
+/// Crash & reconnect recovery for persisted Doris 2PC precommitted transactions (CORE-P0-03 / CORE-P0-2).
+/// Once committed in WAL, transactions are ONLY committed (never aborted), removed one by one
+/// immediately after confirmation while preserving `pending_2pc_committed_any = true` across crashes
+/// so an expired later slice is NEVER misclassified as `!committed_any`! When `permanently_gone` IS
+/// legitimately hit before any slice committed, explicitly ABORTs all remaining pending txns before clearing.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn recover_pending_doris_2pc(
+    task_id: i64,
+    sink_client: &RealtimeSinkClient,
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    persist_lock: &Arc<Mutex<()>>,
+    wal: &LocalCheckpointStore,
+    buffers: Option<&SharedBuffers>,
+    control_plane: Option<&ControlPlaneClient>,
+) -> Result<()> {
+    let (pending_txns, pending_pos, initial_committed_any) = {
+        let cp = checkpoint.lock().await;
+        (
+            cp.pending_2pc_txns.clone(),
+            cp.pending_2pc_target_pos.clone(),
+            cp.pending_2pc_committed_any,
+        )
+    };
+    if pending_txns.is_empty() {
+        return Ok(());
+    }
+    let RealtimeSinkClient::Doris { loader, .. } = sink_client else {
+        return Ok(());
+    };
+    ensure_lease_valid(control_plane)?;
+    info!(
+        "Recovering {} persisted precommitted Doris 2PC transaction(s) on task={} (committed_any={})",
+        pending_txns.len(),
+        task_id,
+        initial_committed_any
+    );
+    let mut committed_any = initial_committed_any;
+    let mut recovered_source_keys: Vec<String> = Vec::new();
+    let total_pending = pending_txns.len();
+    for (txn_idx, txn) in pending_txns.iter().enumerate() {
+        ensure_lease_valid(control_plane)?;
+        let deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
+        match finish_doris_2pc_commit_one(
+            loader,
+            &txn.target_db,
+            &txn.target_table,
+            txn.txn_id,
+            &txn.label,
+            deadline,
+        )
+        .await
+        {
+            Ok(()) => {
+                let first_commit_flip = !committed_any;
+                committed_any = true;
+                if let Some(ref sk) = txn.source_key {
+                    if !recovered_source_keys.contains(sk) {
+                        recovered_source_keys.push(sk.clone());
+                    }
+                }
+                let remaining_len = {
+                    let mut cp = checkpoint.lock().await;
+                    cp.pending_2pc_committed_any = true;
+                    if let Some(idx) = cp.pending_2pc_txns.iter().position(|p| {
+                        p.target_db == txn.target_db
+                            && p.txn_id == txn.txn_id
+                            && p.label == txn.label
+                    }) {
+                        cp.pending_2pc_txns.remove(idx);
+                    }
+                    cp.pending_2pc_txns.len()
+                };
+                // Durably persist the `pending_2pc_committed_any = true` transition on the first commit
+                // when more transactions remain so a crash later never misclassifies an expired slice as
+                // `!committed_any`, while avoiding N-1 redundant fsync/HTTP calls on large batches.
+                if first_commit_flip && remaining_len > 0 {
+                    persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+                }
+            }
+            Err(e) => {
+                let lower = e.to_string().to_ascii_lowercase();
+                let permanently_gone = !committed_any
+                    && (lower.contains("is aborted")
+                        || lower.contains("already aborted")
+                        || lower.contains("not found")
+                        || lower.contains("does not exist")
+                        || lower.contains("unknown transaction"));
+                if permanently_gone {
+                    warn!(
+                        "Persisted 2PC txn_id={} (label={}) was already aborted/expired on Doris before any commit ({}); aborting any remaining sibling txns and clearing pending list to replay from prior binlog checkpoint",
+                        txn.txn_id, txn.label, e
+                    );
+                    for rem in &pending_txns[txn_idx + 1..] {
+                        finish_doris_2pc_abort_one(
+                            loader,
+                            &rem.target_db,
+                            &rem.target_table,
+                            rem.txn_id,
+                            &rem.label,
+                        )
+                        .await;
+                    }
+                    {
+                        let mut cp = checkpoint.lock().await;
+                        cp.pending_2pc_txns.clear();
+                        cp.pending_2pc_target_pos = None;
+                        cp.pending_2pc_committed_any = false;
+                    }
+                    persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+                    return Ok(());
+                }
+                if committed_any && total_pending > 1 {
+                    let _ = persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await;
+                }
+                warn!(
+                    "Persisted 2PC txn_id={} (label={}, committed_any={}) could not be confirmed on recovery ({}); preserving remaining pending_2pc_txns for retry",
+                    txn.txn_id, txn.label, committed_any, e
+                );
+                return Err(anyhow!(
+                    "Doris 2PC recovery failed for txn_id={} label={} (committed_any={}): {}",
+                    txn.txn_id,
+                    txn.label,
+                    committed_any,
+                    e
+                ));
+            }
+        }
+    }
+
+    // All pending 2PC transactions confirmed committed: promote binlog offset atomically,
+    // clamping against BOTH in-memory active watermarks AND persisted Snapshotting table watermarks.
+    let active_wms = match buffers {
+        Some(bufs) => bufs.lock().await.active_low_watermarks.clone(),
+        None => HashMap::new(),
+    };
+    {
+        let mut cp = checkpoint.lock().await;
+        if let Some(pos) = pending_pos {
+            let safe_wms = merge_snapshot_low_watermarks(&cp, &active_wms);
+            cp.binlog = Some(compute_safe_global_binlog_pos(&pos, &safe_wms));
+            for sk in &recovered_source_keys {
+                if let Some(t) = cp.tables.get_mut(sk) {
+                    if t.stage == TableStage::Streaming {
+                        t.committed_pos = Some(pos.clone());
+                    }
+                }
+            }
+        }
+        cp.pending_2pc_txns.clear();
+        cp.pending_2pc_target_pos = None;
+        cp.pending_2pc_committed_any = false;
+    }
+    persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+    Ok(())
+}
+
+
+pub(super) fn load_best_checkpoint(
+    wal: &LocalCheckpointStore,
+    task_id: i64,
+    fencing_token: i64,
+    remote_cp: Option<CheckpointState>,
+) -> CheckpointState {
+    let local_cp = match wal.load() {
+        Ok(cp) => cp,
+        Err(e) => {
+            warn!("Local checkpoint WAL load warning (falling back to remote): {}", e);
+            None
+        }
+    };
+    // Control-plane checkpoint reset sentinel overrides older local disk WAL on the same node.
+    // Prioritize fencing_token over host updated_at so worker clock skew never ignores a reset!
+    if let Some(ref r) = remote_cp {
+        if r.reset || r.phase == TaskPhase::Reset {
+            let remote_newer = local_cp
+                .as_ref()
+                .map(|l| r.fencing_token >= l.fencing_token || r.updated_at >= l.updated_at)
+                .unwrap_or(true);
+            if remote_newer {
+                info!("Clearing stale local WAL {:?} due to control-plane checkpoint reset", wal.path());
+                let _ = std::fs::remove_file(wal.path());
+                return CheckpointState::new(task_id, fencing_token);
+            }
+        }
+    }
+    let (mut chosen, fallback_same_gen) = match (local_cp, remote_cp) {
+        (Some(l), Some(r)) => match l.fencing_token.cmp(&r.fencing_token) {
+            std::cmp::Ordering::Less => (r, None),
+            std::cmp::Ordering::Greater => (l, None),
+            std::cmp::Ordering::Equal => {
+                if l.updated_at >= r.updated_at {
+                    (l, Some(r))
+                } else {
+                    (r, Some(l))
+                }
+            }
+        },
+        (Some(l), None) => (l, None),
+        (None, Some(r)) => (r, None),
+        (None, None) => (CheckpointState::new(task_id, fencing_token), None),
+    };
+    // If the winning checkpoint (e.g. remote DB copy saved during a rolling upgrade) lost
+    // `source_columns` while the same-generation local WAL still holds the exact uncompacted
+    // schema for the same `schema_version`, restore it automatically.
+    if let Some(fb) = fallback_same_gen {
+        for (k, t) in chosen.tables.iter_mut() {
+            if t.source_columns.is_empty() && t.schema_version > 0 {
+                if let Some(ft) = fb.tables.get(k) {
+                    if ft.schema_version == t.schema_version && !ft.source_columns.is_empty() {
+                        t.source_columns = ft.source_columns.clone();
+                        if t.source_primary_keys.is_empty() {
+                            t.source_primary_keys = ft.source_primary_keys.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    chosen.reset = false;
+    chosen.fencing_token = fencing_token;
+    chosen
+}
+
+pub(super) fn is_xsync_system_or_internal_column(name: &str, sys_meta: &SystemMetadataConfig) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "__op_type__"
+            | "__event_time__"
+            | "__ts_ms__"
+            | "__src_db__"
+            | "__src_table__"
+            | "__src_ds_id__"
+            | "__doris_delete_sign__"
+            | "__doris_sequence_col__"
+            | "__doris_version_col__"
+            | "__doris_skip_bitmap_col__"
+            | "_rustcdc_ingest_time"
+    ) {
+        return true;
+    }
+    let pt_col = sys_meta.processing_time_column.trim();
+    !pt_col.is_empty() && name.eq_ignore_ascii_case(pt_col)
+}
+
+/// Verifies whether a resumed table whose checkpoint is missing `source_columns` (legacy checkpoint
+/// or prior compact-upload loss) can be safely auto-repaired from the live source schema without
+/// risking column misalignment while replaying pending Binlog events.
+///
+/// Auto-repair is allowed ONLY when the pre-existing relational/columnar target table has the exact
+/// same business column set (no added/dropped/renamed columns) and preserved column ordering
+/// (accounting for Doris UNIQUE/DUPLICATE key-prefix reordering and system metadata columns).
+pub(super) fn verify_legacy_schema_matches_target(
+    source_schema: &TableSchema,
+    target_schema: &TableSchema,
+    target_engine: EngineType,
+    target_existed_before_init: bool,
+    config: &RealtimeTaskConfig,
+    adv: &EffectiveAdvancedParams,
+    override_cfg: Option<&TableMappingOverride>,
+) -> std::result::Result<(), String> {
+    if !matches!(
+        target_engine,
+        EngineType::Doris | EngineType::Mysql | EngineType::Postgres
+    ) {
+        return Err(format!(
+            "目标引擎 {:?} 无表结构元数据可用于一致性校验",
+            target_engine
+        ));
+    }
+    if !target_existed_before_init || target_schema.columns.is_empty() {
+        return Err("目标表此前不存在或列定义为空，无法反向校验历史列结构".to_string());
+    }
+
+    let ddl_schema = if config.task_type == TaskType::SingleTable
+        && !config.target.field_mappings.is_empty()
+    {
+        project_realtime_single_table_schema(source_schema, &config.target.field_mappings)
+    } else {
+        source_schema.clone()
+    };
+    let excluded: &[String] = override_cfg
+        .map(|o| o.excluded_columns.as_slice())
+        .unwrap_or(&[]);
+
+    let expected_source_order: Vec<String> = ddl_schema
+        .columns
+        .iter()
+        .filter(|c| !excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&c.name)))
+        .map(|c| apply_case(&c.name, config.target.case_strategy).to_ascii_lowercase())
+        .collect();
+    if expected_source_order.is_empty() {
+        return Err("源表当前有效业务列为空".to_string());
+    }
+    let expected_set: HashSet<&str> = expected_source_order.iter().map(String::as_str).collect();
+
+    let actual_biz_cols: Vec<String> = target_schema
+        .columns
+        .iter()
+        .map(|c| c.name.to_ascii_lowercase())
+        .filter(|low| {
+            expected_set.contains(low.as_str())
+                || !is_xsync_system_or_internal_column(low, &config.target.system_metadata)
+        })
+        .collect();
+    let actual_set: HashSet<&str> = actual_biz_cols.iter().map(String::as_str).collect();
+
+    let missing_in_target: Vec<&str> = expected_source_order
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !actual_set.contains(*c))
+        .collect();
+    let extra_in_target: Vec<&str> = actual_biz_cols
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !expected_set.contains(*c))
+        .collect();
+    if !missing_in_target.is_empty() || !extra_in_target.is_empty() {
+        let mut reasons = Vec::new();
+        if !missing_in_target.is_empty() {
+            reasons.push(format!("源表多出列 {:?}", missing_in_target));
+        }
+        if !extra_in_target.is_empty() {
+            reasons.push(format!("目标表多出列 {:?}", extra_in_target));
+        }
+        return Err(reasons.join("，"));
+    }
+
+    if expected_source_order == actual_biz_cols {
+        return Ok(());
+    }
+
+    if target_engine == EngineType::Doris {
+        let create_opts = CreateTableOptions {
+            source_engine: EngineType::Mysql,
+            target_engine,
+            target_db: target_schema.database.clone(),
+            target_table: target_schema.table.clone(),
+            case_strategy: config.target.case_strategy,
+            system_metadata: config.target.system_metadata.clone(),
+            doris_buckets: override_cfg
+                .and_then(|o| o.buckets.clone())
+                .unwrap_or_else(|| adv.doris_buckets.clone()),
+            doris_replication_num: adv.doris_replication_num,
+            sync_default_value: false,
+            timestamp_precision_override: adv.timestamp_precision,
+            custom_primary_keys: override_cfg
+                .map(|o| o.custom_primary_keys.clone())
+                .unwrap_or_default(),
+            column_type_overrides: override_cfg
+                .map(|o| o.column_type_overrides.clone())
+                .unwrap_or_default(),
+            excluded_columns: excluded.to_vec(),
+        };
+        let built = build_create_table_ddl(&ddl_schema, &create_opts);
+        let built_biz_cols: Vec<String> = built
+            .ordered_columns
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .filter(|low| {
+                expected_set.contains(low.as_str())
+                    || !is_xsync_system_or_internal_column(low, &config.target.system_metadata)
+            })
+            .collect();
+        if built_biz_cols == actual_biz_cols {
+            return Ok(());
+        }
+
+        if !target_schema.primary_keys.is_empty() {
+            let tgt_pk_set: HashSet<String> = target_schema
+                .primary_keys
+                .iter()
+                .map(|k| k.to_ascii_lowercase())
+                .collect();
+            let expected_non_pk: Vec<&str> = expected_source_order
+                .iter()
+                .map(String::as_str)
+                .filter(|c| !tgt_pk_set.contains(*c))
+                .collect();
+            let actual_non_pk: Vec<&str> = actual_biz_cols
+                .iter()
+                .map(String::as_str)
+                .filter(|c| !tgt_pk_set.contains(*c))
+                .collect();
+            if expected_non_pk == actual_non_pk {
+                return Ok(());
+            }
+        }
+    }
+
+    Err("源表与目标表的列顺序不一致（疑似停机期间发生过列重排 DDL）".to_string())
+}
+
+/// Persists a checkpoint snapshot WITHOUT holding `checkpoint.lock().await` across disk `fsync`
+/// or 30s control-plane HTTP calls, while serializing disk/API ordering via `persist_lock`.
+/// When `strict_remote` is true (2PC commit decision & graceful drain shutdown), any remote
+/// control-plane persistence failure is propagated so cross-node failover never reads a stale checkpoint.
+pub(super) async fn persist_checkpoint_with_mode(
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    persist_lock: &Arc<Mutex<()>>,
+    wal: &LocalCheckpointStore,
+    control_plane: Option<&ControlPlaneClient>,
+    strict_remote: bool,
+) -> Result<()> {
+    let _pguard = persist_lock.lock().await;
+    let cp_snap = {
+        let mut cp = checkpoint.lock().await;
+        cp.updated_at = Utc::now();
+        cp.clone()
+    };
+    let wal_clone = wal.clone();
+    let cp_for_disk = cp_snap.clone();
+    tokio::task::spawn_blocking(move || wal_clone.save(&cp_for_disk))
+        .await
+        .context("WAL save task panicked")?
+        .context("atomic local WAL checkpoint save failed")?;
+    if let Some(api) = control_plane {
+        match api.report_checkpoint(&cp_snap).await {
+            Ok(()) => {}
+            Err(ControlPlaneError::FencingRejected(msg)) => {
+                return Err(anyhow!("FENCING_CONFLICT: {}", msg));
+            }
+            Err(e) => {
+                if strict_remote {
+                    return Err(anyhow!(
+                        "Control-plane checkpoint sync failed in strict mode (local WAL intact): {}",
+                        e
+                    ));
+                }
+                warn!("Control-plane checkpoint sync failed (local WAL intact): {}", e);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn persist_checkpoint_locked(
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    persist_lock: &Arc<Mutex<()>>,
+    wal: &LocalCheckpointStore,
+    control_plane: Option<&ControlPlaneClient>,
+) -> Result<()> {
+    persist_checkpoint_with_mode(checkpoint, persist_lock, wal, control_plane, false).await
+}
+
+pub(super) async fn persist_checkpoint_strict(
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    persist_lock: &Arc<Mutex<()>>,
+    wal: &LocalCheckpointStore,
+    control_plane: Option<&ControlPlaneClient>,
+) -> Result<()> {
+    persist_checkpoint_with_mode(checkpoint, persist_lock, wal, control_plane, true).await
+}
+
+/// Distinguishes a manager-initiated graceful restart drain (`"drain"` -> `"recovering"`) from an
+/// explicit user Pause/Stop (`"stop"` -> `"paused"`), so rolling deploys & node restarts auto-resume.
+pub(super) fn stop_exit_status(wal_dir: &str, task_id: i64) -> (&'static str, &'static str) {
+    let marker = PathBuf::from(wal_dir).join(format!("task_{}.stop", task_id));
+    let is_drain = std::fs::read_to_string(&marker)
+        .map(|s| s.trim().eq_ignore_ascii_case("drain"))
+        .unwrap_or(false);
+    if is_drain {
+        ("recovering", "节点服务重启中，已落盘最新位点，等待自动恢复")
+    } else {
+        ("paused", "已落盘最新位点，实时同步任务平滑暂停")
+    }
+}
+

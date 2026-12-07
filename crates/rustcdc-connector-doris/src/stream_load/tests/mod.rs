@@ -1,0 +1,440 @@
+mod http;
+
+use super::encoding::write_cell_json;
+use super::loader::{
+    classify_doris_retry, compute_remaining_deadline_secs, is_confirmed_direct_be_probe_response,
+    is_retryable_doris_load_error,
+};
+use super::two_pc::{is_retryable_2pc_error, parse_2pc_response};
+use super::types::RetryAction;
+use super::url_label::{build_probe_label, format_host_for_url, is_loopback_host, truncate_chars};
+use super::*;
+use reqwest::header::HeaderValue;
+use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use rustcdc_protocol::{CellValue, DmlOp};
+
+#[test]
+fn parses_doris_2pc_responses() {
+    assert!(parse_2pc_response(r#"{"status": "Success", "msg": "transaction [12] commit successfully."}"#, 200, 12, "commit", true).is_ok());
+    assert!(parse_2pc_response(r#"{"Status":"Success","Message":"OK"}"#, 200, 12, "commit", true).is_ok());
+    assert!(parse_2pc_response(r#"{"status": "Fail", "msg": "transaction [12] is already visible"}"#, 200, 12, "commit", true).is_ok());
+    assert!(parse_2pc_response(r#"{"status": "Fail", "msg": "transaction [12] is already aborted"}"#, 200, 12, "abort", false).is_ok());
+    assert!(parse_2pc_response(r#"{"status": "Fail", "msg": "txn not found"}"#, 200, 12, "abort", false).is_ok());
+    assert!(parse_2pc_response(r#"{"status": "Fail", "msg": "txn not found"}"#, 200, 12, "commit", true).is_err());
+    assert!(parse_2pc_response("", 307, 12, "commit", true).is_err());
+
+    assert_eq!(
+        classify_doris_retry("Label Already Exists", Some("PREPARE"), "Label [x] has already been used."),
+        RetryAction::SameLabel
+    );
+    assert_eq!(
+        classify_doris_retry("Label Already Exists", Some("RUNNING"), "Label [x] has already been used."),
+        RetryAction::SameLabel
+    );
+    assert_eq!(
+        classify_doris_retry("Label Already Exists", Some("ABORTED"), "Label [x] has already been used."),
+        RetryAction::FreshLabel
+    );
+    assert_eq!(
+        classify_doris_retry("Label Already Exists", Some("CANCELLED"), "Label [x] has already been used."),
+        RetryAction::FreshLabel
+    );
+    assert_eq!(
+        classify_doris_retry("Label Already Exists", Some("CANCELED"), "Label [x] has already been used."),
+        RetryAction::FreshLabel
+    );
+}
+
+#[test]
+fn rewrites_loopback_be_redirect_to_fe_host() {
+    let rewritten = rewrite_be_url(
+        "http://127.0.0.1:8040/api/test_db/users/_stream_load",
+        "10.103.1.3",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        rewritten,
+        "http://10.103.1.3:8040/api/test_db/users/_stream_load"
+    );
+
+    let non_loopback = rewrite_be_url(
+        "http://10.103.1.8:8040/api/test_db/users/_stream_load",
+        "10.103.1.3",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        non_loopback,
+        "http://10.103.1.8:8040/api/test_db/users/_stream_load"
+    );
+
+    let overridden = rewrite_be_url(
+        "http://10.103.1.8:8040/api/test_db/users/_stream_load",
+        "10.103.1.3",
+        Some("doris-be.internal"),
+    )
+    .unwrap();
+    assert_eq!(
+        overridden,
+        "http://doris-be.internal:8040/api/test_db/users/_stream_load"
+    );
+
+    // Relative Location resolved against FE base URL
+    let rel = rewrite_be_url_with_base(
+        "/api/test_db/users/_stream_load?be=1",
+        Some("http://10.103.1.3:8030/api/test_db/users/_stream_load"),
+        "10.103.1.3",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        rel,
+        "http://10.103.1.3:8030/api/test_db/users/_stream_load?be=1"
+    );
+}
+
+#[test]
+fn identifies_retryable_2pc_json_errors() {
+    assert!(is_retryable_2pc_error(
+        r#"{"status":"Fail","msg":"transaction publish timeout"}"#
+    ));
+    assert!(is_retryable_2pc_error(
+        r#"{"status":"Fail","msg":"FE is not master, please try again"}"#
+    ));
+    assert!(is_retryable_2pc_error(
+        r#"{"status":"Fail","msg":"fail to connect to BE"}"#
+    ));
+    assert!(!is_retryable_2pc_error(
+        r#"{"status":"Fail","msg":"transaction [12] not found"}"#
+    ));
+}
+
+#[test]
+fn encodes_ndjson_with_doris_delete_sign() {
+    let rows = vec![
+        DorisBatchRow {
+            columns: vec!["id".into(), "name".into()],
+            values: vec![CellValue::Int(1), CellValue::String("alice".into())],
+            op: DmlOp::Insert,
+        },
+        DorisBatchRow {
+            columns: vec!["id".into(), "name".into()],
+            values: vec![CellValue::Int(2), CellValue::Null],
+            op: DmlOp::Delete,
+        },
+    ];
+    let (bytes, cols) = DorisStreamLoader::encode_json_lines(&rows, true).unwrap();
+    assert_eq!(cols, vec!["id", "name", "__DORIS_DELETE_SIGN__"]);
+    let text = String::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let v0: JsonValue = serde_json::from_str(lines[0]).unwrap();
+    let v1: JsonValue = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(v0["__DORIS_DELETE_SIGN__"], 0);
+    assert_eq!(v1["__DORIS_DELETE_SIGN__"], 1);
+}
+
+#[test]
+fn redacts_url_credentials_and_identifies_retryable_errors() {
+    let safe = redact_url_credentials("http://admin:SuperSecret123@10.0.0.5:8040/api/db/t/_stream_load");
+    assert!(!safe.contains("SuperSecret123"));
+    assert!(!safe.contains("admin"));
+    assert!(safe.contains("10.0.0.5:8040/api/db/t/_stream_load"));
+
+    assert!(is_retryable_doris_load_error("Fail", "errCode = 2, detailMessage = [TOO_MANY_VERSIONS] too many versions (-235)"));
+    assert!(is_retryable_doris_load_error("Fail", "Memory limit exceeded on BE"));
+    assert!(is_retryable_doris_load_error(
+        "Fail",
+        "errCode = 2, detailMessage = (127.0.0.1)[MEM_LIMIT_EXCEEDED]Cancel Top Memory task: execute again after enough memory"
+    ));
+    assert!(!is_retryable_doris_load_error("Fail", "[DATA_QUALITY_ERROR] too many filtered rows"));
+}
+
+#[test]
+fn gzip_streaming_ndjson_roundtrips_cleanly() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let rows = vec![
+        DorisBatchRow {
+            columns: vec!["id".into(), "name".into(), "amt".into()],
+            values: vec![
+                CellValue::Int(1),
+                CellValue::String("a\"b\\c\n".into()),
+                CellValue::Float(12.5),
+            ],
+            op: DmlOp::Insert,
+        },
+        DorisBatchRow {
+            columns: vec!["id".into(), "name".into(), "amt".into()],
+            values: vec![CellValue::Int(2), CellValue::Null, CellValue::Float(f64::NAN)],
+            op: DmlOp::Delete,
+        },
+    ];
+    let (gz, cols) = DorisStreamLoader::encode_json_lines_gzip(&rows, true).unwrap();
+    assert_eq!(cols, vec!["id", "name", "amt", "__DORIS_DELETE_SIGN__"]);
+    let mut plain = String::new();
+    GzDecoder::new(gz.as_slice()).read_to_string(&mut plain).unwrap();
+    let lines: Vec<&str> = plain.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let v0: JsonValue = serde_json::from_str(lines[0]).unwrap();
+    let v1: JsonValue = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(v0["name"], "a\"b\\c\n");
+    assert_eq!(v0["__DORIS_DELETE_SIGN__"], 0);
+    assert!(v1["amt"].is_null());
+    assert_eq!(v1["__DORIS_DELETE_SIGN__"], 1);
+}
+
+#[test]
+fn builds_utf8_chinese_columns_header_without_error() {
+    let cols_header = ["ID", "人员类型", "身份证号", "姓名中文"]
+        .iter()
+        .map(|c| format!("`{}`", c))
+        .collect::<Vec<_>>()
+        .join(",");
+    let hv = HeaderValue::from_bytes(cols_header.as_bytes()).expect("UTF-8 columns header");
+    assert_eq!(hv.as_bytes(), cols_header.as_bytes());
+}
+
+#[test]
+fn retry_label_sanitizes_charset_and_enforces_128_byte_limit() {
+    let dirty = format!("xsync/任务:{}", "a".repeat(140));
+    let clean = sanitize_doris_label(&dirty);
+    assert!(clean.len() <= 128);
+    assert!(clean
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+
+    let retried = build_retry_label(&dirty, 12);
+    assert!(retried.len() <= 128);
+    assert!(retried.ends_with("_r12"));
+    assert!(retried
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+}
+
+#[test]
+fn encodes_bytes_deterministically_as_hex_and_validates_partial_columns_homogeneity() {
+    // UTF-8 bytes "deadbeef" must NOT collide with raw binary [0xde, 0xad, 0xbe, 0xef]
+    let rows = vec![
+        DorisBatchRow {
+            columns: vec!["id".into(), "raw".into()],
+            values: vec![CellValue::Int(1), CellValue::Bytes(b"deadbeef".to_vec())],
+            op: DmlOp::Insert,
+        },
+        DorisBatchRow {
+            columns: vec!["id".into(), "raw".into()],
+            values: vec![
+                CellValue::Int(2),
+                CellValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+            ],
+            op: DmlOp::Insert,
+        },
+    ];
+    let (encoded, _) = DorisStreamLoader::encode_json_lines(&rows, false).unwrap();
+    let txt = String::from_utf8(encoded).unwrap();
+    let lines: Vec<&str> = txt.lines().collect();
+    let v0: JsonValue = serde_json::from_str(lines[0]).unwrap();
+    let v1: JsonValue = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(v0["raw"], "6465616462656566");
+    assert_eq!(v1["raw"], "deadbeef");
+    assert_ne!(v0["raw"], v1["raw"]);
+
+    // Homogeneous partial columns pass; heterogeneous partial columns fail fast
+    assert!(validate_partial_columns_homogeneous("ods", "t1", &rows).is_ok());
+    let hetero = vec![
+        DorisBatchRow {
+            columns: vec!["id".into(), "name".into()],
+            values: vec![CellValue::Int(1), CellValue::String("a".into())],
+            op: DmlOp::Update,
+        },
+        DorisBatchRow {
+            columns: vec!["id".into(), "amt".into()],
+            values: vec![CellValue::Int(2), CellValue::Int(10)],
+            op: DmlOp::Update,
+        },
+    ];
+    assert!(validate_partial_columns_homogeneous("ods", "t1", &hetero).is_err());
+}
+
+#[test]
+fn zero_copy_row_refs_encode_identically_to_owned_rows() {
+    let cols = vec!["id".to_string(), "name".to_string()];
+    let vals1 = vec![CellValue::Int(1), CellValue::String("alice".into())];
+    let vals2 = vec![CellValue::Int(2), CellValue::String("bob".into())];
+    let owned = vec![
+        DorisBatchRow {
+            columns: cols.clone(),
+            values: vals1.clone(),
+            op: DmlOp::Insert,
+        },
+        DorisBatchRow {
+            columns: cols.clone(),
+            values: vals2.clone(),
+            op: DmlOp::Delete,
+        },
+    ];
+    let refs = vec![
+        DorisBatchRowRef {
+            columns: &cols,
+            values: &vals1,
+            op: DmlOp::Insert,
+        },
+        DorisBatchRowRef {
+            columns: &cols,
+            values: &vals2,
+            op: DmlOp::Delete,
+        },
+    ];
+    let (owned_json, owned_cols) = DorisStreamLoader::encode_json_lines(&owned, true).unwrap();
+    let (ref_json, ref_cols) = DorisStreamLoader::encode_json_lines_refs(&refs, true).unwrap();
+    assert_eq!(owned_json, ref_json);
+    assert_eq!(owned_cols, ref_cols);
+
+    let (owned_gz, owned_gz_cols) =
+        DorisStreamLoader::encode_json_lines_gzip(&owned, true).unwrap();
+    let (ref_gz, ref_gz_cols) =
+        DorisStreamLoader::encode_json_lines_gzip_refs(&refs, true).unwrap();
+    assert_eq!(owned_gz, ref_gz);
+    assert_eq!(owned_gz_cols, ref_gz_cols);
+}
+
+#[test]
+fn label_and_host_pure_helpers_handle_boundaries_and_ipv6() {
+    assert_eq!(truncate_chars("你好世界", 2), "你好");
+    assert_eq!(truncate_chars("abc", 10), "abc");
+    assert_eq!(truncate_chars("abc", 0), "");
+
+    assert_eq!(sanitize_doris_label_with_max("", 128), "xsync");
+    assert_eq!(sanitize_doris_label_with_max("abcdef", 0), "a");
+    assert_eq!(
+        sanitize_doris_label_with_max(&"x".repeat(200), 200).len(),
+        128
+    );
+    assert_eq!(build_retry_label("batch/1", 0), "batch_1");
+
+    assert_eq!(build_probe_label("batch_1"), "batch_1_probe");
+    let long_probe = build_probe_label(&"a".repeat(128));
+    assert_eq!(long_probe.len(), 128);
+    assert!(long_probe.ends_with("_probe"));
+
+    assert_eq!(format_host_for_url(" 10.0.0.1 "), "10.0.0.1");
+    assert_eq!(format_host_for_url("::1"), "[::1]");
+    assert_eq!(format_host_for_url("[::1]"), "[::1]");
+    assert_eq!(format_host_for_url("2001:db8::1"), "[2001:db8::1]");
+
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("LOCALHOST"));
+    assert!(is_loopback_host("127.0.0.1"));
+    assert!(is_loopback_host("::1"));
+    assert!(is_loopback_host("[::1]"));
+    assert!(is_loopback_host("0.0.0.0"));
+    assert!(!is_loopback_host("10.0.0.1"));
+
+    let host_port_ov = rewrite_be_url(
+        "http://10.103.1.8:8040/api/db/t/_stream_load",
+        "10.103.1.3",
+        Some("10.103.1.9:8041"),
+    )
+    .unwrap();
+    assert_eq!(
+        host_port_ov,
+        "http://10.103.1.9:8041/api/db/t/_stream_load"
+    );
+
+    let ipv6_fe = rewrite_be_url(
+        "http://127.0.0.1:8040/api/db/t/_stream_load",
+        "2001:db8::1",
+        None,
+    )
+    .unwrap();
+    assert_eq!(ipv6_fe, "http://[2001:db8::1]:8040/api/db/t/_stream_load");
+
+    let loopback_fe = rewrite_be_url(
+        "http://127.0.0.1:8040/api/db/t/_stream_load",
+        "localhost",
+        None,
+    )
+    .unwrap();
+    assert_eq!(loopback_fe, "http://127.0.0.1:8040/api/db/t/_stream_load");
+
+    assert!(rewrite_be_url("/relative/path", "10.0.0.1", None).is_err());
+    assert_eq!(redact_url_credentials("not a url"), "<invalid-url>");
+}
+
+#[test]
+fn direct_probe_detection_and_deadline_and_cell_json_encoding() {
+    let mk_resp = |status: &str, existing: Option<&str>| StreamLoadResponse {
+        txn_id: 0,
+        label: "l".into(),
+        status: status.into(),
+        existing_job_status: existing.map(str::to_string),
+        message: String::new(),
+        number_total_rows: 0,
+        number_loaded_rows: 0,
+        number_filtered_rows: 0,
+        number_unselected_rows: 0,
+        load_bytes: 0,
+        load_time_ms: 0,
+        error_url: None,
+    };
+    assert!(is_confirmed_direct_be_probe_response(&mk_resp("Success", None)));
+    assert!(is_confirmed_direct_be_probe_response(&mk_resp(
+        "Publish Timeout",
+        None
+    )));
+    for st in ["FINISHED", "VISIBLE", "COMMITTED", "PRECOMMITTED"] {
+        assert!(is_confirmed_direct_be_probe_response(&mk_resp(
+            "Label Already Exists",
+            Some(st)
+        )));
+    }
+    assert!(!is_confirmed_direct_be_probe_response(&mk_resp(
+        "Label Already Exists",
+        Some("PREPARE")
+    )));
+    assert!(!is_confirmed_direct_be_probe_response(&mk_resp("Fail", None)));
+
+    assert_eq!(
+        compute_remaining_deadline_secs(None, 600, "db", "t", "lbl").unwrap(),
+        600
+    );
+    let soon = tokio::time::Instant::now() + Duration::from_secs(5);
+    let rem_soon = compute_remaining_deadline_secs(Some(soon), 600, "db", "t", "lbl").unwrap();
+    assert!((1..=6).contains(&rem_soon));
+    let far = tokio::time::Instant::now() + Duration::from_secs(900);
+    assert_eq!(
+        compute_remaining_deadline_secs(Some(far), 600, "db", "t", "lbl").unwrap(),
+        600
+    );
+    let expired = tokio::time::Instant::now();
+    let err = compute_remaining_deadline_secs(Some(expired), 600, "db", "t", "lbl")
+        .unwrap_err();
+    assert!(err.to_string().contains("FENCING_CONFLICT"));
+
+    let mut buf = Vec::new();
+    let complex = CellValue::Map(BTreeMap::from([
+        ("b_true".into(), CellValue::Bool(true)),
+        ("b_false".into(), CellValue::Bool(false)),
+        ("u".into(), CellValue::UInt(u64::MAX)),
+        ("inf".into(), CellValue::Float(f64::INFINITY)),
+        ("dec".into(), CellValue::Decimal("12.34".into())),
+        ("json".into(), CellValue::Json(serde_json::json!({"k": 1}))),
+        (
+            "arr".into(),
+            CellValue::Array(vec![CellValue::Null, CellValue::Int(-7)]),
+        ),
+    ]));
+    write_cell_json(&mut buf, &complex).unwrap();
+    let parsed: JsonValue = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(parsed["b_true"], true);
+    assert_eq!(parsed["b_false"], false);
+    assert_eq!(parsed["u"], u64::MAX);
+    assert!(parsed["inf"].is_null());
+    assert_eq!(parsed["dec"], "12.34");
+    assert_eq!(parsed["json"]["k"], 1);
+    assert_eq!(parsed["arr"], serde_json::json!([null, -7]));
+}

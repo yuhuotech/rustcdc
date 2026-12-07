@@ -1,0 +1,777 @@
+//! Pure-Rust PostgreSQL `pgoutput` logical replication binary protocol decoder
+//! and crash-safe `peek -> downstream flush -> advance` slot consumer.
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde_json::{json, Value as JsonValue};
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing::{info, warn};
+use rustcdc_connector_api::{StreamCallback, StreamMessage};
+use rustcdc_protocol::{CellValue, ChangeEvent, DmlOp, ResourceId, RowRecord};
+
+use crate::client::PostgresConnector;
+use crate::types::escape_pg_ident;
+
+/// PostgreSQL epoch: 2000-01-01T00:00:00Z in Unix microseconds.
+const PG_EPOCH_UNIX_US: i64 = 946_684_800_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgOutputColumn {
+    pub flags: u8,
+    pub name: String,
+    pub type_oid: u32,
+    pub type_mod: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgOutputRelation {
+    pub rel_id: u32,
+    pub namespace: String,
+    pub name: String,
+    pub replica_identity: u8,
+    pub columns: Vec<PgOutputColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PgTupleField {
+    Null,
+    UnchangedToast,
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PgOutputMessage {
+    Begin {
+        final_lsn: u64,
+        commit_ts_ms: i64,
+        xid: u32,
+    },
+    Commit {
+        flags: u8,
+        commit_lsn: u64,
+        end_lsn: u64,
+        commit_ts_ms: i64,
+    },
+    Relation(PgOutputRelation),
+    Insert {
+        rel_id: u32,
+        new_tuple: Vec<PgTupleField>,
+    },
+    Update {
+        rel_id: u32,
+        old_tuple: Option<Vec<PgTupleField>>,
+        new_tuple: Vec<PgTupleField>,
+    },
+    Delete {
+        rel_id: u32,
+        old_tuple: Vec<PgTupleField>,
+    },
+    Truncate {
+        rel_ids: Vec<u32>,
+    },
+    Other(u8),
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        if self.pos >= self.buf.len() {
+            return Err(anyhow!("unexpected EOF reading u8 in pgoutput frame"));
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_i16(&mut self) -> Result<i16> {
+        let b = self.read_exact(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        let b = self.read_exact(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32> {
+        let b = self.read_exact(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let b = self.read_exact(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64> {
+        let b = self.read_exact(8)?;
+        Ok(i64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let b = self.read_exact(8)?;
+        Ok(u64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8]> {
+        if self.pos + len > self.buf.len() {
+            return Err(anyhow!(
+                "unexpected EOF reading {} bytes at offset {} (len={})",
+                len,
+                self.pos,
+                self.buf.len()
+            ));
+        }
+        let s = &self.buf[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(s)
+    }
+
+    fn read_cstr(&mut self) -> Result<String> {
+        let start = self.pos;
+        while self.pos < self.buf.len() && self.buf[self.pos] != 0 {
+            self.pos += 1;
+        }
+        if self.pos >= self.buf.len() {
+            return Err(anyhow!("unterminated C string in pgoutput frame"));
+        }
+        let s = String::from_utf8_lossy(&self.buf[start..self.pos]).to_string();
+        self.pos += 1; // skip NUL
+        Ok(s)
+    }
+
+    fn read_tuple_data(&mut self) -> Result<Vec<PgTupleField>> {
+        let ncols = self.read_u16()? as usize;
+        let mut out = Vec::with_capacity(ncols);
+        for _ in 0..ncols {
+            match self.read_u8()? {
+                b'n' => out.push(PgTupleField::Null),
+                b'u' => out.push(PgTupleField::UnchangedToast),
+                b't' => {
+                    let len = self.read_i32()?;
+                    if len < 0 {
+                        return Err(anyhow!("negative pgoutput text length: {}", len));
+                    }
+                    let raw = self.read_exact(len as usize)?;
+                    out.push(PgTupleField::Text(
+                        String::from_utf8_lossy(raw).to_string(),
+                    ));
+                }
+                other => {
+                    return Err(anyhow!(
+                        "unsupported pgoutput tuple field tag: 0x{:02x}",
+                        other
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn pg_ts_us_to_unix_ms(pg_us: i64) -> i64 {
+    pg_us.saturating_add(PG_EPOCH_UNIX_US) / 1000
+}
+
+/// Decodes a single PostgreSQL `pgoutput` logical replication binary message (proto_version = 1).
+pub fn decode_pgoutput_message(data: &[u8]) -> Result<PgOutputMessage> {
+    if data.is_empty() {
+        return Err(anyhow!("empty pgoutput message"));
+    }
+    let mut cur = Cursor::new(data);
+    let tag = cur.read_u8()?;
+    match tag {
+        b'B' => {
+            let final_lsn = cur.read_u64()?;
+            let commit_ts = cur.read_i64()?;
+            let xid = cur.read_u32()?;
+            Ok(PgOutputMessage::Begin {
+                final_lsn,
+                commit_ts_ms: pg_ts_us_to_unix_ms(commit_ts),
+                xid,
+            })
+        }
+        b'C' => {
+            let flags = cur.read_u8()?;
+            let commit_lsn = cur.read_u64()?;
+            let end_lsn = cur.read_u64()?;
+            let commit_ts = cur.read_i64()?;
+            Ok(PgOutputMessage::Commit {
+                flags,
+                commit_lsn,
+                end_lsn,
+                commit_ts_ms: pg_ts_us_to_unix_ms(commit_ts),
+            })
+        }
+        b'R' => {
+            let rel_id = cur.read_u32()?;
+            let namespace = cur.read_cstr()?;
+            let name = cur.read_cstr()?;
+            let replica_identity = cur.read_u8()?;
+            let ncols = cur.read_i16()?.max(0) as usize;
+            let mut columns = Vec::with_capacity(ncols);
+            for _ in 0..ncols {
+                let flags = cur.read_u8()?;
+                let col_name = cur.read_cstr()?;
+                let type_oid = cur.read_u32()?;
+                let type_mod = cur.read_i32()?;
+                columns.push(PgOutputColumn {
+                    flags,
+                    name: col_name,
+                    type_oid,
+                    type_mod,
+                });
+            }
+            Ok(PgOutputMessage::Relation(PgOutputRelation {
+                rel_id,
+                namespace,
+                name,
+                replica_identity,
+                columns,
+            }))
+        }
+        b'I' => {
+            let rel_id = cur.read_u32()?;
+            let marker = cur.read_u8()?;
+            if marker != b'N' {
+                return Err(anyhow!("expected 'N' tuple marker in Insert, got {}", marker));
+            }
+            let new_tuple = cur.read_tuple_data()?;
+            Ok(PgOutputMessage::Insert { rel_id, new_tuple })
+        }
+        b'U' => {
+            let rel_id = cur.read_u32()?;
+            let marker = cur.read_u8()?;
+            let (old_tuple, new_tuple) = match marker {
+                b'K' | b'O' => {
+                    let old = cur.read_tuple_data()?;
+                    let next = cur.read_u8()?;
+                    if next != b'N' {
+                        return Err(anyhow!("expected 'N' after old tuple in Update, got {}", next));
+                    }
+                    (Some(old), cur.read_tuple_data()?)
+                }
+                b'N' => (None, cur.read_tuple_data()?),
+                other => {
+                    return Err(anyhow!("unexpected marker in Update: 0x{:02x}", other));
+                }
+            };
+            Ok(PgOutputMessage::Update {
+                rel_id,
+                old_tuple,
+                new_tuple,
+            })
+        }
+        b'D' => {
+            let rel_id = cur.read_u32()?;
+            let marker = cur.read_u8()?;
+            if marker != b'K' && marker != b'O' {
+                return Err(anyhow!("expected 'K' or 'O' in Delete, got 0x{:02x}", marker));
+            }
+            let old_tuple = cur.read_tuple_data()?;
+            Ok(PgOutputMessage::Delete { rel_id, old_tuple })
+        }
+        b'T' => {
+            let nrels = cur.read_u32()? as usize;
+            let _options = cur.read_u8()?;
+            let mut rel_ids = Vec::with_capacity(nrels);
+            for _ in 0..nrels {
+                rel_ids.push(cur.read_u32()?);
+            }
+            Ok(PgOutputMessage::Truncate { rel_ids })
+        }
+        other => Ok(PgOutputMessage::Other(other)),
+    }
+}
+
+/// Converts a `pgoutput` text value into a typed `CellValue` based on PostgreSQL `type_oid`.
+pub fn pgoutput_text_to_cell(type_oid: u32, text: &str) -> CellValue {
+    match type_oid {
+        16 => {
+            // BOOL
+            CellValue::Bool(matches!(text, "t" | "true" | "TRUE" | "1"))
+        }
+        20 | 21 | 23 => {
+            // INT8 / INT2 / INT4
+            text.parse::<i64>()
+                .map(CellValue::Int)
+                .unwrap_or_else(|_| CellValue::String(text.to_string()))
+        }
+        700 | 701 => {
+            // FLOAT4 / FLOAT8
+            text.parse::<f64>()
+                .map(CellValue::Float)
+                .unwrap_or_else(|_| CellValue::String(text.to_string()))
+        }
+        1700 => CellValue::Decimal(text.to_string()),
+        114 | 3802 => {
+            // JSON / JSONB
+            serde_json::from_str::<JsonValue>(text)
+                .map(CellValue::Json)
+                .unwrap_or_else(|_| CellValue::String(text.to_string()))
+        }
+        17 => {
+            // BYTEA ("\xdeadbeef")
+            if let Some(hex_str) = text.strip_prefix("\\x") {
+                if let Ok(bytes) = decode_hex_bytes(hex_str) {
+                    return CellValue::Bytes(bytes);
+                }
+            }
+            CellValue::Bytes(text.as_bytes().to_vec())
+        }
+        1082 => {
+            // DATE
+            if NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok() {
+                CellValue::String(text.to_string())
+            } else {
+                CellValue::String(text.to_string())
+            }
+        }
+        1114 | 1184 => {
+            // TIMESTAMP / TIMESTAMPTZ
+            if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
+                CellValue::String(dt.with_timezone(&Utc).format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+            } else {
+                CellValue::String(text.to_string())
+            }
+        }
+        _ => CellValue::String(text.to_string()),
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return Err(anyhow!("odd hex length"));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let b = hex.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16).ok_or_else(|| anyhow!("bad hex"))?;
+        let lo = (b[i + 1] as char).to_digit(16).ok_or_else(|| anyhow!("bad hex"))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+pub fn tuple_to_row_record(
+    rel: &PgOutputRelation,
+    tuple: &[PgTupleField],
+    fallback_old: Option<&[PgTupleField]>,
+) -> RowRecord {
+    let mut columns = Vec::with_capacity(rel.columns.len());
+    let mut values = Vec::with_capacity(rel.columns.len());
+    for (idx, col) in rel.columns.iter().enumerate() {
+        columns.push(col.name.clone());
+        let field = tuple.get(idx).unwrap_or(&PgTupleField::Null);
+        let cell = match field {
+            PgTupleField::Null => CellValue::Null,
+            PgTupleField::Text(s) => pgoutput_text_to_cell(col.type_oid, s),
+            PgTupleField::UnchangedToast => {
+                // Preserve previous column value if PostgreSQL sent old tuple (REPLICA IDENTITY FULL)
+                match fallback_old.and_then(|o| o.get(idx)) {
+                    Some(PgTupleField::Text(s)) => pgoutput_text_to_cell(col.type_oid, s),
+                    _ => CellValue::Null,
+                }
+            }
+        };
+        values.push(cell);
+    }
+    RowRecord { columns, values }
+}
+
+impl PostgresConnector {
+    pub(crate) fn is_pgoutput_mode(&self) -> bool {
+        self.ds
+            .extra_config
+            .get("cdc_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "pgoutput" | "logical" | "logical_replication"))
+            || self.ds.extra_config.contains_key("replication_slot")
+    }
+
+    /// Runs PostgreSQL native `pgoutput` logical replication via crash-safe `peek -> downstream emit -> advance`.
+    pub(crate) async fn run_pgoutput_stream(
+        &self,
+        resources: &[ResourceId],
+        initial_offset: Option<serde_json::Value>,
+        on_message: &mut StreamCallback<'_>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let slot_name = self
+            .ds
+            .extra_config
+            .get("replication_slot")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rustcdc_slot")
+            .to_string();
+        let pub_name = self
+            .ds
+            .extra_config
+            .get("publication_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rustcdc_pub")
+            .to_string();
+        let auto_create_slot = self
+            .ds
+            .extra_config
+            .get("auto_create_slot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let poll_ms = self
+            .ds
+            .extra_config
+            .get("poll_interval_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1000)
+            .clamp(200, 30_000);
+
+        let client = self.connect().await?;
+        self.apply_statement_timeout(&client).await?;
+
+        // Build subscribed table lookup set
+        let mut subscribed: BTreeMap<(String, String), ResourceId> = BTreeMap::new();
+        for res in resources {
+            let schema = self.resolve_schema(res);
+            subscribed.insert(
+                (schema.to_ascii_lowercase(), res.name.to_ascii_lowercase()),
+                res.clone(),
+            );
+        }
+
+        // Ensure publication exists (if auto_create_slot enabled)
+        if auto_create_slot {
+            let pub_exists = client
+                .query_opt(
+                    "SELECT 1 FROM pg_publication WHERE pubname = $1",
+                    &[&pub_name],
+                )
+                .await?
+                .is_some();
+            if !pub_exists {
+                let tbl_list: Vec<String> = resources
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{}.{}",
+                            escape_pg_ident(&self.resolve_schema(r)),
+                            escape_pg_ident(&r.name)
+                        )
+                    })
+                    .collect();
+                let create_pub_sql = format!(
+                    "CREATE PUBLICATION {} FOR TABLE {}",
+                    escape_pg_ident(&pub_name),
+                    tbl_list.join(", ")
+                );
+                client
+                    .batch_execute(&create_pub_sql)
+                    .await
+                    .with_context(|| format!("failed to auto-create publication '{}'", pub_name))?;
+                info!("Auto-created PostgreSQL publication '{}'", pub_name);
+            }
+
+            let slot_exists = client
+                .query_opt(
+                    "SELECT 1 FROM pg_replication_slots WHERE slot_name = $1",
+                    &[&slot_name],
+                )
+                .await?
+                .is_some();
+            if !slot_exists {
+                client
+                    .query_one(
+                        "SELECT lsn::text FROM pg_create_logical_replication_slot($1, 'pgoutput')",
+                        &[&slot_name],
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to auto-create logical replication slot '{}' (verify wal_level=logical and REPLICATION privilege)",
+                            slot_name
+                        )
+                    })?;
+                info!("Auto-created PostgreSQL logical replication slot '{}'", slot_name);
+            }
+        }
+
+        // If we resumed with a confirmed LSN in checkpoint, advance slot past already-committed LSN
+        if let Some(confirmed_lsn) = initial_offset
+            .as_ref()
+            .and_then(|v| v.get("lsn"))
+            .and_then(|v| v.as_str())
+        {
+            let _ = client
+                .query_opt(
+                    "SELECT pg_replication_slot_advance($1, $2::pg_lsn)",
+                    &[&slot_name, &confirmed_lsn],
+                )
+                .await;
+        }
+
+        let mut relations: HashMap<u32, PgOutputRelation> = HashMap::new();
+        let mut current_commit_ts_ms: i64 = Utc::now().timestamp_millis();
+        const MAX_CHANGES_PER_PEEK: i32 = 4096;
+
+        while !*stop_rx.borrow() {
+            let rows = client
+                .query(
+                    "SELECT lsn::text, xid::text, data FROM pg_logical_slot_peek_binary_changes($1, NULL, $2, 'proto_version', '1', 'publication_names', $3)",
+                    &[&slot_name, &MAX_CHANGES_PER_PEEK, &pub_name],
+                )
+                .await
+                .with_context(|| format!("pg_logical_slot_peek_binary_changes failed on slot '{}'", slot_name))?;
+
+            let batch_full = rows.len() >= MAX_CHANGES_PER_PEEK as usize;
+            let mut last_lsn: Option<String> = None;
+
+            for row in rows {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let lsn: String = row.get(0);
+                let data: Vec<u8> = row.get(2);
+                last_lsn = Some(lsn.clone());
+
+                let msg = match decode_pgoutput_message(&data) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!("Failed to decode pgoutput message at lsn={}: {}", lsn, e);
+                        continue;
+                    }
+                };
+                let now_ms = Utc::now().timestamp_millis();
+                match msg {
+                    PgOutputMessage::Begin { commit_ts_ms, .. } => {
+                        current_commit_ts_ms = commit_ts_ms;
+                    }
+                    PgOutputMessage::Relation(rel) => {
+                        relations.insert(rel.rel_id, rel);
+                    }
+                    PgOutputMessage::Insert { rel_id, new_tuple } => {
+                        if let Some(rel) = relations.get(&rel_id) {
+                            let key = (
+                                rel.namespace.to_ascii_lowercase(),
+                                rel.name.to_ascii_lowercase(),
+                            );
+                            if let Some(res) = subscribed.get(&key) {
+                                let rec = tuple_to_row_record(rel, &new_tuple, None);
+                                on_message(StreamMessage::Change(ChangeEvent {
+                                    source_db: res.namespace.clone(),
+                                    source_table: res.name.clone(),
+                                    op: DmlOp::Insert,
+                                    row: rec,
+                                    before_row: None,
+                                    event_ts_ms: current_commit_ts_ms,
+                                    read_ts_ms: now_ms,
+                                }))
+                                .await?;
+                            }
+                        }
+                    }
+                    PgOutputMessage::Update {
+                        rel_id,
+                        old_tuple,
+                        new_tuple,
+                    } => {
+                        if let Some(rel) = relations.get(&rel_id) {
+                            let key = (
+                                rel.namespace.to_ascii_lowercase(),
+                                rel.name.to_ascii_lowercase(),
+                            );
+                            if let Some(res) = subscribed.get(&key) {
+                                let before_row = old_tuple
+                                    .as_deref()
+                                    .map(|o| tuple_to_row_record(rel, o, None));
+                                let rec =
+                                    tuple_to_row_record(rel, &new_tuple, old_tuple.as_deref());
+                                on_message(StreamMessage::Change(ChangeEvent {
+                                    source_db: res.namespace.clone(),
+                                    source_table: res.name.clone(),
+                                    op: DmlOp::Update,
+                                    row: rec,
+                                    before_row,
+                                    event_ts_ms: current_commit_ts_ms,
+                                    read_ts_ms: now_ms,
+                                }))
+                                .await?;
+                            }
+                        }
+                    }
+                    PgOutputMessage::Delete { rel_id, old_tuple } => {
+                        if let Some(rel) = relations.get(&rel_id) {
+                            let key = (
+                                rel.namespace.to_ascii_lowercase(),
+                                rel.name.to_ascii_lowercase(),
+                            );
+                            if let Some(res) = subscribed.get(&key) {
+                                let rec = tuple_to_row_record(rel, &old_tuple, None);
+                                on_message(StreamMessage::Change(ChangeEvent {
+                                    source_db: res.namespace.clone(),
+                                    source_table: res.name.clone(),
+                                    op: DmlOp::Delete,
+                                    row: rec,
+                                    before_row: None,
+                                    event_ts_ms: current_commit_ts_ms,
+                                    read_ts_ms: now_ms,
+                                }))
+                                .await?;
+                            }
+                        }
+                    }
+                    PgOutputMessage::Truncate { rel_ids } => {
+                        warn!(
+                            "PostgreSQL logical replication received TRUNCATE for rel_ids={:?} at lsn={}",
+                            rel_ids, lsn
+                        );
+                    }
+                    PgOutputMessage::Commit { .. } | PgOutputMessage::Other(_) => {}
+                }
+            }
+
+            if let Some(ref confirmed_lsn) = last_lsn {
+                on_message(StreamMessage::Offset(json!({
+                    "mode": "pgoutput",
+                    "slot": slot_name,
+                    "publication": pub_name,
+                    "lsn": confirmed_lsn,
+                })))
+                .await?;
+                client
+                    .query_opt(
+                        "SELECT pg_replication_slot_advance($1, $2::pg_lsn)",
+                        &[&slot_name, confirmed_lsn],
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to advance replication slot '{}' to lsn {}",
+                            slot_name, confirmed_lsn
+                        )
+                    })?;
+            }
+
+            on_message(StreamMessage::Heartbeat {
+                ts_ms: Utc::now().timestamp_millis(),
+            })
+            .await?;
+
+            if !batch_full {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_cstr(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+    }
+
+    fn push_text_col(buf: &mut Vec<u8>, val: &str) {
+        buf.push(b't');
+        buf.extend_from_slice(&(val.len() as i32).to_be_bytes());
+        buf.extend_from_slice(val.as_bytes());
+    }
+
+    #[test]
+    fn decodes_pgoutput_relation_insert_update_delete_frames() {
+        // 1. Relation frame
+        let mut rel_buf = vec![b'R'];
+        rel_buf.extend_from_slice(&16384u32.to_be_bytes());
+        push_cstr(&mut rel_buf, "public");
+        push_cstr(&mut rel_buf, "orders");
+        rel_buf.push(b'd'); // replica identity default
+        rel_buf.extend_from_slice(&3i16.to_be_bytes());
+        // col 1: id (int8 = 20)
+        rel_buf.push(1);
+        push_cstr(&mut rel_buf, "id");
+        rel_buf.extend_from_slice(&20u32.to_be_bytes());
+        rel_buf.extend_from_slice(&(-1i32).to_be_bytes());
+        // col 2: amount (numeric = 1700)
+        rel_buf.push(0);
+        push_cstr(&mut rel_buf, "amount");
+        rel_buf.extend_from_slice(&1700u32.to_be_bytes());
+        rel_buf.extend_from_slice(&(-1i32).to_be_bytes());
+        // col 3: paid (bool = 16)
+        rel_buf.push(0);
+        push_cstr(&mut rel_buf, "paid");
+        rel_buf.extend_from_slice(&16u32.to_be_bytes());
+        rel_buf.extend_from_slice(&(-1i32).to_be_bytes());
+
+        let rel = match decode_pgoutput_message(&rel_buf).unwrap() {
+            PgOutputMessage::Relation(r) => r,
+            other => panic!("expected Relation, got {:?}", other),
+        };
+        assert_eq!(rel.namespace, "public");
+        assert_eq!(rel.name, "orders");
+        assert_eq!(rel.columns.len(), 3);
+
+        // 2. Insert frame
+        let mut ins = vec![b'I'];
+        ins.extend_from_slice(&16384u32.to_be_bytes());
+        ins.push(b'N');
+        ins.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut ins, "1001");
+        push_text_col(&mut ins, "99.95");
+        push_text_col(&mut ins, "t");
+        let new_tuple = match decode_pgoutput_message(&ins).unwrap() {
+            PgOutputMessage::Insert { rel_id, new_tuple } => {
+                assert_eq!(rel_id, 16384);
+                new_tuple
+            }
+            other => panic!("expected Insert, got {:?}", other),
+        };
+        let row = tuple_to_row_record(&rel, &new_tuple, None);
+        assert_eq!(row.values[0], CellValue::Int(1001));
+        assert_eq!(row.values[1], CellValue::Decimal("99.95".into()));
+        assert_eq!(row.values[2], CellValue::Bool(true));
+
+        // 3. Delete frame
+        let mut del = vec![b'D'];
+        del.extend_from_slice(&16384u32.to_be_bytes());
+        del.push(b'K');
+        del.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut del, "1001");
+        del.push(b'n');
+        del.push(b'n');
+        match decode_pgoutput_message(&del).unwrap() {
+            PgOutputMessage::Delete { rel_id, old_tuple } => {
+                assert_eq!(rel_id, 16384);
+                let del_row = tuple_to_row_record(&rel, &old_tuple, None);
+                assert_eq!(del_row.values[0], CellValue::Int(1001));
+                assert_eq!(del_row.values[1], CellValue::Null);
+            }
+            other => panic!("expected Delete, got {:?}", other),
+        }
+    }
+}

@@ -1,0 +1,188 @@
+use crate::api_client::{ControlPlaneClient, ControlPlaneError};
+use crate::offline::{build_doris_special_column_exprs, is_same_physical_instance};
+use crate::reconcile::{run_reconciliation_full_with_tz, ReconcileTablePair};
+use crate::registry::build_default_registry;
+use rustcdc_connector_api::{BatchSink, CatalogClient};
+use crate::telemetry::{
+    compute_snapshot_progress, release_unused_heap_to_os, LagCatchupTracker,
+    SnapshotSessionBaseline, TableSessionProgress, ThroughputSnapshot, ThroughputWindow,
+};
+use crate::transform::{
+    apply_field_mappings, apply_field_mappings_with_options, estimate_row_bytes,
+    prepare_realtime_target_row_with_ds, RowFilterExpr, TokenBucketLimiter,
+};
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use chrono_tz::Asia::Shanghai;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
+use tokio::time::{Duration, Instant};
+use tracing::{error, info, warn};
+use rustcdc_connector_doris::{DorisBatchRowRef, DorisSqlClient, DorisStreamLoader};
+use rustcdc_connector_mysql::{
+    compute_binlog_backlog_bytes, compute_effective_page_limit, eligible_keyset_pk_columns,
+    intra_chunk_pk_pagination_columns, plan_mysql_chunks_with_bounds, read_mysql_chunk_in_batches,
+    read_mysql_table_keyset_pages, write_mysql_batch_with_schema_and_deadline, BinlogMessage,
+    MysqlBinlogConsumer, MysqlClient,
+};
+use rustcdc_protocol::{
+    gtid_set_contains_tx, BinlogPosition, CheckpointState, ConsistencySemantics, DataSourceSpec,
+    DdlAction, DdlAuditReport, DdlErrorPolicy, DirtyRecordReport, DmlOp, DorisIncrementalMode,
+    EffectiveAdvancedParams, EngineType, FieldMappingItem, LocalCheckpointStore, Pending2PcTxn,
+    RateLimitUnit, ReadMode, RealtimeTaskConfig, RowRecord, RuntimeTelemetry, SavedColumnSchema,
+    StartupMode, SystemMetadataConfig, TableCheckpointState, TableMappingOverride, TableStage,
+    TableStatusReportItem, TaskPhase, TaskStatusReport, TaskType, UpsertMaterialize,
+    WriteErrorPolicy, WriteMode,
+};
+use rustcdc_schema::{
+    apply_case, build_create_table_ddl, evaluate_ddl_error, evolve_source_schema_from_mysql_ddl,
+    map_column_type, resolve_target_names, translate_mysql_ddl_with_context, ColumnSchema,
+    CompiledScopeMatcher, CreateTableOptions, DdlErrorDecision, DdlEventKind, TableSchema,
+    TranslatedDdlOp,
+};
+
+/// Prefix used to classify non-retryable policy/configuration failures so worker exits with code 42.
+pub const FATAL_POLICY_PREFIX: &str = "FATAL_POLICY_ERROR:";
+
+/// Hard memory bounds for deferred CDC queues held during dynamic AddTables / Resnapshot / Recover.
+const MAX_DEFERRED_ROWS: usize = 200_000;
+const MAX_DEFERRED_BYTES: usize = 256 * 1024 * 1024;
+
+mod checkpoint;
+mod ddl;
+mod doris_watermark;
+mod dynamic;
+mod metrics;
+mod mysql_pipeline;
+mod mysql_stream;
+mod sink;
+mod snapshot;
+mod types;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_extra;
+
+pub use sink::fold_batch_by_primary_key;
+pub use types::{DynamicCommandAck, DynamicCommandWaiter, DynamicTableCommand};
+
+use checkpoint::*;
+use ddl::*;
+use doris_watermark::*;
+use dynamic::*;
+use metrics::*;
+use mysql_pipeline::*;
+use mysql_stream::*;
+use sink::*;
+use snapshot::*;
+use types::*;
+
+/// Runs a full enterprise-grade realtime sync worker supporting:
+/// - `MySQL -> Doris` / `MySQL -> MySQL` (lock-free watermark snapshot + Binlog CDC + live DDL + dynamic add-table)
+/// - `Doris -> MySQL` / `Doris -> Doris` (initial snapshot + watermark-column continuous incremental CDC)
+#[allow(clippy::too_many_arguments)]
+pub async fn run_realtime_task(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    wal_dir: &str,
+    source_ds: &DataSourceSpec,
+    target_ds: &DataSourceSpec,
+    config: &RealtimeTaskConfig,
+    initial_checkpoint: Option<CheckpointState>,
+    control_plane: Option<&ControlPlaneClient>,
+    dynamic_rx: mpsc::Receiver<DynamicTableCommand>,
+    stop_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let res = match source_ds.engine_type {
+        EngineType::Mysql => {
+            run_mysql_realtime_pipeline(
+                task_id,
+                run_id,
+                fencing_token,
+                wal_dir,
+                source_ds,
+                target_ds,
+                config,
+                initial_checkpoint,
+                control_plane,
+                dynamic_rx,
+                stop_rx,
+            )
+            .await
+        }
+        EngineType::Doris => {
+            run_doris_watermark_realtime_pipeline(
+                task_id,
+                run_id,
+                fencing_token,
+                wal_dir,
+                source_ds,
+                target_ds,
+                config,
+                initial_checkpoint,
+                control_plane,
+                dynamic_rx,
+                stop_rx,
+            )
+            .await
+        }
+        _ => {
+            crate::generic_pipeline::run_generic_realtime_pipeline(
+                task_id,
+                run_id,
+                fencing_token,
+                wal_dir,
+                source_ds,
+                target_ds,
+                config,
+                initial_checkpoint,
+                control_plane,
+                dynamic_rx,
+                stop_rx,
+            )
+            .await
+        }
+    };
+    if let Err(ref err) = res {
+        let msg = format!("{:#}", err);
+        if !msg.contains("FENCING_CONFLICT") {
+            if let Some(api) = control_plane {
+                api.report_log_line(
+                    task_id,
+                    run_id,
+                    fencing_token,
+                    "ERROR",
+                    format!("实时同步任务异常中止: {}", msg),
+                )
+                .await;
+                let _ = api
+                    .report_status(&TaskStatusReport {
+                        task_id,
+                        run_id,
+                        fencing_token,
+                        worker_pid: Some(std::process::id()),
+                        status: "failed".to_string(),
+                        rows_read: 0,
+                        rows_written: 0,
+                        bytes_written: 0,
+                        dirty_rows: 0,
+                        business_lag_ms: 0,
+                        transport_lag_ms: 0,
+                        backpressure_pct: 0.0,
+                        rss_mb: 0.0,
+                        error_summary: Some(msg),
+                        table_statuses: vec![],
+                        telemetry: None,
+                    })
+                    .await;
+            }
+        }
+    }
+    res
+}
+

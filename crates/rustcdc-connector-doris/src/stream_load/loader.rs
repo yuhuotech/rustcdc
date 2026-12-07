@@ -1,0 +1,865 @@
+use super::types::{
+    DorisBatchRow, DorisBatchRowRef, RetryAction, StreamLoadOutcome, StreamLoadResponse,
+};
+use super::url_label::{
+    build_probe_label, build_retry_label, redact_url_credentials, rewrite_be_url_with_base,
+    sanitize_doris_label, truncate_chars,
+};
+use super::{validate_partial_columns_homogeneous_refs, DorisStreamLoader};
+use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, EXPECT};
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tracing::{debug, warn};
+use rustcdc_protocol::{CellValue, WriteMode};
+
+pub(super) fn is_confirmed_direct_be_probe_response(parsed: &StreamLoadResponse) -> bool {
+    parsed.status.eq_ignore_ascii_case("Success")
+        || parsed.status.eq_ignore_ascii_case("Publish Timeout")
+        || (parsed.status.eq_ignore_ascii_case("Label Already Exists")
+            && parsed.existing_job_status.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("FINISHED")
+                    || s.eq_ignore_ascii_case("VISIBLE")
+                    || s.eq_ignore_ascii_case("COMMITTED")
+                    || s.eq_ignore_ascii_case("PRECOMMITTED")
+            }))
+}
+
+pub(super) fn compute_remaining_deadline_secs(
+    deadline_at: Option<tokio::time::Instant>,
+    configured_timeout_secs: u64,
+    database: &str,
+    table: &str,
+    label: &str,
+) -> Result<u64> {
+    let Some(dl) = deadline_at else {
+        return Ok(configured_timeout_secs);
+    };
+    let now = tokio::time::Instant::now();
+    let rem = dl.saturating_duration_since(now);
+    if rem.is_zero() {
+        return Err(anyhow!(
+            "FENCING_CONFLICT: Doris Stream Load 剩余租约窗口已耗尽，停止重试 (db={}, table={}, label={})",
+            database,
+            table,
+            label
+        ));
+    }
+    let ceil_secs = rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0)).max(1);
+    Ok(configured_timeout_secs.min(ceil_secs))
+}
+
+async fn sleep_retry_bounded(
+    backoff_secs: u64,
+    deadline_at: Option<tokio::time::Instant>,
+    database: &str,
+    table: &str,
+    label: &str,
+) -> Result<()> {
+    let wanted = Duration::from_secs(backoff_secs);
+    let sleep_dur = if let Some(dl) = deadline_at {
+        let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+        // Require at least 500ms left for a meaningful subsequent HTTP attempt.
+        let min_attempt_margin = Duration::from_millis(500);
+        if rem <= min_attempt_margin {
+            return Err(anyhow!(
+                "FENCING_CONFLICT: Doris Stream Load 剩余租约窗口 ({:.2}s) 不足以继续重试 (db={}, table={}, label={})",
+                rem.as_secs_f64(),
+                database,
+                table,
+                label
+            ));
+        }
+        wanted.min(rem.saturating_sub(min_attempt_margin))
+    } else {
+        wanted
+    };
+    tokio::time::sleep(sleep_dur).await;
+    Ok(())
+}
+
+pub(super) fn classify_doris_retry(
+    status: &str,
+    existing_job_status: Option<&str>,
+    msg: &str,
+) -> RetryAction {
+    let lower_status = status.to_ascii_lowercase();
+    let lower_existing = existing_job_status.unwrap_or("").to_ascii_lowercase();
+    let lower_msg = msg.to_ascii_lowercase();
+    if lower_status == "label already exists" {
+        if matches!(
+            lower_existing.as_str(),
+            "prepare" | "preparing" | "loading" | "running"
+        ) || lower_msg.contains("preparing")
+        {
+            return RetryAction::SameLabel;
+        }
+        if matches!(
+            lower_existing.as_str(),
+            "aborted" | "cancelled" | "canceled"
+        ) {
+            return RetryAction::FreshLabel;
+        }
+        return RetryAction::None;
+    }
+    if lower_msg.contains("too many versions")
+        || lower_msg.contains("-235")
+        || lower_msg.contains("too many tablet versions")
+        || lower_msg.contains("mem_limit_exceeded")
+        || lower_msg.contains("memory limit exceeded")
+        || lower_msg.contains("execute again after enough memory")
+        || lower_msg.contains("process has no memory available")
+        || lower_msg.contains("service unavailable")
+        || lower_msg.contains("connection reset")
+        || lower_msg.contains("broken pipe")
+        || lower_msg.contains("timed out")
+    {
+        return RetryAction::FreshLabel;
+    }
+    RetryAction::None
+}
+
+#[cfg(test)]
+pub(super) fn is_retryable_doris_load_error(status: &str, msg: &str) -> bool {
+    classify_doris_retry(status, None, msg) != RetryAction::None
+}
+
+const RESERVED_STREAM_LOAD_HEADERS: &[&str] = &[
+    "authorization",
+    "expect",
+    "label",
+    "format",
+    "read_json_by_line",
+    "strip_outer_array",
+    "compress_type",
+    "two_phase_commit",
+    "columns",
+    "merge_type",
+    "partial_columns",
+];
+
+impl DorisStreamLoader {
+    /// Executes a Stream Load batch against Doris with automatic FE->BE 307 redirect handling,
+    /// loopback rewriting, deterministic Label idempotency, optional 2PC, optional `partial_columns`
+    /// (for MySQL `binlog_row_image=MINIMAL` updates/deletes), and ErrorURL capture.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_batch(
+        &self,
+        database: &str,
+        table: &str,
+        label: &str,
+        rows: &[DorisBatchRow],
+        write_mode: WriteMode,
+        target_is_unique: bool,
+        two_phase_commit: bool,
+    ) -> Result<StreamLoadOutcome> {
+        self.load_batch_with_options(
+            database,
+            table,
+            label,
+            rows,
+            write_mode,
+            target_is_unique,
+            two_phase_commit,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_batch_with_options(
+        &self,
+        database: &str,
+        table: &str,
+        label: &str,
+        rows: &[DorisBatchRow],
+        write_mode: WriteMode,
+        target_is_unique: bool,
+        two_phase_commit: bool,
+        partial_columns: bool,
+    ) -> Result<StreamLoadOutcome> {
+        self.load_batch_with_schema_options(
+            database,
+            table,
+            label,
+            rows,
+            write_mode,
+            target_is_unique,
+            two_phase_commit,
+            partial_columns,
+            None,
+        )
+        .await
+    }
+
+    /// Zero-copy borrowed-row variant of `load_batch_with_schema_options_and_deadline` that avoids
+    /// duplicating `Vec<String>` columns and `Vec<CellValue>` values during snapshot/incremental loads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_batch_refs_with_schema_options_and_deadline(
+        &self,
+        database: &str,
+        table: &str,
+        label: &str,
+        rows: &[DorisBatchRowRef<'_>],
+        write_mode: WriteMode,
+        target_is_unique: bool,
+        two_phase_commit: bool,
+        partial_columns: bool,
+        special_column_exprs: Option<&BTreeMap<String, String>>,
+        max_deadline_secs: Option<u64>,
+    ) -> Result<StreamLoadOutcome> {
+        let clamped_opt = max_deadline_secs.map(|s| s.max(1));
+        let fut = self.load_batch_refs_with_schema_options_inner(
+            database,
+            table,
+            label,
+            rows,
+            write_mode,
+            target_is_unique,
+            two_phase_commit,
+            partial_columns,
+            special_column_exprs,
+            clamped_opt,
+        );
+        if let Some(clamped) = clamped_opt {
+            tokio::time::timeout(Duration::from_secs(clamped), fut)
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "FENCING_CONFLICT: Doris Stream Load 超过剩余租约窗口 ({}s)，已取消在途请求 (label={})",
+                        clamped,
+                        label
+                    )
+                })?
+        } else {
+            fut.await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_batch_with_schema_options_and_deadline(
+        &self,
+        database: &str,
+        table: &str,
+        label: &str,
+        rows: &[DorisBatchRow],
+        write_mode: WriteMode,
+        target_is_unique: bool,
+        two_phase_commit: bool,
+        partial_columns: bool,
+        special_column_exprs: Option<&BTreeMap<String, String>>,
+        max_deadline_secs: Option<u64>,
+    ) -> Result<StreamLoadOutcome> {
+        let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
+        self.load_batch_refs_with_schema_options_and_deadline(
+            database,
+            table,
+            label,
+            &refs,
+            write_mode,
+            target_is_unique,
+            two_phase_commit,
+            partial_columns,
+            special_column_exprs,
+            max_deadline_secs,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_batch_with_schema_options(
+        &self,
+        database: &str,
+        table: &str,
+        label: &str,
+        rows: &[DorisBatchRow],
+        write_mode: WriteMode,
+        target_is_unique: bool,
+        two_phase_commit: bool,
+        partial_columns: bool,
+        special_column_exprs: Option<&BTreeMap<String, String>>,
+    ) -> Result<StreamLoadOutcome> {
+        let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
+        self.load_batch_refs_with_schema_options_inner(
+            database,
+            table,
+            label,
+            &refs,
+            write_mode,
+            target_is_unique,
+            two_phase_commit,
+            partial_columns,
+            special_column_exprs,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn load_batch_refs_with_schema_options_inner(
+        &self,
+        database: &str,
+        table: &str,
+        label: &str,
+        rows: &[DorisBatchRowRef<'_>],
+        write_mode: WriteMode,
+        target_is_unique: bool,
+        two_phase_commit: bool,
+        partial_columns: bool,
+        special_column_exprs: Option<&BTreeMap<String, String>>,
+        max_deadline_secs: Option<u64>,
+    ) -> Result<StreamLoadOutcome> {
+        if rows.is_empty() {
+            return Ok(StreamLoadOutcome {
+                response: StreamLoadResponse {
+                    txn_id: 0,
+                    label: label.to_string(),
+                    status: "Success".to_string(),
+                    existing_job_status: None,
+                    message: "empty batch".to_string(),
+                    number_total_rows: 0,
+                    number_loaded_rows: 0,
+                    number_filtered_rows: 0,
+                    number_unselected_rows: 0,
+                    load_bytes: 0,
+                    load_time_ms: 0,
+                    error_url: None,
+                },
+                bytes_sent: 0,
+                error_detail: None,
+            });
+        }
+
+        let group_commit_enabled = self
+            .extra_props
+            .iter()
+            .any(|(k, v)| {
+                k.eq_ignore_ascii_case("group_commit")
+                    && !v.eq_ignore_ascii_case("off_mode")
+                    && !v.trim().is_empty()
+            });
+        if group_commit_enabled && two_phase_commit {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: Doris Stream Load 不允许同时启用 group_commit 与 two_phase_commit (db={}, table={})",
+                database,
+                table
+            ));
+        }
+
+        if partial_columns {
+            validate_partial_columns_homogeneous_refs(database, table, rows)?;
+        }
+
+        let use_delete_sign =
+            target_is_unique && matches!(write_mode, WriteMode::Upsert | WriteMode::Replace);
+        // Enable streaming GZIP when batch has >= 100 rows OR estimated payload >= 64 KB (wide rows)
+        let est_bytes: usize = rows
+            .iter()
+            .map(|r| {
+                r.values
+                    .iter()
+                    .map(|v| match v {
+                        CellValue::String(s) | CellValue::Decimal(s) => s.len() + 4,
+                        CellValue::Bytes(b) => b.len() * 2 + 4,
+                        CellValue::Json(j) => j.to_string().len() + 4,
+                        CellValue::Array(a) => a.len() * 24 + 8,
+                        CellValue::Map(m) => m.len() * 32 + 8,
+                        _ => 12,
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        let use_gzip = rows.len() >= 100 || est_bytes >= 64 * 1024;
+
+        let (raw_body, columns) = if use_gzip {
+            Self::encode_json_lines_gzip_refs(rows, use_delete_sign)?
+        } else {
+            Self::encode_json_lines_refs(rows, use_delete_sign)?
+        };
+        let bytes_sent = raw_body.len() as u64;
+        let body = Bytes::from(raw_body);
+
+        let deadline_at =
+            max_deadline_secs.map(|clamped| tokio::time::Instant::now() + Duration::from_secs(clamped.max(1)));
+        let initial_timeout_secs = compute_remaining_deadline_secs(
+            deadline_at,
+            self.timeout_secs,
+            database,
+            table,
+            label,
+        )?;
+
+        let base_label = sanitize_doris_label(label);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, self.auth_header_value());
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue"));
+        if !group_commit_enabled {
+            headers.insert("label", HeaderValue::from_str(&base_label)?);
+        }
+        headers.insert("format", HeaderValue::from_static("json"));
+        headers.insert("read_json_by_line", HeaderValue::from_static("true"));
+        headers.insert("strip_outer_array", HeaderValue::from_static("false"));
+        if use_gzip {
+            headers.insert("compress_type", HeaderValue::from_static("gz"));
+        }
+        headers.insert(
+            "timeout",
+            HeaderValue::from_str(&initial_timeout_secs.to_string())?,
+        );
+
+        let cols_header = columns
+            .iter()
+            .map(|c| {
+                let esc = format!("`{}`", c.replace('`', "``"));
+                if let Some(expr_fn) = special_column_exprs
+                    .and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)))
+                    .map(|(_, v)| v.as_str())
+                {
+                    // Wrap BITMAP (`to_bitmap`) or HLL (`hll_hash`) target columns cleanly in Doris Stream Load
+                    format!("{0}={1}({0})", esc, expr_fn)
+                } else {
+                    esc
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        // Use `from_bytes` instead of `from_str` so UTF-8 non-ASCII column names (e.g. Chinese columns)
+        // are accepted by `http::HeaderValue` and forwarded cleanly to Doris FE/BE.
+        headers.insert(
+            "columns",
+            HeaderValue::from_bytes(cols_header.as_bytes())
+                .with_context(|| format!("invalid Doris Stream Load columns header: {}", cols_header))?,
+        );
+
+        if use_delete_sign {
+            headers.insert("merge_type", HeaderValue::from_static("APPEND"));
+            if partial_columns {
+                headers.insert("partial_columns", HeaderValue::from_static("true"));
+            }
+        }
+        if two_phase_commit {
+            headers.insert("two_phase_commit", HeaderValue::from_static("true"));
+        }
+        for (k, v) in &self.extra_props {
+            let lower_k = k.trim().to_ascii_lowercase();
+            if RESERVED_STREAM_LOAD_HEADERS.contains(&lower_k.as_str()) {
+                debug!("Ignoring reserved Stream Load extra_prop override: {}", k);
+                continue;
+            }
+            if lower_k == "timeout" {
+                // Already folded into `self.timeout_secs` and clamped by `max_deadline_secs`
+                continue;
+            }
+            match (
+                HeaderName::from_bytes(lower_k.as_bytes()),
+                HeaderValue::from_bytes(v.as_bytes()),
+            ) {
+                (Ok(hn), Ok(hv)) => {
+                    headers.insert(hn, hv);
+                }
+                _ => {
+                    warn!("Skipping invalid Doris Stream Load header '{}'", k);
+                }
+            }
+        }
+
+        let fe_url = self.build_api_url(&[database, table, "_stream_load"])?;
+        debug!(
+            "Doris Stream Load start: db={} table={} label={} rows={} bytes={}",
+            database,
+            table,
+            label,
+            rows.len(),
+            bytes_sent
+        );
+
+        let max_attempts = 5u32;
+        let mut backoff_secs = 2u64;
+        let mut label_revision = 0u32;
+
+        for attempt in 1..=max_attempts {
+            // Recompute remaining lease deadline on EVERY retry attempt so the Doris `timeout`
+            // header and per-request HTTP timeout never outlive the worker's lease (CONN-P1-2).
+            let attempt_timeout_secs = compute_remaining_deadline_secs(
+                deadline_at,
+                self.timeout_secs,
+                database,
+                table,
+                label,
+            )?;
+            let per_req_timeout = deadline_at.map(|_| Duration::from_secs(attempt_timeout_secs));
+
+            // Preserve the exact same label on uncertain retries (transport error / timeout / 5xx /
+            // PREPARE / LOADING / RUNNING) so Doris Label idempotency prevents duplicate writes.
+            // Only bump `_r{rev}` after Doris explicitly confirmed failure, ABORTED, or CANCELLED.
+            let attempt_label = build_retry_label(&base_label, label_revision);
+            let mut attempt_headers = headers.clone();
+            attempt_headers.insert(
+                "timeout",
+                HeaderValue::from_str(&attempt_timeout_secs.to_string())?,
+            );
+            if !group_commit_enabled {
+                attempt_headers.insert("label", HeaderValue::from_str(&attempt_label)?);
+            }
+
+            let (status_code, text) = if self.direct_mode.load(Ordering::Relaxed) {
+                let mut req = self
+                    .http
+                    .put(&fe_url)
+                    .headers(attempt_headers.clone())
+                    .body(body.clone());
+                if let Some(t) = per_req_timeout {
+                    req = req.timeout(t);
+                }
+                let direct_resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) if attempt < max_attempts => {
+                        warn!(
+                            "Doris direct Stream Load transport error on {}.{} label={} (attempt {}/{}): {}; retrying same label in {}s",
+                            database, table, attempt_label, attempt, max_attempts, e, backoff_secs
+                        );
+                        sleep_retry_bounded(backoff_secs, deadline_at, database, table, label)
+                            .await?;
+                        backoff_secs = (backoff_secs * 2).min(30);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("Doris direct Stream Load failed: {}", fe_url)
+                        });
+                    }
+                };
+                // CORE-P0-7: If an endpoint previously treated as direct starts issuing 307
+                // redirects (e.g. FE recovered), immediately clear `direct_mode` and follow Location!
+                if direct_resp.status().is_redirection() {
+                    self.direct_mode.store(false, Ordering::Relaxed);
+                    let loc = direct_resp
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            anyhow!("Doris FE returned redirect without Location header")
+                        })?;
+                    let target_be_url = rewrite_be_url_with_base(
+                        loc,
+                        Some(&fe_url),
+                        &self.ds.host,
+                        self.redirect_host_override.as_deref(),
+                    )?;
+                    let safe_be_url = redact_url_credentials(&target_be_url);
+                    debug!(
+                        "Doris direct_mode encountered redirect; reset direct_mode=false and redirected to BE: {}",
+                        safe_be_url
+                    );
+                    let mut be_req = self
+                        .http
+                        .put(&target_be_url)
+                        .headers(attempt_headers)
+                        .body(body.clone());
+                    if let Some(t) = per_req_timeout {
+                        be_req = be_req.timeout(t);
+                    }
+                    let be_resp = match be_req.send().await {
+                        Ok(r) => r,
+                        Err(e) if attempt < max_attempts => {
+                            warn!(
+                                "Doris BE Stream Load transport error on {}.{} be={} label={} (attempt {}/{}): {}; retrying same label in {}s",
+                                database, table, safe_be_url, attempt_label, attempt, max_attempts, e, backoff_secs
+                            );
+                            sleep_retry_bounded(backoff_secs, deadline_at, database, table, label)
+                                .await?;
+                            backoff_secs = (backoff_secs * 2).min(30);
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("Doris BE Stream Load request failed: {}", safe_be_url)
+                            });
+                        }
+                    };
+                    let sc = be_resp.status();
+                    let body_txt = be_resp.text().await.unwrap_or_default();
+                    (sc, body_txt)
+                } else {
+                    let sc = direct_resp.status();
+                    let body_txt = direct_resp.text().await.unwrap_or_default();
+                    (sc, body_txt)
+                }
+            } else {
+                // Step 1: Lightweight empty-body PUT to FE to get 307 BE redirect without double-uploading payload.
+                // Use a dedicated probe-only label so a non-redirecting endpoint (direct BE or proxy)
+                // NEVER consumes the real business `attempt_label` with a 0-row load, ensuring retries
+                // can never mistake a finished 0-row probe for a committed business batch (P0-7).
+                let probe_label = build_probe_label(&attempt_label);
+                let mut probe_headers = attempt_headers.clone();
+                if !group_commit_enabled {
+                    probe_headers.insert("label", HeaderValue::from_str(&probe_label)?);
+                }
+                let mut probe_req = self
+                    .http
+                    .put(&fe_url)
+                    .headers(probe_headers)
+                    .body(Vec::new());
+                if let Some(t) = per_req_timeout {
+                    probe_req = probe_req.timeout(t);
+                }
+                let first_resp = match probe_req.send().await {
+                    Ok(r) => r,
+                    Err(e) if attempt < max_attempts => {
+                        warn!(
+                            "Doris FE Stream Load transport error on {}.{} label={} (attempt {}/{}): {}; retrying same label in {}s",
+                            database, table, attempt_label, attempt, max_attempts, e, backoff_secs
+                        );
+                        sleep_retry_bounded(backoff_secs, deadline_at, database, table, label)
+                            .await?;
+                        backoff_secs = (backoff_secs * 2).min(30);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("Doris FE Stream Load request failed: {}", fe_url)
+                        });
+                    }
+                };
+
+                if first_resp.status().is_redirection() {
+                    let loc = first_resp
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| anyhow!("Doris FE returned redirect without Location header"))?;
+                    let target_be_url = rewrite_be_url_with_base(
+                        loc,
+                        Some(&fe_url),
+                        &self.ds.host,
+                        self.redirect_host_override.as_deref(),
+                    )?;
+                    let safe_be_url = redact_url_credentials(&target_be_url);
+                    debug!("Doris Stream Load redirected to BE: {}", safe_be_url);
+
+                    let mut be_req = self
+                        .http
+                        .put(&target_be_url)
+                        .headers(attempt_headers)
+                        .body(body.clone());
+                    if let Some(t) = per_req_timeout {
+                        be_req = be_req.timeout(t);
+                    }
+                    let be_resp = match be_req.send().await {
+                        Ok(r) => r,
+                        Err(e) if attempt < max_attempts => {
+                            warn!(
+                                "Doris BE Stream Load transport error on {}.{} be={} label={} (attempt {}/{}): {}; retrying same label in {}s",
+                                database, table, safe_be_url, attempt_label, attempt, max_attempts, e, backoff_secs
+                            );
+                            sleep_retry_bounded(backoff_secs, deadline_at, database, table, label)
+                                .await?;
+                            backoff_secs = (backoff_secs * 2).min(30);
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("Doris BE Stream Load request failed: {}", safe_be_url)
+                            });
+                        }
+                    };
+                    let sc = be_resp.status();
+                    let body_txt = be_resp.text().await.unwrap_or_default();
+                    (sc, body_txt)
+                } else if first_resp.status().is_success() {
+                    // CORE-P0-7: Parse probe JSON BEFORE deciding whether to latch `direct_mode=true`!
+                    // Doris FE returns HTTP 200 + `{"Status":"Fail",...}` on FE-side errors (e.g.
+                    // `no alive backends`, `not master`, `table not found`); never confuse that
+                    // with a direct BE/proxy endpoint.
+                    let probe_status = first_resp.status();
+                    let probe_text = first_resp.text().await.unwrap_or_default();
+                    let confirmed_direct = serde_json::from_str::<StreamLoadResponse>(&probe_text)
+                        .ok()
+                        .as_ref()
+                        .is_some_and(is_confirmed_direct_be_probe_response);
+                    if confirmed_direct {
+                        self.direct_mode.store(true, Ordering::Relaxed);
+                        let mut direct_req = self
+                            .http
+                            .put(&fe_url)
+                            .headers(attempt_headers)
+                            .body(body.clone());
+                        if let Some(t) = per_req_timeout {
+                            direct_req = direct_req.timeout(t);
+                        }
+                        let direct_resp = match direct_req.send().await {
+                            Ok(r) => r,
+                            Err(e) if attempt < max_attempts => {
+                                warn!(
+                                    "Doris direct Stream Load transport error on {}.{} label={} (attempt {}/{}): {}; retrying same label in {}s",
+                                    database, table, attempt_label, attempt, max_attempts, e, backoff_secs
+                                );
+                                sleep_retry_bounded(
+                                    backoff_secs,
+                                    deadline_at,
+                                    database,
+                                    table,
+                                    label,
+                                )
+                                .await?;
+                                backoff_secs = (backoff_secs * 2).min(30);
+                                continue;
+                            }
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!("Doris Stream Load direct PUT failed: {}", fe_url)
+                                });
+                            }
+                        };
+                        let sc = direct_resp.status();
+                        let body_txt = direct_resp.text().await.unwrap_or_default();
+                        (sc, body_txt)
+                    } else {
+                        // FE returned HTTP 200 error (or non-JSON): keep direct_mode=false and pass
+                        // the FE response straight into the normal error/retry inspection path.
+                        (probe_status, probe_text)
+                    }
+                } else {
+                    // 4xx/5xx directly from FE: inspect/retry without wasting a second body upload
+                    let sc = first_resp.status();
+                    let body_txt = first_resp.text().await.unwrap_or_default();
+                    (sc, body_txt)
+                }
+            };
+
+            let mut parsed: StreamLoadResponse = match serde_json::from_str(&text) {
+                Ok(p) => p,
+                Err(e) if attempt < max_attempts && (status_code.is_server_error() || text.is_empty()) => {
+                    warn!(
+                        "Doris Stream Load HTTP {} non-JSON response on {}.{} label={} (attempt {}/{}): {}; retrying same label in {}s",
+                        status_code, database, table, attempt_label, attempt, max_attempts, e, backoff_secs
+                    );
+                    sleep_retry_bounded(backoff_secs, deadline_at, database, table, label).await?;
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(anyhow!(
+                        "Failed to parse Doris Stream Load response (HTTP {}): {} | raw={}",
+                        status_code,
+                        e,
+                        truncate_chars(&text, 400)
+                    ));
+                }
+            };
+
+            // Rewrite ErrorURL so operators & diagnostics can read it remotely.
+            // Stream at most 16 KiB to avoid OOM if BE produced a multi-hundred-MB error file.
+            let mut error_detail = None;
+            if let Some(raw_err_url) = parsed.error_url.clone() {
+                if let Ok(rewritten) = rewrite_be_url_with_base(
+                    &raw_err_url,
+                    Some(&fe_url),
+                    &self.ds.host,
+                    self.redirect_host_override.as_deref(),
+                ) {
+                    parsed.error_url = Some(redact_url_credentials(&rewritten));
+                    if let Ok(mut resp) = self.http.get(&rewritten).timeout(Duration::from_secs(5)).send().await {
+                        const MAX_ERR_DETAIL_BYTES: usize = 16 * 1024;
+                        let mut buf = Vec::with_capacity(4096);
+                        while buf.len() < MAX_ERR_DETAIL_BYTES {
+                            match resp.chunk().await {
+                                Ok(Some(chunk)) => {
+                                    let remain = MAX_ERR_DETAIL_BYTES - buf.len();
+                                    let take = chunk.len().min(remain);
+                                    buf.extend_from_slice(&chunk[..take]);
+                                    if chunk.len() > remain {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !buf.is_empty() {
+                            let detail = String::from_utf8_lossy(&buf);
+                            error_detail = Some(detail.chars().take(2048).collect());
+                        }
+                    }
+                }
+            }
+
+            if parsed.label.is_empty() {
+                parsed.label = attempt_label.clone();
+            }
+
+            // Idempotent label recovery
+            let existing_ok = parsed
+                .existing_job_status
+                .as_deref()
+                .map(|s| {
+                    s.eq_ignore_ascii_case("FINISHED")
+                        || s.eq_ignore_ascii_case("VISIBLE")
+                        || s.eq_ignore_ascii_case("COMMITTED")
+                        || (two_phase_commit && s.eq_ignore_ascii_case("PRECOMMITTED"))
+                })
+                .unwrap_or(false);
+            let ok = parsed.status.eq_ignore_ascii_case("Success")
+                || parsed.status.eq_ignore_ascii_case("Publish Timeout")
+                || (parsed.status.eq_ignore_ascii_case("Label Already Exists") && existing_ok);
+
+            if ok {
+                return Ok(StreamLoadOutcome {
+                    response: parsed,
+                    bytes_sent,
+                    error_detail,
+                });
+            }
+
+            let retry_action = classify_doris_retry(
+                &parsed.status,
+                parsed.existing_job_status.as_deref(),
+                &parsed.message,
+            );
+            if attempt < max_attempts && retry_action != RetryAction::None {
+                if retry_action == RetryAction::FreshLabel {
+                    label_revision += 1;
+                }
+                warn!(
+                    "Doris Stream Load retryable error on {}.{} label={} status={} existing={:?} msg={} (attempt {}/{}, action={:?}), sleeping {}s",
+                    database,
+                    table,
+                    attempt_label,
+                    parsed.status,
+                    parsed.existing_job_status,
+                    parsed.message,
+                    attempt,
+                    max_attempts,
+                    retry_action,
+                    backoff_secs
+                );
+                sleep_retry_bounded(backoff_secs, deadline_at, database, table, label).await?;
+                backoff_secs = (backoff_secs * 2).min(30);
+                continue;
+            }
+
+            warn!(
+                "Doris Stream Load failed: db={} table={} label={} status={} msg={} detail={:?}",
+                database, table, attempt_label, parsed.status, parsed.message, error_detail
+            );
+            return Err(anyhow!(
+                "Doris Stream Load failed on {}.{} (status={}, msg={}, filtered={}, error_url={:?}, detail={:?})",
+                database,
+                table,
+                parsed.status,
+                parsed.message,
+                parsed.number_filtered_rows,
+                parsed.error_url,
+                error_detail
+            ));
+        }
+
+        Err(anyhow!(
+            "Doris Stream Load exhausted retries on {}.{} label={}",
+            database,
+            table,
+            label
+        ))
+    }
+}

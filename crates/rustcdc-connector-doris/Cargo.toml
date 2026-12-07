@@ -1,0 +1,26 @@
+[package]
+name = "rustcdc-connector-doris"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+mysql_async.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+rustcdc-connector-api = { path = "../rustcdc-connector-api" }
+rustcdc-protocol = { path = "../rustcdc-protocol" }
+rustcdc-schema = { path = "../rustcdc-schema" }

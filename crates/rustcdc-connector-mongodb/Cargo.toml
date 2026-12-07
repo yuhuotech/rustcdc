@@ -1,0 +1,20 @@
+[package]
+name = "rustcdc-connector-mongodb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures.workspace = true
+mongodb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+rustcdc-connector-api = { path = "../rustcdc-connector-api" }
+rustcdc-protocol = { path = "../rustcdc-protocol" }
+rustcdc-schema = { path = "../rustcdc-schema" }

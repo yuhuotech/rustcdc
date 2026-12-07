@@ -1,0 +1,1219 @@
+use crate::api::middleware::{parse_json_body, verify_agent_request};
+use crate::db::{iso_after_secs, now_iso};
+use crate::error::{ApiError, ApiResult};
+use crate::services::alerting::{
+    emit_alert, resolve_alert_if_firing, resolve_rule_threshold, AlertEmitInput,
+};
+use crate::services::catalog::load_data_source_spec;
+use crate::services::orchestrator::{
+    build_worker_bootstrap_payload, close_open_realtime_runs, is_non_idempotent_append_offline,
+    TASK_LEASE_TTL_SECS,
+};
+use crate::AppState;
+use axum::{
+    extract::{Path, Query, Request, State},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use rustcdc_protocol::{
+    CommandAckRequest, CommandType, DdlAuditReport, DirtyRecordReport, HeartbeatRequest,
+    HeartbeatResponse, LogBatchRequest, NodeCommand, NodeMaintenanceRequest,
+    NodeMaintenanceResponse, PingResponse, ReconcileReportRequest, TaskStatusReport,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/ping", get(agent_ping))
+        .route("/maintenance", post(agent_maintenance))
+        .route("/heartbeat", post(agent_heartbeat))
+        .route("/commands/{command_id}/ack", post(agent_command_ack))
+        .route("/tasks/{task_id}/bootstrap", get(agent_task_bootstrap))
+        .route("/data-sources/{ds_id}", get(agent_get_datasource))
+        .route("/checkpoint", post(agent_report_checkpoint))
+        .route("/status", post(agent_report_status))
+        .route("/ddl-audit", post(agent_report_ddl))
+        .route("/dirty-records", post(agent_report_dirty))
+        .route("/reconcile-report", post(agent_report_reconcile))
+        .route("/logs", post(agent_report_logs))
+}
+
+async fn agent_ping(State(state): State<AppState>, req: Request) -> ApiResult<Json<PingResponse>> {
+    let (node, _) = verify_agent_request(&state, req).await?;
+    Ok(Json(PingResponse {
+        ok: true,
+        server_time: Utc::now(),
+        lease_ttl_secs: TASK_LEASE_TTL_SECS as u64,
+        node_name: Some(node.name),
+    }))
+}
+
+async fn agent_maintenance(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Json<NodeMaintenanceResponse>> {
+    let (node, body) = verify_agent_request(&state, req).await?;
+    let payload: NodeMaintenanceRequest = parse_json_body(&body)?;
+    let now = now_iso();
+    let mut new_status = node.status.clone();
+    let mut maint_until: Option<String> = None;
+
+    match payload.action.as_str() {
+        "enter_restart" => {
+            if payload.respect_rolling_lock {
+                let busy = state
+                    .db
+                    .fetch_optional(
+                        "SELECT name, maintenance_until FROM agent_nodes \
+                         WHERE resource_group_id = ? AND id != ? AND status = 'restarting' AND maintenance_until > ?",
+                        vec![
+                            node.resource_group_id.into(),
+                            node.id.into(),
+                            now.clone().into(),
+                        ],
+                    )
+                    .await?;
+                if let Some(peer) = busy {
+                    return Err(ApiError::conflict(format!(
+                        "Sibling node {} is currently restarting",
+                        peer.get_str("name").unwrap_or_default()
+                    )));
+                }
+            }
+            if new_status != "draining" {
+                new_status = "restarting".into();
+                let ttl = payload.ttl_secs.unwrap_or(180).clamp(30, 1800) as i64;
+                maint_until = Some(iso_after_secs(ttl));
+            }
+        }
+        "exit_restart" | "resume" => {
+            new_status = "online".into();
+            maint_until = None;
+        }
+        "drain" => {
+            new_status = "draining".into();
+            maint_until = None;
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unsupported maintenance action: {}",
+                other
+            )));
+        }
+    }
+
+    state
+        .db
+        .execute(
+            "UPDATE agent_nodes SET status = ?, maintenance_until = ?, last_heartbeat_at = ?, updated_at = ? WHERE id = ?",
+            vec![
+                new_status.clone().into(),
+                maint_until.clone().into(),
+                now.clone().into(),
+                now.into(),
+                node.id.into(),
+            ],
+        )
+        .await?;
+
+    let active_workers = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE assigned_node_id = ? AND status IN ('starting', 'running', 'running_snapshot', 'running_incremental')",
+            vec![node.id.into()],
+        )
+        .await? as u32;
+
+    Ok(Json(NodeMaintenanceResponse {
+        ok: true,
+        status: new_status,
+        maintenance_until: maint_until,
+        active_workers: Some(active_workers),
+    }))
+}
+
+async fn agent_heartbeat(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Json<HeartbeatResponse>> {
+    let (node, body) = verify_agent_request(&state, req).await?;
+    let payload: HeartbeatRequest = parse_json_body(&body)?;
+    let now = now_iso();
+
+    let cur_row = state
+        .db
+        .fetch_optional(
+            "SELECT status, boot_id, maintenance_until FROM agent_nodes WHERE id = ?",
+            vec![node.id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("Unknown node"))?;
+    let cur_status = cur_row.get_str("status")?;
+    let prev_boot = cur_row.get_opt_str("boot_id")?;
+    let maint_until = cur_row.get_opt_str("maintenance_until")?;
+
+    let mut next_status = cur_status.clone();
+    let mut next_maint = maint_until.clone();
+    if cur_status == "restarting" {
+        let boot_changed = payload.boot_id.is_some()
+            && prev_boot.is_some()
+            && payload.boot_id != prev_boot;
+        let expired = maint_until.as_deref().is_none_or(|m| m < now.as_str());
+        if boot_changed || expired {
+            next_status = "online".into();
+            next_maint = None;
+        }
+    } else if cur_status != "draining" {
+        next_status = "online".into();
+        next_maint = None;
+    }
+
+    let max_slots = (payload.max_slots as i64).clamp(1, 256);
+    state
+        .db
+        .execute(
+            "UPDATE agent_nodes SET status = ?, maintenance_until = ?, boot_id = COALESCE(?, boot_id), hostname = ?, host_ip = ?, version = ?, max_slots = ?, used_slots = ?, cpu_usage = ?, mem_usage_mb = ?, mem_total_mb = ?, last_heartbeat_at = ?, updated_at = ? WHERE id = ?",
+            vec![
+                next_status.into(),
+                next_maint.into(),
+                payload.boot_id.clone().into(),
+                payload.hostname.into(),
+                payload.host_ip.into(),
+                payload.version.into(),
+                max_slots.into(),
+                (payload.used_slots as i64).into(),
+                payload.cpu_usage.into(),
+                (payload.mem_usage_mb as i64).into(),
+                (payload.mem_total_mb as i64).into(),
+                now.clone().into(),
+                now.clone().into(),
+                node.id.into(),
+            ],
+        )
+        .await?;
+
+    // Resolve any offline alert on this node
+    if cur_status == "offline" {
+        let _ = resolve_alert_if_firing(
+            &state.db,
+            &state.crypto,
+            None,
+            "realtime",
+            "node_recovery",
+            node.id,
+            &format!("执行节点已恢复上线: {}", node.name),
+            &format!("节点 {} 已重新上报心跳并恢复在线状态。", node.name),
+        )
+        .await;
+    }
+
+    // Record lightweight node metric sample
+    let _ = state
+        .db
+        .execute(
+            "INSERT INTO metric_samples (scope_type, scope_id, ts, cpu_pct, rss_mb) VALUES ('node', ?, ?, ?, ?)",
+            vec![
+                node.id.into(),
+                now.clone().into(),
+                payload.cpu_usage.into(),
+                (payload.mem_usage_mb as f64).into(),
+            ],
+        )
+        .await;
+
+    // Sustained Node CPU high-load alert & recovery (suppresses transient spikes)
+    let (cpu_enabled, cpu_thresh, cpu_cd) =
+        resolve_rule_threshold(&state.db, None, "realtime", "node_cpu_high", 90.0).await;
+    if cpu_enabled {
+        let (should_fire, dur_secs, samples) =
+            state.cpu_tracker.record(node.id, payload.cpu_usage, cpu_thresh, 180, 6);
+        if should_fire {
+            let _ = emit_alert(
+                &state.db,
+                &state.crypto,
+                AlertEmitInput {
+                    project_id: None,
+                    task_id: None,
+                    node_id: Some(node.id),
+                    scope: "realtime".into(),
+                    event_type: "node_cpu_high".into(),
+                    severity: "warning".into(),
+                    title: format!("执行节点 CPU 持续高负载: {}", node.name),
+                    message: format!(
+                        "节点 {} CPU 当前 {:.1}%（持续 {}s / {} 次采样均 >= {:.0}%）",
+                        node.name, payload.cpu_usage, dur_secs, samples, cpu_thresh
+                    ),
+                    payload: json!({ "cpu_usage": payload.cpu_usage, "sustained_secs": dur_secs }),
+                    cooldown_secs: cpu_cd.max(600),
+                },
+            )
+            .await;
+        } else if payload.cpu_usage < (cpu_thresh - 10.0).max(50.0) {
+            let _ = resolve_alert_if_firing(
+                &state.db,
+                &state.crypto,
+                None,
+                "realtime",
+                "node_cpu_recovery",
+                node.id,
+                &format!("执行节点 CPU 负载恢复正常: {}", node.name),
+                &format!("节点 {} CPU 已降至 {:.1}%。", node.name, payload.cpu_usage),
+            )
+            .await;
+        }
+    }
+
+    // Renew leases for active workers reported in heartbeat
+    let lease_exp = iso_after_secs(TASK_LEASE_TTL_SECS);
+    for w in &payload.workers {
+        let _ = state
+            .db
+            .execute(
+                "UPDATE sync_tasks SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND assigned_node_id = ? AND fencing_token = ?",
+                vec![
+                    lease_exp.clone().into(),
+                    now.clone().into(),
+                    w.task_id.into(),
+                    node.id.into(),
+                    w.fencing_token.into(),
+                ],
+            )
+            .await;
+        if w.run_id > 0 {
+            let _ = state
+                .db
+                .execute(
+                    "UPDATE sync_runs SET worker_pid = ?, rss_mb = ?, updated_at = ? WHERE id = ? AND task_id = ? AND fencing_token = ?",
+                    vec![
+                        (w.pid as i64).into(),
+                        w.rss_mb.into(),
+                        now.clone().into(),
+                        w.run_id.into(),
+                        w.task_id.into(),
+                        w.fencing_token.into(),
+                    ],
+                )
+                .await;
+        }
+    }
+
+    // Fetch pending commands for this node and mark them dispatched
+    let cmd_rows = state
+        .db
+        .fetch_all(
+            "SELECT * FROM agent_commands WHERE node_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 20",
+            vec![node.id.into()],
+        )
+        .await?;
+    let mut commands = Vec::with_capacity(cmd_rows.len());
+    for cr in cmd_rows {
+        let cid = cr.get_i64("id")?;
+        let ctype_str = cr.get_str("command_type")?;
+        let ctype = parse_command_type(&ctype_str);
+        if let Some(ct) = ctype {
+            let payload_val = cr.get_json("payload_json");
+            let created_dt = chrono::DateTime::parse_from_rfc3339(&cr.get_str("created_at")?)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            state
+                .db
+                .execute(
+                    "UPDATE agent_commands SET status = 'dispatched', dispatched_at = ?, delivery_attempts = delivery_attempts + 1, updated_at = ? WHERE id = ?",
+                    vec![now.clone().into(), now.clone().into(), cid.into()],
+                )
+                .await?;
+            commands.push(NodeCommand {
+                command_id: cid,
+                task_id: cr.get_opt_i64("task_id")?,
+                run_id: cr.get_opt_i64("run_id")?,
+                command_type: ct,
+                payload: payload_val,
+                created_at: created_dt,
+            });
+        }
+    }
+
+    Ok(Json(HeartbeatResponse {
+        server_time: Utc::now(),
+        lease_ttl_secs: TASK_LEASE_TTL_SECS as u64,
+        commands,
+    }))
+}
+
+fn parse_command_type(s: &str) -> Option<CommandType> {
+    match s {
+        "start" => Some(CommandType::Start),
+        "pause" => Some(CommandType::Pause),
+        "resume" => Some(CommandType::Resume),
+        "stop" => Some(CommandType::Stop),
+        "restart" => Some(CommandType::Restart),
+        "reload_tables" => Some(CommandType::ReloadTables),
+        "reconcile" => Some(CommandType::Reconcile),
+        "run_offline" => Some(CommandType::RunOffline),
+        "test_connection" => Some(CommandType::TestConnection),
+        _ => None,
+    }
+}
+
+async fn agent_command_ack(
+    State(state): State<AppState>,
+    Path(command_id): Path<i64>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (node, body) = verify_agent_request(&state, req).await?;
+    let payload: CommandAckRequest = parse_json_body(&body)?;
+    let row = state
+        .db
+        .fetch_optional(
+            "SELECT * FROM agent_commands WHERE id = ? AND node_id = ?",
+            vec![command_id.into(), node.id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("Command not found"))?;
+
+    let prev_status = row.get_str("status")?;
+    if prev_status == "done" || prev_status == "failed" {
+        return Ok(Json(json!({ "ok": true })));
+    }
+    let now = now_iso();
+    let res_json = payload
+        .result
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    state
+        .db
+        .execute(
+            "UPDATE agent_commands SET status = ?, message = ?, result_json = ?, updated_at = ? WHERE id = ?",
+            vec![
+                payload.status.clone().into(),
+                payload.message.clone().into(),
+                res_json.into(),
+                now.clone().into(),
+                command_id.into(),
+            ],
+        )
+        .await?;
+
+    let cmd_type = row.get_str("command_type")?;
+    let cmd_payload = row.get_json("payload_json");
+    if let Some(tid) = row.get_opt_i64("task_id")? {
+        if cmd_type == "pause" && payload.status == "done" {
+            let is_drain = cmd_payload.get("reason").and_then(|v| v.as_str()) == Some("node_drain");
+            let next_st = if is_drain { "recovering" } else { "paused" };
+            let _ = state
+                .db
+                .execute(
+                    "UPDATE sync_tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'pausing'",
+                    vec![next_st.into(), now.clone().into(), tid.into()],
+                )
+                .await;
+            let _ = close_open_realtime_runs(&state.db, tid, "paused", "任务已暂停").await;
+        } else if payload.status == "failed"
+            && matches!(cmd_type.as_str(), "start" | "resume" | "restart")
+        {
+            let msg = payload.message.unwrap_or_else(|| "启动指令执行失败".into());
+            let _ = state
+                .db
+                .execute(
+                    "UPDATE sync_tasks SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND status = 'starting'",
+                    vec![msg.clone().into(), now.into(), tid.into()],
+                )
+                .await;
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct BootstrapQuery {
+    run_id: Option<i64>,
+}
+
+async fn agent_task_bootstrap(
+    State(state): State<AppState>,
+    Path(task_id): Path<i64>,
+    Query(q): Query<BootstrapQuery>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (node, _) = verify_agent_request(&state, req).await?;
+    let payload = build_worker_bootstrap_payload(
+        &state.db,
+        &state.crypto,
+        &state.public_api_url,
+        &node.node_key,
+        &node.node_secret,
+        &state.default_wal_dir,
+        task_id,
+        q.run_id,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(payload)?))
+}
+
+async fn agent_get_datasource(
+    State(state): State<AppState>,
+    Path(ds_id): Path<i64>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (_node, _) = verify_agent_request(&state, req).await?;
+    let (spec, _) = load_data_source_spec(&state.db, &state.crypto, ds_id, None).await?;
+    Ok(Json(serde_json::to_value(spec)?))
+}
+
+/// Recursive schema merge helper: restores `source_columns` / `source_primary_keys` omitted during compact uploads.
+fn merge_omitted_schemas(incoming: &mut Value, existing: &Value, missing: &mut bool) {
+    let Some(inc_obj) = incoming.as_object_mut() else {
+        return;
+    };
+    let prev_tables = existing.get("tables").and_then(|v| v.as_object());
+    if let Some(inc_tables) = inc_obj.get_mut("tables").and_then(|v| v.as_object_mut()) {
+        for (tkey, tval) in inc_tables.iter_mut() {
+            let Some(tobj) = tval.as_object_mut() else {
+                continue;
+            };
+            let omitted = tobj
+                .remove("schema_omitted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let has_cols = tobj
+                .get("source_columns")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+            if !has_cols {
+                if let Some(prev_t) = prev_tables.and_then(|pt| pt.get(tkey)).and_then(|v| v.as_object()) {
+                    let same_ver = tobj.get("schema_version").is_some()
+                        && tobj.get("schema_version") == prev_t.get("schema_version");
+                    if omitted || same_ver {
+                        if let Some(cols) = prev_t.get("source_columns") {
+                            tobj.insert("source_columns".into(), cols.clone());
+                        }
+                        if !tobj.contains_key("source_primary_keys") {
+                            if let Some(pks) = prev_t.get("source_primary_keys") {
+                                tobj.insert("source_primary_keys".into(), pks.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let still_empty = tobj
+                .get("source_columns")
+                .and_then(|v| v.as_array())
+                .is_none_or(|a| a.is_empty());
+            if omitted && still_empty {
+                *missing = true;
+            }
+        }
+    }
+    let prev_shards = existing.get("shards").and_then(|v| v.as_object());
+    if let Some(inc_shards) = inc_obj.get_mut("shards").and_then(|v| v.as_object_mut()) {
+        for (skey, sval) in inc_shards.iter_mut() {
+            let empty_val = json!({});
+            let prev_s = prev_shards.and_then(|ps| ps.get(skey)).unwrap_or(&empty_val);
+            merge_omitted_schemas(sval, prev_s, missing);
+        }
+    }
+}
+
+async fn agent_report_checkpoint(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (node, body) = verify_agent_request(&state, req).await?;
+    let mut payload: Value = parse_json_body(&body)?;
+    let task_id = payload
+        .get("task_id")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| ApiError::bad_request("missing task_id"))?;
+    let fencing_token = payload
+        .get("fencing_token")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+
+    let task = state
+        .db
+        .fetch_optional(
+            "SELECT fencing_token, assigned_node_id, status FROM sync_tasks WHERE id = ?",
+            vec![task_id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("Task not found"))?;
+    if task.get_i64("fencing_token")? != fencing_token
+        || task.get_opt_i64("assigned_node_id")? != Some(node.id)
+    {
+        return Err(ApiError::conflict(format!(
+            "Stale fencing_token={} rejected (current={})",
+            fencing_token,
+            task.get_i64("fencing_token")?
+        )));
+    }
+    let status = task.get_str("status")?;
+    if matches!(status.as_str(), "draft" | "stopped" | "paused" | "recovering") {
+        return Err(ApiError::conflict(format!(
+            "Task #{} is {}, stale checkpoint rejected",
+            task_id, status
+        )));
+    }
+
+    let existing_cp = state
+        .db
+        .fetch_optional(
+            "SELECT fencing_token, phase, checkpoint_json FROM sync_checkpoints WHERE task_id = ?",
+            vec![task_id.into()],
+        )
+        .await?;
+    let mut missing_omitted = false;
+    if let Some(ref cp) = existing_cp {
+        if cp.get_str("phase")? == "reset" && cp.get_i64("fencing_token")? >= fencing_token {
+            return Err(ApiError::conflict("Checkpoint was reset; stale upload rejected"));
+        }
+        let prev_val = cp.get_json("checkpoint_json");
+        merge_omitted_schemas(&mut payload, &prev_val, &mut missing_omitted);
+    } else {
+        merge_omitted_schemas(&mut payload, &json!({}), &mut missing_omitted);
+    }
+
+    let phase = payload
+        .get("phase")
+        .and_then(|v| v.as_str())
+        .unwrap_or("snapshot")
+        .to_string();
+    let binlog = payload.get("binlog");
+    let binlog_file = binlog.and_then(|b| b.get("file")).and_then(|v| v.as_str()).map(str::to_string);
+    let binlog_pos = binlog.and_then(|b| b.get("pos")).and_then(|v| v.as_i64());
+    let gtid_set = binlog.and_then(|b| b.get("gtid_set")).and_then(|v| v.as_str()).map(str::to_string);
+    let now = now_iso();
+    let dump_str = serde_json::to_string(&payload)?;
+
+    if existing_cp.is_some() {
+        state
+            .db
+            .execute(
+                "UPDATE sync_checkpoints SET fencing_token = ?, phase = ?, binlog_file = ?, binlog_pos = ?, gtid_set = ?, checkpoint_json = ?, updated_at = ? WHERE task_id = ?",
+                vec![
+                    fencing_token.into(),
+                    phase.into(),
+                    binlog_file.into(),
+                    binlog_pos.into(),
+                    gtid_set.into(),
+                    dump_str.into(),
+                    now.into(),
+                    task_id.into(),
+                ],
+            )
+            .await?;
+    } else {
+        state
+            .db
+            .execute(
+                "INSERT INTO sync_checkpoints (task_id, fencing_token, phase, binlog_file, binlog_pos, gtid_set, checkpoint_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    task_id.into(),
+                    fencing_token.into(),
+                    phase.into(),
+                    binlog_file.into(),
+                    binlog_pos.into(),
+                    gtid_set.into(),
+                    dump_str.into(),
+                    now.into(),
+                ],
+            )
+            .await?;
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "schema_merge_supported": true,
+        "schema_resync_required": missing_omitted,
+    })))
+}
+
+async fn agent_report_status(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (node, body) = verify_agent_request(&state, req).await?;
+    let report: TaskStatusReport = parse_json_body(&body)?;
+    let now = now_iso();
+
+    let task = state
+        .db
+        .fetch_optional("SELECT * FROM sync_tasks WHERE id = ?", vec![report.task_id.into()])
+        .await?
+        .ok_or_else(|| ApiError::not_found("Task not found"))?;
+    let sync_mode = task.get_str("sync_mode")?;
+    let project_id = task.get_i64("project_id")?;
+    let task_name = task.get_str("name")?;
+
+    if sync_mode == "realtime" && task.get_i64("fencing_token")? != report.fencing_token {
+        return Err(ApiError::conflict("Stale fencing_token rejected"));
+    }
+
+    let norm_status = if report.status == "running" && sync_mode == "realtime" {
+        "running_incremental"
+    } else {
+        report.status.as_str()
+    };
+
+    let telem_str = report
+        .telemetry
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+
+    // Update run record
+    if report.run_id > 0 {
+        let is_terminal = matches!(norm_status, "success" | "failed" | "stopped" | "paused");
+        let finished = if is_terminal { Some(now.clone()) } else { None };
+        let mut final_run_status = norm_status.to_string();
+        let mut next_retry_at: Option<String> = None;
+
+        // Offline auto-retry with non-idempotent append guard
+        if sync_mode == "offline" && norm_status == "failed" {
+            if let Some(run_row) = state
+                .db
+                .fetch_optional(
+                    "SELECT retry_count, config_snapshot_json FROM sync_runs WHERE id = ?",
+                    vec![report.run_id.into()],
+                )
+                .await?
+            {
+                let sched_val = task.get_json("schedule_json");
+                let max_retries = sched_val
+                    .get("max_retries")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let retry_wait = sched_val
+                    .get("retry_wait_minutes")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(5);
+                let cur_retries = run_row.get_i64("retry_count")?;
+                let cfg_snap = run_row.get_json("config_snapshot_json");
+                let non_idem = is_non_idempotent_append_offline(&cfg_snap) && report.rows_written > 0;
+                if cur_retries < max_retries && !non_idem {
+                    final_run_status = "retry_waiting".into();
+                    next_retry_at = Some(iso_after_secs(retry_wait * 60));
+                }
+            }
+        }
+
+        state
+            .db
+            .execute(
+                "UPDATE sync_runs SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = COALESCE(?, error_summary), next_retry_at = ?, finished_at = COALESCE(?, finished_at), updated_at = ? WHERE id = ?",
+                vec![
+                    final_run_status.into(),
+                    report.worker_pid.map(|p| p as i64).into(),
+                    (report.rows_read as i64).into(),
+                    (report.rows_written as i64).into(),
+                    (report.bytes_written as i64).into(),
+                    (report.dirty_rows as i64).into(),
+                    report.business_lag_ms.into(),
+                    report.transport_lag_ms.into(),
+                    report.backpressure_pct.into(),
+                    report.rss_mb.into(),
+                    telem_str.clone().into(),
+                    report.error_summary.clone().into(),
+                    next_retry_at.into(),
+                    finished.into(),
+                    now.clone().into(),
+                    report.run_id.into(),
+                ],
+            )
+            .await?;
+    }
+
+    // Update task status & lease for realtime tasks
+    if sync_mode == "realtime" {
+        let lease_exp = if matches!(
+            norm_status,
+            "starting" | "running_snapshot" | "running_incremental"
+        ) {
+            Some(iso_after_secs(TASK_LEASE_TTL_SECS))
+        } else {
+            None
+        };
+        state
+            .db
+            .execute(
+                "UPDATE sync_tasks SET status = ?, lease_expires_at = COALESCE(?, lease_expires_at), last_error = ?, updated_at = ? WHERE id = ?",
+                vec![
+                    norm_status.into(),
+                    lease_exp.into(),
+                    report.error_summary.clone().into(),
+                    now.clone().into(),
+                    report.task_id.into(),
+                ],
+            )
+            .await?;
+    }
+
+    // Upsert table-level progress
+    for ts in &report.table_statuses {
+        let last_ev = ts
+            .last_event_at
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        let exists = state
+            .db
+            .fetch_optional(
+                "SELECT id FROM sync_table_statuses WHERE task_id = ? AND source_db = ? AND source_table = ?",
+                vec![
+                    report.task_id.into(),
+                    ts.source_db.clone().into(),
+                    ts.source_table.clone().into(),
+                ],
+            )
+            .await?;
+        if let Some(row) = exists {
+            state
+                .db
+                .execute(
+                    "UPDATE sync_table_statuses SET target_db = ?, target_table = ?, stage = ?, snapshot_total_rows = ?, snapshot_done_rows = ?, snapshot_total_bytes = ?, snapshot_done_bytes = ?, snapshot_eta_secs = ?, inc_rows = ?, last_event_at = COALESCE(?, last_event_at), last_error = ?, updated_at = ? WHERE id = ?",
+                    vec![
+                        ts.target_db.clone().into(),
+                        ts.target_table.clone().into(),
+                        ts.stage.clone().into(),
+                        (ts.snapshot_total_rows as i64).into(),
+                        (ts.snapshot_done_rows as i64).into(),
+                        (ts.snapshot_total_bytes as i64).into(),
+                        (ts.snapshot_done_bytes as i64).into(),
+                        ts.snapshot_eta_secs.map(|v| v as i64).into(),
+                        (ts.inc_rows as i64).into(),
+                        last_ev.into(),
+                        ts.last_error.clone().into(),
+                        now.clone().into(),
+                        row.get_i64("id")?.into(),
+                    ],
+                )
+                .await?;
+        } else {
+            state
+                .db
+                .execute(
+                    "INSERT INTO sync_table_statuses (task_id, source_db, source_table, target_db, target_table, stage, snapshot_total_rows, snapshot_done_rows, snapshot_total_bytes, snapshot_done_bytes, snapshot_eta_secs, inc_rows, last_event_at, last_error, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        report.task_id.into(),
+                        ts.source_db.clone().into(),
+                        ts.source_table.clone().into(),
+                        ts.target_db.clone().into(),
+                        ts.target_table.clone().into(),
+                        ts.stage.clone().into(),
+                        (ts.snapshot_total_rows as i64).into(),
+                        (ts.snapshot_done_rows as i64).into(),
+                        (ts.snapshot_total_bytes as i64).into(),
+                        (ts.snapshot_done_bytes as i64).into(),
+                        ts.snapshot_eta_secs.map(|v| v as i64).into(),
+                        (ts.inc_rows as i64).into(),
+                        last_ev.into(),
+                        ts.last_error.clone().into(),
+                        now.clone().into(),
+                    ],
+                )
+                .await?;
+        }
+    }
+
+    // Record task telemetry metric sample
+    let rps = report.telemetry.as_ref().map(|t| t.rows_per_sec).unwrap_or(0.0);
+    let bps = report.telemetry.as_ref().map(|t| t.bytes_per_sec).unwrap_or(0.0);
+    let _ = state
+        .db
+        .execute(
+            "INSERT INTO metric_samples (scope_type, scope_id, ts, rps, bps, business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb) \
+             VALUES ('task', ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                report.task_id.into(),
+                now.into(),
+                rps.into(),
+                bps.into(),
+                report.business_lag_ms.into(),
+                report.transport_lag_ms.into(),
+                report.backpressure_pct.into(),
+                report.rss_mb.into(),
+            ],
+        )
+        .await;
+
+    // Standalone Alerting Evaluation (all 12 realtime + 4 offline metrics with dynamic rule thresholds)
+    if norm_status == "failed" {
+        let err_msg = report
+            .error_summary
+            .clone()
+            .unwrap_or_else(|| "Worker 异常退出".into());
+        let ev_type = if err_msg.contains("脏数据") || err_msg.to_ascii_lowercase().contains("dirty") {
+            "dirty_threshold_exceeded"
+        } else if err_msg.contains("崩溃") || err_msg.to_ascii_lowercase().contains("crash") {
+            "worker_crash"
+        } else {
+            "task_failed"
+        };
+        let _ = emit_alert(
+            &state.db,
+            &state.crypto,
+            AlertEmitInput {
+                project_id: Some(project_id),
+                task_id: Some(report.task_id),
+                node_id: Some(node.id),
+                scope: sync_mode.clone(),
+                event_type: ev_type.into(),
+                severity: "critical".into(),
+                title: format!("同步任务运行失败: {}", task_name),
+                message: err_msg,
+                payload: json!({ "task_id": report.task_id, "run_id": report.run_id }),
+                cooldown_secs: 300,
+            },
+        )
+        .await;
+    } else if matches!(norm_status, "running_incremental" | "running_snapshot" | "success") {
+        let _ = resolve_alert_if_firing(
+            &state.db,
+            &state.crypto,
+            Some(project_id),
+            &sync_mode,
+            "task_failed",
+            report.task_id,
+            &format!("同步任务已恢复正常: {}", task_name),
+            &format!("任务 {} 当前状态为 {}。", task_name, norm_status),
+        )
+        .await;
+    }
+
+    if sync_mode == "realtime" && norm_status == "running_incremental" {
+        let cfg_val = task.get_json("config_json");
+        let (biz_en, biz_rule_secs, biz_cd) =
+            resolve_rule_threshold(&state.db, Some(project_id), "realtime", "business_lag", 600.0).await;
+        let lag_threshold_secs = cfg_val
+            .get("runtime")
+            .and_then(|r| r.get("lag_alert_threshold_secs"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(biz_rule_secs as i64);
+        if biz_en && lag_threshold_secs > 0 && report.business_lag_ms > lag_threshold_secs * 1000 {
+            let _ = emit_alert(
+                &state.db,
+                &state.crypto,
+                AlertEmitInput {
+                    project_id: Some(project_id),
+                    task_id: Some(report.task_id),
+                    node_id: Some(node.id),
+                    scope: "realtime".into(),
+                    event_type: "business_lag".into(),
+                    severity: "warning".into(),
+                    title: format!("实时任务业务延迟超限: {}", task_name),
+                    message: format!(
+                        "当前业务延迟 {} 秒（阈值 {} 秒）",
+                        report.business_lag_ms / 1000,
+                        lag_threshold_secs
+                    ),
+                    payload: json!({ "business_lag_ms": report.business_lag_ms }),
+                    cooldown_secs: biz_cd,
+                },
+            )
+            .await;
+        } else if lag_threshold_secs > 0 && report.business_lag_ms <= lag_threshold_secs * 500 {
+            let _ = resolve_alert_if_firing(
+                &state.db,
+                &state.crypto,
+                Some(project_id),
+                "realtime",
+                "lag_recovery",
+                report.task_id,
+                &format!("实时任务延迟已收敛恢复: {}", task_name),
+                &format!("当前业务延迟已降至 {} 秒。", report.business_lag_ms / 1000),
+            )
+            .await;
+        }
+
+        // Transport lag alert
+        let (tr_en, tr_thresh, tr_cd) =
+            resolve_rule_threshold(&state.db, Some(project_id), "realtime", "transport_lag", 600.0).await;
+        if tr_en && tr_thresh > 0.0 && report.transport_lag_ms > (tr_thresh as i64) * 1000 {
+            let _ = emit_alert(
+                &state.db,
+                &state.crypto,
+                AlertEmitInput {
+                    project_id: Some(project_id),
+                    task_id: Some(report.task_id),
+                    node_id: Some(node.id),
+                    scope: "realtime".into(),
+                    event_type: "transport_lag".into(),
+                    severity: "warning".into(),
+                    title: format!("实时任务传输延迟超限: {}", task_name),
+                    message: format!(
+                        "当前传输延迟 {} 秒（阈值 {:.0} 秒）",
+                        report.transport_lag_ms / 1000,
+                        tr_thresh
+                    ),
+                    payload: json!({ "transport_lag_ms": report.transport_lag_ms }),
+                    cooldown_secs: tr_cd,
+                },
+            )
+            .await;
+        }
+
+        // Backpressure high / warn alert & recovery
+        let (bp_hi_en, bp_hi_thresh, bp_cd) =
+            resolve_rule_threshold(&state.db, Some(project_id), "realtime", "backpressure_high", 85.0).await;
+        let (bp_warn_en, bp_warn_thresh, _) =
+            resolve_rule_threshold(&state.db, Some(project_id), "realtime", "backpressure_warn", 60.0).await;
+        if bp_hi_en && report.backpressure_pct >= bp_hi_thresh {
+            let _ = emit_alert(
+                &state.db,
+                &state.crypto,
+                AlertEmitInput {
+                    project_id: Some(project_id),
+                    task_id: Some(report.task_id),
+                    node_id: Some(node.id),
+                    scope: "realtime".into(),
+                    event_type: "backpressure_high".into(),
+                    severity: "critical".into(),
+                    title: format!("Worker 背压严重: {}", task_name),
+                    message: format!("当前背压 {:.1}%（严重阈值 {:.0}%）", report.backpressure_pct, bp_hi_thresh),
+                    payload: json!({ "backpressure_pct": report.backpressure_pct }),
+                    cooldown_secs: bp_cd,
+                },
+            )
+            .await;
+        } else if bp_warn_en && report.backpressure_pct >= bp_warn_thresh {
+            let _ = emit_alert(
+                &state.db,
+                &state.crypto,
+                AlertEmitInput {
+                    project_id: Some(project_id),
+                    task_id: Some(report.task_id),
+                    node_id: Some(node.id),
+                    scope: "realtime".into(),
+                    event_type: "backpressure_warn".into(),
+                    severity: "warning".into(),
+                    title: format!("Worker 背压偏高预警: {}", task_name),
+                    message: format!("当前背压 {:.1}%（预警阈值 {:.0}%）", report.backpressure_pct, bp_warn_thresh),
+                    payload: json!({ "backpressure_pct": report.backpressure_pct }),
+                    cooldown_secs: bp_cd,
+                },
+            )
+            .await;
+        } else if report.backpressure_pct < 40.0 {
+            let _ = resolve_alert_if_firing(
+                &state.db,
+                &state.crypto,
+                Some(project_id),
+                "realtime",
+                "backpressure_recovery",
+                report.task_id,
+                &format!("Worker 背压已恢复正常: {}", task_name),
+                &format!("当前背压已降至 {:.1}%。", report.backpressure_pct),
+            )
+            .await;
+        }
+    }
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn agent_report_ddl(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (_node, body) = verify_agent_request(&state, req).await?;
+    let report: DdlAuditReport = parse_json_body(&body)?;
+    state
+        .db
+        .execute(
+            "INSERT INTO sync_ddl_logs (task_id, source_db, source_table, ddl_type, source_ddl, target_ddl, policy_applied, status, error_message, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                report.task_id.into(),
+                report.source_db.into(),
+                report.source_table.into(),
+                report.ddl_type.into(),
+                report.source_ddl.into(),
+                report.target_ddl.into(),
+                report.policy_applied.into(),
+                report.status.into(),
+                report.error_message.into(),
+                now_iso().into(),
+            ],
+        )
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn agent_report_dirty(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (node, body) = verify_agent_request(&state, req).await?;
+    let report: DirtyRecordReport = parse_json_body(&body)?;
+    let sample_str = report
+        .raw_sample
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    state
+        .db
+        .execute(
+            "INSERT INTO sync_dirty_records (task_id, run_id, source_db, source_table, reason, raw_sample_json, external_error_url, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                report.task_id.into(),
+                (if report.run_id > 0 { Some(report.run_id) } else { None }).into(),
+                report.source_db.clone().into(),
+                report.source_table.clone().into(),
+                report.reason.clone().into(),
+                sample_str.into(),
+                report.doris_error_url.into(),
+                now_iso().into(),
+            ],
+        )
+        .await?;
+    if let Ok(Some(t)) = state
+        .db
+        .fetch_optional(
+            "SELECT project_id, name, sync_mode FROM sync_tasks WHERE id = ?",
+            vec![report.task_id.into()],
+        )
+        .await
+    {
+        let _ = emit_alert(
+            &state.db,
+            &state.crypto,
+            AlertEmitInput {
+                project_id: t.get_opt_i64("project_id").ok().flatten(),
+                task_id: Some(report.task_id),
+                node_id: Some(node.id),
+                scope: t.get_str("sync_mode").unwrap_or_else(|_| "realtime".into()),
+                event_type: "write_error".into(),
+                severity: "warning".into(),
+                title: format!(
+                    "同步写入异常/脏数据: {} ({}.{})",
+                    t.get_str("name").unwrap_or_default(),
+                    report.source_db,
+                    report.source_table
+                ),
+                message: report.reason.clone(),
+                payload: json!({ "source_table": format!("{}.{}", report.source_db, report.source_table) }),
+                cooldown_secs: 60,
+            },
+        )
+        .await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn agent_report_reconcile(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (node, body) = verify_agent_request(&state, req).await?;
+    let report: ReconcileReportRequest = parse_json_body(&body)?;
+    let now = now_iso();
+    let details_str = serde_json::to_string(&report.details)?;
+
+    if let Some(jid) = report.reconcile_job_id {
+        state
+            .db
+            .execute(
+                "UPDATE sync_reconcile_jobs SET status = ?, total_tables = ?, matched_tables = ?, diff_tables = ?, details_json = ?, finished_at = ? WHERE id = ?",
+                vec![
+                    report.status.clone().into(),
+                    (report.total_tables as i64).into(),
+                    (report.matched_tables as i64).into(),
+                    (report.diff_tables as i64).into(),
+                    details_str.into(),
+                    now.into(),
+                    jid.into(),
+                ],
+            )
+            .await?;
+    } else {
+        state
+            .db
+            .execute(
+                "INSERT INTO sync_reconcile_jobs (task_id, run_id, trigger_type, mode, status, total_tables, matched_tables, diff_tables, details_json, started_at, finished_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    report.task_id.into(),
+                    report.run_id.into(),
+                    report.trigger_type.into(),
+                    report.mode.into(),
+                    report.status.clone().into(),
+                    (report.total_tables as i64).into(),
+                    (report.matched_tables as i64).into(),
+                    (report.diff_tables as i64).into(),
+                    details_str.into(),
+                    now.clone().into(),
+                    now.into(),
+                ],
+            )
+            .await?;
+    }
+
+    if report.diff_tables > 0 {
+        if let Ok(Some(t)) = state
+            .db
+            .fetch_optional(
+                "SELECT project_id, name, sync_mode FROM sync_tasks WHERE id = ?",
+                vec![report.task_id.into()],
+            )
+            .await
+        {
+            let _ = emit_alert(
+                &state.db,
+                &state.crypto,
+                AlertEmitInput {
+                    project_id: t.get_opt_i64("project_id").ok().flatten(),
+                    task_id: Some(report.task_id),
+                    node_id: Some(node.id),
+                    scope: t.get_str("sync_mode").unwrap_or_else(|_| "realtime".into()),
+                    event_type: "reconcile_diff".into(),
+                    severity: "warning".into(),
+                    title: format!("数据对账发现差异: {}", t.get_str("name").unwrap_or_default()),
+                    message: format!(
+                        "共对账 {} 张表，一致 {} 张，存在差异 {} 张。",
+                        report.total_tables, report.matched_tables, report.diff_tables
+                    ),
+                    payload: json!({ "diff_tables": report.diff_tables }),
+                    cooldown_secs: 60,
+                },
+            )
+            .await;
+        }
+    }
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn agent_report_logs(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let (_node, body) = verify_agent_request(&state, req).await?;
+    let batch: LogBatchRequest = parse_json_body(&body)?;
+    for entry in batch.entries {
+        let fields_str = if entry.fields.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&entry.fields).ok()
+        };
+        let ts = entry
+            .timestamp
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let _ = state
+            .db
+            .execute(
+                "INSERT INTO sync_run_logs (task_id, run_id, level, message, fields_json, logged_at) VALUES (?, ?, ?, ?, ?, ?)",
+                vec![
+                    batch.task_id.into(),
+                    batch.run_id.into(),
+                    entry.level.into(),
+                    entry.message.into(),
+                    fields_str.into(),
+                    ts.into(),
+                ],
+            )
+            .await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}

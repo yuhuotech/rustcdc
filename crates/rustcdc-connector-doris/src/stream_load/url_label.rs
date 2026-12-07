@@ -1,0 +1,154 @@
+use anyhow::{anyhow, Context, Result};
+use url::Url;
+
+pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Sanitizes a Doris Stream Load label to `[A-Za-z0-9_-]` and caps length to `max_len` bytes (<= 128).
+pub fn sanitize_doris_label_with_max(raw: &str, max_len: usize) -> String {
+    let cap = max_len.clamp(1, 128);
+    let mut out = String::with_capacity(raw.len().min(cap));
+    for ch in raw.chars() {
+        if out.len() >= cap {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("xsync");
+    }
+    out
+}
+
+pub fn sanitize_doris_label(raw: &str) -> String {
+    sanitize_doris_label_with_max(raw, 128)
+}
+
+/// Derives a retry label `{base}_r{rev}` guaranteed to satisfy Doris 128-byte limit and charset.
+pub fn build_retry_label(base_label: &str, rev: u32) -> String {
+    let clean = sanitize_doris_label(base_label);
+    if rev == 0 {
+        return clean;
+    }
+    let suffix = format!("_r{}", rev);
+    let max_prefix = 128usize.saturating_sub(suffix.len());
+    let prefix = if clean.len() <= max_prefix {
+        clean
+    } else {
+        clean[..max_prefix].to_string()
+    };
+    format!("{}{}", prefix, suffix)
+}
+
+/// Derives a dedicated probe-only label (<= 128 chars) for the empty FE 307 redirect probe so
+/// non-redirecting direct BE/proxy endpoints never consume the real business batch label.
+pub(super) fn build_probe_label(business_label: &str) -> String {
+    const SUFFIX: &str = "_probe";
+    const MAX_LEN: usize = 128;
+    let clean = sanitize_doris_label(business_label);
+    if clean.len() + SUFFIX.len() <= MAX_LEN {
+        format!("{}{}", clean, SUFFIX)
+    } else {
+        let prefix = &clean[..MAX_LEN - SUFFIX.len()];
+        format!("{}{}", prefix, SUFFIX)
+    }
+}
+
+pub(super) fn format_host_for_url(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{}]", trimmed)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(super) fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    h.eq_ignore_ascii_case("localhost")
+        || h == "127.0.0.1"
+        || h == "::1"
+        || h == "[::1]"
+        || h == "0.0.0.0"
+}
+
+/// Rewrites Doris FE 307 redirect `Location` (and `ErrorURL`) when BE advertises loopback
+/// (`127.0.0.1` / `localhost`) or when an explicit redirect host override is configured.
+pub fn rewrite_be_url(
+    raw_url: &str,
+    fe_host: &str,
+    override_host: Option<&str>,
+) -> Result<String> {
+    rewrite_be_url_with_base(raw_url, None, fe_host, override_host)
+}
+
+/// Variant of `rewrite_be_url` that resolves relative `Location` headers against `fe_base_url`
+/// before applying loopback / host-override rewriting.
+pub fn rewrite_be_url_with_base(
+    raw_url: &str,
+    fe_base_url: Option<&str>,
+    fe_host: &str,
+    override_host: Option<&str>,
+) -> Result<String> {
+    let mut parsed = match Url::parse(raw_url) {
+        Ok(u) => u,
+        Err(first_err) => {
+            if let Some(base) = fe_base_url {
+                let base_parsed =
+                    Url::parse(base).with_context(|| format!("invalid FE base url: {}", base))?;
+                base_parsed
+                    .join(raw_url)
+                    .with_context(|| format!("invalid relative BE url '{}' against '{}'", raw_url, base))?
+            } else {
+                return Err(first_err).with_context(|| format!("invalid BE url: {}", raw_url));
+            }
+        }
+    };
+    if let Some(ov) = override_host.map(str::trim).filter(|s| !s.is_empty()) {
+        // Support `host:port` override as well as plain `host`
+        if let Some((h, p_str)) = ov.rsplit_once(':') {
+            if !h.is_empty() && !ov.ends_with(']') {
+                if let Ok(port) = p_str.parse::<u16>() {
+                    parsed
+                        .set_host(Some(&format_host_for_url(h)))
+                        .map_err(|e| anyhow!("failed to set override host {}: {}", ov, e))?;
+                    parsed
+                        .set_port(Some(port))
+                        .map_err(|_| anyhow!("failed to set override port {}", port))?;
+                    return Ok(parsed.to_string());
+                }
+            }
+        }
+        parsed
+            .set_host(Some(&format_host_for_url(ov)))
+            .map_err(|e| anyhow!("failed to set override host {}: {}", ov, e))?;
+        return Ok(parsed.to_string());
+    }
+    let is_loopback = parsed.host_str().map(is_loopback_host).unwrap_or(false);
+    let fe_is_loopback = is_loopback_host(fe_host);
+    if is_loopback && !fe_is_loopback {
+        let host_fmt = format_host_for_url(fe_host);
+        parsed
+            .set_host(Some(&host_fmt))
+            .map_err(|e| anyhow!("failed to rewrite loopback BE host to {}: {}", fe_host, e))?;
+    }
+    Ok(parsed.to_string())
+}
+
+pub fn redact_url_credentials(raw_url: &str) -> String {
+    match Url::parse(raw_url) {
+        Ok(mut u) => {
+            if !u.username().is_empty() || u.password().is_some() {
+                let _ = u.set_username("***");
+                let _ = u.set_password(None);
+            }
+            u.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}

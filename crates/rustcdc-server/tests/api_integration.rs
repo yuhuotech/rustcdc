@@ -1,0 +1,582 @@
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use chrono::Utc;
+use flate2::{write::GzEncoder, Compression};
+use rustcdc_protocol::{
+    sign_request, HEADER_NODE_KEY, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+};
+use rustcdc_server::{api::build_router, init_app_state, ServerConfig};
+use serde_json::{json, Value};
+use std::io::Write;
+use tower::ServiceExt;
+
+async fn send_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header("Authorization", format!("Bearer {}", tok));
+    }
+    let req = if let Some(b) = body {
+        builder = builder.header("Content-Type", "application/json");
+        builder.body(Body::from(b.to_string())).unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let json_val: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() }));
+    (status, json_val)
+}
+
+async fn send_signed_agent(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    node_key: &str,
+    node_secret: &str,
+    raw_body: Vec<u8>,
+    gzip: bool,
+) -> (StatusCode, Value) {
+    let ts = Utc::now().timestamp();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let sig = sign_request(node_secret, method.as_str(), uri, ts, &nonce, &raw_body);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Content-Type", "application/json")
+        .header(HEADER_NODE_KEY, node_key)
+        .header(HEADER_TIMESTAMP, ts.to_string())
+        .header(HEADER_NONCE, nonce)
+        .header(HEADER_SIGNATURE, sig);
+    if gzip {
+        builder = builder.header("Content-Encoding", "gzip");
+    }
+    let req = builder.body(Body::from(raw_body)).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let json_val: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() }));
+    (status, json_val)
+}
+
+#[tokio::test]
+async fn full_control_plane_and_agent_protocol_e2e() {
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        database_url: "sqlite::memory:".into(),
+        master_key: "integration-test-key-2026".into(),
+        public_api_url: "http://127.0.0.1:8080".into(),
+        wal_dir: "/tmp/rustcdc-test-wal".into(),
+        bootstrap_admin_user: None,
+        bootstrap_admin_pass: None,
+    };
+    let state = init_app_state(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    // 1. Check uninitialized -> setup super admin -> verify cannot re-setup
+    let (st, v) = send_json(&app, Method::GET, "/api/v1/auth/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["initialized"], false);
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123!",
+            "display_name": "超级管理员"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_token = setup["access_token"].as_str().unwrap().to_string();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "hacker", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 2. Fetch default project & create a Viewer user to verify RBAC enforcement
+    let (st, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    let (st, roles_res) = send_json(&app, Method::GET, "/api/v1/roles", Some(&admin_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_role_id = roles_res["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == "viewer")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, viewer_u) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "viewer1",
+            "password": "ViewerPassword123!",
+            "display_name": "只读成员"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_uid = viewer_u["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/members", pid),
+        Some(&admin_token),
+        Some(json!({ "user_id": viewer_uid, "role_id": viewer_role_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, vlogin) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "viewer1", "password": "ViewerPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_token = vlogin["access_token"].as_str().unwrap().to_string();
+
+    // Viewer can read datasources but gets 403 on write!
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&viewer_token),
+        Some(json!({
+            "name": "forbidden-ds",
+            "engine_type": "mysql",
+            "host": "127.0.0.1",
+            "port": 3306
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Create MySQL & Doris data sources as Admin and verify secret masking
+    let (st, src_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "prod-mysql-orders",
+            "engine_type": "mysql",
+            "host": "10.0.0.10",
+            "port": 3306,
+            "database_name": "orders",
+            "username": "cdc_reader",
+            "password": "SuperSecretMySQLPassword!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(src_ds["password"], "********");
+    let src_ds_id = src_ds["id"].as_i64().unwrap();
+
+    let (st, tgt_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "prod-doris-ods",
+            "engine_type": "doris",
+            "host": "10.0.0.20",
+            "port": 9030,
+            "http_port": 8030,
+            "database_name": "ods",
+            "username": "root",
+            "password": "SuperSecretDorisPassword!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tgt_ds_id = tgt_ds["id"].as_i64().unwrap();
+
+    // 4. Register an agent node and exercise HMAC ping + heartbeat
+    let (st, rgs) = send_json(&app, Method::GET, "/api/v1/resource-groups", Some(&admin_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let rg_id = rgs["items"][0]["id"].as_i64().unwrap();
+
+    let (st, reg_node) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_token),
+        Some(json!({ "resource_group_id": rg_id, "name": "worker-node-01", "max_slots": 16 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_key = reg_node["node_key"].as_str().unwrap().to_string();
+    let node_secret = reg_node["node_secret"].as_str().unwrap().to_string();
+
+    let (st, ping_res) = send_signed_agent(
+        &app,
+        Method::GET,
+        "/api/v1/agent/ping",
+        &node_key,
+        &node_secret,
+        Vec::new(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ping_res["ok"], true);
+
+    let hb_body = serde_json::to_vec(&json!({
+        "hostname": "node01",
+        "host_ip": "10.0.0.99",
+        "version": "0.1.0",
+        "max_slots": 16,
+        "used_slots": 0,
+        "cpu_usage": 12.5,
+        "mem_usage_mb": 256,
+        "mem_total_mb": 8192,
+        "boot_id": "boot-abc",
+        "workers": []
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/heartbeat",
+        &node_key,
+        &node_secret,
+        hb_body.clone(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Create realtime task -> submit -> start -> agent receives command & bootstraps
+    let (st, task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "orders-mysql-to-doris-cdc",
+            "sync_mode": "realtime",
+            "task_type": "whole_db",
+            "source_ds_id": src_ds_id,
+            "target_ds_id": tgt_ds_id,
+            "resource_group_id": rg_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": src_ds_id,
+                    "scope_mode": "selected_databases",
+                    "database_rules": [{ "database": "orders", "table_regex": ".*" }]
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": tgt_ds_id,
+                    "write_mode": "upsert"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let task_id = task["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/submit", pid, task_id),
+        Some(&admin_token),
+        Some(json!({ "commit_message": "首次上线" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, start_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/start", pid, task_id),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run_id = start_res["run_id"].as_i64().unwrap();
+
+    // Agent heartbeat receives the pending Start command
+    let (st, hb_resp) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/heartbeat",
+        &node_key,
+        &node_secret,
+        hb_body,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hb_resp["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(hb_resp["commands"][0]["command_type"], "start");
+
+    // Agent fetches bootstrap payload and verifies decrypted credentials + fencing_token
+    let (st, boot) = send_signed_agent(
+        &app,
+        Method::GET,
+        &format!("/api/v1/agent/tasks/{}/bootstrap?run_id={}", task_id, run_id),
+        &node_key,
+        &node_secret,
+        Vec::new(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot["source_ds"]["password"], "SuperSecretMySQLPassword!");
+    let fencing_token = boot["fencing_token"].as_i64().unwrap();
+
+    // 6. Agent reports GZIP-compressed checkpoint (full + compact schema_omitted merge check)
+    let cp_full = json!({
+        "task_id": task_id,
+        "fencing_token": fencing_token,
+        "phase": "incremental",
+        "binlog": { "file": "mysql-bin.000012", "pos": 4096, "gtid_set": "uuid:1-10" },
+        "tables": {
+            "orders.t_order": {
+                "stage": "streaming",
+                "schema_version": 1,
+                "source_columns": [{"name": "id", "data_type": "bigint"}],
+                "source_primary_keys": ["id"]
+            }
+        }
+    });
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(cp_full.to_string().as_bytes()).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+
+    let (st, cp_resp) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/checkpoint",
+        &node_key,
+        &node_secret,
+        gz_bytes,
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp_resp["schema_merge_supported"], true);
+    assert_eq!(cp_resp["schema_resync_required"], false);
+
+    // Compact upload with schema_omitted=true must preserve stored source_columns
+    let cp_compact = json!({
+        "task_id": task_id,
+        "fencing_token": fencing_token,
+        "phase": "incremental",
+        "binlog": { "file": "mysql-bin.000012", "pos": 8192, "gtid_set": "uuid:1-20" },
+        "tables": {
+            "orders.t_order": {
+                "stage": "streaming",
+                "schema_version": 1,
+                "schema_omitted": true
+            }
+        }
+    });
+    let (st, cp_resp2) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/checkpoint",
+        &node_key,
+        &node_secret,
+        cp_compact.to_string().into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp_resp2["schema_resync_required"], false);
+
+    let (st, cp_get) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks/{}/checkpoint", pid, task_id),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        cp_get["checkpoint"]["tables"]["orders.t_order"]["source_columns"][0]["name"],
+        "id"
+    );
+
+    // 7. Agent reports status with high lag -> verify standalone alert incident is fired
+    let status_payload = json!({
+        "task_id": task_id,
+        "run_id": run_id,
+        "fencing_token": fencing_token,
+        "worker_pid": 12345,
+        "status": "running_incremental",
+        "rows_read": 5000,
+        "rows_written": 5000,
+        "bytes_written": 1024000,
+        "dirty_rows": 0,
+        "business_lag_ms": 900000,
+        "transport_lag_ms": 1200,
+        "backpressure_pct": 15.0,
+        "rss_mb": 42.5,
+        "table_statuses": [],
+        "telemetry": {
+            "rows_per_sec": 350.0,
+            "bytes_per_sec": 71680.0
+        }
+    });
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/status",
+        &node_key,
+        &node_secret,
+        status_payload.to_string().into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, incidents) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/alert-incidents", pid),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(incidents["items"].as_array().unwrap().len(), 1);
+    assert_eq!(incidents["items"][0]["event_type"], "business_lag");
+    assert_eq!(incidents["items"][0]["status"], "firing");
+
+    // 8. Verify Prometheus /metrics and Audit Logs
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mtxt = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(mtxt.contains("rustcdc_nodes_online 1"));
+    assert!(mtxt.contains("rustcdc_tasks_running 1"));
+    assert!(mtxt.contains("rustcdc_alerts_firing 1"));
+
+    let (st, audits) = send_json(&app, Method::GET, "/api/v1/audit-logs", Some(&admin_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(audits["items"].as_array().unwrap().len() >= 5);
+
+    // 9. Verify new Phase-2 depth APIs: Version Diff, Metrics series, Project Reconcile Jobs, OpenAPI 3.1
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/stop", pid, task_id),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/tasks/{}", pid, task_id),
+        Some(&admin_token),
+        Some(json!({
+            "name": "orders-mysql-to-doris-cdc-v2",
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": src_ds_id,
+                    "scope_mode": "selected_databases",
+                    "database_rules": [{ "database": "orders", "table_regex": "t_.*" }]
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": tgt_ds_id,
+                    "write_mode": "upsert"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, diff_res) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks/{}/versions/diff?from=1&to=2", pid, task_id),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(diff_res["diff_count"].as_u64().unwrap() >= 1);
+
+    let (st, m_res) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/metrics/overview", pid),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!m_res["items"].as_array().unwrap().is_empty());
+
+    let (st, oapi) = send_json(&app, Method::GET, "/api/v1/openapi.json", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(oapi["openapi"], "3.1.0");
+}

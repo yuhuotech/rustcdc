@@ -1,0 +1,77 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustcdc-protocol",
+    "crates/rustcdc-schema",
+    "crates/rustcdc-connector-api",
+    "crates/rustcdc-connector-mysql",
+    "crates/rustcdc-connector-doris",
+    "crates/rustcdc-connector-elasticsearch",
+    "crates/rustcdc-connector-kafka",
+    "crates/rustcdc-connector-mongodb",
+    "crates/rustcdc-connector-objectstore",
+    "crates/rustcdc-connector-postgres",
+    "crates/rustcdc-connector-redis",
+    "crates/rustcdc-engine",
+    "crates/rustcdc-agent",
+    "crates/rustcdc-server",
+    "crates/rustcdc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["RustCDC Contributors"]
+repository = "https://github.com/rustcdc/rustcdc"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0"
+argon2 = "0.5"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+bytes = "1.7"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+cron = "0.13"
+flate2 = "1.0"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+hostname = "0.4"
+jsonwebtoken = "9.3"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "builder", "smtp-transport"] }
+mime_guess = "2.0"
+mongodb = { version = "3.1", default-features = false, features = ["compat-3-3-0", "bson-2", "rustls-tls", "dns-resolver"] }
+mysql_async = { version = "0.34", default-features = false, features = ["default-rustls", "binlog"] }
+parquet = { version = "53", default-features = false, features = ["flate2", "snap"] }
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
+rust-embed = "8.5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+sha2 = "0.10"
+snap = "1.1"
+sqlparser = "0.52"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres", "mysql", "chrono", "json", "macros", "migrate"] }
+sysinfo = "0.32"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+tokio-postgres-rustls = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "decompression-gzip", "trace", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2.5"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+webpki-roots = "0.26"
+zeroize = { version = "1.8", features = ["derive"] }
+zstd = "0.13"

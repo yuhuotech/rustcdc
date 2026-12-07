@@ -1,0 +1,763 @@
+use super::lexer::{strip_leading_sql_comments, truncate_chars};
+use super::partition_rename::{
+    strip_rename_table_prefix, translate_rename_table, try_translate_partition_ddl,
+};
+use super::preprocess::preprocess_mysql_alter_ddl_plan;
+use super::sql_ast::{
+    apply_default_expr_to_column, escape_ident, escape_ident_for_engine, extract_column_from_def,
+    extract_fallback_ddl_target, format_alter_comment, format_mysql_alter_default,
+    format_postgres_rename_table_sql, is_virtual_generated_column, is_virtual_generated_option,
+    split_object_name, unquote_ident, unwrap_xsync_bit_expr,
+};
+use super::{DdlEventKind, TranslatedDdlOp};
+use crate::mapper::map_column_type;
+use crate::naming::{apply_case, resolve_target_names};
+use crate::types::ColumnSchema;
+use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, ColumnOption, Statement};
+use sqlparser::dialect::MySqlDialect;
+use sqlparser::parser::Parser;
+use rustcdc_protocol::{
+    CaseStrategy, DdlAction, DdlPolicyConfig, EngineType, RealtimeTargetConfig,
+};
+
+/// Translates a MySQL Binlog DDL statement into zero or more target-engine DDL operations,
+/// strictly honoring the WeData `DdlPolicyConfig` and handling gh-ost cutover swaps.
+#[allow(clippy::too_many_arguments)]
+pub fn translate_mysql_ddl(
+    sql: &str,
+    default_source_db: &str,
+    target_db: &str,
+    target_table: &str,
+    target_engine: EngineType,
+    case_strategy: CaseStrategy,
+    policy: &DdlPolicyConfig,
+    timestamp_precision_override: Option<u8>,
+) -> Vec<TranslatedDdlOp> {
+    translate_mysql_ddl_with_context(
+        sql,
+        default_source_db,
+        target_db,
+        target_table,
+        target_engine,
+        case_strategy,
+        policy,
+        timestamp_precision_override,
+        None,
+        &[],
+    )
+}
+
+/// Full-context translator supporting per-table target naming (`target_cfg`) for multi-table DDL
+/// / `RENAME TABLE` and primary-key awareness (`key_columns`) for `MODIFY`/`CHANGE COLUMN`.
+#[allow(clippy::too_many_arguments)]
+pub fn translate_mysql_ddl_with_context(
+    sql: &str,
+    default_source_db: &str,
+    target_db: &str,
+    target_table: &str,
+    target_engine: EngineType,
+    case_strategy: CaseStrategy,
+    policy: &DdlPolicyConfig,
+    timestamp_precision_override: Option<u8>,
+    target_cfg: Option<&RealtimeTargetConfig>,
+    key_columns: &[String],
+) -> Vec<TranslatedDdlOp> {
+    let trimmed = strip_leading_sql_comments(sql);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // Handle MySQL `RENAME TABLE a TO b, c TO d` directly (supports comments, newlines, multi-pair)
+    if let Some(rename_body) = strip_rename_table_prefix(trimmed) {
+        return translate_rename_table(
+            rename_body,
+            default_source_db,
+            target_db,
+            target_engine,
+            case_strategy,
+            policy,
+            target_cfg,
+        );
+    }
+
+    // Preprocess ALTER TABLE (strip online DDL, COLLATE/CHARSET/ZEROFILL, benign index/FK/table
+    // option clauses; expand parenthesized ADD COLUMN; separate partition clauses from column clauses).
+    let plan = preprocess_mysql_alter_ddl_plan(trimmed, default_source_db);
+
+    if let Some((sdb, stbl)) = plan.benign_noop_target {
+        return vec![TranslatedDdlOp {
+            kind: DdlEventKind::Other,
+            source_db: sdb,
+            source_table: stbl,
+            new_source_table: None,
+            action: DdlAction::Ignore,
+            target_sql: None,
+            description: format!("Ignored benign no-op ALTER TABLE: {}", truncate_chars(trimmed, 120)),
+        }];
+    }
+
+    let mut out = Vec::new();
+    for part_sql in &plan.partition_sqls {
+        if let Some(part_ops) = try_translate_partition_ddl(
+            part_sql,
+            default_source_db,
+            target_db,
+            target_table,
+            target_engine,
+            case_strategy,
+            policy,
+            target_cfg,
+        ) {
+            out.extend(part_ops);
+        } else {
+            let (fallback_db, fallback_tbl) =
+                extract_fallback_ddl_target(part_sql, default_source_db)
+                    .unwrap_or_else(|| (default_source_db.to_string(), target_table.to_string()));
+            out.push(TranslatedDdlOp {
+                kind: DdlEventKind::UnparsedAlter,
+                source_db: fallback_db,
+                source_table: fallback_tbl,
+                new_source_table: None,
+                action: policy.modify_column_type,
+                target_sql: None,
+                description: format!("Unparsed partition DDL: {}", truncate_chars(part_sql, 120)),
+            });
+        }
+    }
+
+    let Some(cleaned) = plan.sql else {
+        return out;
+    };
+
+    // Standalone partition DDL fallback (in case `sql` was not split as ALTER header)
+    if out.is_empty() {
+        if let Some(part_ops) = try_translate_partition_ddl(
+            &cleaned,
+            default_source_db,
+            target_db,
+            target_table,
+            target_engine,
+            case_strategy,
+            policy,
+            target_cfg,
+        ) {
+            return part_ops;
+        }
+    }
+
+    let dialect = MySqlDialect {};
+    let Ok(stmts) = Parser::parse_sql(&dialect, &cleaned) else {
+        let (fallback_db, fallback_tbl) = extract_fallback_ddl_target(trimmed, default_source_db)
+            .unwrap_or_else(|| (default_source_db.to_string(), target_table.to_string()));
+        // Mark unparsed ALTER TABLE with `UnparsedAlter` so the runtime engine NEVER silently
+        // reports it as `applied` while leaving source column ordinals drifted.
+        let is_schema_mutating = cleaned.to_ascii_uppercase().starts_with("ALTER ");
+        out.push(TranslatedDdlOp {
+            kind: if is_schema_mutating {
+                DdlEventKind::UnparsedAlter
+            } else {
+                DdlEventKind::Other
+            },
+            source_db: fallback_db,
+            source_table: fallback_tbl,
+            new_source_table: None,
+            action: if is_schema_mutating {
+                policy.modify_column_type
+            } else {
+                DdlAction::Ignore
+            },
+            target_sql: None,
+            description: format!("Unparsed DDL: {}", truncate_chars(trimmed, 120)),
+        });
+        return out;
+    };
+
+    let resolve_pair = |sdb: &str, stbl: &str| -> (String, String) {
+        if let Some(cfg) = target_cfg {
+            resolve_target_names(sdb, stbl, cfg)
+        } else if !target_table.is_empty() {
+            (target_db.to_string(), target_table.to_string())
+        } else {
+            (
+                target_db.to_string(),
+                apply_case(stbl, case_strategy),
+            )
+        }
+    };
+
+    for stmt in stmts {
+        match stmt {
+            Statement::CreateTable(ct) => {
+                let (sdb, stbl) = split_object_name(&ct.name, default_source_db);
+                out.push(TranslatedDdlOp {
+                    kind: DdlEventKind::CreateTable,
+                    source_db: sdb,
+                    source_table: stbl,
+                    new_source_table: None,
+                    action: policy.create_table,
+                    // Actual target CREATE TABLE is generated by schema introspection + ddl_builder
+                    target_sql: None,
+                    description: "Create table detected from binlog".to_string(),
+                });
+            }
+            Statement::Drop {
+                object_type: sqlparser::ast::ObjectType::Table,
+                names,
+                ..
+            } => {
+                for name in names {
+                    let (sdb, stbl) = split_object_name(&name, default_source_db);
+                    let (tdb, ttbl) = resolve_pair(&sdb, &stbl);
+                    let target_sql = if policy.drop_table == DdlAction::AutoApply {
+                        Some(format!(
+                            "DROP TABLE IF EXISTS {}.{}",
+                            escape_ident_for_engine(&tdb, target_engine),
+                            escape_ident_for_engine(&ttbl, target_engine)
+                        ))
+                    } else {
+                        None
+                    };
+                    out.push(TranslatedDdlOp {
+                        kind: DdlEventKind::DropTable,
+                        source_db: sdb,
+                        source_table: stbl,
+                        new_source_table: None,
+                        action: policy.drop_table,
+                        target_sql,
+                        description: "Drop table".to_string(),
+                    });
+                }
+            }
+            Statement::Truncate { table_names, .. } => {
+                for t in table_names {
+                    let (sdb, stbl) = split_object_name(&t.name, default_source_db);
+                    let (tdb, ttbl) = resolve_pair(&sdb, &stbl);
+                    let target_sql = if policy.truncate_table == DdlAction::AutoApply {
+                        Some(format!(
+                            "TRUNCATE TABLE {}.{}",
+                            escape_ident_for_engine(&tdb, target_engine),
+                            escape_ident_for_engine(&ttbl, target_engine)
+                        ))
+                    } else {
+                        None
+                    };
+                    out.push(TranslatedDdlOp {
+                        kind: DdlEventKind::TruncateTable,
+                        source_db: sdb,
+                        source_table: stbl,
+                        new_source_table: None,
+                        action: policy.truncate_table,
+                        target_sql,
+                        description: "Truncate table".to_string(),
+                    });
+                }
+            }
+            Statement::AlterTable {
+                name, operations, ..
+            } => {
+                let (sdb, stbl) = split_object_name(&name, default_source_db);
+                let (tdb, ttbl) = resolve_pair(&sdb, &stbl);
+                for op in operations {
+                    translate_alter_op(
+                        &sdb,
+                        &stbl,
+                        &tdb,
+                        &ttbl,
+                        target_engine,
+                        case_strategy,
+                        policy,
+                        timestamp_precision_override,
+                        target_cfg,
+                        key_columns,
+                        op,
+                        &mut out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+#[allow(clippy::too_many_arguments)]
+fn translate_alter_op(
+    source_db: &str,
+    source_table: &str,
+    target_db: &str,
+    target_table: &str,
+    target_engine: EngineType,
+    case_strategy: CaseStrategy,
+    policy: &DdlPolicyConfig,
+    ts_prec_override: Option<u8>,
+    target_cfg: Option<&RealtimeTargetConfig>,
+    key_columns: &[String],
+    op: AlterTableOperation,
+    out: &mut Vec<TranslatedDdlOp>,
+) {
+    let target_fq = format!(
+        "{}.{}",
+        escape_ident_for_engine(target_db, target_engine),
+        escape_ident_for_engine(target_table, target_engine)
+    );
+    match op {
+        AlterTableOperation::AddColumn { column_def, .. } => {
+            // Skip VIRTUAL generated columns: MySQL never includes them in binlog TableMapEvent/RowsEvent
+            if is_virtual_generated_column(&column_def) {
+                return;
+            }
+            let (col, default_is_sql_null) = extract_column_from_def(&column_def);
+            let mapped = map_column_type(
+                EngineType::Mysql,
+                target_engine,
+                &col,
+                false,
+                ts_prec_override,
+            );
+            let tcol = apply_case(&col.name, case_strategy);
+            let target_sql = if policy.add_column == DdlAction::AutoApply {
+                match target_engine {
+                    EngineType::Postgres => Some(format!(
+                        "ALTER TABLE {} ADD COLUMN {} {}",
+                        target_fq,
+                        escape_ident_for_engine(&tcol, target_engine),
+                        mapped.sql_type
+                    )),
+                    _ => {
+                        // Doris ADD COLUMN requires NULL or a default value; force NULL for safety on existing rows.
+                        // MySQL preserves NOT NULL + DEFAULT so non-empty tables under strict mode succeed.
+                        let (null_clause, def_clause) = match target_engine {
+                            EngineType::Doris => ("NULL", String::new()),
+                            EngineType::Mysql => {
+                                let nc = if col.nullable { "NULL" } else { "NOT NULL" };
+                                let dc = if policy.sync_default_value == DdlAction::AutoApply {
+                                    format_mysql_alter_default(&col, default_is_sql_null)
+                                } else {
+                                    String::new()
+                                };
+                                (nc, dc)
+                            }
+                            _ => ("NULL", String::new()),
+                        };
+                        let cmt = format_alter_comment(col.comment.as_deref(), target_engine);
+                        Some(format!(
+                            "ALTER TABLE {} ADD COLUMN {} {} {}{}{}",
+                            target_fq,
+                            escape_ident(&tcol),
+                            mapped.sql_type,
+                            null_clause,
+                            def_clause,
+                            cmt
+                        ))
+                    }
+                }
+            } else {
+                None
+            };
+            out.push(TranslatedDdlOp {
+                kind: DdlEventKind::AddColumn,
+                source_db: source_db.to_string(),
+                source_table: source_table.to_string(),
+                new_source_table: None,
+                action: policy.add_column,
+                target_sql,
+                description: format!("Add column {} ({})", col.name, mapped.sql_type),
+            });
+        }
+        AlterTableOperation::DropColumn { column_name, .. } => {
+            let tcol = apply_case(&unquote_ident(&column_name.value), case_strategy);
+            let target_sql = if policy.drop_column == DdlAction::AutoApply {
+                Some(format!(
+                    "ALTER TABLE {} DROP COLUMN {}",
+                    target_fq,
+                    escape_ident_for_engine(&tcol, target_engine)
+                ))
+            } else {
+                None
+            };
+            out.push(TranslatedDdlOp {
+                kind: DdlEventKind::DropColumn,
+                source_db: source_db.to_string(),
+                source_table: source_table.to_string(),
+                new_source_table: None,
+                action: policy.drop_column,
+                target_sql,
+                description: format!("Drop column {}", tcol),
+            });
+        }
+        AlterTableOperation::RenameColumn {
+            old_column_name,
+            new_column_name,
+        } => {
+            let old_c = apply_case(&unquote_ident(&old_column_name.value), case_strategy);
+            let new_c = apply_case(&unquote_ident(&new_column_name.value), case_strategy);
+            let target_sql = if policy.rename_column == DdlAction::AutoApply {
+                Some(format!(
+                    "ALTER TABLE {} RENAME COLUMN {} {}",
+                    target_fq,
+                    escape_ident_for_engine(&old_c, target_engine),
+                    match target_engine {
+                        EngineType::Doris => escape_ident(&new_c),
+                        EngineType::Mysql | EngineType::Postgres => {
+                            format!("TO {}", escape_ident_for_engine(&new_c, target_engine))
+                        }
+                        _ => escape_ident(&new_c),
+                    }
+                ))
+            } else {
+                None
+            };
+            out.push(TranslatedDdlOp {
+                kind: DdlEventKind::RenameColumn,
+                source_db: source_db.to_string(),
+                source_table: source_table.to_string(),
+                new_source_table: None,
+                action: policy.rename_column,
+                target_sql,
+                description: format!("Rename column {} -> {}", old_c, new_c),
+            });
+        }
+        AlterTableOperation::ChangeColumn {
+            old_name,
+            new_name,
+            data_type,
+            options,
+            ..
+        } => {
+            if options.iter().any(is_virtual_generated_option) {
+                return;
+            }
+            let raw_old = unquote_ident(&old_name.value);
+            let raw_new = unquote_ident(&new_name.value);
+            let old_c = apply_case(&raw_old, case_strategy);
+            let new_c = apply_case(&raw_new, case_strategy);
+            let mut col = ColumnSchema::from_raw_type(new_c.clone(), data_type.to_string());
+            let mut default_is_sql_null = false;
+            for o in options {
+                match o {
+                    ColumnOption::Null => col.nullable = true,
+                    ColumnOption::NotNull => col.nullable = false,
+                    ColumnOption::Comment(c) => col.comment = Some(c),
+                    ColumnOption::Default(expr) => {
+                        default_is_sql_null = apply_default_expr_to_column(&mut col, &expr);
+                    }
+                    _ => {}
+                }
+            }
+            let is_key_col = key_columns
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&raw_old) || k.eq_ignore_ascii_case(&old_c));
+            let mapped = map_column_type(
+                EngineType::Mysql,
+                target_engine,
+                &col,
+                is_key_col,
+                ts_prec_override,
+            );
+            let def_clause = if target_engine == EngineType::Mysql
+                && policy.sync_default_value == DdlAction::AutoApply
+            {
+                format_mysql_alter_default(&col, default_is_sql_null)
+            } else {
+                String::new()
+            };
+            let cmt = format_alter_comment(col.comment.as_deref(), target_engine);
+            let renamed = !old_c.eq_ignore_ascii_case(&new_c);
+            let mysql_combined_change = target_engine == EngineType::Mysql
+                && renamed
+                && policy.rename_column == DdlAction::AutoApply
+                && policy.modify_column_type == DdlAction::AutoApply;
+            if renamed {
+                let rename_sql = if policy.rename_column == DdlAction::AutoApply {
+                    match target_engine {
+                        EngineType::Doris => Some(format!(
+                            "ALTER TABLE {} RENAME COLUMN {} {}",
+                            target_fq,
+                            escape_ident(&old_c),
+                            escape_ident(&new_c)
+                        )),
+                        EngineType::Mysql => {
+                            // CORE-P0-10: Never silently bypass `policy.modify_column_type` via
+                            // `CHANGE COLUMN ... <new_type>`. Emit combined CHANGE only when BOTH
+                            // rename and modify are AutoApply; emit rename-only `RENAME COLUMN`
+                            // when modify is Ignore; emit None (blocked) when modify is ErrorStop.
+                            match policy.modify_column_type {
+                                DdlAction::AutoApply => Some(format!(
+                                    "ALTER TABLE {} CHANGE COLUMN {} {} {} {}{}{}",
+                                    target_fq,
+                                    escape_ident(&old_c),
+                                    escape_ident(&new_c),
+                                    mapped.sql_type,
+                                    if col.nullable { "NULL" } else { "NOT NULL" },
+                                    def_clause,
+                                    cmt
+                                )),
+                                DdlAction::Ignore => Some(format!(
+                                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                                    target_fq,
+                                    escape_ident(&old_c),
+                                    escape_ident(&new_c)
+                                )),
+                                DdlAction::ErrorStop => None,
+                            }
+                        }
+                        EngineType::Postgres => Some(format!(
+                            "ALTER TABLE \"{}\".\"{}\" RENAME COLUMN \"{}\" TO \"{}\"",
+                            target_db.replace('"', "\"\""),
+                            target_table.replace('"', "\"\""),
+                            old_c.replace('"', "\"\""),
+                            new_c.replace('"', "\"\"")
+                        )),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                out.push(TranslatedDdlOp {
+                    kind: DdlEventKind::RenameColumn,
+                    source_db: source_db.to_string(),
+                    source_table: source_table.to_string(),
+                    new_source_table: None,
+                    action: policy.rename_column,
+                    target_sql: rename_sql,
+                    description: format!("Change column rename {} -> {}", old_c, new_c),
+                });
+            }
+            let emit_modify = !mysql_combined_change;
+            if emit_modify {
+                // When rename was NOT auto-applied, target column is still named `old_c` (CORE-P0-11).
+                let target_col = if renamed && policy.rename_column != DdlAction::AutoApply {
+                    &old_c
+                } else {
+                    &new_c
+                };
+                let key_kw = if target_engine == EngineType::Doris && is_key_col {
+                    "KEY "
+                } else {
+                    ""
+                };
+                // CONN-P1-3: Doris KEY columns MUST remain NOT NULL (never emit illegal `KEY NULL`).
+                let effective_nullable = if target_engine == EngineType::Doris && is_key_col {
+                    false
+                } else {
+                    col.nullable
+                };
+                let modify_sql = if policy.modify_column_type == DdlAction::AutoApply {
+                    match target_engine {
+                        EngineType::Postgres => Some(format!(
+                            "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+                            target_fq,
+                            escape_ident_for_engine(target_col, target_engine),
+                            mapped.sql_type
+                        )),
+                        _ => Some(format!(
+                            "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}",
+                            target_fq,
+                            escape_ident(target_col),
+                            mapped.sql_type,
+                            key_kw,
+                            if effective_nullable { "NULL" } else { "NOT NULL" },
+                            def_clause,
+                            cmt
+                        )),
+                    }
+                } else {
+                    None
+                };
+                out.push(TranslatedDdlOp {
+                    kind: DdlEventKind::ModifyColumn,
+                    source_db: source_db.to_string(),
+                    source_table: source_table.to_string(),
+                    new_source_table: None,
+                    action: policy.modify_column_type,
+                    target_sql: modify_sql,
+                    description: format!("Modify column {} -> {}", target_col, mapped.sql_type),
+                });
+            }
+        }
+        AlterTableOperation::ModifyColumn {
+            col_name,
+            data_type,
+            options,
+            ..
+        } => {
+            if options.iter().any(is_virtual_generated_option) {
+                return;
+            }
+            let raw_name = unquote_ident(&col_name.value);
+            let tcol = apply_case(&raw_name, case_strategy);
+            let mut col = ColumnSchema::from_raw_type(tcol.clone(), data_type.to_string());
+            let mut default_is_sql_null = false;
+            for o in options {
+                match o {
+                    ColumnOption::Null => col.nullable = true,
+                    ColumnOption::NotNull => col.nullable = false,
+                    ColumnOption::Comment(c) => col.comment = Some(c),
+                    ColumnOption::Default(expr) => {
+                        default_is_sql_null = apply_default_expr_to_column(&mut col, &expr);
+                    }
+                    _ => {}
+                }
+            }
+            let is_key_col = key_columns
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&raw_name) || k.eq_ignore_ascii_case(&tcol));
+            let mapped = map_column_type(
+                EngineType::Mysql,
+                target_engine,
+                &col,
+                is_key_col,
+                ts_prec_override,
+            );
+            let def_clause = if target_engine == EngineType::Mysql
+                && policy.sync_default_value == DdlAction::AutoApply
+            {
+                format_mysql_alter_default(&col, default_is_sql_null)
+            } else {
+                String::new()
+            };
+            let cmt = format_alter_comment(col.comment.as_deref(), target_engine);
+            let key_kw = if target_engine == EngineType::Doris && is_key_col {
+                "KEY "
+            } else {
+                ""
+            };
+            // CONN-P1-3: Doris KEY columns MUST remain NOT NULL (never emit illegal `KEY NULL`).
+            let effective_nullable = if target_engine == EngineType::Doris && is_key_col {
+                false
+            } else {
+                col.nullable
+            };
+            let target_sql = if policy.modify_column_type == DdlAction::AutoApply {
+                match target_engine {
+                    EngineType::Postgres => Some(format!(
+                        "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+                        target_fq,
+                        escape_ident_for_engine(&tcol, target_engine),
+                        mapped.sql_type
+                    )),
+                    _ => Some(format!(
+                        "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}",
+                        target_fq,
+                        escape_ident(&tcol),
+                        mapped.sql_type,
+                        key_kw,
+                        if effective_nullable { "NULL" } else { "NOT NULL" },
+                        def_clause,
+                        cmt
+                    )),
+                }
+            } else {
+                None
+            };
+            out.push(TranslatedDdlOp {
+                kind: DdlEventKind::ModifyColumn,
+                source_db: source_db.to_string(),
+                source_table: source_table.to_string(),
+                new_source_table: None,
+                action: policy.modify_column_type,
+                target_sql,
+                description: format!("Modify column {} -> {}", tcol, mapped.sql_type),
+            });
+        }
+        AlterTableOperation::RenameTable { table_name } => {
+            let (ddb, dtbl) = split_object_name(&table_name, source_db);
+            let (new_target_db, new_target_tbl) = if let Some(cfg) = target_cfg {
+                resolve_target_names(&ddb, &dtbl, cfg)
+            } else {
+                (target_db.to_string(), apply_case(&dtbl, case_strategy))
+            };
+            if target_engine == EngineType::Doris
+                && !target_db.eq_ignore_ascii_case(&new_target_db)
+            {
+                let eff_action = if policy.rename_table == DdlAction::Ignore {
+                    DdlAction::Ignore
+                } else {
+                    DdlAction::ErrorStop
+                };
+                out.push(TranslatedDdlOp {
+                    kind: DdlEventKind::RenameTable,
+                    source_db: source_db.to_string(),
+                    source_table: source_table.to_string(),
+                    new_source_table: Some((ddb, dtbl)),
+                    action: eff_action,
+                    target_sql: None,
+                    description: format!(
+                        "FATAL_POLICY_ERROR: Doris 不支持跨库 RENAME TABLE ({}.{} -> {}.{})",
+                        target_db, target_table, new_target_db, new_target_tbl
+                    ),
+                });
+                return;
+            }
+            let target_sql = if policy.rename_table == DdlAction::AutoApply {
+                match target_engine {
+                    EngineType::Doris => Some(format!(
+                        "ALTER TABLE {} RENAME {}",
+                        target_fq,
+                        escape_ident(&new_target_tbl)
+                    )),
+                    EngineType::Mysql => Some(format!(
+                        "ALTER TABLE {} RENAME TO {}.{}",
+                        target_fq,
+                        escape_ident(&new_target_db),
+                        escape_ident(&new_target_tbl)
+                    )),
+                    EngineType::Postgres => Some(format_postgres_rename_table_sql(
+                        target_db,
+                        target_table,
+                        &new_target_db,
+                        &new_target_tbl,
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            out.push(TranslatedDdlOp {
+                kind: DdlEventKind::RenameTable,
+                source_db: source_db.to_string(),
+                source_table: source_table.to_string(),
+                new_source_table: Some((ddb, dtbl.clone())),
+                action: policy.rename_table,
+                target_sql,
+                description: format!("Alter rename table to {}", dtbl),
+            });
+        }
+        AlterTableOperation::AlterColumn { column_name, op } => {
+            let tcol = apply_case(&unquote_ident(&column_name.value), case_strategy);
+            let target_sql = if policy.sync_default_value == DdlAction::AutoApply
+                && target_engine == EngineType::Mysql
+            {
+                match op {
+                    AlterColumnOperation::SetDefault { value } => {
+                        let rendered = unwrap_xsync_bit_expr(&value)
+                            .unwrap_or_else(|| value.to_string());
+                        Some(format!(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
+                            target_fq,
+                            escape_ident(&tcol),
+                            rendered
+                        ))
+                    }
+                    AlterColumnOperation::DropDefault => Some(format!(
+                        "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                        target_fq,
+                        escape_ident(&tcol)
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            out.push(TranslatedDdlOp {
+                kind: DdlEventKind::AlterDefault,
+                source_db: source_db.to_string(),
+                source_table: source_table.to_string(),
+                new_source_table: None,
+                action: policy.sync_default_value,
+                target_sql,
+                description: format!("Alter column default on {}", tcol),
+            });
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,1051 @@
+use super::*;
+
+/// Optional in-batch primary-key folding (`table.exec.sink.upsert-materialize`).
+///
+/// Merges sparse `binlog_row_image=MINIMAL` `Update` columns into prior `Insert`/`Update`
+/// records for the same primary key so untouched columns are never lost, and keeps
+/// `Insert + Update` as `DmlOp::Insert` so target MySQL `UPSERT` never drops newly inserted rows.
+pub fn fold_batch_by_primary_key(
+    events: Vec<(DmlOp, RowRecord)>,
+    primary_keys: &[String],
+    mode: UpsertMaterialize,
+) -> Vec<(DmlOp, RowRecord)> {
+    if mode == UpsertMaterialize::None || primary_keys.is_empty() || events.len() <= 1 {
+        return events;
+    }
+    let mut folded_map: HashMap<Vec<Option<String>>, (usize, DmlOp, RowRecord)> =
+        HashMap::with_capacity(events.len());
+    for (idx, (op, row)) in events.into_iter().enumerate() {
+        let pk = row.primary_key_tuple(primary_keys);
+        match folded_map.get_mut(&pk) {
+            Some((last_idx, prev_op, prev_row)) => {
+                *last_idx = idx;
+                match (*prev_op, op) {
+                    (DmlOp::Insert, DmlOp::Update) => {
+                        merge_row_columns(prev_row, row);
+                        *prev_op = DmlOp::Insert;
+                    }
+                    (DmlOp::Update, DmlOp::Update) => {
+                        merge_row_columns(prev_row, row);
+                    }
+                    _ => {
+                        *prev_op = op;
+                        *prev_row = row;
+                    }
+                }
+            }
+            None => {
+                folded_map.insert(pk, (idx, op, row));
+            }
+        }
+    }
+    let mut ordered: Vec<(usize, DmlOp, RowRecord)> = folded_map.into_values().collect();
+    ordered.sort_by_key(|(idx, _, _)| *idx);
+    ordered
+        .into_iter()
+        .map(|(_, op, row)| (op, row))
+        .collect()
+}
+
+pub(super) fn merge_row_columns(base: &mut RowRecord, overlay: RowRecord) {
+    for (col, val) in overlay.columns.into_iter().zip(overlay.values) {
+        if let Some(pos) = base
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&col))
+        {
+            base.values[pos] = val;
+        } else {
+            base.columns.push(col);
+            base.values.push(val);
+        }
+    }
+}
+
+
+pub(super) fn effective_upsert_materialize(
+    adv_mode: UpsertMaterialize,
+    write_mode: WriteMode,
+) -> UpsertMaterialize {
+    if adv_mode == UpsertMaterialize::Auto && write_mode == WriteMode::Append {
+        UpsertMaterialize::None
+    } else {
+        adv_mode
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn flush_all_buffers(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    buffers: &SharedBuffers,
+    row_skip: Option<&SharedRowSkip>,
+    schemas: &SharedSchemas,
+    target_ds: &DataSourceSpec,
+    sink: &RealtimeSinkClient,
+    config: &RealtimeTaskConfig,
+    adv: &EffectiveAdvancedParams,
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    persist_lock: &Arc<Mutex<()>>,
+    wal: &LocalCheckpointStore,
+    metrics: &Arc<SharedMetrics>,
+    control_plane: Option<&ControlPlaneClient>,
+) -> Result<FlushOutcome> {
+    let DrainedFlushBatch {
+        tables: drained,
+        pos: drained_pos,
+        oldest_read_ts_ms,
+    } = buffers.lock().await.drain_for_flush();
+    if drained.is_empty() {
+        return Ok(FlushOutcome {
+            committed_pos: drained_pos,
+            oldest_read_ts_ms,
+            had_data: false,
+        });
+    }
+
+    let use_2pc = config.source.consistency == ConsistencySemantics::ExactlyOnce
+        && target_ds.engine_type == EngineType::Doris;
+    if use_2pc && drained_pos.is_none() {
+        // Defensive guard (CORE-P0-02): never attempt 2PC without a complete transaction binlog position
+        // and never kill the task with FATAL_POLICY_ERROR on timer ticks; restore rows for the next tx boundary.
+        let restore: Vec<(String, Vec<(DmlOp, RowRecord)>)> = drained.into_iter().collect();
+        buffers
+            .lock()
+            .await
+            .restore_failed(restore, None, oldest_read_ts_ms);
+        return Ok(FlushOutcome {
+            committed_pos: None,
+            oldest_read_ts_ms: None,
+            had_data: false,
+        });
+    }
+    let fold_mode = effective_upsert_materialize(adv.upsert_materialize, config.target.write_mode);
+    let inc_parallelism = config.runtime.incremental_resource.parallelism.clamp(1, 16) as usize;
+    let mut failed_restore: Vec<(String, Vec<(DmlOp, RowRecord)>)> = Vec::new();
+    let mut committed_tables: Vec<String> = Vec::new();
+    let mut first_restart_err: Option<anyhow::Error> = None;
+
+    if inc_parallelism > 1 && drained.len() > 1 {
+        let sem = Arc::new(Semaphore::new(inc_parallelism));
+        let mut handles = Vec::with_capacity(drained.len());
+        for (key, raw_events) in drained {
+            if raw_events.is_empty() {
+                continue;
+            }
+            let lkey = key.to_ascii_lowercase();
+            let Some(meta) = schemas.read().ok().and_then(|g| g.get(&lkey).cloned()) else {
+                continue;
+            };
+            let permit = sem.clone().acquire_owned().await?;
+            let sink_c = sink.clone();
+            let cfg_c = config.clone();
+            let metrics_c = metrics.clone();
+            let api_c = control_plane.cloned();
+            let pos_c = if use_2pc { drained_pos.clone() } else { None };
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                let events = fold_batch_by_primary_key(
+                    raw_events,
+                    &meta.target_schema.primary_keys,
+                    fold_mode,
+                );
+                let res = write_events_to_target(
+                    task_id,
+                    run_id,
+                    fencing_token,
+                    &sink_c,
+                    &meta,
+                    &events,
+                    &cfg_c,
+                    &metrics_c,
+                    api_c.as_ref(),
+                    use_2pc,
+                    pos_c.as_ref(),
+                )
+                .await;
+                (key, meta, events, res)
+            }));
+        }
+        let mut precommitted_2pc: Vec<Precommitted2PcTable> = Vec::new();
+        for h in handles {
+            let (key, meta, events, write_res) =
+                h.await.context("incremental flush worker panicked")?;
+            match write_res {
+                Ok(txn_ids) => {
+                    if use_2pc && !txn_ids.is_empty() {
+                        let txns: Vec<(String, String, i64, String)> = txn_ids
+                            .into_iter()
+                            .map(|(tid, lbl)| {
+                                (
+                                    meta.target_db.clone(),
+                                    meta.target_table.clone(),
+                                    tid,
+                                    lbl,
+                                )
+                            })
+                            .collect();
+                        let dup_label = txns.iter().find(|(_, _, _, lbl)| {
+                            !lbl.is_empty()
+                                && precommitted_2pc
+                                    .iter()
+                                    .any(|p| p.txns.iter().any(|(_, _, _, pl)| pl == lbl))
+                        });
+                        if let Some((_, _, _, bad_lbl)) = dup_label {
+                            if first_restart_err.is_none() {
+                                first_restart_err = Some(anyhow!(
+                                    "{} Doris 2PC 同批次检测到重复 Label ({})，已中止预提交以防合流丢数",
+                                    FATAL_POLICY_PREFIX,
+                                    bad_lbl
+                                ));
+                            }
+                            // Keep txns in precommitted_2pc so unified abort below aborts them too
+                        }
+                        precommitted_2pc.push(Precommitted2PcTable { key, events, txns });
+                    } else {
+                        committed_tables.push(key);
+                    }
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    if is_non_ignorable_write_error(&err_msg) {
+                        failed_restore.push((key, events));
+                        if first_restart_err.is_none() {
+                            first_restart_err = Some(err);
+                        }
+                        continue;
+                    }
+                    if let Some(api) = control_plane {
+                        let _ = api
+                            .report_dirty_record(&DirtyRecordReport {
+                                task_id,
+                                run_id,
+                                fencing_token,
+                                source_db: meta.source_db.clone(),
+                                source_table: meta.source_table.clone(),
+                                reason: err_msg.clone(),
+                                raw_sample: events.first().and_then(|(_, r)| serde_json::to_value(r).ok()),
+                                doris_error_url: None,
+                            })
+                            .await;
+                    }
+                    match config.runtime.write_error_policy {
+                        WriteErrorPolicy::Restart => {
+                            failed_restore.push((key, events));
+                            if first_restart_err.is_none() {
+                                first_restart_err = Some(err);
+                            }
+                        }
+                        WriteErrorPolicy::PartialStop => {
+                            let mut cp = checkpoint.lock().await;
+                            let safe_pause_pos = cp
+                                .tables
+                                .get(&key)
+                                .and_then(|t| t.committed_pos.clone())
+                                .or_else(|| cp.binlog.clone());
+                            if let Some(t) = cp.tables.get_mut(&key) {
+                                t.stage = TableStage::PausedError;
+                                t.last_error = Some(err_msg);
+                                if t.paused_at_pos.is_none() {
+                                    t.paused_at_pos = safe_pause_pos;
+                                }
+                            }
+                            if let Some(rs) = row_skip {
+                                sync_row_skip_from_checkpoint(rs, &cp);
+                            }
+                        }
+                        WriteErrorPolicy::Ignore => {
+                            metrics
+                                .dirty_rows
+                                .fetch_add(events.len() as u64, Ordering::Relaxed);
+                            committed_tables.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        if first_restart_err.is_some() && !precommitted_2pc.is_empty() {
+            if let RealtimeSinkClient::Doris { loader, .. } = sink {
+                abort_precommitted_2pc_concurrent(loader, &precommitted_2pc).await;
+            }
+            for item in precommitted_2pc.drain(..) {
+                failed_restore.push((item.key, item.events));
+            }
+        } else if first_restart_err.is_none() && !precommitted_2pc.is_empty() {
+            if let RealtimeSinkClient::Doris { loader, .. } = sink {
+                commit_precommitted_2pc_batch(
+                    loader,
+                    precommitted_2pc,
+                    &drained_pos,
+                    inc_parallelism,
+                    buffers,
+                    row_skip,
+                    checkpoint,
+                    persist_lock,
+                    wal,
+                    control_plane,
+                    &mut committed_tables,
+                    &mut failed_restore,
+                    &mut first_restart_err,
+                )
+                .await?;
+            }
+        }
+    } else {
+        let mut queue: VecDeque<(String, Vec<(DmlOp, RowRecord)>)> = drained.into_iter().collect();
+        // Track every precommitted 2PC table alongside its events & txn_ids so abort/commit
+        // failure restores ALL uncommitted tables without ever losing buffered rows.
+        let mut precommitted_2pc: Vec<Precommitted2PcTable> = Vec::new();
+
+        while let Some((key, raw_events)) = queue.pop_front() {
+            if raw_events.is_empty() {
+                continue;
+            }
+            let lkey = key.to_ascii_lowercase();
+            let Some(meta) = schemas.read().ok().and_then(|g| g.get(&lkey).cloned()) else {
+                continue;
+            };
+            let events = fold_batch_by_primary_key(
+                raw_events,
+                &meta.target_schema.primary_keys,
+                fold_mode,
+            );
+
+            let write_res = write_events_to_target(
+                task_id,
+                run_id,
+                fencing_token,
+                sink,
+                &meta,
+                &events,
+                config,
+                metrics,
+                control_plane,
+                use_2pc,
+                if use_2pc { drained_pos.as_ref() } else { None },
+            )
+            .await;
+
+            match write_res {
+                Ok(txn_ids) => {
+                    if use_2pc && !txn_ids.is_empty() {
+                        let txns: Vec<(String, String, i64, String)> = txn_ids
+                            .into_iter()
+                            .map(|(tid, lbl)| {
+                                (
+                                    meta.target_db.clone(),
+                                    meta.target_table.clone(),
+                                    tid,
+                                    lbl,
+                                )
+                            })
+                            .collect();
+                        // Guard against duplicate 2PC labels within the same flush batch (CORE-P0-6)
+                        let dup_label = txns.iter().find(|(_, _, _, lbl)| {
+                            !lbl.is_empty()
+                                && precommitted_2pc
+                                    .iter()
+                                    .any(|p| p.txns.iter().any(|(_, _, _, pl)| pl == lbl))
+                        });
+                        if let Some((_, _, _, bad_lbl)) = dup_label {
+                            if let RealtimeSinkClient::Doris { loader, .. } = sink {
+                                abort_precommitted_2pc_concurrent(loader, &precommitted_2pc).await;
+                            }
+                            for item in precommitted_2pc.drain(..) {
+                                failed_restore.push((item.key, item.events));
+                            }
+                            failed_restore.push((key, events));
+                            while let Some((rem_k, rem_evs)) = queue.pop_front() {
+                                if !rem_evs.is_empty() {
+                                    failed_restore.push((rem_k, rem_evs));
+                                }
+                            }
+                            first_restart_err = Some(anyhow!(
+                                "{} Doris 2PC 同批次检测到重复 Label ({})，已中止预提交以防合流丢数",
+                                FATAL_POLICY_PREFIX,
+                                bad_lbl
+                            ));
+                            break;
+                        }
+                        precommitted_2pc.push(Precommitted2PcTable { key, events, txns });
+                    } else {
+                        committed_tables.push(key);
+                    }
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    let non_ignorable = is_non_ignorable_write_error(&err_msg);
+                    if !non_ignorable {
+                        if let Some(api) = control_plane {
+                            let _ = api
+                                .report_dirty_record(&DirtyRecordReport {
+                                    task_id,
+                                    run_id,
+                                    fencing_token,
+                                    source_db: meta.source_db.clone(),
+                                    source_table: meta.source_table.clone(),
+                                    reason: err_msg.clone(),
+                                    raw_sample: events
+                                        .first()
+                                        .and_then(|(_, r)| serde_json::to_value(r).ok()),
+                                    doris_error_url: None,
+                                })
+                                .await;
+                        }
+                    }
+                    let effective_policy = if non_ignorable {
+                        WriteErrorPolicy::Restart
+                    } else {
+                        config.runtime.write_error_policy
+                    };
+                    match effective_policy {
+                        WriteErrorPolicy::Restart => {
+                            // Abort all precommitted 2PC txns (BEFORE commit decision) and restore them + failed + remaining untouched tables
+                            if !precommitted_2pc.is_empty() {
+                                if let RealtimeSinkClient::Doris { loader, .. } = sink {
+                                    abort_precommitted_2pc_concurrent(loader, &precommitted_2pc)
+                                        .await;
+                                }
+                                for item in precommitted_2pc.drain(..) {
+                                    failed_restore.push((item.key, item.events));
+                                }
+                            }
+                            failed_restore.push((key, events));
+                            while let Some((rem_k, rem_evs)) = queue.pop_front() {
+                                if !rem_evs.is_empty() {
+                                    failed_restore.push((rem_k, rem_evs));
+                                }
+                            }
+                            first_restart_err = Some(err);
+                            break;
+                        }
+                        WriteErrorPolicy::PartialStop => {
+                            // Do NOT abort healthy tables' 2PC transactions when isolating one failing table
+                            warn!(
+                                "PartialStop isolating table {}.{} after write error: {}",
+                                meta.source_db, meta.source_table, err_msg
+                            );
+                            let mut cp = checkpoint.lock().await;
+                            let safe_pause_pos = cp
+                                .tables
+                                .get(&key)
+                                .and_then(|t| t.committed_pos.clone())
+                                .or_else(|| cp.binlog.clone());
+                            if let Some(t) = cp.tables.get_mut(&key) {
+                                t.stage = TableStage::PausedError;
+                                t.last_error = Some(err_msg);
+                                if t.paused_at_pos.is_none() {
+                                    t.paused_at_pos = safe_pause_pos;
+                                }
+                            }
+                            if let Some(rs) = row_skip {
+                                sync_row_skip_from_checkpoint(rs, &cp);
+                            }
+                        }
+                        WriteErrorPolicy::Ignore => {
+                            // Do NOT abort healthy tables' 2PC transactions when ignoring one table's error
+                            warn!(
+                                "Ignoring write error on {}.{} per policy: {}",
+                                meta.source_db, meta.source_table, err_msg
+                            );
+                            metrics
+                                .dirty_rows
+                                .fetch_add(events.len() as u64, Ordering::Relaxed);
+                            committed_tables.push(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        if first_restart_err.is_none() && !precommitted_2pc.is_empty() {
+            if let RealtimeSinkClient::Doris { loader, .. } = sink {
+                commit_precommitted_2pc_batch(
+                    loader,
+                    precommitted_2pc,
+                    &drained_pos,
+                    inc_parallelism,
+                    buffers,
+                    row_skip,
+                    checkpoint,
+                    persist_lock,
+                    wal,
+                    control_plane,
+                    &mut committed_tables,
+                    &mut failed_restore,
+                    &mut first_restart_err,
+                )
+                .await?;
+            }
+        }
+    }
+
+    if let Some(err) = first_restart_err {
+        buffers
+            .lock()
+            .await
+            .restore_failed(failed_restore, drained_pos, oldest_read_ts_ms);
+        return Err(err);
+    }
+
+    if let Some(ref dpos) = drained_pos {
+        if !committed_tables.is_empty() {
+            let mut cp = checkpoint.lock().await;
+            for tk in &committed_tables {
+                if let Some(t) = cp.tables.get_mut(tk) {
+                    if t.stage == TableStage::Streaming {
+                        t.committed_pos = Some(dpos.clone());
+                    }
+                }
+            }
+            if let Some(rs) = row_skip {
+                sync_row_skip_from_checkpoint(rs, &cp);
+            }
+        }
+    }
+
+    let rem_rows = buffers.lock().await.total_rows;
+    let bp_x10 = ((rem_rows as u64).saturating_mul(1000) / (adv.sink_max_rows.max(1) as u64)).min(1000);
+    metrics.backpressure_pct_x10.store(bp_x10, Ordering::Relaxed);
+    Ok(FlushOutcome {
+        committed_pos: drained_pos,
+        oldest_read_ts_ms,
+        had_data: true,
+    })
+}
+
+/// Concurrently aborts all precommitted Doris 2PC transactions before any commit decision.
+pub(super) async fn abort_precommitted_2pc_concurrent(
+    loader: &DorisStreamLoader,
+    precommitted: &[Precommitted2PcTable],
+) {
+    let sem = Arc::new(Semaphore::new(8));
+    let mut handles = Vec::new();
+    for item in precommitted {
+        for (db, tbl, tid, lbl) in &item.txns {
+            if let Ok(permit) = sem.clone().acquire_owned().await {
+                let loader_c = loader.clone();
+                let db_c = db.clone();
+                let tbl_c = tbl.clone();
+                let tid_c = *tid;
+                let lbl_c = lbl.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    finish_doris_2pc_abort_one(&loader_c, &db_c, &tbl_c, tid_c, &lbl_c).await;
+                }));
+            }
+        }
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
+/// Durably persists `pending_2pc_txns` (local WAL + strict remote control-plane sync) BEFORE
+/// calling Doris commit, commits all precommitted transactions concurrently (2 persists total
+/// instead of N+1), and safely restores/aborts if the pre-commit persist fails.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn commit_precommitted_2pc_batch(
+    loader: &DorisStreamLoader,
+    mut precommitted_2pc: Vec<Precommitted2PcTable>,
+    drained_pos: &Option<BinlogPosition>,
+    inc_parallelism: usize,
+    buffers: &SharedBuffers,
+    row_skip: Option<&SharedRowSkip>,
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    persist_lock: &Arc<Mutex<()>>,
+    wal: &LocalCheckpointStore,
+    control_plane: Option<&ControlPlaneClient>,
+    committed_tables: &mut Vec<String>,
+    failed_restore: &mut Vec<(String, Vec<(DmlOp, RowRecord)>)>,
+    first_restart_err: &mut Option<anyhow::Error>,
+) -> Result<()> {
+    let wal_txns: Vec<Pending2PcTxn> = precommitted_2pc
+        .iter()
+        .flat_map(|item| {
+            let sk = item.key.clone();
+            item.txns.iter().map(move |(db, tbl, tid, lbl)| Pending2PcTxn {
+                target_db: db.clone(),
+                target_table: tbl.clone(),
+                txn_id: *tid,
+                label: lbl.clone(),
+                source_key: Some(sk.clone()),
+            })
+        })
+        .collect();
+    {
+        let mut cp = checkpoint.lock().await;
+        cp.pending_2pc_txns = wal_txns;
+        cp.pending_2pc_target_pos = drained_pos.clone();
+        cp.pending_2pc_committed_any = false;
+    }
+    // Fail-closed BEFORE commit decision: require BOTH local WAL fsync and remote control-plane sync
+    // so cross-node failover never loses the committed 2PC txn list. On failure, abort all precommitted
+    // txns cleanly and restore buffered rows (zero duplicates, zero data loss).
+    if let Err(persist_err) =
+        persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await
+    {
+        {
+            let mut cp = checkpoint.lock().await;
+            cp.pending_2pc_txns.clear();
+            cp.pending_2pc_target_pos = None;
+            cp.pending_2pc_committed_any = false;
+        }
+        abort_precommitted_2pc_concurrent(loader, &precommitted_2pc).await;
+        for item in precommitted_2pc.drain(..) {
+            failed_restore.push((item.key, item.events));
+        }
+        if first_restart_err.is_none() {
+            *first_restart_err = Some(persist_err);
+        }
+        return Ok(());
+    }
+
+    // Commit decision has been durably recorded: NEVER abort remaining transactions!
+    // Commit all 2PC transactions concurrently (bounded by semaphore) and persist ONCE on completion.
+    let commit_conc = inc_parallelism.clamp(4, 16);
+    let sem = Arc::new(Semaphore::new(commit_conc));
+    let mut commit_handles = Vec::new();
+    let table_keys: Vec<String> = precommitted_2pc.iter().map(|i| i.key.clone()).collect();
+    for item in precommitted_2pc {
+        for (db, tbl, tid, lbl) in item.txns {
+            let permit = sem.clone().acquire_owned().await?;
+            let loader_c = loader.clone();
+            let deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
+            commit_handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                let res =
+                    finish_doris_2pc_commit_one(&loader_c, &db, &tbl, tid, &lbl, deadline).await;
+                (db, tid, lbl, res)
+            }));
+        }
+    }
+
+    let mut first_commit_err: Option<anyhow::Error> = None;
+    let mut succeeded_txns: Vec<(String, i64, String)> = Vec::new();
+    for h in commit_handles {
+        let (db, tid, lbl, res) = h.await.context("2PC commit task panicked")?;
+        match res {
+            Ok(()) => succeeded_txns.push((db, tid, lbl)),
+            Err(e) => {
+                if first_commit_err.is_none() {
+                    first_commit_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_commit_err {
+        if !succeeded_txns.is_empty() {
+            let mut cp = checkpoint.lock().await;
+            cp.pending_2pc_committed_any = true;
+            for (db, tid, lbl) in succeeded_txns {
+                if let Some(idx) = cp
+                    .pending_2pc_txns
+                    .iter()
+                    .position(|p| p.target_db == db && p.txn_id == tid && p.label == lbl)
+                {
+                    cp.pending_2pc_txns.remove(idx);
+                }
+            }
+        }
+        let _ = persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await;
+        return Err(err);
+    }
+
+    committed_tables.extend(table_keys);
+    // All 2PC transactions committed cleanly: clear WAL pending list & promote offset + per-table committed_pos atomically
+    {
+        let active_wms = buffers.lock().await.active_low_watermarks.clone();
+        let mut cp = checkpoint.lock().await;
+        cp.pending_2pc_txns.clear();
+        cp.pending_2pc_target_pos = None;
+        cp.pending_2pc_committed_any = false;
+        if let Some(ref dpos) = drained_pos {
+            let safe_wms = merge_snapshot_low_watermarks(&cp, &active_wms);
+            cp.binlog = Some(compute_safe_global_binlog_pos(dpos, &safe_wms));
+            for tk in committed_tables.iter() {
+                if let Some(t) = cp.tables.get_mut(tk) {
+                    if t.stage == TableStage::Streaming {
+                        t.committed_pos = Some(dpos.clone());
+                    }
+                }
+            }
+        }
+        if let Some(rs) = row_skip {
+            sync_row_skip_from_checkpoint(rs, &cp);
+        }
+    }
+    persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+    Ok(())
+}
+
+/// Splits a batch of `DorisBatchRowRef`s into contiguous `(start, end, is_partial)` slices.
+/// Full-column Insert / Update / Delete rows all share one `is_partial = false` Stream Load
+/// (each row carries its own `__DORIS_DELETE_SIGN__`), while partial-column Update/Delete rows on
+/// Doris Unique MoW tables are isolated into `is_partial = true` slices with identical column lists.
+pub(super) fn plan_doris_stream_load_slices(
+    rows: &[DorisBatchRowRef<'_>],
+    target_is_mow: bool,
+    target_col_cnt: usize,
+) -> Vec<(usize, usize, bool)> {
+    let row_is_partial = |r: &DorisBatchRowRef<'_>| -> bool {
+        target_is_mow && r.op != DmlOp::Insert && r.columns.len() < target_col_cnt
+    };
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    while start < rows.len() {
+        let start_partial = row_is_partial(&rows[start]);
+        let mut end = start + 1;
+        while end < rows.len()
+            && rows[end].columns == rows[start].columns
+            && row_is_partial(&rows[end]) == start_partial
+        {
+            end += 1;
+        }
+        slices.push((start, end, start_partial));
+        start = end;
+    }
+    slices
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_events_to_target(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    sink: &RealtimeSinkClient,
+    meta: &TableRuntimeMeta,
+    events: &[(DmlOp, RowRecord)],
+    config: &RealtimeTaskConfig,
+    metrics: &Arc<SharedMetrics>,
+    control_plane: Option<&ControlPlaneClient>,
+    use_2pc: bool,
+    deterministic_pos: Option<&BinlogPosition>,
+) -> Result<Vec<(i64, String)>> {
+    write_events_to_target_ex(
+        task_id,
+        run_id,
+        fencing_token,
+        sink,
+        meta,
+        events,
+        config,
+        metrics,
+        control_plane,
+        use_2pc,
+        deterministic_pos,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_events_to_target_ex(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    sink: &RealtimeSinkClient,
+    meta: &TableRuntimeMeta,
+    events: &[(DmlOp, RowRecord)],
+    config: &RealtimeTaskConfig,
+    metrics: &Arc<SharedMetrics>,
+    control_plane: Option<&ControlPlaneClient>,
+    use_2pc: bool,
+    deterministic_pos: Option<&BinlogPosition>,
+    snapshot_chunk_id: Option<u64>,
+) -> Result<Vec<(i64, String)>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Enforce local lease deadline before committing any rows to target (P0-6)
+    ensure_lease_valid(control_plane)?;
+
+    if let Some(limiter) = &metrics.rate_limiter {
+        let approx_bytes: usize = events.iter().map(|(_, r)| estimate_row_bytes(r)).sum();
+        if let Some(srx) = &metrics.stop_rx {
+            let mut srx_c = srx.clone();
+            let _ = limiter
+                .acquire_cancellable(events.len(), approx_bytes, &mut srx_c)
+                .await;
+        } else {
+            limiter.acquire(events.len(), approx_bytes).await;
+        }
+    }
+
+    match sink {
+        RealtimeSinkClient::Doris { loader, .. } => {
+            // WeData rule: if target Doris table is DUPLICATE, automatically downgrade upsert -> append
+            let effective_mode = if !meta.target_is_unique && config.target.write_mode == WriteMode::Upsert {
+                WriteMode::Append
+            } else {
+                config.target.write_mode
+            };
+            let doris_rows: Vec<DorisBatchRowRef<'_>> = events
+                .iter()
+                .filter(|(op, _)| effective_mode == WriteMode::Upsert || *op != DmlOp::Delete)
+                .map(|(op, row)| DorisBatchRowRef {
+                    columns: &row.columns,
+                    values: &row.values,
+                    op: *op,
+                })
+                .collect();
+            if doris_rows.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let excl_cnt = meta
+                .override_cfg
+                .as_ref()
+                .map(|o| o.excluded_columns.len())
+                .unwrap_or(0);
+            let expected_full_cols = meta.source_schema.columns.len().saturating_sub(excl_cnt);
+            if meta.target_schema.table_model.as_deref() == Some("UNIQUE_MOR")
+                && effective_mode == WriteMode::Upsert
+                && doris_rows
+                    .iter()
+                    .any(|r| r.op == DmlOp::Update && r.columns.len() < expected_full_cols)
+            {
+                return Err(anyhow!(
+                    "{} 目标 Doris 表 {}.{} 为 UNIQUE_MOR (Merge-on-Read) 模型，不支持 binlog_row_image=MINIMAL/部分列更新（会用 NULL/默认值覆盖未变更列），请改为 MoW 模型或将源库 binlog_row_image 设为 FULL",
+                    FATAL_POLICY_PREFIX,
+                    meta.target_db,
+                    meta.target_table
+                ));
+            }
+
+            // Split contiguous groups ONLY when column list or `partial_columns` requirement changes.
+            // Full-column Insert / Update / Delete rows on Doris Unique tables share the exact same
+            // `partial_columns=false` Stream Load batch (each row carries its own `__DORIS_DELETE_SIGN__`),
+            // avoiding shattering interleaved Insert/Update workloads into 2-row micro-loads.
+            let target_is_mow = meta.target_schema.is_doris_unique_mow();
+            let target_col_cnt = meta.target_schema.columns.len();
+            let slices = plan_doris_stream_load_slices(&doris_rows, target_is_mow, target_col_cnt);
+            let mut txn_ids: Vec<(i64, String)> = Vec::new();
+            for (slice_idx, (start, end, is_partial)) in slices.into_iter().enumerate() {
+                let slice = &doris_rows[start..end];
+                let label = if use_2pc {
+                    if let Some(chunk_id) = snapshot_chunk_id {
+                        let seq = metrics.label_seq.fetch_add(1, Ordering::Relaxed);
+                        format!(
+                            "xsync_snap2pc_{}_{}_{}_{}_{}",
+                            task_id, fencing_token, metrics.boot_id, chunk_id, seq
+                        )
+                    } else {
+                        if deterministic_pos.is_none() {
+                            return Err(anyhow!(
+                                "{} Exactly-Once (2PC) 批次缺少确定性源位点 (drained_pos=None)，拒绝退化为随机标签写入以防重复",
+                                FATAL_POLICY_PREFIX
+                            ));
+                        }
+                        // Deterministic crash-stable label across restarts for Doris Label idempotency (P0-5 / CORE-P0-6)
+                        deterministic_eo_label(
+                            task_id,
+                            config.source.data_source_id,
+                            &meta.source_db,
+                            &meta.source_table,
+                            &meta.target_db,
+                            &meta.target_table,
+                            deterministic_pos,
+                            slice_idx,
+                        )
+                    }
+                } else {
+                    let seq = metrics.label_seq.fetch_add(1, Ordering::Relaxed);
+                    format!(
+                        "xsync_rt_{}_{}_{}_{}",
+                        task_id, fencing_token, metrics.boot_id, seq
+                    )
+                };
+
+                let special_exprs = build_doris_special_column_exprs(&meta.target_schema);
+                let lease_deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
+                let outcome = match loader
+                    .load_batch_refs_with_schema_options_and_deadline(
+                        &meta.target_db,
+                        &meta.target_table,
+                        &label,
+                        slice,
+                        effective_mode,
+                        meta.target_is_unique,
+                        use_2pc,
+                        is_partial,
+                        if special_exprs.is_empty() {
+                            None
+                        } else {
+                            Some(&special_exprs)
+                        },
+                        lease_deadline,
+                    )
+                    .await
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if use_2pc && !txn_ids.is_empty() {
+                            for (tid, lbl) in &txn_ids {
+                                finish_doris_2pc_abort_one(
+                                    loader,
+                                    &meta.target_db,
+                                    &meta.target_table,
+                                    *tid,
+                                    lbl,
+                                )
+                                    .await;
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+                metrics
+                    .rows_written
+                    .fetch_add(outcome.response.number_loaded_rows, Ordering::Relaxed);
+                metrics
+                    .bytes_written
+                    .fetch_add(outcome.bytes_sent, Ordering::Relaxed);
+                if outcome.response.number_filtered_rows > 0 {
+                    metrics
+                        .dirty_rows
+                        .fetch_add(outcome.response.number_filtered_rows, Ordering::Relaxed);
+                    if let Some(api) = control_plane {
+                        let _ = api
+                            .report_dirty_record(&DirtyRecordReport {
+                                task_id,
+                                run_id,
+                                fencing_token,
+                                source_db: meta.source_db.clone(),
+                                source_table: meta.source_table.clone(),
+                                reason: outcome
+                                    .error_detail
+                                    .unwrap_or_else(|| "Doris Stream Load filtered rows".to_string()),
+                                raw_sample: None,
+                                doris_error_url: outcome.response.error_url,
+                            })
+                            .await;
+                    }
+                }
+                if use_2pc {
+                    let existing = outcome
+                        .response
+                        .existing_job_status
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    let already_committed = outcome
+                        .response
+                        .status
+                        .eq_ignore_ascii_case("Label Already Exists")
+                        && matches!(existing.as_str(), "FINISHED" | "VISIBLE" | "COMMITTED");
+                    if !already_committed {
+                        let actual_label = if outcome.response.label.trim().is_empty() {
+                            label
+                        } else {
+                            outcome.response.label.clone()
+                        };
+                        txn_ids.push((outcome.response.txn_id, actual_label));
+                    }
+                }
+            }
+            Ok(txn_ids)
+        }
+        RealtimeSinkClient::Mysql(mc) => {
+            let approx_bytes: u64 = events
+                .iter()
+                .map(|(_, r)| estimate_row_bytes(r) as u64)
+                .sum();
+            let isolate = config.runtime.write_error_policy == WriteErrorPolicy::Ignore;
+            let lease_deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
+            let rep = write_mysql_batch_with_schema_and_deadline(
+                mc,
+                &meta.target_db,
+                &meta.target_table,
+                &meta.target_schema.primary_keys,
+                events,
+                config.target.write_mode,
+                isolate,
+                Some(&meta.target_schema),
+                lease_deadline,
+            )
+            .await?;
+            metrics
+                .rows_written
+                .fetch_add(rep.written_rows, Ordering::Relaxed);
+            metrics
+                .bytes_written
+                .fetch_add(approx_bytes, Ordering::Relaxed);
+            metrics
+                .dirty_rows
+                .fetch_add(rep.dirty_rows.len() as u64, Ordering::Relaxed);
+            if !rep.dirty_rows.is_empty() {
+                if let Some(api) = control_plane {
+                    for dr in rep.dirty_rows.iter().take(5) {
+                        let _ = api
+                            .report_dirty_record(&DirtyRecordReport {
+                                task_id,
+                                run_id,
+                                fencing_token,
+                                source_db: meta.source_db.clone(),
+                                source_table: meta.source_table.clone(),
+                                reason: dr.error.clone(),
+                                raw_sample: serde_json::to_value(&dr.row).ok(),
+                                doris_error_url: None,
+                            })
+                            .await;
+                    }
+                }
+            }
+            Ok(Vec::new())
+        }
+        RealtimeSinkClient::Generic { sink: gs, .. } => {
+            let approx_bytes: u64 = events
+                .iter()
+                .map(|(_, r)| estimate_row_bytes(r) as u64)
+                .sum();
+            let isolate = config.runtime.write_error_policy == WriteErrorPolicy::Ignore;
+            let res = rustcdc_protocol::ResourceId::new(&meta.target_db, &meta.target_table);
+            let outcome = gs
+                .write_batch(
+                    &res,
+                    events,
+                    config.target.write_mode,
+                    Some(&meta.target_schema),
+                    isolate,
+                )
+                .await?;
+            metrics
+                .rows_written
+                .fetch_add(outcome.written_rows, Ordering::Relaxed);
+            let eff_bytes = if outcome.bytes_written > 0 {
+                outcome.bytes_written
+            } else {
+                approx_bytes
+            };
+            metrics
+                .bytes_written
+                .fetch_add(eff_bytes, Ordering::Relaxed);
+            if !outcome.dirty_rows.is_empty() {
+                metrics
+                    .dirty_rows
+                    .fetch_add(outcome.dirty_rows.len() as u64, Ordering::Relaxed);
+                if let Some(api) = control_plane {
+                    for (row, err) in outcome.dirty_rows.iter().take(5) {
+                        let _ = api
+                            .report_dirty_record(&DirtyRecordReport {
+                                task_id,
+                                run_id,
+                                fencing_token,
+                                source_db: meta.source_db.clone(),
+                                source_table: meta.source_table.clone(),
+                                reason: err.clone(),
+                                raw_sample: serde_json::to_value(row).ok(),
+                                doris_error_url: outcome.extra_error_url.clone(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+

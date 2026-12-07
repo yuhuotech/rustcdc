@@ -1,0 +1,1211 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    Realtime,
+    Offline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskType {
+    WholeDb,
+    SingleTable,
+    Sharding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineType {
+    Mysql,
+    Doris,
+    Elasticsearch,
+    Kafka,
+    Cos,
+    Postgres,
+    Mongodb,
+    Redis,
+}
+
+impl EngineType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EngineType::Mysql => "mysql",
+            EngineType::Doris => "doris",
+            EngineType::Elasticsearch => "elasticsearch",
+            EngineType::Kafka => "kafka",
+            EngineType::Cos => "cos",
+            EngineType::Postgres => "postgres",
+            EngineType::Mongodb => "mongodb",
+            EngineType::Redis => "redis",
+        }
+    }
+
+    pub fn is_relational_sql(&self) -> bool {
+        matches!(self, EngineType::Mysql | EngineType::Doris | EngineType::Postgres)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableScopeMode {
+    AllDatabases,
+    SelectedTables,
+    SelectedDatabases,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadMode {
+    FullAndIncremental,
+    IncrementalOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupMode {
+    Initial,
+    LatestOffset,
+    Timestamp,
+    SpecificOffset,
+    Gtid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsistencySemantics {
+    AtLeastOnce,
+    ExactlyOnce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DmlOp {
+    Insert,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    Upsert,
+    Append,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameMatchStrategy {
+    SameAsSource,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseStrategy {
+    KeepSource,
+    Upper,
+    Lower,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceAllocMode {
+    Fixed,
+    ByPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DdlAction {
+    AutoApply,
+    Ignore,
+    ErrorStop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DdlErrorPolicy {
+    AllError,
+    IgnoreIfConsistent,
+    IgnoreIfCompatible,
+    IgnoreAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteErrorPolicy {
+    Restart,
+    PartialStop,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileMode {
+    RowCount,
+    Checksum,
+    SampleRowDiff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyThresholdUnit {
+    Rows,
+    Percent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitUnit {
+    RowsPerSec,
+    MbPerSec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfDependency {
+    SerialOnSuccess,
+    WaitPreviousFinish,
+    Parallel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotNullEnforcer {
+    Drop,
+    Error,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpsertMaterialize {
+    None,
+    Auto,
+    Force,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DorisIncrementalMode {
+    WatermarkPoll,
+    DorisBinlog,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatabaseTableRule {
+    #[serde(default)]
+    pub data_source_id: Option<i64>,
+    pub database: String,
+    #[serde(default = "default_match_all_regex")]
+    pub table_regex: String,
+    #[serde(default)]
+    pub exclude_table_regex: Option<String>,
+}
+
+fn default_match_all_regex() -> String {
+    ".*".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelectedTableRef {
+    #[serde(default)]
+    pub data_source_id: Option<i64>,
+    pub database: String,
+    pub table: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartupPosition {
+    #[serde(default = "default_startup_mode")]
+    pub mode: StartupMode,
+    #[serde(default)]
+    pub timestamp_ms: Option<i64>,
+    #[serde(default)]
+    pub binlog_file: Option<String>,
+    #[serde(default)]
+    pub binlog_pos: Option<u64>,
+    #[serde(default)]
+    pub gtid_set: Option<String>,
+}
+
+fn default_startup_mode() -> StartupMode {
+    StartupMode::Initial
+}
+
+impl Default for StartupPosition {
+    fn default() -> Self {
+        Self {
+            mode: StartupMode::Initial,
+            timestamp_ms: None,
+            binlog_file: None,
+            binlog_pos: None,
+            gtid_set: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DorisSourceIncrementalConfig {
+    #[serde(default = "default_doris_inc_mode")]
+    pub mode: DorisIncrementalMode,
+    #[serde(default)]
+    pub watermark_column: Option<String>,
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_lookback_secs")]
+    pub lookback_window_secs: u64,
+}
+
+fn default_doris_inc_mode() -> DorisIncrementalMode {
+    DorisIncrementalMode::WatermarkPoll
+}
+fn default_poll_interval_secs() -> u64 {
+    5
+}
+fn default_lookback_secs() -> u64 {
+    60
+}
+
+impl Default for DorisSourceIncrementalConfig {
+    fn default() -> Self {
+        Self {
+            mode: DorisIncrementalMode::WatermarkPoll,
+            watermark_column: None,
+            poll_interval_secs: 5,
+            lookback_window_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RealtimeSourceConfig {
+    pub engine_type: EngineType,
+    pub data_source_id: i64,
+    #[serde(default)]
+    pub extra_data_source_ids: Vec<i64>,
+    #[serde(default = "default_scope_mode")]
+    pub scope_mode: TableScopeMode,
+    #[serde(default)]
+    pub database_rules: Vec<DatabaseTableRule>,
+    #[serde(default)]
+    pub selected_tables: Vec<SelectedTableRef>,
+    #[serde(default = "default_read_mode")]
+    pub read_mode: ReadMode,
+    #[serde(default)]
+    pub startup_position: StartupPosition,
+    #[serde(default = "default_consistency")]
+    pub consistency: ConsistencySemantics,
+    /// DML operations to FILTER OUT (drop). Empty = sync all insert/update/delete.
+    #[serde(default)]
+    pub filtered_ops: Vec<DmlOp>,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    #[serde(default)]
+    pub sync_ghost_temp_tables: bool,
+    /// Max rows fetched per MySQL snapshot SELECT query (`ORDER BY pk ASC LIMIT N`),
+    /// independent of `scan.incremental.snapshot.chunk.size` (which controls chunk planning).
+    #[serde(default = "default_snapshot_fetch_size")]
+    pub snapshot_fetch_size: usize,
+    #[serde(default)]
+    pub doris_incremental: Option<DorisSourceIncrementalConfig>,
+    #[serde(default)]
+    pub advanced_params: BTreeMap<String, String>,
+}
+
+fn default_scope_mode() -> TableScopeMode {
+    TableScopeMode::SelectedDatabases
+}
+fn default_read_mode() -> ReadMode {
+    ReadMode::FullAndIncremental
+}
+fn default_consistency() -> ConsistencySemantics {
+    ConsistencySemantics::AtLeastOnce
+}
+fn default_timezone() -> String {
+    "Asia/Shanghai".to_string()
+}
+fn default_snapshot_fetch_size() -> usize {
+    10_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SystemMetadataConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub include_processing_time: bool,
+    #[serde(default = "default_processing_time_col")]
+    pub processing_time_column: String,
+    #[serde(default)]
+    pub include_op_type: bool,
+    #[serde(default)]
+    pub include_event_time: bool,
+    #[serde(default)]
+    pub include_source_db: bool,
+    #[serde(default)]
+    pub include_source_table: bool,
+    #[serde(default)]
+    pub include_source_ds_id: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_processing_time_col() -> String {
+    "_rustcdc_ingest_time".to_string()
+}
+
+impl Default for SystemMetadataConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            include_processing_time: true,
+            processing_time_column: default_processing_time_col(),
+            include_op_type: false,
+            include_event_time: false,
+            include_source_db: false,
+            include_source_table: false,
+            include_source_ds_id: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableMappingOverride {
+    pub source_db: String,
+    pub source_table: String,
+    #[serde(default)]
+    pub target_db: Option<String>,
+    #[serde(default)]
+    pub target_table: Option<String>,
+    #[serde(default)]
+    pub custom_primary_keys: Vec<String>,
+    #[serde(default)]
+    pub column_type_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub excluded_columns: Vec<String>,
+    #[serde(default)]
+    pub buckets: Option<String>,
+    #[serde(default)]
+    pub where_filter: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RealtimeTargetConfig {
+    pub engine_type: EngineType,
+    pub data_source_id: i64,
+    #[serde(default = "default_write_mode")]
+    pub write_mode: WriteMode,
+    #[serde(default = "default_name_match")]
+    pub db_match_strategy: NameMatchStrategy,
+    #[serde(default)]
+    pub custom_db_name: Option<String>,
+    #[serde(default = "default_name_match")]
+    pub table_match_strategy: NameMatchStrategy,
+    #[serde(default)]
+    pub custom_table_template: Option<String>,
+    #[serde(default = "default_case_strategy")]
+    pub case_strategy: CaseStrategy,
+    #[serde(default)]
+    pub system_metadata: SystemMetadataConfig,
+    #[serde(default)]
+    pub table_overrides: Vec<TableMappingOverride>,
+    /// Single-table realtime mode explicit column mapping
+    #[serde(default)]
+    pub field_mappings: Vec<FieldMappingItem>,
+    #[serde(default)]
+    pub advanced_params: BTreeMap<String, String>,
+}
+
+fn default_write_mode() -> WriteMode {
+    WriteMode::Upsert
+}
+fn default_name_match() -> NameMatchStrategy {
+    NameMatchStrategy::SameAsSource
+}
+fn default_case_strategy() -> CaseStrategy {
+    CaseStrategy::KeepSource
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableReconcileOverride {
+    pub source_db: String,
+    pub source_table: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub sync_primary_keys: Vec<String>,
+    #[serde(default)]
+    pub mode: Option<ReconcileMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconcileConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_reconcile_mode")]
+    pub mode: ReconcileMode,
+    #[serde(default)]
+    pub schedule_cron: Option<String>,
+    #[serde(default = "default_reconcile_tolerance_secs")]
+    pub lag_tolerance_secs: u64,
+    #[serde(default = "default_reconcile_concurrency")]
+    pub max_concurrency: u32,
+    #[serde(default)]
+    pub table_overrides: Vec<TableReconcileOverride>,
+}
+
+fn default_reconcile_mode() -> ReconcileMode {
+    ReconcileMode::RowCount
+}
+fn default_reconcile_tolerance_secs() -> u64 {
+    120
+}
+fn default_reconcile_concurrency() -> u32 {
+    2
+}
+
+impl Default for ReconcileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: ReconcileMode::RowCount,
+            schedule_cron: None,
+            lag_tolerance_secs: 120,
+            max_concurrency: 2,
+            table_overrides: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PhaseResourceSpec {
+    #[serde(default = "default_jm_cu")]
+    pub manager_spec: f64,
+    #[serde(default = "default_tm_cu")]
+    pub worker_spec: f64,
+    #[serde(default = "default_parallelism")]
+    pub parallelism: u32,
+}
+
+fn default_jm_cu() -> f64 {
+    1.0
+}
+fn default_tm_cu() -> f64 {
+    1.5
+}
+fn default_parallelism() -> u32 {
+    2
+}
+
+impl Default for PhaseResourceSpec {
+    fn default() -> Self {
+        Self {
+            manager_spec: 1.0,
+            worker_spec: 1.5,
+            parallelism: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DdlPolicyConfig {
+    #[serde(default = "default_auto_apply")]
+    pub create_table: DdlAction,
+    #[serde(default = "default_ignore")]
+    pub drop_table: DdlAction,
+    #[serde(default = "default_ignore")]
+    pub rename_table: DdlAction,
+    #[serde(default = "default_ignore")]
+    pub truncate_table: DdlAction,
+    #[serde(default = "default_auto_apply")]
+    pub add_column: DdlAction,
+    #[serde(default = "default_auto_apply")]
+    pub drop_column: DdlAction,
+    #[serde(default = "default_auto_apply")]
+    pub rename_column: DdlAction,
+    #[serde(default = "default_auto_apply")]
+    pub modify_column_type: DdlAction,
+    #[serde(default = "default_auto_apply")]
+    pub sync_default_value: DdlAction,
+    #[serde(default = "default_ddl_error_policy")]
+    pub error_policy: DdlErrorPolicy,
+}
+
+fn default_auto_apply() -> DdlAction {
+    DdlAction::AutoApply
+}
+fn default_ignore() -> DdlAction {
+    DdlAction::Ignore
+}
+fn default_ddl_error_policy() -> DdlErrorPolicy {
+    DdlErrorPolicy::AllError
+}
+
+impl Default for DdlPolicyConfig {
+    fn default() -> Self {
+        Self {
+            create_table: DdlAction::AutoApply,
+            drop_table: DdlAction::Ignore,
+            rename_table: DdlAction::Ignore,
+            truncate_table: DdlAction::Ignore,
+            add_column: DdlAction::AutoApply,
+            drop_column: DdlAction::AutoApply,
+            rename_column: DdlAction::AutoApply,
+            modify_column_type: DdlAction::AutoApply,
+            sync_default_value: DdlAction::AutoApply,
+            error_policy: DdlErrorPolicy::AllError,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RealtimeRuntimeConfig {
+    #[serde(default = "default_alloc_mode")]
+    pub resource_alloc_mode: ResourceAllocMode,
+    #[serde(default)]
+    pub snapshot_resource: PhaseResourceSpec,
+    #[serde(default)]
+    pub incremental_resource: PhaseResourceSpec,
+    #[serde(default)]
+    pub ddl_policy: DdlPolicyConfig,
+    #[serde(default = "default_checkpoint_secs")]
+    pub checkpoint_interval_secs: u64,
+    #[serde(default = "default_write_error_policy")]
+    pub write_error_policy: WriteErrorPolicy,
+    /// -1 = unlimited restarts with exponential backoff; 0 = never restart; >0 = max restarts
+    #[serde(default = "default_max_restarts")]
+    pub max_restart_attempts: i32,
+    /// Alert threshold in seconds for business/transport lag (default 600s; 0 disables lag alert).
+    #[serde(default = "default_lag_alert_threshold_secs")]
+    pub lag_alert_threshold_secs: u64,
+    #[serde(default)]
+    pub advanced_params: BTreeMap<String, String>,
+}
+
+fn default_alloc_mode() -> ResourceAllocMode {
+    ResourceAllocMode::ByPhase
+}
+fn default_checkpoint_secs() -> u64 {
+    10
+}
+fn default_write_error_policy() -> WriteErrorPolicy {
+    WriteErrorPolicy::Restart
+}
+fn default_max_restarts() -> i32 {
+    -1
+}
+fn default_lag_alert_threshold_secs() -> u64 {
+    600
+}
+
+impl Default for RealtimeRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            resource_alloc_mode: ResourceAllocMode::ByPhase,
+            snapshot_resource: PhaseResourceSpec::default(),
+            incremental_resource: PhaseResourceSpec::default(),
+            ddl_policy: DdlPolicyConfig::default(),
+            checkpoint_interval_secs: 60,
+            write_error_policy: WriteErrorPolicy::Restart,
+            max_restart_attempts: -1,
+            lag_alert_threshold_secs: 600,
+            advanced_params: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RealtimeTaskConfig {
+    pub task_type: TaskType,
+    pub source: RealtimeSourceConfig,
+    pub target: RealtimeTargetConfig,
+    #[serde(default)]
+    pub reconcile: ReconcileConfig,
+    #[serde(default)]
+    pub runtime: RealtimeRuntimeConfig,
+}
+
+// ==================== OFFLINE SYNC CONFIG ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FieldMappingItem {
+    #[serde(default)]
+    pub source_column: Option<String>,
+    #[serde(default)]
+    pub source_type: Option<String>,
+    /// Optional constant or expression value when source_column is None (e.g. "${yyyyMMdd}", "NOW()")
+    #[serde(default)]
+    pub constant_expr: Option<String>,
+    pub target_column: String,
+    #[serde(default)]
+    pub target_type: Option<String>,
+    /// Optional transform expression (trim, upper, lower, date_format:..., default:...)
+    #[serde(default)]
+    pub transform: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflineSourceConfig {
+    pub engine_type: EngineType,
+    pub data_source_id: i64,
+    pub database: String,
+    pub table: String,
+    #[serde(default)]
+    pub split_pk: Option<String>,
+    #[serde(default)]
+    pub where_clause: Option<String>,
+    #[serde(default)]
+    pub advanced_params: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflineTargetConfig {
+    pub engine_type: EngineType,
+    pub data_source_id: i64,
+    #[serde(default = "default_write_target_mode")]
+    pub write_target_mode: String, // "single_table" | "sharding"
+    pub database: String,
+    pub table: String,
+    #[serde(default)]
+    pub truncate_before_write: bool,
+    #[serde(default = "default_offline_write_mode")]
+    pub write_mode: WriteMode,
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    #[serde(default)]
+    pub pre_sql: Option<String>,
+    #[serde(default)]
+    pub post_sql: Option<String>,
+    #[serde(default)]
+    pub auto_create_table: bool,
+    #[serde(default)]
+    pub advanced_params: BTreeMap<String, String>,
+}
+
+fn default_write_target_mode() -> String {
+    "single_table".to_string()
+}
+fn default_offline_write_mode() -> WriteMode {
+    WriteMode::Append
+}
+fn default_batch_size() -> usize {
+    1024
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OfflineChannelConfig {
+    #[serde(default)]
+    pub dirty_threshold: f64,
+    #[serde(default = "default_dirty_unit")]
+    pub dirty_threshold_unit: DirtyThresholdUnit,
+    #[serde(default = "default_one")]
+    pub concurrency: u32,
+    /// -1 means unlimited
+    #[serde(default = "default_unlimited_rate")]
+    pub rate_limit: i64,
+    #[serde(default = "default_rate_unit")]
+    pub rate_limit_unit: RateLimitUnit,
+}
+
+fn default_dirty_unit() -> DirtyThresholdUnit {
+    DirtyThresholdUnit::Rows
+}
+fn default_one() -> u32 {
+    1
+}
+fn default_unlimited_rate() -> i64 {
+    -1
+}
+fn default_rate_unit() -> RateLimitUnit {
+    RateLimitUnit::RowsPerSec
+}
+
+impl Default for OfflineChannelConfig {
+    fn default() -> Self {
+        Self {
+            dirty_threshold: 0.0,
+            dirty_threshold_unit: DirtyThresholdUnit::Rows,
+            concurrency: 1,
+            rate_limit: -1,
+            rate_limit_unit: RateLimitUnit::RowsPerSec,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflineScheduleConfig {
+    #[serde(default = "default_schedule_type")]
+    pub schedule_type: String, // "periodic" | "once"
+    #[serde(default)]
+    pub effective_start_date: Option<String>,
+    #[serde(default)]
+    pub effective_end_date: Option<String>,
+    #[serde(default = "default_cycle")]
+    pub cycle: String, // "minute" | "hour" | "day" | "week" | "month" | "cron"
+    #[serde(default)]
+    pub execution_time: Option<String>, // e.g. "01:20"
+    #[serde(default)]
+    pub cron_expression: Option<String>,
+    #[serde(default = "default_self_dep")]
+    pub self_dependency: SelfDependency,
+    #[serde(default = "default_retry_wait_mins")]
+    pub retry_wait_minutes: u32,
+    #[serde(default = "default_retry_times")]
+    pub max_retries: u32,
+}
+
+fn default_schedule_type() -> String {
+    "periodic".to_string()
+}
+fn default_cycle() -> String {
+    "day".to_string()
+}
+fn default_self_dep() -> SelfDependency {
+    SelfDependency::SerialOnSuccess
+}
+fn default_retry_wait_mins() -> u32 {
+    5
+}
+fn default_retry_times() -> u32 {
+    5
+}
+
+impl Default for OfflineScheduleConfig {
+    fn default() -> Self {
+        Self {
+            schedule_type: "periodic".to_string(),
+            effective_start_date: None,
+            effective_end_date: None,
+            cycle: "day".to_string(),
+            execution_time: Some("00:00".to_string()),
+            cron_expression: Some("0 0 0 * * ? *".to_string()),
+            self_dependency: SelfDependency::SerialOnSuccess,
+            retry_wait_minutes: 5,
+            max_retries: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OfflineTaskConfig {
+    pub source: OfflineSourceConfig,
+    pub target: OfflineTargetConfig,
+    #[serde(default)]
+    pub field_mappings: Vec<FieldMappingItem>,
+    #[serde(default)]
+    pub schedule_params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub channel: OfflineChannelConfig,
+    #[serde(default)]
+    pub reconcile: ReconcileConfig,
+    #[serde(default)]
+    pub schedule: OfflineScheduleConfig,
+}
+
+// ==================== PARSED ADVANCED PARAMETERS ====================
+
+/// Strongly-typed interpretation of WeData-compatible `key=value` advanced parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectiveAdvancedParams {
+    pub snapshot_chunk_size: usize,
+    pub newly_added_table_enabled: bool,
+    pub multi_table_key_columns: BTreeMap<String, String>,
+    pub heartbeat_interval_ms: u64,
+    pub server_id: Option<u32>,
+    pub server_id_range: Option<(u32, u32)>,
+    pub managed_memory_fraction: f64,
+    pub upsert_materialize: UpsertMaterialize,
+    pub not_null_enforcer: NotNullEnforcer,
+    pub timestamp_precision: Option<u8>,
+    pub sql_mode: Option<String>,
+    pub session_sqls: Vec<String>,
+    pub sink_max_rows: usize,
+    pub sink_max_bytes: usize,
+    pub sink_flush_interval_ms: u64,
+    pub doris_stream_load_props: BTreeMap<String, String>,
+    pub doris_buckets: String,
+    pub doris_replication_num: Option<u32>,
+    pub doris_redirect_host_override: Option<String>,
+    pub query_timeout_secs: u64,
+    pub fetch_size: usize,
+    pub foreign_key_checks: Option<bool>,
+    pub rate_limit_rows_per_sec: Option<i64>,
+    pub rate_limit_mb_per_sec: Option<i64>,
+    pub atomic_swap: bool,
+    pub allow_legacy_schema_fallback: bool,
+}
+
+impl Default for EffectiveAdvancedParams {
+    fn default() -> Self {
+        Self {
+            snapshot_chunk_size: 20_000,
+            newly_added_table_enabled: true,
+            multi_table_key_columns: BTreeMap::new(),
+            heartbeat_interval_ms: 30_000,
+            server_id: None,
+            server_id_range: None,
+            managed_memory_fraction: 0.1,
+            upsert_materialize: UpsertMaterialize::None,
+            not_null_enforcer: NotNullEnforcer::Drop,
+            timestamp_precision: None,
+            sql_mode: None,
+            session_sqls: Vec::new(),
+            sink_max_rows: 50_000,
+            sink_max_bytes: 64 * 1024 * 1024,
+            sink_flush_interval_ms: 3_000,
+            doris_stream_load_props: BTreeMap::new(),
+            doris_buckets: "10".to_string(),
+            doris_replication_num: None,
+            doris_redirect_host_override: None,
+            query_timeout_secs: 3600,
+            fetch_size: 10_000,
+            foreign_key_checks: None,
+            rate_limit_rows_per_sec: None,
+            rate_limit_mb_per_sec: None,
+            atomic_swap: false,
+            allow_legacy_schema_fallback: false,
+        }
+    }
+}
+
+impl EffectiveAdvancedParams {
+    /// Merge multiple parameter maps (e.g. source, target, runtime) in priority order.
+    pub fn from_maps(maps: &[&BTreeMap<String, String>]) -> Self {
+        let mut eff = Self::default();
+        for map in maps {
+            for (raw_k, raw_v) in *map {
+                let k = raw_k.trim();
+                let v = raw_v.trim();
+                match k {
+                    "scan.incremental.snapshot.chunk.size" => {
+                        if let Ok(n) = v.parse::<usize>() {
+                            if n > 0 {
+                                eff.snapshot_chunk_size = n;
+                            }
+                        }
+                    }
+                    "scan.newly-added-table.enabled" => {
+                        eff.newly_added_table_enabled = v.eq_ignore_ascii_case("true") || v == "1";
+                    }
+                    "scan.incremental.snapshot.chunk.multi-table-key-columns" => {
+                        for entry in v.split(',') {
+                            if let Some((tbl, col)) = entry.split_once(':') {
+                                let t = tbl.trim();
+                                let c = col.trim();
+                                if !t.is_empty() && !c.is_empty() {
+                                    eff.multi_table_key_columns
+                                        .insert(t.to_string(), c.to_string());
+                                }
+                            }
+                        }
+                    }
+                    "heartbeat.interval.ms" => {
+                        if let Ok(ms) = v.parse::<u64>() {
+                            if ms >= 1000 {
+                                eff.heartbeat_interval_ms = ms;
+                            }
+                        }
+                    }
+                    "server-id" => {
+                        if let Some((a, b)) = v.split_once('-') {
+                            if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                                let lo = lo.max(1);
+                                let hi = hi.max(lo);
+                                eff.server_id = Some(lo);
+                                eff.server_id_range = Some((lo, hi));
+                            }
+                        } else if let Ok(id) = v.parse::<u32>() {
+                            if id > 0 {
+                                eff.server_id = Some(id);
+                                eff.server_id_range = None;
+                            }
+                        }
+                    }
+                    "taskmanager.memory.managed.fraction" => {
+                        if let Ok(f) = v.parse::<f64>() {
+                            if (0.01..=0.9).contains(&f) {
+                                eff.managed_memory_fraction = f;
+                            }
+                        }
+                    }
+                    "table.exec.sink.upsert-materialize" => {
+                        eff.upsert_materialize = match v.to_ascii_uppercase().as_str() {
+                            "AUTO" => UpsertMaterialize::Auto,
+                            "FORCE" => UpsertMaterialize::Force,
+                            _ => UpsertMaterialize::None,
+                        };
+                    }
+                    "table.exec.sink.not-null-enforcer" => {
+                        eff.not_null_enforcer = match v.to_ascii_uppercase().as_str() {
+                            "ERROR" => NotNullEnforcer::Error,
+                            "DEFAULT" => NotNullEnforcer::Default,
+                            _ => NotNullEnforcer::Drop,
+                        };
+                    }
+                    "timestamp.precision" => {
+                        // Supports "TIMESTAMP(2)", "DATETIME2(3)", "2", etc.
+                        let inner = if let (Some(l), Some(r)) = (v.find('('), v.rfind(')')) {
+                            if l + 1 < r {
+                                v[l + 1..r].trim()
+                            } else {
+                                v
+                            }
+                        } else {
+                            v
+                        };
+                        if let Ok(p) = inner.parse::<u8>() {
+                            if p <= 6 {
+                                eff.timestamp_precision = Some(p);
+                            }
+                        }
+                    }
+                    "sql_mode" => {
+                        if !v.is_empty() {
+                            eff.sql_mode = Some(v.to_string());
+                        }
+                    }
+                    "session" => {
+                        if let Ok(arr) = serde_json::from_str::<Vec<String>>(v) {
+                            eff.session_sqls.extend(arr);
+                        } else if !v.is_empty() {
+                            eff.session_sqls.push(v.to_string());
+                        }
+                    }
+                    "sink.buffer-flush.max-rows" => {
+                        if let Ok(n) = v.parse::<usize>() {
+                            if n > 0 {
+                                eff.sink_max_rows = n;
+                            }
+                        }
+                    }
+                    "sink.buffer-flush.max-bytes" => {
+                        if let Ok(n) = v.parse::<usize>() {
+                            if n >= 1024 {
+                                eff.sink_max_bytes = n;
+                            }
+                        }
+                    }
+                    "sink.buffer-flush.interval" => {
+                        let lower = v.to_ascii_lowercase();
+                        let (num_str, mult) = if let Some(s) = lower.strip_suffix("ms") {
+                            (s.trim(), 1.0_f64)
+                        } else if let Some(s) = lower.strip_suffix('s') {
+                            (s.trim(), 1_000.0_f64)
+                        } else if let Some(s) = lower.strip_suffix('m') {
+                            (s.trim(), 60_000.0_f64)
+                        } else {
+                            (lower.as_str(), 1.0_f64)
+                        };
+                        if let Ok(num) = num_str.parse::<f64>() {
+                            if num.is_finite() && num >= 0.0 {
+                                let ms_f = (num * mult).round();
+                                if (100.0..=(3_600_000.0 * 24.0)).contains(&ms_f) {
+                                    eff.sink_flush_interval_ms = ms_f as u64;
+                                }
+                            }
+                        }
+                    }
+                    "table.buckets" => {
+                        if !v.is_empty() {
+                            eff.doris_buckets = v.to_string();
+                        }
+                    }
+                    "table.replication_num" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            if n > 0 {
+                                eff.doris_replication_num = Some(n);
+                            }
+                        }
+                    }
+                    "doris.redirect.host" => {
+                        if !v.is_empty() {
+                            eff.doris_redirect_host_override = Some(v.to_string());
+                        }
+                    }
+                    "queryTimeout" | "query_timeout" => {
+                        if let Ok(n) = v.parse::<u64>() {
+                            if n > 0 {
+                                eff.query_timeout_secs = n;
+                            }
+                        }
+                    }
+                    "fetchSize" | "fetch_size" => {
+                        if let Ok(n) = v.parse::<usize>() {
+                            if n > 0 {
+                                eff.fetch_size = n;
+                            }
+                        }
+                    }
+                    other if other.starts_with("sink.properties.") => {
+                        let prop_key = other.trim_start_matches("sink.properties.");
+                        if !prop_key.is_empty() {
+                            eff.doris_stream_load_props
+                                .insert(prop_key.to_string(), v.to_string());
+                        }
+                    }
+                    "max_filter_ratio" | "strict_mode" | "timeout" | "load_mem_limit"
+                    | "exec_mem_limit" | "group_commit" => {
+                        eff.doris_stream_load_props
+                            .insert(k.to_string(), v.to_string());
+                    }
+                    "foreign_key_checks" => {
+                        let lv = v.to_ascii_lowercase();
+                        if matches!(lv.as_str(), "0" | "false" | "off") {
+                            eff.foreign_key_checks = Some(false);
+                        } else if matches!(lv.as_str(), "1" | "true" | "on") {
+                            eff.foreign_key_checks = Some(true);
+                        }
+                    }
+                    "sink.rate-limit.rows-per-sec" | "scan.rate-limit.rows-per-sec" => {
+                        if let Ok(n) = v.parse::<i64>() {
+                            if n > 0 {
+                                eff.rate_limit_rows_per_sec = Some(n);
+                            }
+                        }
+                    }
+                    "sink.rate-limit.mb-per-sec" | "scan.rate-limit.mb-per-sec" => {
+                        if let Ok(n) = v.parse::<i64>() {
+                            if n > 0 {
+                                eff.rate_limit_mb_per_sec = Some(n);
+                            }
+                        }
+                    }
+                    "sink.atomic-swap" | "atomic_swap" => {
+                        eff.atomic_swap = v.eq_ignore_ascii_case("true") || v == "1";
+                    }
+                    "allow-legacy-schema-fallback" | "allow_legacy_schema_fallback" => {
+                        eff.allow_legacy_schema_fallback =
+                            v.eq_ignore_ascii_case("true") || v == "1";
+                    }
+                    _ => {}
+                }
+            }
+        }
+        eff
+    }
+
+    /// Deterministically resolves a MySQL replication slave `server_id` for `task_id`.
+    /// When a range `"5400-5410"` is configured, hashes `task_id` into `[lo..=hi]` so
+    /// concurrent tasks using the same range default do not collide on MySQL master.
+    pub fn resolved_server_id(&self, task_id: i64) -> u32 {
+        if let Some((lo, hi)) = self.server_id_range {
+            let lo = lo.max(1);
+            let hi = hi.max(lo);
+            let span = (hi - lo).saturating_add(1).max(1);
+            // Spread small task_id ranges deterministically using golden-ratio mixing when range is large,
+            // and direct modulo when span is small so adjacent task IDs don't collide immediately.
+            let offset = (task_id.unsigned_abs() % span as u64) as u32;
+            return lo.saturating_add(offset).max(1);
+        }
+        self.server_id
+            .filter(|&id| id > 0)
+            .unwrap_or_else(|| 100_000 + (task_id.unsigned_abs() % 800_000) as u32)
+    }
+}
+
+/// Parse WeData multiline `key=value` text into a BTreeMap.
+pub fn parse_kv_lines(input: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                map.insert(key.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_wedata_screenshot_advanced_params() {
+        let raw = r#"
+            scan.incremental.snapshot.chunk.size=25000
+            scan.newly-added-table.enabled=true
+            scan.incremental.snapshot.chunk.multi-table-key-columns=db1.orders:order_id,db2.items:item_id
+            taskmanager.memory.managed.fraction=0.25
+            table.exec.sink.upsert-materialize=FORCE
+            table.exec.sink.not-null-enforcer=ERROR
+            timestamp.precision=TIMESTAMP(2)
+            sql_mode=ANSI
+            session=["SET SESSION wait_timeout=28800","SET SESSION net_read_timeout=600"]
+            sink.buffer-flush.interval=5s
+            sink.properties.max_filter_ratio=0.01
+            table.buckets=AUTO
+        "#;
+        let map = parse_kv_lines(raw);
+        let eff = EffectiveAdvancedParams::from_maps(&[&map]);
+
+        assert_eq!(eff.snapshot_chunk_size, 25000);
+        assert!(eff.newly_added_table_enabled);
+        assert_eq!(
+            eff.multi_table_key_columns.get("db1.orders").map(String::as_str),
+            Some("order_id")
+        );
+        assert_eq!(eff.managed_memory_fraction, 0.25);
+        assert_eq!(eff.upsert_materialize, UpsertMaterialize::Force);
+        assert_eq!(eff.not_null_enforcer, NotNullEnforcer::Error);
+        assert_eq!(eff.timestamp_precision, Some(2));
+        assert_eq!(eff.sql_mode.as_deref(), Some("ANSI"));
+        assert_eq!(eff.session_sqls.len(), 2);
+        assert_eq!(eff.sink_flush_interval_ms, 5000);
+        assert_eq!(
+            eff.doris_stream_load_props.get("max_filter_ratio").map(String::as_str),
+            Some("0.01")
+        );
+        assert_eq!(eff.doris_buckets, "AUTO");
+
+        // Edge cases: fractional interval, uppercase unit, DATETIME2(3), server-id=0 rejected
+        let edge_map = parse_kv_lines(
+            "sink.buffer-flush.interval=1.5s\ntimestamp.precision=DATETIME2(3)\nserver-id=0\n",
+        );
+        let eff_edge = EffectiveAdvancedParams::from_maps(&[&edge_map]);
+        assert_eq!(eff_edge.sink_flush_interval_ms, 1500);
+        assert_eq!(eff_edge.timestamp_precision, Some(3));
+        assert!(eff_edge.server_id.is_none());
+        assert!(eff_edge.resolved_server_id(1) >= 1);
+    }
+
+    #[test]
+    fn resolves_server_id_range_deterministically_without_collisions() {
+        let map = parse_kv_lines("server-id=5400-5410");
+        let eff = EffectiveAdvancedParams::from_maps(&[&map]);
+        assert_eq!(eff.server_id_range, Some((5400, 5410)));
+        assert_eq!(eff.resolved_server_id(1), 5401);
+        assert_eq!(eff.resolved_server_id(2), 5402);
+        assert_eq!(eff.resolved_server_id(11), 5400);
+        assert_ne!(eff.resolved_server_id(1), eff.resolved_server_id(2));
+    }
+
+    #[test]
+    fn realtime_source_config_snapshot_fetch_size_defaults_and_deserializes() {
+        let legacy_json = serde_json::json!({
+            "engine_type": "mysql",
+            "data_source_id": 1
+        });
+        let legacy: RealtimeSourceConfig = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.snapshot_fetch_size, 10_000);
+
+        let custom_json = serde_json::json!({
+            "engine_type": "mysql",
+            "data_source_id": 1,
+            "snapshot_fetch_size": 5000
+        });
+        let custom: RealtimeSourceConfig = serde_json::from_value(custom_json).unwrap();
+        assert_eq!(custom.snapshot_fetch_size, 5_000);
+    }
+}

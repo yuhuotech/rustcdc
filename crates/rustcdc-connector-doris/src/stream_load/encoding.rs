@@ -1,0 +1,221 @@
+use super::{DorisBatchRow, DorisBatchRowRef, DorisStreamLoader};
+use anyhow::{anyhow, Result};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use std::io::Write;
+use rustcdc_protocol::{CellValue, DmlOp};
+
+/// Validates that all rows in a `partial_columns=true` Stream Load batch carry identical column
+/// sets (case-insensitive) so Doris never fills missing columns on heterogeneous rows with NULL.
+pub(crate) fn validate_partial_columns_homogeneous_refs(
+    database: &str,
+    table: &str,
+    rows: &[DorisBatchRowRef<'_>],
+) -> Result<()> {
+    if rows.len() <= 1 {
+        return Ok(());
+    }
+    let first = rows[0].columns;
+    for (idx, row) in rows.iter().enumerate().skip(1) {
+        let same_set = row.columns.len() == first.len()
+            && first
+                .iter()
+                .all(|fc| row.columns.iter().any(|rc| rc.eq_ignore_ascii_case(fc)))
+            && row
+                .columns
+                .iter()
+                .all(|rc| first.iter().any(|fc| fc.eq_ignore_ascii_case(rc)));
+        if !same_set {
+            return Err(anyhow!(
+                "Doris Stream Load partial_columns=true requires identical column sets across all rows on {}.{} (row 0={:?}, row {}={:?})",
+                database,
+                table,
+                first,
+                idx,
+                row.columns
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn validate_partial_columns_homogeneous(
+    database: &str,
+    table: &str,
+    rows: &[DorisBatchRow],
+) -> Result<()> {
+    let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
+    validate_partial_columns_homogeneous_refs(database, table, &refs)
+}
+
+impl DorisStreamLoader {
+    /// Streams NDJSON directly into `writer` without allocating an intermediate `serde_json::Map`
+    /// per row, slashing heap allocations and CPU usage on wide tables.
+    fn write_json_lines_refs<W: Write>(
+        writer: &mut W,
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+    ) -> Result<Vec<String>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut columns: Vec<String> = rows[0].columns.to_vec();
+        for row in &rows[1..] {
+            if row.columns != rows[0].columns {
+                for c in row.columns {
+                    if !columns.iter().any(|existing| existing.eq_ignore_ascii_case(c)) {
+                        columns.push(c.clone());
+                    }
+                }
+            }
+        }
+        if include_delete_sign
+            && !columns
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("__DORIS_DELETE_SIGN__"))
+        {
+            columns.push("__DORIS_DELETE_SIGN__".to_string());
+        }
+
+        // Pre-serialize common batch column keys once: `"col":`
+        let first_cols = rows[0].columns;
+        let pre_keys: Vec<Vec<u8>> = first_cols
+            .iter()
+            .map(|c| {
+                let mut k = serde_json::to_vec(c).unwrap_or_default();
+                k.push(b':');
+                k
+            })
+            .collect();
+
+        for row in rows {
+            writer.write_all(b"{")?;
+            let same_cols = row.columns.len() == first_cols.len()
+                && row.columns.iter().zip(first_cols.iter()).all(|(a, b)| a == b);
+            let mut row_has_delete_sign = false;
+
+            for (idx, (col, val)) in row.columns.iter().zip(row.values.iter()).enumerate() {
+                if col.eq_ignore_ascii_case("__DORIS_DELETE_SIGN__") {
+                    row_has_delete_sign = true;
+                }
+                if idx > 0 {
+                    writer.write_all(b",")?;
+                }
+                if same_cols {
+                    writer.write_all(&pre_keys[idx])?;
+                } else {
+                    serde_json::to_writer(&mut *writer, col)?;
+                    writer.write_all(b":")?;
+                }
+                write_cell_json(&mut *writer, val)?;
+            }
+            if include_delete_sign && !row_has_delete_sign {
+                if !row.columns.is_empty() {
+                    writer.write_all(b",")?;
+                }
+                if row.op == DmlOp::Delete {
+                    writer.write_all(b"\"__DORIS_DELETE_SIGN__\":1")?;
+                } else {
+                    writer.write_all(b"\"__DORIS_DELETE_SIGN__\":0")?;
+                }
+            }
+            writer.write_all(b"}\n")?;
+        }
+        Ok(columns)
+    }
+
+    /// Encodes borrowed row views as UTF-8 JSON Lines (NDJSON) with zero row cloning.
+    pub fn encode_json_lines_refs(
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        if rows.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut buf = Vec::with_capacity(rows.len() * 128);
+        let columns = Self::write_json_lines_refs(&mut buf, rows, include_delete_sign)?;
+        Ok((buf, columns))
+    }
+
+    /// Streams NDJSON from borrowed row views directly into a fast GZIP encoder.
+    pub fn encode_json_lines_gzip_refs(
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        if rows.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut gz = GzEncoder::new(Vec::with_capacity(rows.len() * 24), Compression::fast());
+        let columns = Self::write_json_lines_refs(&mut gz, rows, include_delete_sign)?;
+        let compressed = gz.finish()?;
+        Ok((compressed, columns))
+    }
+
+    /// Encodes rows as UTF-8 JSON Lines (NDJSON). For Doris Unique tables in `upsert` mode,
+    /// includes `__DORIS_DELETE_SIGN__` (`0` for insert/update, `1` for delete).
+    pub fn encode_json_lines(
+        rows: &[DorisBatchRow],
+        include_delete_sign: bool,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
+        Self::encode_json_lines_refs(&refs, include_delete_sign)
+    }
+
+    /// Streams NDJSON directly into a fast GZIP encoder (avoiding holding an uncompressed copy in RAM).
+    pub fn encode_json_lines_gzip(
+        rows: &[DorisBatchRow],
+        include_delete_sign: bool,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
+        Self::encode_json_lines_gzip_refs(&refs, include_delete_sign)
+    }
+}
+
+pub(super) fn write_cell_json<W: Write>(writer: &mut W, val: &CellValue) -> Result<()> {
+    match val {
+        CellValue::Null => writer.write_all(b"null")?,
+        CellValue::Bool(true) => writer.write_all(b"true")?,
+        CellValue::Bool(false) => writer.write_all(b"false")?,
+        CellValue::Int(i) => write!(writer, "{}", i)?,
+        CellValue::UInt(u) => write!(writer, "{}", u)?,
+        CellValue::Float(f) => {
+            if f.is_finite() {
+                serde_json::to_writer(&mut *writer, f)?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        CellValue::Decimal(s) | CellValue::String(s) => serde_json::to_writer(&mut *writer, s)?,
+        CellValue::Bytes(bytes) => {
+            // CONN-P1-2: Always encode binary bytes deterministically as hex so valid-UTF-8
+            // binary values never collide with hex-encoded non-UTF-8 binary values.
+            let hex_str = hex::encode(bytes);
+            serde_json::to_writer(&mut *writer, &hex_str)?;
+        }
+        CellValue::Json(v) => serde_json::to_writer(&mut *writer, v)?,
+        CellValue::Array(items) => {
+            writer.write_all(b"[")?;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    writer.write_all(b",")?;
+                }
+                write_cell_json(writer, item)?;
+            }
+            writer.write_all(b"]")?;
+        }
+        CellValue::Map(entries) => {
+            writer.write_all(b"{")?;
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *writer, k)?;
+                writer.write_all(b":")?;
+                write_cell_json(writer, v)?;
+            }
+            writer.write_all(b"}")?;
+        }
+    }
+    Ok(())
+}

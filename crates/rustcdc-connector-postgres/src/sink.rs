@@ -1,0 +1,638 @@
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use chrono::SecondsFormat;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use tokio_postgres::types::ToSql;
+use rustcdc_connector_api::{BatchSink, CatalogClient, SinkWriteOutcome};
+use rustcdc_protocol::{CellValue, DmlOp, ResourceId, RowRecord, WriteMode};
+use rustcdc_schema::TableSchema;
+
+use crate::client::PostgresConnector;
+use crate::types::{
+    canonicalize_pg_decimal_str, cell_to_pg_param, escape_pg_ident, parse_pg_timestamp_comparable,
+    pg_param_placeholder, pg_safe_cast_type, PgTimestampOrder,
+};
+
+const PG_MAX_PARAMS_PER_BATCH: usize = 30_000;
+
+/// Returns true ONLY for deterministic PostgreSQL data/constraint errors (SQLSTATE `22xxx` / `23xxx`).
+/// Connection drops, deadlocks (`40P01`), lock/statement timeouts (`55P03`/`57014`), read-only, OOM,
+/// and other infrastructure/transient errors return false so batches are never silently dropped as dirty rows.
+pub fn is_pg_dirty_sqlstate(code: &str) -> bool {
+    code.starts_with("22") || code.starts_with("23")
+}
+
+fn is_pg_deterministic_dirty_error(err: &tokio_postgres::Error) -> bool {
+    err.code()
+        .map(|s| is_pg_dirty_sqlstate(s.code()))
+        .unwrap_or(false)
+}
+
+/// Returns true for PostgreSQL `SQLSTATE 21000` (`cardinality_violation`), emitted when
+/// `ON CONFLICT DO UPDATE` attempts to affect the same target row twice within one multi-row VALUES batch.
+pub fn is_pg_cardinality_violation_sqlstate(code: &str) -> bool {
+    code == "21000"
+}
+
+fn is_pg_cardinality_violation(err: &tokio_postgres::Error) -> bool {
+    err.code()
+        .map(|s| is_pg_cardinality_violation_sqlstate(s.code()))
+        .unwrap_or(false)
+}
+
+/// Builds a parameterized PostgreSQL `INSERT ... [ON CONFLICT (...) DO UPDATE SET ...]` statement.
+pub fn build_pg_upsert_sql(
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    primary_keys: &[String],
+    row_count: usize,
+    mode: WriteMode,
+) -> String {
+    build_pg_upsert_sql_with_schema(schema, table, columns, primary_keys, row_count, mode, None)
+}
+
+/// Schema-aware PostgreSQL UPSERT/INSERT SQL builder that casts text parameters explicitly to each
+/// target column's real PostgreSQL type (`$1::text::int4`, `$2::text::numeric`, `$3::text::uuid`, etc.)
+/// so `tokio-postgres` never rejects `Option<String>` against strict typed columns.
+pub fn build_pg_upsert_sql_with_schema(
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    primary_keys: &[String],
+    row_count: usize,
+    mode: WriteMode,
+    target_schema: Option<&TableSchema>,
+) -> String {
+    let fq = format!("{}.{}", escape_pg_ident(schema), escape_pg_ident(table));
+    let cols_sql = columns
+        .iter()
+        .map(|c| escape_pg_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let col_casts: Vec<Option<Cow<'static, str>>> = columns
+        .iter()
+        .map(|c| {
+            target_schema
+                .and_then(|ts| ts.column(c))
+                .and_then(pg_safe_cast_type)
+        })
+        .collect();
+    let mut rows_sql = Vec::with_capacity(row_count);
+    let mut idx = 1usize;
+    for _ in 0..row_count {
+        let mut phs = Vec::with_capacity(columns.len());
+        for cast in &col_casts {
+            phs.push(pg_param_placeholder(idx, cast.as_deref()));
+            idx += 1;
+        }
+        rows_sql.push(format!("({})", phs.join(", ")));
+    }
+    let base = format!(
+        "INSERT INTO {} ({}) VALUES {}",
+        fq,
+        cols_sql,
+        rows_sql.join(", ")
+    );
+    if mode == WriteMode::Append || primary_keys.is_empty() {
+        return base;
+    }
+    let pk_sql = primary_keys
+        .iter()
+        .map(|k| escape_pg_ident(k))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let non_pks: Vec<&String> = columns
+        .iter()
+        .filter(|c| !primary_keys.iter().any(|pk| pk.eq_ignore_ascii_case(c)))
+        .collect();
+    if non_pks.is_empty() {
+        format!("{} ON CONFLICT ({}) DO NOTHING", base, pk_sql)
+    } else {
+        let updates = non_pks
+            .iter()
+            .map(|c| {
+                let id = escape_pg_ident(c);
+                format!("{0} = EXCLUDED.{0}", id)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{} ON CONFLICT ({}) DO UPDATE SET {}", base, pk_sql, updates)
+    }
+}
+
+/// Schema-aware PostgreSQL single- or multi-row DELETE SQL builder using consistent type casts
+/// (including `decode($n::text, 'hex')` for `bytea` primary keys).
+pub fn build_pg_delete_sql_with_schema(
+    schema: &str,
+    table: &str,
+    primary_keys: &[String],
+    row_count: usize,
+    target_schema: Option<&TableSchema>,
+) -> String {
+    let fq = format!("{}.{}", escape_pg_ident(schema), escape_pg_ident(table));
+    let pk_casts: Vec<Option<Cow<'static, str>>> = primary_keys
+        .iter()
+        .map(|k| {
+            target_schema
+                .and_then(|ts| ts.column(k))
+                .and_then(pg_safe_cast_type)
+        })
+        .collect();
+
+    if row_count <= 1 {
+        let where_parts: Vec<String> = primary_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                format!(
+                    "{} = {}",
+                    escape_pg_ident(k),
+                    pg_param_placeholder(i + 1, pk_casts[i].as_deref())
+                )
+            })
+            .collect();
+        return format!("DELETE FROM {} WHERE {}", fq, where_parts.join(" AND "));
+    }
+
+    let mut idx = 1usize;
+    if primary_keys.len() == 1 {
+        let mut phs = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
+            phs.push(pg_param_placeholder(idx, pk_casts[0].as_deref()));
+            idx += 1;
+        }
+        format!(
+            "DELETE FROM {} WHERE {} IN ({})",
+            fq,
+            escape_pg_ident(&primary_keys[0]),
+            phs.join(", ")
+        )
+    } else {
+        let pk_tuple = primary_keys
+            .iter()
+            .map(|k| escape_pg_ident(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut tuples = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
+            let mut phs = Vec::with_capacity(primary_keys.len());
+            for cast in &pk_casts {
+                phs.push(pg_param_placeholder(idx, cast.as_deref()));
+                idx += 1;
+            }
+            tuples.push(format!("({})", phs.join(", ")));
+        }
+        format!(
+            "DELETE FROM {} WHERE ({}) IN ({})",
+            fq,
+            pk_tuple,
+            tuples.join(", ")
+        )
+    }
+}
+
+pub(crate) fn normalize_pg_pk_value(val: &CellValue, cast: Option<&str>) -> Option<String> {
+    let raw = cell_to_pg_param(val, cast)?;
+    let trimmed = raw.trim();
+    match cast {
+        Some("int2" | "int4" | "int8") => trimmed
+            .parse::<i128>()
+            .map(|n| n.to_string())
+            .ok()
+            .or(Some(raw)),
+        Some("oid") => trimmed
+            .parse::<u128>()
+            .map(|n| n.to_string())
+            .ok()
+            .or(Some(raw)),
+        Some("numeric" | "decimal") => canonicalize_pg_decimal_str(trimmed).or(Some(raw)),
+        Some("uuid" | "bytea" | "inet" | "cidr" | "macaddr" | "macaddr8") => {
+            Some(trimmed.to_ascii_lowercase())
+        }
+        Some("boolean") => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" | "y" | "on" => Some("true".to_string()),
+            "false" | "f" | "0" | "no" | "n" | "off" => Some("false".to_string()),
+            _ => Some(trimmed.to_ascii_lowercase()),
+        },
+        Some("timestamp" | "timestamptz") => match parse_pg_timestamp_comparable(trimmed) {
+            Some(PgTimestampOrder::Finite(dt)) => {
+                Some(dt.to_rfc3339_opts(SecondsFormat::Micros, true))
+            }
+            Some(PgTimestampOrder::PosInfinity) => Some("infinity".to_string()),
+            Some(PgTimestampOrder::NegInfinity) => Some("-infinity".to_string()),
+            None => Some(raw),
+        },
+        _ => Some(raw),
+    }
+}
+
+pub(crate) fn normalized_pg_pk_tuple(
+    row: &RowRecord,
+    pks: &[String],
+    pk_casts: &[Option<Cow<'static, str>>],
+) -> Vec<Option<String>> {
+    pks.iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let cast = pk_casts.get(i).and_then(|c| c.as_deref());
+            row.get(k).and_then(|v| normalize_pg_pk_value(v, cast))
+        })
+        .collect()
+}
+
+pub(crate) fn should_reintrospect_pg_target_schema(target_schema: Option<&TableSchema>) -> bool {
+    match target_schema {
+        Some(ts) => ts.columns.is_empty() || ts.table_model.as_deref() != Some("POSTGRES"),
+        None => true,
+    }
+}
+
+#[async_trait]
+impl BatchSink for PostgresConnector {
+    async fn prepare_target(
+        &self,
+        resource: &ResourceId,
+        truncate_before_write: bool,
+        pre_sql: Option<&str>,
+    ) -> Result<()> {
+        let client = self.connect().await?;
+        if let Some(sql) = pre_sql.map(str::trim).filter(|s| !s.is_empty()) {
+            tokio::time::timeout(self.timeout, client.batch_execute(sql))
+                .await
+                .map_err(|_| anyhow!("PostgreSQL pre_sql timed out"))??;
+        }
+        if truncate_before_write {
+            let schema = self.resolve_schema(resource);
+            tokio::time::timeout(
+                self.timeout,
+                client.batch_execute(&format!(
+                    "TRUNCATE TABLE {}.{}",
+                    escape_pg_ident(&schema),
+                    escape_pg_ident(&resource.name)
+                )),
+            )
+            .await
+            .map_err(|_| anyhow!("PostgreSQL TRUNCATE timed out"))??;
+        }
+        Ok(())
+    }
+
+    async fn write_batch(
+        &self,
+        resource: &ResourceId,
+        events: &[(DmlOp, RowRecord)],
+        mode: WriteMode,
+        target_schema: Option<&TableSchema>,
+        isolate_dirty: bool,
+    ) -> Result<SinkWriteOutcome> {
+        if events.is_empty() {
+            return Ok(SinkWriteOutcome::default());
+        }
+        let mut client = self.take_or_connect_write_client().await?;
+        let schema = self.resolve_schema(resource);
+        let fetched_schema: Option<TableSchema> = if should_reintrospect_pg_target_schema(target_schema)
+        {
+            self.introspect_schema(resource).await.ok()
+        } else {
+            None
+        };
+        let eff_schema: Option<&TableSchema> = fetched_schema.as_ref().or_else(|| {
+            target_schema.filter(|ts| ts.table_model.as_deref() == Some("POSTGRES"))
+        });
+        let pks: Vec<String> = eff_schema
+            .map(|s| s.primary_keys.clone())
+            .unwrap_or_default();
+
+        let mut tx = tokio::time::timeout(self.timeout, client.transaction())
+            .await
+            .map_err(|_| anyhow!("PostgreSQL BEGIN transaction timed out"))??;
+
+        let mut written = 0u64;
+        let mut bytes_written = 0u64;
+        let mut dirty_rows: Vec<(RowRecord, String)> = Vec::new();
+        let timeout = self.timeout;
+
+        let pk_casts: Vec<Option<Cow<'static, str>>> = pks
+            .iter()
+            .map(|k| {
+                eff_schema
+                    .and_then(|ts| ts.column(k))
+                    .and_then(pg_safe_cast_type)
+            })
+            .collect();
+
+        // Group events into contiguous order-preserving runs: Delete vs Upsert/Insert with identical columns.
+        let mut pos = 0usize;
+        while pos < events.len() {
+            let (first_op, first_row) = &events[pos];
+            if *first_op == DmlOp::Delete {
+                let start = pos;
+                while pos < events.len() && events[pos].0 == DmlOp::Delete {
+                    pos += 1;
+                }
+                if mode == WriteMode::Append || pks.is_empty() {
+                    continue;
+                }
+                let del_run = &events[start..pos];
+                let max_rows = (PG_MAX_PARAMS_PER_BATCH / pks.len().max(1)).max(1);
+                for chunk in del_run.chunks(max_rows) {
+                    let del_sql = build_pg_delete_sql_with_schema(
+                        &schema,
+                        &resource.name,
+                        &pks,
+                        chunk.len(),
+                        eff_schema,
+                    );
+                    let mut pk_vals: Vec<Option<String>> =
+                        Vec::with_capacity(chunk.len() * pks.len());
+                    for (_, row) in chunk {
+                        for (k, cast) in pks.iter().zip(pk_casts.iter()) {
+                            let val = row
+                                .get(k)
+                                .and_then(|v| cell_to_pg_param(v, cast.as_deref()));
+                            if let Some(ref s) = val {
+                                bytes_written += s.len() as u64;
+                            }
+                            pk_vals.push(val);
+                        }
+                    }
+                    let params: Vec<&(dyn ToSql + Sync)> =
+                        pk_vals.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
+
+                    if !isolate_dirty {
+                        tokio::time::timeout(timeout, tx.execute(&del_sql, &params))
+                            .await
+                            .map_err(|_| anyhow!("PostgreSQL batch DELETE timed out"))??;
+                        written += chunk.len() as u64;
+                    } else {
+                        let sp = tx.savepoint("xsync_del_batch").await?;
+                        match tokio::time::timeout(timeout, sp.execute(&del_sql, &params)).await {
+                            Ok(Ok(_)) => {
+                                sp.commit().await?;
+                                written += chunk.len() as u64;
+                            }
+                            Ok(Err(e)) if is_pg_deterministic_dirty_error(&e) => {
+                                sp.rollback().await?;
+                                let single_sql = build_pg_delete_sql_with_schema(
+                                    &schema,
+                                    &resource.name,
+                                    &pks,
+                                    1,
+                                    eff_schema,
+                                );
+                                for (_, row) in chunk {
+                                    let row_sp = tx.savepoint("xsync_del_row").await?;
+                                    let row_vals: Vec<Option<String>> = pks
+                                        .iter()
+                                        .zip(pk_casts.iter())
+                                        .map(|(k, cast)| {
+                                            row.get(k)
+                                                .and_then(|v| cell_to_pg_param(v, cast.as_deref()))
+                                        })
+                                        .collect();
+                                    let row_params: Vec<&(dyn ToSql + Sync)> = row_vals
+                                        .iter()
+                                        .map(|v| v as &(dyn ToSql + Sync))
+                                        .collect();
+                                    match tokio::time::timeout(
+                                        timeout,
+                                        row_sp.execute(&single_sql, &row_params),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => {
+                                            row_sp.commit().await?;
+                                            written += 1;
+                                        }
+                                        Ok(Err(row_err))
+                                            if is_pg_deterministic_dirty_error(&row_err) =>
+                                        {
+                                            row_sp.rollback().await?;
+                                            dirty_rows.push((row.clone(), row_err.to_string()));
+                                        }
+                                        Ok(Err(row_err)) => return Err(row_err.into()),
+                                        Err(_) => {
+                                            return Err(anyhow!(
+                                                "PostgreSQL single-row DELETE timed out"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Err(e)) => return Err(e.into()),
+                            Err(_) => return Err(anyhow!("PostgreSQL batch DELETE timed out")),
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Contiguous non-Delete run with matching column order.
+            let run_cols = &first_row.columns;
+            let start = pos;
+            while pos < events.len()
+                && events[pos].0 != DmlOp::Delete
+                && events[pos].1.columns == *run_cols
+            {
+                pos += 1;
+            }
+            let upsert_run = &events[start..pos];
+            let col_count = run_cols.len().max(1);
+            let max_rows = (PG_MAX_PARAMS_PER_BATCH / col_count).max(1);
+            let col_casts: Vec<Option<Cow<'static, str>>> = run_cols
+                .iter()
+                .map(|c| {
+                    eff_schema
+                        .and_then(|ts| ts.column(c))
+                        .and_then(pg_safe_cast_type)
+                })
+                .collect();
+
+            // Split sub-batches on parameter limit AND type-normalized duplicate PKs
+            // (PG forbids same PK twice in one ON CONFLICT DO UPDATE).
+            let check_dup_pk = mode != WriteMode::Append && !pks.is_empty();
+            let mut sub_start = 0usize;
+            while sub_start < upsert_run.len() {
+                let mut seen_pks: HashSet<Vec<Option<String>>> = HashSet::new();
+                let mut sub_end = sub_start;
+                while sub_end < upsert_run.len() && (sub_end - sub_start) < max_rows {
+                    if check_dup_pk {
+                        let key_tuple =
+                            normalized_pg_pk_tuple(&upsert_run[sub_end].1, &pks, &pk_casts);
+                        if !seen_pks.insert(key_tuple) && sub_end > sub_start {
+                            break;
+                        }
+                    }
+                    sub_end += 1;
+                }
+                let chunk = &upsert_run[sub_start..sub_end];
+                sub_start = sub_end;
+
+                let sql = build_pg_upsert_sql_with_schema(
+                    &schema,
+                    &resource.name,
+                    run_cols,
+                    &pks,
+                    chunk.len(),
+                    mode,
+                    eff_schema,
+                );
+                let mut str_vals: Vec<Option<String>> =
+                    Vec::with_capacity(chunk.len() * run_cols.len());
+                for (_, row) in chunk {
+                    for (v, cast) in row.values.iter().zip(col_casts.iter()) {
+                        let encoded = cell_to_pg_param(v, cast.as_deref());
+                        if let Some(ref s) = encoded {
+                            bytes_written += s.len() as u64;
+                        }
+                        str_vals.push(encoded);
+                    }
+                }
+                let params: Vec<&(dyn ToSql + Sync)> =
+                    str_vals.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
+
+                if !isolate_dirty {
+                    if chunk.len() > 1 && check_dup_pk {
+                        let sp = tx.savepoint("xsync_ins_batch").await?;
+                        match tokio::time::timeout(timeout, sp.execute(&sql, &params)).await {
+                            Ok(Ok(_)) => {
+                                sp.commit().await?;
+                                written += chunk.len() as u64;
+                            }
+                            Ok(Err(e)) if is_pg_cardinality_violation(&e) => {
+                                sp.rollback().await?;
+                                let single_sql = build_pg_upsert_sql_with_schema(
+                                    &schema,
+                                    &resource.name,
+                                    run_cols,
+                                    &pks,
+                                    1,
+                                    mode,
+                                    eff_schema,
+                                );
+                                for (_, row) in chunk {
+                                    let row_vals: Vec<Option<String>> = row
+                                        .values
+                                        .iter()
+                                        .zip(col_casts.iter())
+                                        .map(|(v, cast)| cell_to_pg_param(v, cast.as_deref()))
+                                        .collect();
+                                    let row_params: Vec<&(dyn ToSql + Sync)> = row_vals
+                                        .iter()
+                                        .map(|v| v as &(dyn ToSql + Sync))
+                                        .collect();
+                                    tokio::time::timeout(
+                                        timeout,
+                                        tx.execute(&single_sql, &row_params),
+                                    )
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow!("PostgreSQL sequential UPSERT timed out")
+                                    })??;
+                                    written += 1;
+                                }
+                            }
+                            Ok(Err(e)) => return Err(e.into()),
+                            Err(_) => return Err(anyhow!("PostgreSQL batch UPSERT timed out")),
+                        }
+                    } else {
+                        tokio::time::timeout(timeout, tx.execute(&sql, &params))
+                            .await
+                            .map_err(|_| anyhow!("PostgreSQL batch UPSERT timed out"))??;
+                        written += chunk.len() as u64;
+                    }
+                } else {
+                    let sp = tx.savepoint("xsync_ins_batch").await?;
+                    match tokio::time::timeout(timeout, sp.execute(&sql, &params)).await {
+                        Ok(Ok(_)) => {
+                            sp.commit().await?;
+                            written += chunk.len() as u64;
+                        }
+                        Ok(Err(e))
+                            if is_pg_deterministic_dirty_error(&e)
+                                || (chunk.len() > 1 && is_pg_cardinality_violation(&e)) =>
+                        {
+                            sp.rollback().await?;
+                            let single_sql = build_pg_upsert_sql_with_schema(
+                                &schema,
+                                &resource.name,
+                                run_cols,
+                                &pks,
+                                1,
+                                mode,
+                                eff_schema,
+                            );
+                            for (_, row) in chunk {
+                                let row_sp = tx.savepoint("xsync_ins_row").await?;
+                                let row_vals: Vec<Option<String>> = row
+                                    .values
+                                    .iter()
+                                    .zip(col_casts.iter())
+                                    .map(|(v, cast)| cell_to_pg_param(v, cast.as_deref()))
+                                    .collect();
+                                let row_params: Vec<&(dyn ToSql + Sync)> = row_vals
+                                    .iter()
+                                    .map(|v| v as &(dyn ToSql + Sync))
+                                    .collect();
+                                match tokio::time::timeout(
+                                    timeout,
+                                    row_sp.execute(&single_sql, &row_params),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {
+                                        row_sp.commit().await?;
+                                        written += 1;
+                                    }
+                                    Ok(Err(row_err))
+                                        if is_pg_deterministic_dirty_error(&row_err) =>
+                                    {
+                                        row_sp.rollback().await?;
+                                        dirty_rows.push((row.clone(), row_err.to_string()));
+                                    }
+                                    Ok(Err(row_err)) => return Err(row_err.into()),
+                                    Err(_) => {
+                                        return Err(anyhow!(
+                                            "PostgreSQL single-row UPSERT timed out"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => return Err(e.into()),
+                        Err(_) => return Err(anyhow!("PostgreSQL batch UPSERT timed out")),
+                    }
+                }
+            }
+        }
+
+        tokio::time::timeout(timeout, tx.commit())
+            .await
+            .map_err(|_| anyhow!("PostgreSQL COMMIT timed out"))??;
+        self.return_write_client(client).await;
+
+        Ok(SinkWriteOutcome {
+            written_rows: written,
+            bytes_written,
+            filtered_rows: 0,
+            dirty_rows,
+            extra_error_url: None,
+        })
+    }
+
+    async fn finalize_target(
+        &self,
+        _resource: &ResourceId,
+        post_sql: Option<&str>,
+    ) -> Result<()> {
+        if let Some(sql) = post_sql.map(str::trim).filter(|s| !s.is_empty()) {
+            let client = self.connect().await?;
+            tokio::time::timeout(self.timeout, client.batch_execute(sql))
+                .await
+                .map_err(|_| anyhow!("PostgreSQL post_sql timed out"))??;
+        }
+        Ok(())
+    }
+}

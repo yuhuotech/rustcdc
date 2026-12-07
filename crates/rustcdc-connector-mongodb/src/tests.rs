@@ -1,0 +1,628 @@
+use crate::bson_conv::{bson_doc_byte_len, infer_mongo_field_types, parse_filter_doc};
+use crate::catalog::format_mongo_hello_fingerprint;
+use crate::cdc::{build_db_watch_pipeline, build_deployment_watch_pipeline};
+use crate::client::format_mongo_host_list;
+use crate::sink::{
+    process_mongo_batch_cmd_reply, split_mongo_prepared_ops, MongoPreparedOp, MONGO_BULK_MAX_BYTES,
+};
+use crate::*;
+use mongodb::bson::{doc, Bson};
+use mongodb::change_stream::event::OperationType;
+use std::collections::BTreeMap;
+use rustcdc_connector_api::StreamMessage;
+use rustcdc_protocol::{
+    CellValue, DataSourceSpec, DmlOp, EffectiveAdvancedParams, EngineType, ResourceId, RowRecord,
+};
+use rustcdc_schema::{ColumnSchema, TableSchema};
+
+#[test]
+fn bson_cell_roundtrip_and_uri_building_work() {
+    let row = RowRecord {
+        columns: vec!["_id".into(), "age".into(), "active".into(), "tags".into()],
+        values: vec![
+            CellValue::String("abc123".into()),
+            CellValue::Int(28),
+            CellValue::Bool(true),
+            CellValue::Array(vec![CellValue::String("vip".into())]),
+        ],
+    };
+    let doc = row_to_doc(&row).unwrap();
+    let back = doc_to_row(&doc, &row.columns);
+    assert_eq!(back.get("_id"), Some(&CellValue::String("abc123".into())));
+    assert_eq!(back.get("age"), Some(&CellValue::Int(28)));
+    assert_eq!(back.get("active"), Some(&CellValue::Bool(true)));
+
+    let mut extra = BTreeMap::new();
+    extra.insert("auth_source".into(), serde_json::json!("admin"));
+    extra.insert("replica_set".into(), serde_json::json!("rs0"));
+    let ds = DataSourceSpec {
+        id: 5,
+        name: "mongo_test".into(),
+        engine_type: EngineType::Mongodb,
+        protocol: Some("mongodb".into()),
+        host: "10.0.0.5".into(),
+        port: 27017,
+        http_port: None,
+        username: "root".into(),
+        password: "p@ss".into(),
+        database: "crm".into(),
+        verify_ssl: true,
+        extra_config: extra,
+    };
+    let conn = MongoDbConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+    let uri = conn.build_connection_uri();
+    assert_eq!(
+        uri,
+        "mongodb://root:p%40ss@10.0.0.5:27017/crm?authSource=admin&replicaSet=rs0&tls=true"
+    );
+}
+
+#[test]
+fn mongodb_uint_overflow_decimal128_and_objectid_conversion_are_lossless() {
+    // u64::MAX must NEVER wrap to negative Int64(-1)
+    let big = cell_to_bson(&CellValue::UInt(u64::MAX)).unwrap();
+    match big {
+        Bson::Decimal128(d) => assert_eq!(d.to_string(), u64::MAX.to_string()),
+        other => panic!("expected Decimal128 for u64::MAX, got {:?}", other),
+    }
+
+    // Decimal preserves Decimal128 precision
+    let dec = cell_to_bson(&CellValue::Decimal("1234567890.12345".into())).unwrap();
+    match dec {
+        Bson::Decimal128(d) => assert_eq!(d.to_string(), "1234567890.12345"),
+        other => panic!("expected Decimal128 for Decimal, got {:?}", other),
+    }
+
+    // Canonical 24-hex string converts to ObjectId for `_id`, non-hex stays String
+    let oid_hex = "507f1f77bcf86cd799439011";
+    let as_oid = cell_to_mongo_id_bson(&CellValue::String(oid_hex.into()), true).unwrap();
+    assert!(matches!(as_oid, Bson::ObjectId(o) if o.to_hex() == oid_hex));
+
+    let non_oid = cell_to_mongo_id_bson(&CellValue::String("custom-pk-1".into()), true).unwrap();
+    assert_eq!(non_oid, Bson::String("custom-pk-1".into()));
+}
+
+#[test]
+fn mongodb_uri_percent_encodes_spaces_params_and_supports_multi_host_replica_set() {
+    let mut extra = BTreeMap::new();
+    extra.insert("auth_source".into(), serde_json::json!("auth db&evil=1"));
+    extra.insert("replica_set".into(), serde_json::json!("rs 0/main"));
+    let ds = DataSourceSpec {
+        id: 6,
+        name: "mongo_rs".into(),
+        engine_type: EngineType::Mongodb,
+        protocol: Some("mongodb".into()),
+        host: "h1.internal:27017, h2.internal:27018, h3.internal".into(),
+        port: 27017,
+        http_port: None,
+        username: "user name".into(),
+        password: "p a+s/s?".into(),
+        database: "my db".into(),
+        verify_ssl: false,
+        extra_config: extra,
+    };
+    let conn = MongoDbConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+    let uri = conn.build_connection_uri();
+    assert_eq!(
+        uri,
+        "mongodb://user%20name:p%20a%2Bs%2Fs%3F@h1.internal:27017,h2.internal:27018,h3.internal:27017/my%20db?authSource=auth%20db%26evil%3D1&replicaSet=rs%200%2Fmain"
+    );
+    assert!(!uri.contains("+"), "RFC 3986 encoding must use %20 instead of +");
+}
+
+#[test]
+fn mongodb_change_stream_guards_against_null_full_doc_wipe_and_invalidate_ddl() {
+    let res = ResourceId::new("crm", "orders");
+
+    // Update with full_document = None MUST emit Dirty, NEVER Change(Update) with only `_id`
+    let msg = map_change_stream_event(
+        &OperationType::Update,
+        &res,
+        None,
+        Some(doc! { "_id": "order-1" }),
+        true,
+        1000,
+    )
+    .unwrap()
+    .unwrap();
+    match msg {
+        StreamMessage::Dirty { reason, .. } => {
+            assert!(reason.contains("missing full_document"));
+        }
+        other => panic!("expected Dirty on missing full_document, got {:?}", other),
+    }
+
+    // Invalidate / Drop / DropDatabase / Rename MUST return explicit FATAL_POLICY_ERROR Err
+    for op in [
+        OperationType::Invalidate,
+        OperationType::Drop,
+        OperationType::DropDatabase,
+        OperationType::Rename,
+    ] {
+        let err = map_change_stream_event(&op, &res, None, None, false, 1000).unwrap_err();
+        assert!(err.to_string().contains("FATAL_POLICY_ERROR"));
+    }
+
+    // Composite primary key builds structured BSON document `_id`
+    let row = RowRecord {
+        columns: vec!["tenant_id".into(), "order_id".into(), "amt".into()],
+        values: vec![CellValue::Int(7), CellValue::Int(42), CellValue::Float(9.5)],
+    };
+    let id = build_mongo_doc_id(&row, &["tenant_id".into(), "order_id".into()], true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, Bson::Document(doc! { "tenant_id": 7i64, "order_id": 42i64 }));
+
+    // Dirty error codes exclude network/timeout/write-concern codes
+    assert!(is_mongo_dirty_error_code(11000)); // DuplicateKey
+    assert!(is_mongo_dirty_error_code(121)); // DocumentValidationFailure
+    assert!(!is_mongo_dirty_error_code(50)); // MaxTimeMSExpired
+    assert!(!is_mongo_dirty_error_code(11600)); // InterruptedAtShutdown
+}
+
+#[test]
+fn mongodb_match_pipelines_resume_codes_nested_bson_id_normalization_and_tls_uri() {
+    // 1. $match pipelines include invalidate & dropDatabase
+    let db_pipe = build_db_watch_pipeline("crm", &["orders".into(), "users".into()]);
+    let db_json = serde_json::to_string(&db_pipe).unwrap();
+    assert!(db_json.contains("\"invalidate\""));
+    assert!(db_json.contains("\"dropDatabase\""));
+    assert!(db_json.contains("\"crm\""));
+
+    let dep_pipe = build_deployment_watch_pipeline(
+        &[("db1".into(), "c1".into()), ("db2".into(), "c2".into())],
+        &["db1".into(), "db2".into()],
+    );
+    let dep_json = serde_json::to_string(&dep_pipe).unwrap();
+    assert!(dep_json.contains("\"invalidate\""));
+    assert!(dep_json.contains("\"dropDatabase\""));
+    assert!(dep_json.contains("\"db1\""));
+    assert!(dep_json.contains("\"db2\""));
+
+    // 2. Resume token fatal codes
+    assert!(is_mongo_fatal_resume_error_code(286));
+    assert!(is_mongo_fatal_resume_error_code(260));
+    assert!(is_mongo_fatal_resume_error_code(136));
+    assert!(!is_mongo_fatal_resume_error_code(11600));
+
+    // 3. Nested Bson::Document round-trips cleanly as CellValue::Map without $oid/$date corruption
+    let oid = mongodb::bson::oid::ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap();
+    let dt = mongodb::bson::DateTime::from_millis(1_700_000_000_123);
+    let dec: mongodb::bson::Decimal128 = "99.95".parse().unwrap();
+    let nested = Bson::Document(doc! {
+        "ref_id": oid,
+        "created_at": dt,
+        "price": dec,
+    });
+    let cell = bson_to_cell(&nested);
+    match &cell {
+        CellValue::Map(m) => {
+            assert_eq!(m.get("ref_id"), Some(&CellValue::String("507f1f77bcf86cd799439011".into())));
+            let dt_str = match m.get("created_at") {
+                Some(CellValue::String(s)) => s.as_str(),
+                other => panic!("expected UTC RFC3339 string, got {:?}", other),
+            };
+            assert!(dt_str.ends_with('Z'), "expected UTC suffix Z, got {}", dt_str);
+            assert_eq!(m.get("price"), Some(&CellValue::Decimal("99.95".into())));
+        }
+        other => panic!("expected CellValue::Map, got {:?}", other),
+    }
+    let roundtrip_bson = cell_to_bson(&cell).unwrap();
+    let rt_doc = roundtrip_bson.as_document().unwrap();
+    assert_eq!(rt_doc.get_str("ref_id").unwrap(), "507f1f77bcf86cd799439011");
+    assert!(!rt_doc.contains_key("$oid"));
+    assert!(!rt_doc.contains_key("$date"));
+    assert_eq!(rt_doc.get("price"), Some(&Bson::Decimal128(dec)));
+
+    // 4. build_mongo_doc_id prioritizes non-null custom PK over nullable _id, and prepare_mongo_write_doc strips null _id + normalizes ObjectId
+    let row_custom_pk = RowRecord {
+        columns: vec!["_id".into(), "order_id".into(), "v".into()],
+        values: vec![CellValue::Null, CellValue::Int(777), CellValue::String("ok".into())],
+    };
+    let (doc_custom, key_custom) =
+        prepare_mongo_write_doc(&row_custom_pk, &["order_id".into()], true).unwrap();
+    assert_eq!(key_custom, Some(Bson::Int64(777)));
+    assert_eq!(doc_custom.get("_id"), Some(&Bson::Int64(777)));
+
+    let row_null_id = RowRecord {
+        columns: vec!["_id".into(), "v".into()],
+        values: vec![CellValue::Null, CellValue::String("auto".into())],
+    };
+    let (doc_null, key_null) =
+        prepare_mongo_write_doc(&row_null_id, &["_id".into()], true).unwrap();
+    assert_eq!(key_null, None);
+    assert!(!doc_null.contains_key("_id"), "null _id must be removed so MongoDB auto-generates it");
+
+    let row_oid_hex = RowRecord {
+        columns: vec!["_id".into(), "v".into()],
+        values: vec![
+            CellValue::String("507f1f77bcf86cd799439011".into()),
+            CellValue::Int(1),
+        ],
+    };
+    let (doc_oid, _) = prepare_mongo_write_doc(&row_oid_hex, &["_id".into()], true).unwrap();
+    assert_eq!(doc_oid.get("_id"), Some(&Bson::ObjectId(oid)));
+
+    // 5. Private CA TLS + directConnection URI params + cluster fingerprint formatter
+    let mut extra = BTreeMap::new();
+    extra.insert("tls".into(), serde_json::json!(true));
+    extra.insert("direct_connection".into(), serde_json::json!(true));
+    let ds = DataSourceSpec {
+        id: 7,
+        name: "mongo_tls".into(),
+        engine_type: EngineType::Mongodb,
+        protocol: Some("mongodb".into()),
+        host: "10.0.0.7".into(),
+        port: 27017,
+        http_port: None,
+        username: String::new(),
+        password: String::new(),
+        database: "app".into(),
+        verify_ssl: false,
+        extra_config: extra,
+    };
+    let conn = MongoDbConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+    let uri = conn.build_connection_uri();
+    assert!(uri.contains("tls=true"));
+    assert!(uri.contains("tlsAllowInvalidCertificates=true"));
+    assert!(uri.contains("directConnection=true"));
+
+    let hello = doc! {
+        "setName": "rs0",
+        "hosts": ["b:27017", "a:27017"],
+        "me": "a:27017"
+    };
+    assert_eq!(
+        format_mongo_hello_fingerprint(&hello),
+        Some("mongo:rs=rs0|hosts=a:27017,b:27017".to_string())
+    );
+}
+
+#[test]
+fn mongodb_p0_p1_id_sampling_parse_oid_default_json_u64_bulk_split_missing_lookup_and_default_db() {
+    // EXT-P0-10: introspect samples actual _id BSON type FIRST; only falls back to objectId when empty
+    let sampled = infer_mongo_field_types(&[
+        doc! { "_id": "202612060000123456789012", "amt": 100i64 },
+    ]);
+    assert_eq!(sampled.get("_id").map(String::as_str), Some("string"));
+    assert_eq!(sampled.get("amt").map(String::as_str), Some("long"));
+
+    let empty_sampled = infer_mongo_field_types(&[]);
+    assert_eq!(empty_sampled.get("_id").map(String::as_str), Some("objectId"));
+
+    // EXT-P0-10: parse_object_id defaults to false so 24-digit string order IDs are NOT corrupted
+    let empty_extra = BTreeMap::new();
+    assert!(!resolve_mongo_parse_object_id(&empty_extra, None, &["_id".into()]));
+    let string_id_schema = TableSchema {
+        database: "shop".into(),
+        table: "orders".into(),
+        columns: vec![ColumnSchema::from_raw_type("_id", "string")],
+        primary_keys: vec!["_id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("MONGODB".into()),
+    };
+    assert!(!resolve_mongo_parse_object_id(&empty_extra, Some(&string_id_schema), &["_id".into()]));
+    let oid_schema = TableSchema {
+        database: "shop".into(),
+        table: "users".into(),
+        columns: vec![ColumnSchema::from_raw_type("_id", "objectId")],
+        primary_keys: vec!["_id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("MONGODB".into()),
+    };
+    assert!(resolve_mongo_parse_object_id(&empty_extra, Some(&oid_schema), &["_id".into()]));
+    // Explicit extra_config override always wins
+    let mut force_true = BTreeMap::new();
+    force_true.insert("parse_object_id".into(), serde_json::json!(true));
+    assert!(resolve_mongo_parse_object_id(&force_true, Some(&string_id_schema), &["_id".into()]));
+    let mut force_false = BTreeMap::new();
+    force_false.insert("parse_object_id".into(), serde_json::json!(false));
+    assert!(!resolve_mongo_parse_object_id(&force_false, Some(&oid_schema), &["_id".into()]));
+
+    // CONN-P1-7: CellValue::Json with nested u64 > i64::MAX converts cleanly to Decimal128
+    let big_u64 = (i64::MAX as u64) + 12345;
+    let json_cell = CellValue::Json(serde_json::json!({
+        "nested": {
+            "big_id": big_u64,
+            "list": [1, big_u64]
+        }
+    }));
+    let bson_val = cell_to_bson(&json_cell).unwrap();
+    let nested = bson_val.as_document().unwrap().get_document("nested").unwrap();
+    match nested.get("big_id").unwrap() {
+        Bson::Decimal128(d) => assert_eq!(d.to_string(), big_u64.to_string()),
+        other => panic!("expected Decimal128 for nested u64 > i64::MAX, got {:?}", other),
+    }
+
+    // CONN-P1-7: MissingUpdateLookupPolicy defaults to Skip (avoiding rapid update-then-delete abort loop)
+    let res = ResourceId::new("crm", "orders");
+    assert_eq!(parse_missing_update_lookup_policy(&empty_extra), MissingUpdateLookupPolicy::Skip);
+    let skipped = map_change_stream_event_with_policy(
+        &OperationType::Update,
+        &res,
+        None,
+        Some(doc! { "_id": "order-1" }),
+        true,
+        1000,
+        MissingUpdateLookupPolicy::Skip,
+    )
+    .unwrap();
+    assert!(skipped.is_none());
+
+    // CONN-P1-7: split_mongo_prepared_ops breaks on duplicate _id to preserve causal order & computes exact BSON bytes
+    let d1 = doc! { "_id": "k1", "v": 1i64 };
+    let d2 = doc! { "_id": "k2", "v": 2i64 };
+    let d3 = doc! { "_id": "k1", "v": 3i64 };
+    let b1 = bson_doc_byte_len(&d1);
+    assert!(b1 > 10);
+    let ops = vec![
+        MongoPreparedOp::Replace { event_idx: 0, key: Bson::String("k1".into()), doc: d1, bytes: b1 },
+        MongoPreparedOp::Replace { event_idx: 1, key: Bson::String("k2".into()), doc: d2, bytes: b1 },
+        MongoPreparedOp::Delete { event_idx: 2, key: Bson::String("k1".into()), bytes: 16 },
+        MongoPreparedOp::Replace { event_idx: 3, key: Bson::String("k1".into()), doc: d3, bytes: b1 },
+    ];
+    let sub_batches = split_mongo_prepared_ops(ops, 1000, MONGO_BULK_MAX_BYTES);
+    assert_eq!(sub_batches.len(), 3);
+    assert_eq!(sub_batches[0].len(), 2); // k1, k2
+    assert_eq!(sub_batches[1].len(), 1); // delete k1
+    assert_eq!(sub_batches[2].len(), 1); // replace k1
+
+    // CONN-P1-7: process_mongo_batch_cmd_reply isolates dirty writeErrors by index and computes ok bytes
+    let events = vec![
+        (DmlOp::Insert, RowRecord { columns: vec!["_id".into()], values: vec![CellValue::String("a".into())] }),
+        (DmlOp::Insert, RowRecord { columns: vec!["_id".into()], values: vec![CellValue::String("b".into())] }),
+    ];
+    let run = vec![
+        MongoPreparedOp::Replace { event_idx: 0, key: Bson::String("a".into()), doc: doc! {"_id": "a"}, bytes: 20 },
+        MongoPreparedOp::Replace { event_idx: 1, key: Bson::String("b".into()), doc: doc! {"_id": "b"}, bytes: 30 },
+    ];
+    let reply = doc! {
+        "ok": 1,
+        "n": 1,
+        "writeErrors": [
+            { "index": 1i32, "code": 11000i32, "errmsg": "E11000 dup" }
+        ]
+    };
+    let mut dirty = Vec::new();
+    let (ok_rows, ok_bytes) =
+        process_mongo_batch_cmd_reply("update", &reply, &run, &events, true, &mut dirty).unwrap();
+    assert_eq!(ok_rows, 1);
+    assert_eq!(ok_bytes, 20);
+    assert_eq!(dirty.len(), 1);
+    assert_eq!(dirty[0].0.get("_id"), Some(&CellValue::String("b".into())));
+
+    // CONN-P1-7: list_resources("_default") falls back to "admin" when ds.database is empty
+    let ds_empty_db = DataSourceSpec {
+        id: 8,
+        name: "mongo_empty_db".into(),
+        engine_type: EngineType::Mongodb,
+        protocol: None,
+        host: "127.0.0.1".into(),
+        port: 27017,
+        http_port: None,
+        username: String::new(),
+        password: String::new(),
+        database: String::new(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let conn = MongoDbConnector::new(&ds_empty_db, &EffectiveAdvancedParams::default()).unwrap();
+    assert_eq!(conn.resolve_db_name("_default"), "admin");
+    assert_eq!(conn.resolve_db_name(""), "admin");
+    assert_eq!(conn.resolve_db_name("sales"), "sales");
+}
+
+#[test]
+fn mongodb_host_list_srv_uri_filter_doc_and_default_db_work() {
+    assert_eq!(format_mongo_host_list("", 27017), "127.0.0.1:27017");
+    assert_eq!(format_mongo_host_list("[::1]", 27017), "[::1]:27017");
+    assert_eq!(format_mongo_host_list("[::1]:27018", 27017), "[::1]:27018");
+    assert_eq!(format_mongo_host_list("::1", 27017), "[::1]:27017");
+
+    // mongodb+srv keeps bare hostname (no port) and adds tlsAllowInvalidCertificates when verify_ssl=false
+    let ds_srv = DataSourceSpec {
+        id: 9,
+        name: "mongo_srv".into(),
+        engine_type: EngineType::Mongodb,
+        protocol: Some("mongodb+srv".into()),
+        host: "cluster0.example.net".into(),
+        port: 27017,
+        http_port: None,
+        username: "app".into(),
+        password: "sec".into(),
+        database: "prod_db".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let conn_srv = MongoDbConnector::new(&ds_srv, &EffectiveAdvancedParams::default()).unwrap();
+    assert_eq!(
+        conn_srv.build_connection_uri(),
+        "mongodb+srv://app:sec@cluster0.example.net/prod_db?tlsAllowInvalidCertificates=true"
+    );
+    assert_eq!(conn_srv.resolve_db_name("_default"), "prod_db");
+
+    // parse_filter_doc handles empty, valid object, non-object, and malformed JSON
+    assert_eq!(parse_filter_doc(None).unwrap(), doc! {});
+    assert_eq!(parse_filter_doc(Some("   ")).unwrap(), doc! {});
+    let parsed = parse_filter_doc(Some(r#"{"status":"active","cnt":5}"#)).unwrap();
+    assert_eq!(parsed.get_str("status").unwrap(), "active");
+    assert_eq!(parsed.get_i64("cnt").unwrap(), 5);
+    assert!(parse_filter_doc(Some("[1, 2]")).is_err());
+    assert!(parse_filter_doc(Some("{invalid")).is_err());
+}
+
+#[test]
+fn mongodb_batch_reply_errors_split_limits_and_hello_fingerprint_branches() {
+    let events = vec![
+        (
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["_id".into()],
+                values: vec![CellValue::String("a".into())],
+            },
+        ),
+        (
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["_id".into()],
+                values: vec![CellValue::String("b".into())],
+            },
+        ),
+    ];
+    let run = vec![
+        MongoPreparedOp::Replace {
+            event_idx: 0,
+            key: Bson::String("a".into()),
+            doc: doc! { "_id": "a" },
+            bytes: 20,
+        },
+        MongoPreparedOp::Replace {
+            event_idx: 1,
+            key: Bson::String("b".into()),
+            doc: doc! { "_id": "b" },
+            bytes: 30,
+        },
+    ];
+
+    // Clean reply succeeds with full row/byte counts
+    let mut dirty = Vec::new();
+    let (ok_r, ok_b) =
+        process_mongo_batch_cmd_reply("update", &doc! { "ok": 1 }, &run, &events, true, &mut dirty)
+            .unwrap();
+    assert_eq!((ok_r, ok_b), (2, 50));
+    assert!(dirty.is_empty());
+
+    // writeConcernError always fails
+    let wce_reply = doc! { "ok": 1, "writeConcernError": { "code": 64, "errmsg": "wtimeout" } };
+    assert!(
+        process_mongo_batch_cmd_reply("update", &wce_reply, &run, &events, true, &mut dirty)
+            .is_err()
+    );
+
+    // Dirty error with isolate_dirty=false fails
+    let dup_reply = doc! {
+        "ok": 1,
+        "writeErrors": [{ "index": 0i32, "code": 11000i32, "errmsg": "dup" }]
+    };
+    assert!(
+        process_mongo_batch_cmd_reply("update", &dup_reply, &run, &events, false, &mut dirty)
+            .is_err()
+    );
+
+    // Non-dirty error code (50 = MaxTimeMSExpired) fails even when isolate_dirty=true
+    let transient_reply = doc! {
+        "ok": 1,
+        "writeErrors": [{ "index": 0i32, "code": 50i32, "errmsg": "timeout" }]
+    };
+    assert!(process_mongo_batch_cmd_reply(
+        "update",
+        &transient_reply,
+        &run,
+        &events,
+        true,
+        &mut dirty
+    )
+    .is_err());
+
+    // split_mongo_prepared_ops respects max_ops and max_bytes for keyless Inserts
+    let ins_ops = vec![
+        MongoPreparedOp::Insert { event_idx: 0, doc: doc! {"v": 1}, bytes: 60 },
+        MongoPreparedOp::Insert { event_idx: 1, doc: doc! {"v": 2}, bytes: 60 },
+        MongoPreparedOp::Insert { event_idx: 2, doc: doc! {"v": 3}, bytes: 20 },
+    ];
+    let by_bytes = split_mongo_prepared_ops(ins_ops, 100, 100);
+    assert_eq!(by_bytes.len(), 2);
+    assert_eq!(by_bytes[0].len(), 1);
+    assert_eq!(by_bytes[1].len(), 2);
+
+    // format_mongo_hello_fingerprint standalone / rs-without-hosts / empty
+    assert_eq!(
+        format_mongo_hello_fingerprint(&doc! { "me": "Node1:27017" }),
+        Some("mongo:me=node1:27017".to_string())
+    );
+    assert_eq!(
+        format_mongo_hello_fingerprint(&doc! { "setName": "rs1", "me": "m1:27017" }),
+        Some("mongo:rs=rs1|me=m1:27017".to_string())
+    );
+    assert_eq!(
+        format_mongo_hello_fingerprint(&doc! { "hosts": ["h2:27017", "h1:27017"] }),
+        Some("mongo:hosts=h1:27017,h2:27017".to_string())
+    );
+    assert_eq!(format_mongo_hello_fingerprint(&doc! {}), None);
+}
+
+#[test]
+fn mongodb_change_stream_op_matrix_and_doc_to_row_projection_work() {
+    let res = ResourceId::new("crm", "orders");
+
+    let mut dirty_cfg = BTreeMap::new();
+    dirty_cfg.insert("missing_update_lookup_policy".into(), serde_json::json!("dirty"));
+    assert_eq!(
+        parse_missing_update_lookup_policy(&dirty_cfg),
+        MissingUpdateLookupPolicy::Dirty
+    );
+
+    // Insert happy path & missing full_document
+    let ins = map_change_stream_event_with_policy(
+        &OperationType::Insert,
+        &res,
+        Some(doc! { "_id": "1", "amt": 10i64 }),
+        None,
+        false,
+        1234,
+        MissingUpdateLookupPolicy::Skip,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(ins, StreamMessage::Change(ev) if ev.op == DmlOp::Insert));
+
+    let ins_missing = map_change_stream_event_with_policy(
+        &OperationType::Insert,
+        &res,
+        None,
+        Some(doc! { "_id": "1" }),
+        false,
+        1234,
+        MissingUpdateLookupPolicy::Skip,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(ins_missing, StreamMessage::Dirty { .. }));
+
+    // Delete happy path & missing document_key
+    let del = map_change_stream_event_with_policy(
+        &OperationType::Delete,
+        &res,
+        None,
+        Some(doc! { "_id": "1" }),
+        false,
+        1234,
+        MissingUpdateLookupPolicy::Skip,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(del, StreamMessage::Change(ev) if ev.op == DmlOp::Delete));
+
+    let del_missing = map_change_stream_event_with_policy(
+        &OperationType::Delete,
+        &res,
+        None,
+        None,
+        false,
+        1234,
+        MissingUpdateLookupPolicy::Skip,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(del_missing, StreamMessage::Dirty { .. }));
+
+    // doc_to_row with empty columns returns all fields; missing requested col yields Null
+    let d = doc! { "_id": "k1", "x": 42i32 };
+    let all = doc_to_row(&d, &[]);
+    assert_eq!(all.columns.len(), 2);
+    assert_eq!(all.get("x"), Some(&CellValue::Int(42)));
+    let projected = doc_to_row(&d, &["_id".into(), "missing".into()]);
+    assert_eq!(projected.get("missing"), Some(&CellValue::Null));
+}

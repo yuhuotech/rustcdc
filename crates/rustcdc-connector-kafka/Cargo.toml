@@ -1,0 +1,28 @@
+[package]
+name = "rustcdc-connector-kafka"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+hmac.workspace = true
+rand.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snap.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
+zstd.workspace = true
+rustcdc-connector-api = { path = "../rustcdc-connector-api" }
+rustcdc-protocol = { path = "../rustcdc-protocol" }
+rustcdc-schema = { path = "../rustcdc-schema" }

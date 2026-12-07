@@ -1,0 +1,330 @@
+use crate::crypto::CryptoService;
+use crate::db::{now_iso, MetaDb};
+use crate::domain::rbac::AuthUser;
+use crate::error::{ApiError, ApiResult};
+use crate::AppState;
+use axum::{
+    extract::{FromRequestParts, Request},
+    http::{request::Parts, HeaderMap},
+};
+use chrono::Utc;
+use flate2::read::GzDecoder;
+use rustcdc_protocol::{
+    verify_request, DEFAULT_MAX_CLOCK_SKEW_SECS, HEADER_NODE_KEY, HEADER_NONCE, HEADER_SIGNATURE,
+    HEADER_TIMESTAMP,
+};
+use serde::de::DeserializeOwned;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Default)]
+pub struct NonceReplayCache {
+    seen: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl NonceReplayCache {
+    pub fn check_and_insert(&self, node_key: &str, nonce: &str) -> bool {
+        let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if map.len() > 10_000 {
+            let ttl = Duration::from_secs((DEFAULT_MAX_CLOCK_SKEW_SECS as u64).saturating_mul(2));
+            map.retain(|_, ts| now.duration_since(*ts) < ttl);
+        }
+        let composite = format!("{}:{}", node_key, nonce);
+        if map.contains_key(&composite) {
+            return false;
+        }
+        map.insert(composite, now);
+        true
+    }
+}
+
+pub fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth_header = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| ApiError::unauthorized("缺少认证令牌"))?;
+
+        let token = auth_header
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_header.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::unauthorized("无效的 Authorization 头格式"))?;
+
+        if token.starts_with("rcdc_pat_") {
+            authenticate_api_token(&state.db, token).await
+        } else {
+            authenticate_jwt(&state.db, &state.crypto, token).await
+        }
+    }
+}
+
+async fn authenticate_jwt(
+    db: &MetaDb,
+    crypto: &CryptoService,
+    token: &str,
+) -> ApiResult<AuthUser> {
+    let claims = crypto
+        .verify_access_token(token)
+        .map_err(|_| ApiError::unauthorized("登录凭证无效或已过期，请重新登录"))?;
+    load_auth_user(db, claims.sub, None, None).await
+}
+
+async fn authenticate_api_token(db: &MetaDb, raw_token: &str) -> ApiResult<AuthUser> {
+    let hash = CryptoService::sha256_hex(raw_token);
+    let row = db
+        .fetch_optional(
+            "SELECT id, user_id, project_id, scopes_json, expires_at, revoked_at FROM api_tokens WHERE token_hash = ?",
+            vec![hash.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("无效的 API Token"))?;
+
+    if row.get_opt_str("revoked_at")?.is_some() {
+        return Err(ApiError::unauthorized("API Token 已被吊销"));
+    }
+    let now = now_iso();
+    if let Some(exp) = row.get_opt_str("expires_at")? {
+        if exp < now {
+            return Err(ApiError::unauthorized("API Token 已过期"));
+        }
+    }
+    let tok_id = row.get_i64("id")?;
+    let user_id = row.get_i64("user_id")?;
+    let project_id = row.get_opt_i64("project_id")?;
+    let scopes: Vec<String> =
+        serde_json::from_str(&row.get_str("scopes_json")?).unwrap_or_default();
+    let scopes_set: Option<HashSet<String>> = if scopes.is_empty() {
+        None
+    } else {
+        Some(scopes.into_iter().collect())
+    };
+    let _ = db
+        .execute(
+            "UPDATE api_tokens SET last_used_at = ? WHERE id = ?",
+            vec![now.into(), tok_id.into()],
+        )
+        .await;
+    load_auth_user(db, user_id, project_id, scopes_set).await
+}
+
+pub async fn load_auth_user(
+    db: &MetaDb,
+    user_id: i64,
+    token_project_id: Option<i64>,
+    token_scopes: Option<HashSet<String>>,
+) -> ApiResult<AuthUser> {
+    let row = db
+        .fetch_optional(
+            "SELECT id, username, display_name, email, status, is_super_admin FROM users WHERE id = ?",
+            vec![user_id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("用户不存在"))?;
+
+    if row.get_str("status")? != "active" {
+        return Err(ApiError::forbidden("账号已被禁用或锁定"));
+    }
+
+    let role_rows = db
+        .fetch_all(
+            "SELECT r.permissions_json FROM user_system_roles usr \
+             JOIN roles r ON r.id = usr.role_id WHERE usr.user_id = ?",
+            vec![user_id.into()],
+        )
+        .await?;
+    let mut sys_perms = HashSet::new();
+    for rr in role_rows {
+        if let Ok(raw) = rr.get_str("permissions_json") {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                for p in list {
+                    sys_perms.insert(p);
+                }
+            }
+        }
+    }
+
+    Ok(AuthUser {
+        id: row.get_i64("id")?,
+        username: row.get_str("username")?,
+        display_name: row.get_str("display_name")?,
+        email: row.get_opt_str("email")?,
+        is_super_admin: row.get_bool("is_super_admin")?,
+        system_permissions: sys_perms,
+        token_project_id,
+        token_scopes,
+    })
+}
+
+pub fn require_system_perm(user: &AuthUser, perm: &str) -> ApiResult<()> {
+    if user.has_system_perm(perm) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(format!("缺少系统权限: {}", perm)))
+    }
+}
+
+pub async fn require_project_perm(
+    db: &MetaDb,
+    user: &AuthUser,
+    project_id: i64,
+    perm: &str,
+) -> ApiResult<()> {
+    if user.has_project_perm(db, project_id, perm).await? {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(format!(
+            "缺少项目 #{} 的权限: {}",
+            project_id, perm
+        )))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthenticatedAgentNode {
+    pub id: i64,
+    pub resource_group_id: i64,
+    pub name: String,
+    pub node_key: String,
+    pub node_secret: String,
+    pub status: String,
+}
+
+/// Verifies signed HMAC-SHA256 Agent requests (preserving raw possibly-GZIP body for signature verification)
+/// and returns the authenticated node along with the decompressed JSON body bytes.
+pub async fn verify_agent_request(
+    state: &AppState,
+    req: Request,
+) -> ApiResult<(AuthenticatedAgentNode, Vec<u8>)> {
+    let method = req.method().as_str().to_string();
+    let orig_uri = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|o| o.0.clone())
+        .unwrap_or_else(|| req.uri().clone());
+    let path_and_query = orig_uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| orig_uri.path().to_string());
+    let headers = req.headers().clone();
+
+    let node_key = headers
+        .get(HEADER_NODE_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("Missing agent node key header"))?
+        .to_string();
+    let ts: i64 = headers
+        .get(HEADER_TIMESTAMP)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .ok_or_else(|| ApiError::unauthorized("Invalid agent timestamp header"))?;
+    let nonce = headers
+        .get(HEADER_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("Missing agent nonce header"))?
+        .to_string();
+    let sig = headers
+        .get(HEADER_SIGNATURE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("Missing agent signature header"))?
+        .to_string();
+
+    let raw_body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("failed to read agent body: {}", e)))?;
+
+    let row = state
+        .db
+        .fetch_optional(
+            "SELECT id, resource_group_id, name, node_key, node_secret_encrypted, status FROM agent_nodes WHERE node_key = ?",
+            vec![node_key.clone().into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("Unknown RustCDC agent node_key"))?;
+
+    let status = row.get_str("status")?;
+    if status == "disabled" {
+        return Err(ApiError::forbidden("Agent node is disabled"));
+    }
+
+    let secret_enc = row.get_str("node_secret_encrypted")?;
+    let secret = state
+        .crypto
+        .decrypt_secret(&secret_enc)
+        .map_err(|e| ApiError::internal(format!("failed to decrypt node secret: {}", e)))?;
+
+    let now_ts = Utc::now().timestamp();
+    verify_request(
+        &secret,
+        &method,
+        &path_and_query,
+        ts,
+        &nonce,
+        &raw_body,
+        &sig,
+        now_ts,
+        DEFAULT_MAX_CLOCK_SKEW_SECS,
+    )
+    .map_err(|e| ApiError::unauthorized(format!("Agent HMAC verification failed: {}", e)))?;
+
+    if !state.nonce_cache.check_and_insert(&node_key, &nonce) {
+        return Err(ApiError::unauthorized("Duplicate nonce replay rejected"));
+    }
+
+    let is_gzip = headers
+        .get(axum::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| enc.to_ascii_lowercase().contains("gzip"));
+
+    let decoded_body = if is_gzip && !raw_body.is_empty() {
+        let mut decoder = GzDecoder::new(&raw_body[..]);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| ApiError::bad_request(format!("invalid gzip payload: {}", e)))?;
+        out
+    } else {
+        raw_body.to_vec()
+    };
+
+    Ok((
+        AuthenticatedAgentNode {
+            id: row.get_i64("id")?,
+            resource_group_id: row.get_i64("resource_group_id")?,
+            name: row.get_str("name")?,
+            node_key,
+            node_secret: secret,
+            status,
+        },
+        decoded_body,
+    ))
+}
+
+pub fn parse_json_body<T: DeserializeOwned>(bytes: &[u8]) -> ApiResult<T> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| ApiError::unprocessable(format!("JSON 解析失败: {}", e)))
+}

@@ -1,0 +1,515 @@
+use crate::{CheckpointState, EngineType, OfflineTaskConfig, RealtimeTaskConfig, SyncMode};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Data source connection info delivered over HTTPS and piped to workers via stdin (never written to disk).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct DataSourceSpec {
+    pub id: i64,
+    pub name: String,
+    #[zeroize(skip)]
+    pub engine_type: EngineType,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    pub host: String,
+    pub port: u16,
+    #[zeroize(skip)]
+    pub http_port: Option<u16>,
+    pub database: String,
+    pub username: String,
+    pub password: String,
+    #[zeroize(skip)]
+    pub verify_ssl: bool,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub extra_config: BTreeMap<String, serde_json::Value>,
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    let lk = key.to_ascii_lowercase();
+    lk.contains("password")
+        || lk.contains("secret")
+        || lk.contains("token")
+        || lk.contains("api_key")
+        || lk.contains("access_key_secret")
+        || lk.contains("private_key")
+}
+
+fn redact_uri_creds(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail.find('/').unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':') {
+                out.push_str(&userinfo[..=colon_pos]);
+                out.push_str("***REDACTED***");
+                out.push_str(&authority[at_pos..]);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_json_value(v: &serde_json::Value, force_secret: bool) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => {
+            if force_secret {
+                serde_json::Value::String("***REDACTED***".to_string())
+            } else {
+                serde_json::Value::String(redact_uri_creds(s))
+            }
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| redact_json_value(item, force_secret))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                let child_secret = force_secret || is_secret_key_name(k);
+                out.insert(k.clone(), redact_json_value(val, child_secret));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+impl fmt::Debug for DataSourceSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_extra: BTreeMap<&str, serde_json::Value> = self
+            .extra_config
+            .iter()
+            .map(|(k, v)| (k.as_str(), redact_json_value(v, is_secret_key_name(k))))
+            .collect();
+        f.debug_struct("DataSourceSpec")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("engine_type", &self.engine_type)
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("http_port", &self.http_port)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &"***REDACTED***")
+            .field("verify_ssl", &self.verify_ssl)
+            .field("extra_config", &safe_extra)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TaskRuntimeSpec {
+    Realtime {
+        config: RealtimeTaskConfig,
+        initial_checkpoint: Option<CheckpointState>,
+    },
+    Offline {
+        config: OfflineTaskConfig,
+        biz_date: String,
+        /// Exact scheduled trigger timestamp (RFC3339 / ISO8601) for hour/minute schedule macros
+        #[serde(default)]
+        scheduled_for: Option<String>,
+    },
+}
+
+fn default_worker_lease_ttl_secs() -> u64 {
+    75
+}
+
+/// Complete payload written by Manager to Worker stdin on startup.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WorkerBootstrapPayload {
+    pub api_base_url: String,
+    pub node_key: String,
+    /// Passed only through anonymous stdin pipe to authenticate worker callbacks
+    pub node_secret: String,
+    pub task_id: i64,
+    pub task_name: String,
+    pub run_id: i64,
+    pub fencing_token: i64,
+    #[serde(default = "default_worker_lease_ttl_secs")]
+    pub lease_ttl_secs: u64,
+    pub sync_mode: SyncMode,
+    pub wal_dir: String,
+    pub source_ds: DataSourceSpec,
+    #[serde(default)]
+    pub extra_source_ds: Vec<DataSourceSpec>,
+    pub target_ds: DataSourceSpec,
+    pub spec: TaskRuntimeSpec,
+}
+
+impl fmt::Debug for WorkerBootstrapPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerBootstrapPayload")
+            .field("api_base_url", &self.api_base_url)
+            .field("node_key", &self.node_key)
+            .field("node_secret", &"***REDACTED***")
+            .field("task_id", &self.task_id)
+            .field("task_name", &self.task_name)
+            .field("run_id", &self.run_id)
+            .field("fencing_token", &self.fencing_token)
+            .field("sync_mode", &self.sync_mode)
+            .field("wal_dir", &self.wal_dir)
+            .field("source_ds", &self.source_ds)
+            .field("extra_source_ds", &self.extra_source_ds)
+            .field("target_ds", &self.target_ds)
+            .field("spec", &self.spec)
+            .finish()
+    }
+}
+
+impl Drop for WorkerBootstrapPayload {
+    fn drop(&mut self) {
+        self.node_secret.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerHeartbeatEntry {
+    pub task_id: i64,
+    pub run_id: i64,
+    pub fencing_token: i64,
+    pub pid: u32,
+    pub status: String,
+    pub rss_mb: f64,
+    pub cpu_pct: f64,
+    pub rows_read: u64,
+    pub rows_written: u64,
+    pub bytes_written: u64,
+    pub dirty_rows: u64,
+    pub business_lag_ms: i64,
+    pub transport_lag_ms: i64,
+    pub backpressure_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatRequest {
+    pub hostname: String,
+    pub host_ip: String,
+    pub version: String,
+    pub max_slots: u32,
+    pub used_slots: u32,
+    pub cpu_usage: f64,
+    pub mem_usage_mb: u64,
+    pub mem_total_mb: u64,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    #[serde(default)]
+    pub workers: Vec<WorkerHeartbeatEntry>,
+}
+
+/// Signed agent maintenance window request (`POST /api/v1/agent/maintenance`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeMaintenanceRequest {
+    /// "enter_restart" | "exit_restart" | "drain" | "resume"
+    pub action: String,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// When true, `enter_restart` atomically checks that no sibling node in the same resource
+    /// group is currently restarting, returning 409 Conflict so rolling deploys serialize cleanly.
+    #[serde(default)]
+    pub respect_rolling_lock: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeMaintenanceResponse {
+    pub ok: bool,
+    pub status: String,
+    #[serde(default)]
+    pub maintenance_until: Option<String>,
+    #[serde(default)]
+    pub active_workers: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandType {
+    Start,
+    Pause,
+    Resume,
+    Stop,
+    Restart,
+    ReloadTables,
+    Reconcile,
+    RunOffline,
+    TestConnection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeCommand {
+    pub command_id: i64,
+    pub task_id: Option<i64>,
+    pub run_id: Option<i64>,
+    pub command_type: CommandType,
+    pub payload: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    pub server_time: DateTime<Utc>,
+    pub lease_ttl_secs: u64,
+    #[serde(default)]
+    pub commands: Vec<NodeCommand>,
+}
+
+/// Read-only connectivity & HMAC authentication check response (`GET /api/v1/agent/ping`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingResponse {
+    pub ok: bool,
+    pub server_time: DateTime<Utc>,
+    pub lease_ttl_secs: u64,
+    #[serde(default)]
+    pub node_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandAckRequest {
+    pub status: String, // "acked" | "done" | "failed"
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+}
+
+/// Real-time throughput, snapshot ETA, and incremental lag catch-up telemetry reported by workers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeTelemetry {
+    #[serde(default)]
+    pub rows_per_sec: f64,
+    #[serde(default)]
+    pub bytes_per_sec: f64,
+    #[serde(default)]
+    pub snapshot_total_rows: u64,
+    #[serde(default)]
+    pub snapshot_done_rows: u64,
+    #[serde(default)]
+    pub snapshot_total_bytes: u64,
+    #[serde(default)]
+    pub snapshot_done_bytes: u64,
+    #[serde(default)]
+    pub snapshot_eta_secs: Option<u64>,
+    #[serde(default)]
+    pub snapshot_eta_basis: Option<String>,
+    /// "caught_up" | "draining" | "steady" | "growing" | "unknown"
+    #[serde(default)]
+    pub lag_trend: Option<String>,
+    /// Seconds of business lag drained per wall-clock second (>0 converging, <0 growing).
+    #[serde(default)]
+    pub lag_drain_rate: Option<f64>,
+    #[serde(default)]
+    pub catchup_eta_secs: Option<u64>,
+    #[serde(default)]
+    pub binlog_backlog_bytes: Option<u64>,
+    #[serde(default)]
+    pub binlog_consume_bps: Option<f64>,
+    #[serde(default)]
+    pub binlog_produce_bps: Option<f64>,
+    #[serde(default)]
+    pub last_event_ts_ms: Option<i64>,
+    #[serde(default)]
+    pub reported_at_ms: i64,
+    #[serde(default)]
+    pub offline_total_rows: Option<u64>,
+    #[serde(default)]
+    pub offline_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub offline_eta_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskStatusReport {
+    pub task_id: i64,
+    pub run_id: i64,
+    pub fencing_token: i64,
+    pub worker_pid: Option<u32>,
+    pub status: String,
+    pub rows_read: u64,
+    pub rows_written: u64,
+    pub bytes_written: u64,
+    pub dirty_rows: u64,
+    pub business_lag_ms: i64,
+    pub transport_lag_ms: i64,
+    pub backpressure_pct: f64,
+    pub rss_mb: f64,
+    #[serde(default)]
+    pub error_summary: Option<String>,
+    #[serde(default)]
+    pub table_statuses: Vec<TableStatusReportItem>,
+    #[serde(default)]
+    pub telemetry: Option<RuntimeTelemetry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableStatusReportItem {
+    pub source_db: String,
+    pub source_table: String,
+    pub target_db: String,
+    pub target_table: String,
+    pub stage: String,
+    pub snapshot_total_rows: u64,
+    pub snapshot_done_rows: u64,
+    #[serde(default)]
+    pub snapshot_total_bytes: u64,
+    #[serde(default)]
+    pub snapshot_done_bytes: u64,
+    #[serde(default)]
+    pub snapshot_eta_secs: Option<u64>,
+    pub inc_rows: u64,
+    #[serde(default)]
+    pub last_event_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DdlAuditReport {
+    pub task_id: i64,
+    pub fencing_token: i64,
+    pub source_db: String,
+    pub source_table: String,
+    pub ddl_type: String,
+    pub source_ddl: String,
+    #[serde(default)]
+    pub target_ddl: Option<String>,
+    pub policy_applied: String,
+    pub status: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirtyRecordReport {
+    pub task_id: i64,
+    pub run_id: i64,
+    pub fencing_token: i64,
+    pub source_db: String,
+    pub source_table: String,
+    pub reason: String,
+    #[serde(default)]
+    pub raw_sample: Option<serde_json::Value>,
+    #[serde(default)]
+    pub doris_error_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileTableResult {
+    pub source_db: String,
+    pub source_table: String,
+    pub target_db: String,
+    pub target_table: String,
+    pub source_count: i64,
+    pub target_count: i64,
+    pub diff_count: i64,
+    pub matched: bool,
+    #[serde(default)]
+    pub checksum_source: Option<String>,
+    #[serde(default)]
+    pub checksum_target: Option<String>,
+    #[serde(default)]
+    pub sample_diff_keys: Vec<String>,
+    #[serde(default)]
+    pub compared_columns: Vec<String>,
+    #[serde(default)]
+    pub skipped_columns: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileReportRequest {
+    #[serde(default)]
+    pub reconcile_job_id: Option<i64>,
+    pub task_id: i64,
+    pub run_id: Option<i64>,
+    pub trigger_type: String,
+    pub mode: String,
+    pub status: String,
+    pub total_tables: usize,
+    pub matched_tables: usize,
+    pub diff_tables: usize,
+    pub details: Vec<ReconcileTableResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntryItem {
+    pub level: String,
+    pub timestamp: DateTime<Utc>,
+    pub message: String,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogBatchRequest {
+    pub task_id: i64,
+    pub run_id: i64,
+    pub fencing_token: i64,
+    pub entries: Vec<LogEntryItem>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datasource_debug_never_leaks_password() {
+        let mut extra = BTreeMap::new();
+        extra.insert("sasl_password".to_string(), serde_json::json!("KAFKA_PASS_123"));
+        extra.insert(
+            "uri".to_string(),
+            serde_json::json!("redis://:REDIS_URI_SECRET@10.0.0.1:6379/0"),
+        );
+        extra.insert(
+            "mongo_uri".to_string(),
+            serde_json::json!("mongodb://admin:MONGO_PASS_888@10.0.0.2:27017/db"),
+        );
+        extra.insert(
+            "api_keys".to_string(),
+            serde_json::json!(["NESTED_KEY_ABC", {"inner": "NESTED_OBJ_DEF"}]),
+        );
+        let ds = DataSourceSpec {
+            id: 1,
+            name: "prod".to_string(),
+            engine_type: EngineType::Mysql,
+            protocol: Some("mysql".to_string()),
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            http_port: None,
+            database: "app".to_string(),
+            username: "root".to_string(),
+            password: "TOP_SECRET_PASSWORD_999".to_string(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let dbg = format!("{:?}", ds);
+        assert!(!dbg.contains("TOP_SECRET_PASSWORD_999"));
+        assert!(!dbg.contains("KAFKA_PASS_123"));
+        assert!(!dbg.contains("REDIS_URI_SECRET"));
+        assert!(!dbg.contains("MONGO_PASS_888"));
+        assert!(!dbg.contains("NESTED_KEY_ABC"));
+        assert!(!dbg.contains("NESTED_OBJ_DEF"));
+        assert!(dbg.contains("REDACTED"));
+    }
+}

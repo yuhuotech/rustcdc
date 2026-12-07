@@ -1,0 +1,43 @@
+[package]
+name = "rustcdc-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+rustcdc-connector-api = { path = "../rustcdc-connector-api" }
+rustcdc-connector-doris = { path = "../rustcdc-connector-doris" }
+rustcdc-connector-elasticsearch = { path = "../rustcdc-connector-elasticsearch" }
+rustcdc-connector-kafka = { path = "../rustcdc-connector-kafka" }
+rustcdc-connector-mongodb = { path = "../rustcdc-connector-mongodb" }
+rustcdc-connector-mysql = { path = "../rustcdc-connector-mysql" }
+rustcdc-connector-objectstore = { path = "../rustcdc-connector-objectstore" }
+rustcdc-connector-postgres = { path = "../rustcdc-connector-postgres" }
+rustcdc-connector-redis = { path = "../rustcdc-connector-redis" }
+rustcdc-protocol = { path = "../rustcdc-protocol" }
+rustcdc-schema = { path = "../rustcdc-schema" }
+
+[dev-dependencies]
+mysql_async.workspace = true
+tempfile = "3.14"
+tracing-subscriber.workspace = true

@@ -1,0 +1,1680 @@
+pub mod formats;
+pub mod sigv4;
+
+use crate::formats::{
+    encode_delimited, encode_jsonl, encode_parquet_with_schema, maybe_gunzip_bounded, maybe_gzip,
+    parse_delimited, parse_jsonl, parse_parquet, truncate_delimited_head_sample, ObjectFileFormat,
+};
+use crate::sigv4::{
+    parse_list_objects_v2_xml, sha256_hex, sign_s3_request_with_token, uri_encode,
+};
+use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::Utc;
+use reqwest::header::{HeaderValue, RANGE};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{debug, warn};
+use rustcdc_connector_api::{
+    BatchCallback, BatchSink, BatchSource, CatalogClient, ConnectorCapabilities, ConnectorFactory,
+    SinkWriteOutcome, SplitPlan,
+};
+use rustcdc_protocol::{
+    CellValue, DataSourceSpec, DmlOp, EffectiveAdvancedParams, EngineType, ResourceId, RowRecord,
+    WriteMode,
+};
+use rustcdc_schema::{ColumnSchema, TableSchema};
+
+static OBJ_PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const INTROSPECT_SAMPLE_BYTES: usize = 65_536;
+const DEFAULT_S3_MAX_ATTEMPTS: u32 = 4;
+const DEFAULT_S3_RETRY_BASE_MS: u64 = 200;
+
+fn is_s3_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+fn format_s3_host(raw_host: &str) -> String {
+    let h = raw_host.trim().to_ascii_lowercase();
+    if h.contains(':') && !(h.starts_with('[') && h.ends_with(']')) {
+        format!("[{}]", h)
+    } else {
+        h
+    }
+}
+
+fn is_objectstore_marker_key(key: &str) -> bool {
+    if key.is_empty() || key.ends_with('/') {
+        return true;
+    }
+    let fname = key.rsplit('/').next().unwrap_or(key);
+    fname.eq_ignore_ascii_case("_SUCCESS")
+        || fname.starts_with('.')
+        || fname.ends_with(".crc")
+        || fname.starts_with("_$")
+}
+
+fn select_introspect_sample_object(objs: &[(String, u64)]) -> Option<(&str, u64)> {
+    objs.iter()
+        .find(|(k, size)| *size > 0 && !is_objectstore_marker_key(k))
+        .map(|(k, size)| (k.as_str(), *size))
+}
+
+fn process_nonce() -> u32 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    static NONCE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.write_i64(Utc::now().timestamp_nanos_opt().unwrap_or_default());
+        (h.finish() & 0xffff_ffff) as u32
+    })
+}
+
+fn build_part_filename(ts: &str, pid: u32, nonce: u32, seq: u64, ext: &str) -> String {
+    format!("part_{}_p{}_{:08x}_{:06}.{}", ts, pid, nonce, seq, ext)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ObjectStoreSplitSpec {
+    bucket: String,
+    keys: Vec<String>,
+}
+
+/// Pure-Rust Tencent Cloud COS / AWS S3 / MinIO connector supporting CSV, TSV, JSONL, GZIP, and Parquet.
+#[derive(Clone)]
+pub struct ObjectStoreConnector {
+    http: Client,
+    ds: DataSourceSpec,
+    region: String,
+    path_style: bool,
+    configured_format: Option<String>,
+    has_header: bool,
+    compress_gzip: bool,
+}
+
+impl ObjectStoreConnector {
+    pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(adv.query_timeout_secs.max(60)))
+            .danger_accept_invalid_certs(!ds.verify_ssl)
+            .build()
+            .context("failed to build COS/S3 HTTP client")?;
+        let region = ds
+            .extra_config
+            .get("region")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ap-shanghai")
+            .to_string();
+        let path_style = ds
+            .extra_config
+            .get("path_style")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                // Default to path-style for IP/localhost MinIO endpoints, virtual-host for COS/S3 domains
+                let h = ds
+                    .host
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                h == "localhost"
+                    || h == "127.0.0.1"
+                    || h == "::1"
+                    || h.parse::<std::net::IpAddr>().is_ok()
+            });
+        let configured_format = ds
+            .extra_config
+            .get("file_format")
+            .or_else(|| ds.extra_config.get("format"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let has_header = ds
+            .extra_config
+            .get("csv_header")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let compress_gzip = ds
+            .extra_config
+            .get("gzip")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        Ok(Self {
+            http,
+            ds: ds.clone(),
+            region,
+            path_style,
+            configured_format,
+            has_header,
+            compress_gzip,
+        })
+    }
+
+    fn scheme(&self) -> &'static str {
+        let host_bare = self
+            .ds
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        match self.ds.protocol.as_deref().map(str::trim) {
+            Some(p) if p.eq_ignore_ascii_case("http") => "http",
+            Some(p) if p.eq_ignore_ascii_case("https") => "https",
+            _ if self.ds.port == 80
+                || host_bare == "127.0.0.1"
+                || host_bare == "::1"
+                || host_bare.eq_ignore_ascii_case("localhost") =>
+            {
+                "http"
+            }
+            _ => "https",
+        }
+    }
+
+    fn s3_max_attempts(&self) -> u32 {
+        self.ds
+            .extra_config
+            .get("max_retries")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as u32).clamp(1, 8))
+            .unwrap_or(DEFAULT_S3_MAX_ATTEMPTS)
+    }
+
+    fn s3_retry_base_ms(&self) -> u64 {
+        self.ds
+            .extra_config
+            .get("retry_base_ms")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(1, 5_000))
+            .unwrap_or(DEFAULT_S3_RETRY_BASE_MS)
+    }
+
+    fn retry_backoff(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(5);
+        Duration::from_millis(self.s3_retry_base_ms().saturating_mul(1u64 << shift))
+    }
+
+    fn default_bucket(&self) -> String {
+        self.ds
+            .extra_config
+            .get("bucket")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                let d = self.ds.database.trim();
+                if d.is_empty() {
+                    None
+                } else {
+                    Some(d.to_string())
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn resolve_bucket_and_prefix(&self, res: &ResourceId) -> (String, String) {
+        let bucket = if !res.namespace.trim().is_empty() && res.namespace != "_default" {
+            res.namespace.trim().to_string()
+        } else {
+            self.default_bucket()
+        };
+        let prefix = res.name.trim().trim_start_matches('/').to_string();
+        (bucket, prefix)
+    }
+
+    fn max_object_bytes(&self) -> usize {
+        self.ds
+            .extra_config
+            .get("max_object_bytes")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(512 * 1024 * 1024)
+    }
+
+    fn build_endpoint(&self, bucket: &str, key_path: &str) -> (String, String, String) {
+        let scheme = self.scheme();
+        let port_suffix = if (scheme == "https" && self.ds.port == 443)
+            || (scheme == "http" && self.ds.port == 80)
+        {
+            String::new()
+        } else {
+            format!(":{}", self.ds.port)
+        };
+        let clean_key = key_path.trim_start_matches('/');
+        if self.path_style || bucket.is_empty() {
+            let host_header = format!("{}{}", format_s3_host(&self.ds.host), port_suffix);
+            let path = if bucket.is_empty() {
+                format!("/{}", clean_key)
+            } else if clean_key.is_empty() {
+                format!("/{}", bucket)
+            } else {
+                format!("/{}/{}", bucket, clean_key)
+            };
+            let encoded_path = uri_encode(&path, false);
+            let url = format!("{}://{}{}", scheme, host_header, encoded_path);
+            (url, host_header, path)
+        } else {
+            let base_host = format_s3_host(&self.ds.host);
+            let bucket_lc = bucket.to_ascii_lowercase();
+            let host_only = if base_host.starts_with('[') || base_host.starts_with(&format!("{}.", bucket_lc)) {
+                base_host
+            } else {
+                format!("{}.{}", bucket_lc, base_host)
+            };
+            let host_header = format!("{}{}", host_only, port_suffix);
+            let path = format!("/{}", clean_key);
+            let encoded_path = uri_encode(&path, false);
+            let url = format!("{}://{}{}", scheme, host_header, encoded_path);
+            (url, host_header, path)
+        }
+    }
+
+    fn credentials(&self) -> (&str, &str, Option<&str>) {
+        let ak = self
+            .ds
+            .extra_config
+            .get("secret_id")
+            .or_else(|| self.ds.extra_config.get("access_key"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.ds.username);
+        let sk = self
+            .ds
+            .extra_config
+            .get("secret_key")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.ds.password);
+        let token = self
+            .ds
+            .extra_config
+            .get("session_token")
+            .or_else(|| self.ds.extra_config.get("security_token"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        (ak, sk, token)
+    }
+
+    async fn list_objects(&self, bucket: &str, prefix: &str, max_keys: usize) -> Result<Vec<(String, u64)>> {
+        let mut all = Vec::new();
+        let mut cont_token: Option<String> = None;
+        let (ak, sk, token) = self.credentials();
+        let empty_hash = sha256_hex(b"");
+        let max_attempts = self.s3_max_attempts();
+
+        loop {
+            let (base_url, host_hdr, path) = self.build_endpoint(bucket, "");
+            let mut query_vec: Vec<(&str, String)> = vec![("list-type", "2".to_string())];
+            if !prefix.is_empty() {
+                query_vec.push(("prefix", prefix.to_string()));
+            }
+            if max_keys > 0 && max_keys <= 1000 {
+                query_vec.push(("max-keys", max_keys.to_string()));
+            }
+            if let Some(ref tok) = cont_token {
+                query_vec.push(("continuation-token", tok.clone()));
+            }
+            let query_refs: Vec<(&str, &str)> =
+                query_vec.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+            let mut attempt = 0u32;
+            let xml = loop {
+                attempt += 1;
+                let (headers, canonical_query) = sign_s3_request_with_token(
+                    "GET",
+                    &host_hdr,
+                    &path,
+                    &query_refs,
+                    &empty_hash,
+                    ak,
+                    sk,
+                    token,
+                    &self.region,
+                    Utc::now(),
+                );
+                // Append the exact canonical_query signed in SigV4 (never via reqwest::query which encodes spaces as `+`)
+                let full_url = if canonical_query.is_empty() {
+                    base_url.clone()
+                } else {
+                    format!("{}?{}", base_url, canonical_query)
+                };
+                match self.http.get(&full_url).headers(headers).send().await {
+                    Ok(resp) => {
+                        let st = resp.status();
+                        let txt = resp.text().await.unwrap_or_default();
+                        if st.is_success() {
+                            break txt;
+                        }
+                        if is_s3_retryable_status(st.as_u16()) && attempt < max_attempts {
+                            let delay = self.retry_backoff(attempt);
+                            warn!(
+                                "COS/S3 ListObjectsV2 HTTP {} on bucket '{}' (attempt {}/{}); retrying in {}ms",
+                                st, bucket, attempt, max_attempts, delay.as_millis()
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        return Err(anyhow!(
+                            "COS/S3 ListObjectsV2 failed (HTTP {}): {}",
+                            st,
+                            truncate_chars(&txt, 300)
+                        ));
+                    }
+                    Err(e) if attempt < max_attempts => {
+                        let delay = self.retry_backoff(attempt);
+                        warn!(
+                            "COS/S3 ListObjectsV2 transport error on bucket '{}' (attempt {}/{}): {}; retrying in {}ms",
+                            bucket, attempt, max_attempts, e, delay.as_millis()
+                        );
+                        tokio::time::sleep(delay).await;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("COS/S3 ListObjectsV2 failed on bucket '{}'", bucket)
+                        });
+                    }
+                }
+            };
+            let (page, next_tok) = parse_list_objects_v2_xml(&xml);
+            all.extend(page);
+            if max_keys > 0 && all.len() >= max_keys {
+                all.truncate(max_keys);
+                break;
+            }
+            let Some(next_tok) = next_tok else {
+                break;
+            };
+            if cont_token.as_deref() == Some(next_tok.as_str()) {
+                break;
+            }
+            cont_token = Some(next_tok);
+        }
+        Ok(all)
+    }
+
+    async fn get_object_bounded(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let (url, host_hdr, path) = self.build_endpoint(bucket, key);
+        let (ak, sk, token) = self.credentials();
+        let empty_hash = sha256_hex(b"");
+        let max_attempts = self.s3_max_attempts();
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            let (headers, _) = sign_s3_request_with_token(
+                "GET",
+                &host_hdr,
+                &path,
+                &[],
+                &empty_hash,
+                ak,
+                sk,
+                token,
+                &self.region,
+                Utc::now(),
+            );
+            let mut resp = match self.http.get(&url).headers(headers).send().await {
+                Ok(r) => r,
+                Err(e) if attempt < max_attempts => {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 GET '{}/{}' transport error (attempt {}/{}): {}; retrying in {}ms",
+                        bucket, key, attempt, max_attempts, e, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("COS/S3 GET '{}/{}' failed", bucket, key));
+                }
+            };
+            let st = resp.status();
+            if !st.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                if is_s3_retryable_status(st.as_u16()) && attempt < max_attempts {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 GET '{}/{}' HTTP {} (attempt {}/{}); retrying in {}ms",
+                        bucket, key, st, attempt, max_attempts, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(anyhow!(
+                    "COS/S3 GET '{}/{}' failed (HTTP {}): {}",
+                    bucket,
+                    key,
+                    st,
+                    truncate_chars(&txt, 300)
+                ));
+            }
+            if let Some(cl) = resp.content_length() {
+                if cl > max_bytes as u64 {
+                    return Err(anyhow!(
+                        "ObjectStore 对象 s3://{}/{} 大小 {} bytes 超出单对象内存上限 ({} bytes)，请拆分文件或调高 max_object_bytes",
+                        bucket,
+                        key,
+                        cl,
+                        max_bytes
+                    ));
+                }
+            }
+            let mut out = Vec::with_capacity(
+                resp.content_length()
+                    .map(|cl| (cl as usize).min(max_bytes).min(4 * 1024 * 1024))
+                    .unwrap_or(0),
+            );
+            let mut chunk_err: Option<reqwest::Error> = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if out.len().saturating_add(chunk.len()) > max_bytes {
+                            return Err(anyhow!(
+                                "ObjectStore 对象 s3://{}/{} 流式读取超过单对象内存上限 ({} bytes)，已中断下载",
+                                bucket,
+                                key,
+                                max_bytes
+                            ));
+                        }
+                        out.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        chunk_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = chunk_err {
+                if attempt < max_attempts {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 GET '{}/{}' stream error (attempt {}/{}): {}; retrying in {}ms",
+                        bucket, key, attempt, max_attempts, e, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(e)
+                    .with_context(|| format!("COS/S3 GET '{}/{}' body stream failed", bucket, key));
+            }
+            return Ok(out);
+        }
+    }
+
+    /// Reads at most `sample_bytes` from the head of a CSV/TSV/JSONL object using `Range: bytes=0-{n-1}`
+    /// (also safely capping streamed bytes if the server ignores Range and returns 200 OK).
+    async fn get_object_head_sample(
+        &self,
+        bucket: &str,
+        key: &str,
+        sample_bytes: usize,
+    ) -> Result<(Vec<u8>, bool)> {
+        let (url, host_hdr, path) = self.build_endpoint(bucket, key);
+        let (ak, sk, token) = self.credentials();
+        let empty_hash = sha256_hex(b"");
+        let max_attempts = self.s3_max_attempts();
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            let (mut headers, _) = sign_s3_request_with_token(
+                "GET",
+                &host_hdr,
+                &path,
+                &[],
+                &empty_hash,
+                ak,
+                sk,
+                token,
+                &self.region,
+                Utc::now(),
+            );
+            if sample_bytes > 0 {
+                let range_val = format!("bytes=0-{}", sample_bytes - 1);
+                if let Ok(hv) = HeaderValue::from_str(&range_val) {
+                    headers.insert(RANGE, hv);
+                }
+            }
+            let mut resp = match self.http.get(&url).headers(headers).send().await {
+                Ok(r) => r,
+                Err(e) if attempt < max_attempts => {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 Range GET '{}/{}' transport error (attempt {}/{}): {}; retrying in {}ms",
+                        bucket, key, attempt, max_attempts, e, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("COS/S3 Range GET '{}/{}' failed", bucket, key));
+                }
+            };
+            let st = resp.status();
+            if st.as_u16() == 416 {
+                // HTTP 416 Range Not Satisfiable occurs on 0-byte objects with Range: bytes=0-...
+                return Ok((Vec::new(), false));
+            }
+            if !st.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                if is_s3_retryable_status(st.as_u16()) && attempt < max_attempts {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 Range GET '{}/{}' HTTP {} (attempt {}/{}); retrying in {}ms",
+                        bucket, key, st, attempt, max_attempts, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(anyhow!(
+                    "COS/S3 Range GET '{}/{}' failed (HTTP {}): {}",
+                    bucket,
+                    key,
+                    st,
+                    truncate_chars(&txt, 300)
+                ));
+            }
+            let mut truncated = st.as_u16() == 206;
+            let mut out = Vec::with_capacity(sample_bytes.min(65_536));
+            let mut chunk_err: Option<reqwest::Error> = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remain = sample_bytes.saturating_sub(out.len());
+                        if chunk.len() > remain {
+                            out.extend_from_slice(&chunk[..remain]);
+                            truncated = true;
+                            break;
+                        }
+                        out.extend_from_slice(&chunk);
+                        if out.len() >= sample_bytes {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        chunk_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = chunk_err {
+                if attempt < max_attempts {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 Range GET '{}/{}' stream error (attempt {}/{}): {}; retrying in {}ms",
+                        bucket, key, attempt, max_attempts, e, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(e)
+                    .with_context(|| format!("COS/S3 Range GET '{}/{}' stream failed", bucket, key));
+            }
+            return Ok((out, truncated));
+        }
+    }
+
+    async fn put_object(&self, bucket: &str, key: &str, body: Vec<u8>) -> Result<()> {
+        let (url, host_hdr, path) = self.build_endpoint(bucket, key);
+        let (ak, sk, token) = self.credentials();
+        let payload_hash = sha256_hex(&body);
+        let shared_body = Bytes::from(body);
+        let max_attempts = self.s3_max_attempts();
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            let (headers, _) = sign_s3_request_with_token(
+                "PUT",
+                &host_hdr,
+                &path,
+                &[],
+                &payload_hash,
+                ak,
+                sk,
+                token,
+                &self.region,
+                Utc::now(),
+            );
+            match self
+                .http
+                .put(&url)
+                .headers(headers)
+                .body(shared_body.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if st.is_success() {
+                        return Ok(());
+                    }
+                    let txt = resp.text().await.unwrap_or_default();
+                    if is_s3_retryable_status(st.as_u16()) && attempt < max_attempts {
+                        let delay = self.retry_backoff(attempt);
+                        warn!(
+                            "COS/S3 PUT '{}/{}' HTTP {} (attempt {}/{}); retrying in {}ms",
+                            bucket, key, st, attempt, max_attempts, delay.as_millis()
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(anyhow!(
+                        "COS/S3 PUT '{}/{}' failed (HTTP {}): {}",
+                        bucket,
+                        key,
+                        st,
+                        truncate_chars(&txt, 300)
+                    ));
+                }
+                Err(e) if attempt < max_attempts => {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 PUT '{}/{}' transport error (attempt {}/{}): {}; retrying in {}ms",
+                        bucket, key, attempt, max_attempts, e, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("COS/S3 PUT '{}/{}' failed", bucket, key));
+                }
+            }
+        }
+    }
+
+    fn parse_object_bytes(&self, key: &str, raw: Vec<u8>) -> Result<Vec<RowRecord>> {
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), key);
+        let max_uncompressed = self.max_object_bytes() as u64;
+        match fmt {
+            ObjectFileFormat::Parquet => parse_parquet(raw),
+            ObjectFileFormat::Jsonl => {
+                let bytes = maybe_gunzip_bounded(key, raw, max_uncompressed)?;
+                parse_jsonl(&bytes)
+            }
+            ObjectFileFormat::Csv => {
+                let bytes = maybe_gunzip_bounded(key, raw, max_uncompressed)?;
+                parse_delimited(&bytes, b',', self.has_header)
+            }
+            ObjectFileFormat::Tsv => {
+                let bytes = maybe_gunzip_bounded(key, raw, max_uncompressed)?;
+                parse_delimited(&bytes, b'\t', self.has_header)
+            }
+        }
+    }
+}
+
+fn infer_cell_sql_type(v: &CellValue) -> &'static str {
+    match v {
+        CellValue::Bool(_) => "boolean",
+        CellValue::Int(_) | CellValue::UInt(_) => "bigint",
+        CellValue::Float(_) => "double",
+        CellValue::Decimal(_) => "decimal",
+        CellValue::Bytes(_) => "binary",
+        CellValue::Json(_) | CellValue::Map(_) => "json",
+        CellValue::Array(_) => "array",
+        _ => "string",
+    }
+}
+
+#[async_trait]
+impl CatalogClient for ObjectStoreConnector {
+    async fn ping(&self) -> Result<()> {
+        let bucket = self.default_bucket();
+        let _ = self.list_objects(&bucket, "", 1).await?;
+        debug!("COS/S3 ping ok on bucket '{}'", bucket);
+        Ok(())
+    }
+
+    async fn list_namespaces(&self) -> Result<Vec<String>> {
+        let b = self.default_bucket();
+        if b.is_empty() {
+            Ok(vec!["_default".to_string()])
+        } else {
+            Ok(vec![b])
+        }
+    }
+
+    async fn list_resources(&self, namespace: &str) -> Result<Vec<String>> {
+        let bucket = if namespace.is_empty() || namespace == "_default" {
+            self.default_bucket()
+        } else {
+            namespace.to_string()
+        };
+        let objs = self.list_objects(&bucket, "", 500).await?;
+        let mut keys: Vec<String> = objs.into_iter().map(|(k, _)| k).collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        // List up to 50 objects and skip 0-byte / `_SUCCESS` / `.crc` / directory markers
+        let objs = self.list_objects(&bucket, &prefix, 50).await?;
+        let Some((first_key, _first_size)) = select_introspect_sample_object(&objs) else {
+            return Ok(TableSchema {
+                database: bucket,
+                table: prefix,
+                columns: Vec::new(),
+                primary_keys: Vec::new(),
+                unique_keys: Vec::new(),
+                comment: None,
+                table_model: Some("COS".to_string()),
+            });
+        };
+        let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), first_key);
+        let is_gzip = first_key.to_ascii_lowercase().ends_with(".gz");
+        let raw = if matches!(
+            fmt,
+            ObjectFileFormat::Csv | ObjectFileFormat::Tsv | ObjectFileFormat::Jsonl
+        ) && !is_gzip
+        {
+            let (mut sample, truncated) = self
+                .get_object_head_sample(&bucket, first_key, INTROSPECT_SAMPLE_BYTES)
+                .await?;
+            if truncated {
+                match fmt {
+                    ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
+                        if let Some(cut) = truncate_delimited_head_sample(&sample) {
+                            sample.truncate(cut);
+                            sample
+                        } else {
+                            // Single record exceeded 64 KiB head sample; fall back to bounded full download
+                            self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
+                                .await?
+                        }
+                    }
+                    _ => {
+                        if let Some(last_nl) = sample.iter().rposition(|&b| b == b'\n') {
+                            sample.truncate(last_nl + 1);
+                        }
+                        sample
+                    }
+                }
+            } else {
+                sample
+            }
+        } else {
+            self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
+                .await?
+        };
+        let rows = self.parse_object_bytes(first_key, raw)?;
+        let mut cols = Vec::new();
+        if let Some(first) = rows.first() {
+            for (idx, cname) in first.columns.iter().enumerate() {
+                let sample = rows
+                    .iter()
+                    .filter_map(|r| r.values.get(idx))
+                    .find(|v| !v.is_null());
+                let dt = sample.map(infer_cell_sql_type).unwrap_or("string");
+                cols.push(ColumnSchema::from_raw_type(cname.clone(), dt));
+            }
+        }
+        Ok(TableSchema {
+            database: bucket,
+            table: prefix,
+            columns: cols,
+            primary_keys: Vec::new(),
+            unique_keys: Vec::new(),
+            comment: None,
+            table_model: Some("COS".to_string()),
+        })
+    }
+}
+
+#[async_trait]
+impl BatchSource for ObjectStoreConnector {
+    async fn plan_splits(
+        &self,
+        resource: &ResourceId,
+        _split_key: Option<&str>,
+        filter: Option<&str>,
+        concurrency: u32,
+    ) -> Result<Vec<SplitPlan>> {
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let mut objs = self.list_objects(&bucket, &prefix, 0).await?;
+        if let Some(suffix) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+            objs.retain(|(k, _)| k.contains(suffix));
+        }
+        if objs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_obj_bytes = self.max_object_bytes() as u64;
+        for (k, size) in &objs {
+            if *size > max_obj_bytes {
+                return Err(anyhow!(
+                    "ObjectStore 对象 s3://{}/{} 大小 {} bytes 超出单对象内存上限 ({} bytes)，请拆分文件或调高 max_object_bytes",
+                    bucket,
+                    k,
+                    size,
+                    max_obj_bytes
+                ));
+            }
+        }
+        let buckets = (concurrency.clamp(1, 32) as usize).min(objs.len());
+        let mut grouped: Vec<Vec<String>> = vec![Vec::new(); buckets];
+        for (idx, (k, _)) in objs.into_iter().enumerate() {
+            grouped[idx % buckets].push(k);
+        }
+        let mut splits = Vec::with_capacity(buckets);
+        for (sid, keys) in grouped.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            let spec = ObjectStoreSplitSpec {
+                bucket: bucket.clone(),
+                keys: keys.clone(),
+            };
+            splits.push(SplitPlan {
+                split_id: sid as u64,
+                description: format!("cos {}/{} ({} files)", bucket, prefix, keys.len()),
+                spec: serde_json::to_value(spec)?,
+                estimated_rows: None,
+            });
+        }
+        Ok(splits)
+    }
+
+    async fn read_split(
+        &self,
+        _resource: &ResourceId,
+        columns: &[String],
+        split: &SplitPlan,
+        batch_size: usize,
+        on_batch: &mut BatchCallback<'_>,
+    ) -> Result<u64> {
+        let spec: ObjectStoreSplitSpec = serde_json::from_value(split.spec.clone())
+            .context("invalid ObjectStore split spec")?;
+        let mut total = 0u64;
+        let mut buf: Vec<RowRecord> = Vec::with_capacity(batch_size.clamp(1, 10_000));
+
+        let max_obj_bytes = self.max_object_bytes();
+
+        for key in &spec.keys {
+            let raw = self
+                .get_object_bounded(&spec.bucket, key, max_obj_bytes)
+                .await?;
+            let rows = self.parse_object_bytes(key, raw)?;
+            for row in rows {
+                let projected = if columns.is_empty() {
+                    row
+                } else {
+                    let vals = columns
+                        .iter()
+                        .map(|c| row.get(c).cloned().unwrap_or(CellValue::Null))
+                        .collect();
+                    RowRecord {
+                        columns: columns.to_vec(),
+                        values: vals,
+                    }
+                };
+                buf.push(projected);
+                total += 1;
+                if buf.len() >= batch_size.max(1) {
+                    let b = std::mem::take(&mut buf);
+                    on_batch(b).await?;
+                }
+            }
+        }
+        if !buf.is_empty() {
+            on_batch(buf).await?;
+        }
+        Ok(total)
+    }
+}
+
+#[async_trait]
+impl BatchSink for ObjectStoreConnector {
+    async fn write_batch(
+        &self,
+        resource: &ResourceId,
+        events: &[(DmlOp, RowRecord)],
+        _mode: WriteMode,
+        target_schema: Option<&TableSchema>,
+        _isolate_dirty: bool,
+    ) -> Result<SinkWriteOutcome> {
+        if events.is_empty() {
+            return Ok(SinkWriteOutcome::default());
+        }
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let rows: Vec<RowRecord> = events
+            .iter()
+            .filter(|(op, _)| *op != DmlOp::Delete)
+            .map(|(_, r)| r.clone())
+            .collect();
+        if rows.is_empty() {
+            return Ok(SinkWriteOutcome::default());
+        }
+        let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), &prefix);
+        let seq = OBJ_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+        let pid = std::process::id();
+        let nonce = process_nonce();
+
+        let (raw_bytes, ext) = match fmt {
+            ObjectFileFormat::Parquet => {
+                (encode_parquet_with_schema(&rows, target_schema)?, "parquet")
+            }
+            ObjectFileFormat::Csv => (
+                maybe_gzip(self.compress_gzip, encode_delimited(&rows, ',', self.has_header))?,
+                if self.compress_gzip { "csv.gz" } else { "csv" },
+            ),
+            ObjectFileFormat::Tsv => (
+                maybe_gzip(self.compress_gzip, encode_delimited(&rows, '\t', self.has_header))?,
+                if self.compress_gzip { "tsv.gz" } else { "tsv" },
+            ),
+            ObjectFileFormat::Jsonl => (
+                maybe_gzip(self.compress_gzip, encode_jsonl(&rows)?)?,
+                if self.compress_gzip { "jsonl.gz" } else { "jsonl" },
+            ),
+        };
+        let bytes_written = raw_bytes.len() as u64;
+        let file_name = build_part_filename(&ts, pid, nonce, seq, ext);
+        let key = if prefix.is_empty() {
+            file_name
+        } else if prefix.ends_with('/') {
+            format!("{}{}", prefix, file_name)
+        } else {
+            format!("{}/{}", prefix, file_name)
+        };
+        self.put_object(&bucket, &key, raw_bytes).await?;
+        Ok(SinkWriteOutcome {
+            written_rows: rows.len() as u64,
+            bytes_written,
+            filtered_rows: 0,
+            dirty_rows: Vec::new(),
+            extra_error_url: None,
+        })
+    }
+}
+
+pub struct ObjectStoreConnectorFactory;
+
+impl ConnectorFactory for ObjectStoreConnectorFactory {
+    fn engine_type(&self) -> EngineType {
+        EngineType::Cos
+    }
+
+    fn capabilities(&self) -> ConnectorCapabilities {
+        ConnectorCapabilities {
+            batch_source: true,
+            batch_sink: true,
+            streaming_source: false,
+            streaming_sink: false,
+            supports_ddl: false,
+            supports_upsert: false,
+            supports_delete: false,
+        }
+    }
+
+    fn create_catalog(
+        &self,
+        ds: &DataSourceSpec,
+        adv: &EffectiveAdvancedParams,
+    ) -> Result<Arc<dyn CatalogClient>> {
+        Ok(Arc::new(ObjectStoreConnector::new(ds, adv)?))
+    }
+
+    fn create_batch_source(
+        &self,
+        ds: &DataSourceSpec,
+        adv: &EffectiveAdvancedParams,
+    ) -> Result<Arc<dyn BatchSource>> {
+        Ok(Arc::new(ObjectStoreConnector::new(ds, adv)?))
+    }
+
+    fn create_batch_sink(
+        &self,
+        ds: &DataSourceSpec,
+        adv: &EffectiveAdvancedParams,
+    ) -> Result<Arc<dyn BatchSink>> {
+        Ok(Arc::new(ObjectStoreConnector::new(ds, adv)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::{encode_parquet, maybe_gunzip};
+    use crate::sigv4::{sign_s3_request, unescape_xml};
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn csv_jsonl_parquet_and_sigv4_roundtrip() {
+        let rows = vec![
+            RowRecord {
+                columns: vec!["id".into(), "name".into(), "score".into(), "active".into()],
+                values: vec![
+                    CellValue::Int(1),
+                    CellValue::String("Alice, \"A\"".into()),
+                    CellValue::Float(98.5),
+                    CellValue::Bool(true),
+                ],
+            },
+            RowRecord {
+                columns: vec!["id".into(), "name".into(), "score".into(), "active".into()],
+                values: vec![
+                    CellValue::Int(2),
+                    CellValue::String("Bob".into()),
+                    CellValue::Null,
+                    CellValue::Bool(false),
+                ],
+            },
+        ];
+
+        // CSV roundtrip including quoted comma and escaped quote
+        let csv_bytes = encode_delimited(&rows, ',', true);
+        let csv_back = parse_delimited(&csv_bytes, b',', true).unwrap();
+        assert_eq!(csv_back.len(), 2);
+        assert_eq!(
+            csv_back[0].get("name"),
+            Some(&CellValue::String("Alice, \"A\"".into()))
+        );
+        assert_eq!(csv_back[1].get("score"), Some(&CellValue::Null));
+
+        // JSONL + GZIP roundtrip
+        let gz = maybe_gzip(true, encode_jsonl(&rows).unwrap()).unwrap();
+        let unzipped = maybe_gunzip("data.jsonl.gz", gz).unwrap();
+        let jsonl_back = parse_jsonl(&unzipped).unwrap();
+        assert_eq!(jsonl_back.len(), 2);
+        assert_eq!(jsonl_back[0].get("id"), Some(&CellValue::Int(1)));
+
+        // Real Parquet (Snappy) roundtrip!
+        let pq_bytes = encode_parquet(&rows).unwrap();
+        assert_eq!(&pq_bytes[0..4], b"PAR1");
+        let pq_back = parse_parquet(pq_bytes).unwrap();
+        assert_eq!(pq_back.len(), 2);
+        assert_eq!(pq_back[0].get("id"), Some(&CellValue::Int(1)));
+        assert_eq!(
+            pq_back[0].get("name"),
+            Some(&CellValue::String("Alice, \"A\"".into()))
+        );
+        assert_eq!(pq_back[1].get("active"), Some(&CellValue::Bool(false)));
+        assert_eq!(pq_back[1].get("score"), Some(&CellValue::Null));
+
+        // SigV4 header structure check
+        let hdrs = sign_s3_request(
+            "GET",
+            "mybucket.cos.ap-shanghai.myqcloud.com",
+            "/",
+            &[("list-type", "2"), ("prefix", "orders/")],
+            &sha256_hex(b""),
+            "AKIDTEST",
+            "SECRETKEYTEST",
+            "ap-shanghai",
+            Utc::now(),
+        );
+        let auth = hdrs.get("authorization").unwrap().to_str().unwrap();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDTEST/"));
+        assert!(auth.contains("/ap-shanghai/s3/aws4_request"));
+    }
+
+    #[tokio::test]
+    async fn objectstore_mock_s3_list_put_and_read_parquet_end_to_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let storage: Arc<tokio::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
+        let storage_srv = storage.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = storage_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end;
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(n) if n > 0 => n,
+                            _ => break,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_len].to_vec();
+                    let first_line = hdr_str.lines().next().unwrap_or_default();
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+                    let (status, ctype, resp_body) = if method == "PUT" {
+                        let key = path.trim_start_matches("/test-bucket/").to_string();
+                        store.lock().await.insert(key, body);
+                        ("200 OK", "text/plain", Vec::new())
+                    } else if method == "GET" && query.contains("list-type=2") {
+                        let mut xml = String::from("<ListBucketResult>");
+                        for (k, v) in store.lock().await.iter() {
+                            xml.push_str(&format!(
+                                "<Contents><Key>{}</Key><Size>{}</Size></Contents>",
+                                k,
+                                v.len()
+                            ));
+                        }
+                        xml.push_str("</ListBucketResult>");
+                        ("200 OK", "application/xml", xml.into_bytes())
+                    } else if method == "GET" {
+                        let key = path.trim_start_matches("/test-bucket/");
+                        if let Some(data) = store.lock().await.get(key).cloned() {
+                            ("200 OK", "application/octet-stream", data)
+                        } else {
+                            ("404 Not Found", "text/plain", b"not found".to_vec())
+                        }
+                    } else {
+                        ("400 Bad Request", "text/plain", Vec::new())
+                    };
+
+                    let resp_hdr = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        ctype,
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp_hdr.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("region".into(), serde_json::json!("ap-shanghai"));
+        extra.insert("bucket".into(), serde_json::json!("test-bucket"));
+        extra.insert("file_format".into(), serde_json::json!("parquet"));
+        extra.insert("path_style".into(), serde_json::json!(true));
+        let ds = DataSourceSpec {
+            id: 3,
+            name: "cos_mock".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "test-bucket".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        conn.ping().await.unwrap();
+
+        let res = ResourceId::new("test-bucket", "exports/20261206");
+        let events = vec![(
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["uid".into(), "tag".into()],
+                values: vec![CellValue::Int(1001), CellValue::String("vip".into())],
+            },
+        )];
+        let write_out = conn
+            .write_batch(&res, &events, WriteMode::Append, None, false)
+            .await
+            .unwrap();
+        assert_eq!(write_out.written_rows, 1);
+
+        let schema = conn.introspect_schema(&res).await.unwrap();
+        assert_eq!(schema.columns.len(), 2);
+
+        let splits = conn.plan_splits(&res, None, None, 2).await.unwrap();
+        assert_eq!(splits.len(), 1);
+        let got = Arc::new(tokio::sync::Mutex::new(Vec::<RowRecord>::new()));
+        let got_c = got.clone();
+        let mut cb: BatchCallback<'_> = Box::new(move |rows| {
+            let g = got_c.clone();
+            Box::pin(async move {
+                g.lock().await.extend(rows);
+                Ok(())
+            })
+        });
+        let read_n = conn
+            .read_split(&res, &[], &splits[0], 100, &mut cb)
+            .await
+            .unwrap();
+        assert_eq!(read_n, 1);
+        assert_eq!(got.lock().await[0].get("tag"), Some(&CellValue::String("vip".into())));
+    }
+
+    #[test]
+    fn sigv4_encodes_chinese_spaces_lowercase_host_and_sts_session_token_consistently() {
+        let now = Utc::now();
+        let (hdrs, canonical_q) = sign_s3_request_with_token(
+            "GET",
+            "MyBucket.COS.ap-shanghai.myqcloud.com",
+            "/数据 目录/报表 2026.csv",
+            &[("prefix", "订单 2026/中文"), ("list-type", "2")],
+            &sha256_hex(b""),
+            "AKIDTEST",
+            "SECRETKEYTEST",
+            Some("STS_TOKEN_XYZ"),
+            "ap-shanghai",
+            now,
+        );
+        // Query spaces MUST be `%20` (not `+`), sorted alphabetically by key
+        assert_eq!(
+            canonical_q,
+            "list-type=2&prefix=%E8%AE%A2%E5%8D%95%202026%2F%E4%B8%AD%E6%96%87"
+        );
+        // Host normalized to lowercase
+        assert_eq!(
+            hdrs.get("host").unwrap().to_str().unwrap(),
+            "mybucket.cos.ap-shanghai.myqcloud.com"
+        );
+        // STS session token included in header & SignedHeaders
+        assert_eq!(
+            hdrs.get("x-amz-security-token").unwrap().to_str().unwrap(),
+            "STS_TOKEN_XYZ"
+        );
+        let auth = hdrs.get("authorization").unwrap().to_str().unwrap();
+        assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
+
+        // build_endpoint encodes path segments identically to SigV4 canonical_uri
+        let mut extra = BTreeMap::new();
+        extra.insert("path_style".into(), serde_json::json!(true));
+        let ds = DataSourceSpec {
+            id: 4,
+            name: "cos_enc".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("https".into()),
+            host: "COS.AP-SHANGHAI.MYQCLOUD.COM".into(),
+            port: 443,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "mybucket".into(),
+            verify_ssl: true,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let (url, host, raw_path) = conn.build_endpoint("mybucket", "目录/文件 1.csv");
+        assert_eq!(host, "cos.ap-shanghai.myqcloud.com");
+        assert_eq!(raw_path, "/mybucket/目录/文件 1.csv");
+        assert_eq!(
+            url,
+            "https://cos.ap-shanghai.myqcloud.com/mybucket/%E7%9B%AE%E5%BD%95/%E6%96%87%E4%BB%B6%201.csv"
+        );
+
+        // UTF-8 safe truncation on multi-byte Chinese text never panics
+        let chinese = "错误原因：对象存储签名校验失败".repeat(30);
+        let cut = truncate_chars(&chinese, 300);
+        assert_eq!(cut.chars().count(), 300);
+    }
+
+    #[tokio::test]
+    async fn objectstore_enforces_max_object_bytes_and_skips_deletes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let put_count = Arc::new(AtomicU64::new(0));
+        let put_srv = put_count.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let pc = put_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let (status, body) = if first.starts_with("PUT ") {
+                        pc.fetch_add(1, Ordering::Relaxed);
+                        ("200 OK", Vec::new())
+                    } else if first.contains("list-type=2") {
+                        (
+                            "200 OK",
+                            b"<ListBucketResult><Contents><Key>huge.csv</Key><Size>9999999</Size></Contents></ListBucketResult>".to_vec(),
+                        )
+                    } else {
+                        // Return Content-Length larger than limit
+                        ("200 OK", vec![b'x'; 2048])
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("bucket".into(), serde_json::json!("b1"));
+        extra.insert("path_style".into(), serde_json::json!(true));
+        extra.insert("max_object_bytes".into(), serde_json::json!(1024));
+        let ds = DataSourceSpec {
+            id: 5,
+            name: "cos_cap".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "b1".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let res = ResourceId::new("b1", "huge.csv");
+
+        // plan_splits rejects oversized objects upfront
+        assert!(conn.plan_splits(&res, None, None, 1).await.is_err());
+
+        // get_object_bounded rejects Content-Length > max_object_bytes
+        assert!(conn.get_object_bounded("b1", "huge.csv", 1024).await.is_err());
+
+        // write_batch ignores DmlOp::Delete events and uploads nothing
+        let del_events = vec![(
+            DmlOp::Delete,
+            RowRecord {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int(1)],
+            },
+        )];
+        let out = conn
+            .write_batch(&res, &del_events, WriteMode::Append, None, false)
+            .await
+            .unwrap();
+        assert_eq!(out.written_rows, 0);
+        assert_eq!(put_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn objectstore_xml_istruncated_single_pass_unescape_http416_and_part_nonce() {
+        // 1. Single-pass XML entity unescaping must NOT double-unescape `&amp;lt;`
+        assert_eq!(unescape_xml("a&amp;lt;b&lt;c&gt;&quot;&apos;&#x2F;&#65;"), "a&lt;b<c>\"'/A");
+
+        // 2. <IsTruncated>false</IsTruncated> MUST ignore any <NextContinuationToken>
+        let xml_not_trunc = "<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken>tok1</NextContinuationToken><Contents><Key>a&amp;lt;1.csv</Key><Size>12</Size></Contents></ListBucketResult>";
+        let (keys1, tok1) = parse_list_objects_v2_xml(xml_not_trunc);
+        assert_eq!(keys1, vec![("a&lt;1.csv".to_string(), 12)]);
+        assert_eq!(tok1, None);
+
+        // Empty token with IsTruncated=true returns None
+        let xml_empty_tok = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>   </NextContinuationToken></ListBucketResult>";
+        assert_eq!(parse_list_objects_v2_xml(xml_empty_tok).1, None);
+
+        // Non-empty token with IsTruncated=true returns decoded token
+        let xml_trunc = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>a&amp;b</NextContinuationToken></ListBucketResult>";
+        assert_eq!(parse_list_objects_v2_xml(xml_trunc).1.as_deref(), Some("a&b"));
+
+        // 3. Part filename includes 8-hex process nonce to prevent container PID 1 collisions
+        let fname = build_part_filename("20261206_120000_000", 1, 0x0a1b_2c3d, 7, "parquet");
+        assert_eq!(fname, "part_20261206_120000_000_p1_0a1b2c3d_000007.parquet");
+
+        // 4. Mock server returning HTTP 416 on Range GET for 0-byte file + repeating same continuation token
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let list_calls = Arc::new(AtomicU64::new(0));
+        let list_srv = list_calls.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let lc = list_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let (status, body) = if first.contains("list-type=2") {
+                        lc.fetch_add(1, Ordering::Relaxed);
+                        (
+                            "200 OK",
+                            b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>stuck_tok</NextContinuationToken><Contents><Key>empty.csv</Key><Size>0</Size></Contents></ListBucketResult>".to_vec(),
+                        )
+                    } else {
+                        ("416 Range Not Satisfiable", Vec::new())
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("bucket".into(), serde_json::json!("b1"));
+        extra.insert("path_style".into(), serde_json::json!(true));
+        let ds = DataSourceSpec {
+            id: 6,
+            name: "cos_416".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "b1".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+
+        // Buggy gateway repeating identical continuation token stops after 2 calls instead of infinite loop
+        let objs = conn.list_objects("b1", "", 0).await.unwrap();
+        assert_eq!(objs.len(), 2);
+        assert_eq!(list_calls.load(Ordering::Relaxed), 2);
+
+        // HTTP 416 on Range GET returns empty bytes cleanly
+        let (sample, trunc) = conn.get_object_head_sample("b1", "empty.csv", 1024).await.unwrap();
+        assert!(sample.is_empty());
+        assert!(!trunc);
+
+        // introspect_schema on 0-byte object returns empty schema cleanly
+        let schema = conn
+            .introspect_schema(&ResourceId::new("b1", "empty.csv"))
+            .await
+            .unwrap();
+        assert!(schema.columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn objectstore_introspect_skips_markers_retries_429_503_and_brackets_ipv6() {
+        // COS P2: bare IPv6 host bracketing in build_endpoint
+        let ds_v6 = DataSourceSpec {
+            id: 7,
+            name: "cos_v6".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "::1".into(),
+            port: 9000,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "myb".into(),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let conn_v6 = ObjectStoreConnector::new(&ds_v6, &EffectiveAdvancedParams::default()).unwrap();
+        assert!(conn_v6.path_style);
+        let (url_v6, host_v6, _) = conn_v6.build_endpoint("myb", "data/a.csv");
+        assert_eq!(host_v6, "[::1]:9000");
+        assert_eq!(url_v6, "http://[::1]:9000/myb/data/a.csv");
+
+        // CONN-P1-8: Mock S3 returning 503 SlowDown once on List/GET/PUT, plus _SUCCESS/.crc/dir markers
+        // before a real multiline-quoted CSV file!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let list_attempts = Arc::new(AtomicU64::new(0));
+        let get_attempts = Arc::new(AtomicU64::new(0));
+        let put_attempts = Arc::new(AtomicU64::new(0));
+        let la = list_attempts.clone();
+        let ga = get_attempts.clone();
+        let pa = put_attempts.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let la = la.clone();
+                let ga = ga.clone();
+                let pa = pa.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let (status, body) = if first.starts_with("PUT ") {
+                        let c = pa.fetch_add(1, Ordering::Relaxed) + 1;
+                        if c == 1 {
+                            ("429 Too Many Requests", b"SlowDown".to_vec())
+                        } else {
+                            ("200 OK", Vec::new())
+                        }
+                    } else if first.contains("list-type=2") {
+                        let c = la.fetch_add(1, Ordering::Relaxed) + 1;
+                        if c == 1 {
+                            ("503 Service Unavailable", b"<Error><Code>SlowDown</Code></Error>".to_vec())
+                        } else {
+                            (
+                                "200 OK",
+                                b"<ListBucketResult>\
+                                  <Contents><Key>exports/</Key><Size>0</Size></Contents>\
+                                  <Contents><Key>exports/_SUCCESS</Key><Size>0</Size></Contents>\
+                                  <Contents><Key>exports/.part-0.csv.crc</Key><Size>12</Size></Contents>\
+                                  <Contents><Key>exports/part-0.csv</Key><Size>200</Size></Contents>\
+                                </ListBucketResult>"
+                                    .to_vec(),
+                            )
+                        }
+                    } else {
+                        let c = ga.fetch_add(1, Ordering::Relaxed) + 1;
+                        if c == 1 {
+                            ("503 Service Unavailable", b"SlowDown".to_vec())
+                        } else {
+                            // 206 Partial Content truncating row 2 mid-multiline quote!
+                            (
+                                "206 Partial Content",
+                                "\u{feff}\"id\",\"bio\"\n\"1\",\"hello\nworld\"\n\"2\",\"truncated\nmid-quote"
+                                    .as_bytes()
+                                    .to_vec(),
+                            )
+                        }
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("bucket".into(), serde_json::json!("b1"));
+        extra.insert("path_style".into(), serde_json::json!(true));
+        extra.insert("retry_base_ms".into(), serde_json::json!(1));
+        let ds = DataSourceSpec {
+            id: 8,
+            name: "cos_retry".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "b1".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+
+        // introspect_schema retries 503 on list & range-GET, skips markers, and handles BOM + multiline CSV truncation
+        let schema = conn
+            .introspect_schema(&ResourceId::new("b1", "exports/"))
+            .await
+            .unwrap();
+        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["id", "bio"]);
+        assert_eq!(list_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(get_attempts.load(Ordering::Relaxed), 2);
+
+        // put_object retries HTTP 429 and succeeds
+        conn.put_object("b1", "exports/out.csv", b"a,b\n1,2\n".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 2);
+    }
+}

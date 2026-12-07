@@ -1,0 +1,605 @@
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::Value as JsonValue;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio_postgres::types::ToSql;
+use rustcdc_connector_api::{CatalogClient, StreamCallback, StreamMessage, StreamingSource};
+use rustcdc_protocol::{ChangeEvent, DmlOp, ResourceId, RowRecord};
+use rustcdc_schema::TableSchema;
+
+use crate::client::PostgresConnector;
+use crate::decode::pg_row_cell;
+use crate::types::{
+    build_pg_select_list, compare_pg_typed_value, escape_pg_ident, parse_pg_timestamp_comparable,
+    pg_param_placeholder, pg_safe_cast_type, PgTimestampOrder,
+};
+
+#[derive(Debug, Clone)]
+pub(crate) struct PgStreamMeta {
+    pub(crate) wm_col_name: String,
+    pub(crate) wm_cast: Cow<'static, str>,
+    pub(crate) tie_cols: Vec<(String, Cow<'static, str>)>,
+    pub(crate) select_cols: String,
+    pub(crate) num_data_cols: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PgStreamCursor {
+    pub(crate) wm: String,
+    pub(crate) ties: Vec<String>,
+}
+
+pub(crate) fn resolve_pg_stream_meta(
+    res: &ResourceId,
+    ts: &TableSchema,
+    wm_col: &str,
+    configured_tie_cols: &[String],
+) -> Result<PgStreamMeta> {
+    let wm_schema = ts.column(wm_col).ok_or_else(|| {
+        anyhow!(
+            "PostgreSQL table {} does not contain watermark_column '{}'",
+            res,
+            wm_col
+        )
+    })?;
+    let wm_col_name = wm_schema.name.clone();
+    let wm_cast = pg_safe_cast_type(wm_schema).unwrap_or(Cow::Borrowed("text"));
+
+    let (tie_names, validate_non_null): (Vec<String>, bool) = if !ts.primary_keys.is_empty() {
+        (ts.primary_keys.clone(), false)
+    } else if !configured_tie_cols.is_empty() {
+        (configured_tie_cols.to_vec(), true)
+    } else if let Some(uk) = ts.unique_keys.first() {
+        (uk.clone(), true)
+    } else {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: PostgreSQL table {} has no primary key or NOT NULL unique key (and no tie_breaker_columns configured); refusing ctid cursor to prevent silent row loss after VACUUM",
+            res
+        ));
+    };
+
+    let mut tie_cols = Vec::with_capacity(tie_names.len());
+    for name in tie_names {
+        let col_schema = ts.column(&name).ok_or_else(|| {
+            anyhow!(
+                "FATAL_POLICY_ERROR: PostgreSQL table {} tie-breaker column '{}' not found",
+                res,
+                name
+            )
+        })?;
+        if validate_non_null && col_schema.nullable {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: PostgreSQL table {} tie-breaker column '{}' must be NOT NULL (nullable tie-breaker causes silent row loss in tuple comparison)",
+                res,
+                col_schema.name
+            ));
+        }
+        let cast = pg_safe_cast_type(col_schema).unwrap_or(Cow::Borrowed("text"));
+        tie_cols.push((col_schema.name.clone(), cast));
+    }
+
+    let select_cols = build_pg_select_list(&[], Some(ts));
+    Ok(PgStreamMeta {
+        wm_col_name,
+        wm_cast,
+        tie_cols,
+        select_cols,
+        num_data_cols: ts.columns.len(),
+    })
+}
+
+pub(crate) fn build_pg_stream_query(
+    fq: &str,
+    meta: &PgStreamMeta,
+    cursor: Option<&PgStreamCursor>,
+    lookback_secs: u64,
+    in_pagination: bool,
+    page_limit: usize,
+) -> (String, Vec<String>) {
+    let wm_id = escape_pg_ident(&meta.wm_col_name);
+    let wm_select = if meta.wm_cast.as_ref() == "bytea" {
+        format!("encode({}, 'hex') AS __xsync_wm__", wm_id)
+    } else {
+        format!("{}::text AS __xsync_wm__", wm_id)
+    };
+    let tie_select = meta
+        .tie_cols
+        .iter()
+        .enumerate()
+        .map(|(i, (name, cast))| {
+            let ident = escape_pg_ident(name);
+            if cast.as_ref() == "bytea" {
+                format!("encode({}, 'hex') AS __xsync_tie_{}__", ident, i)
+            } else {
+                format!("({})::text AS __xsync_tie_{}__", ident, i)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tie_order = meta
+        .tie_cols
+        .iter()
+        .map(|(name, _)| format!("{} ASC", escape_pg_ident(name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let is_ts_wm = matches!(meta.wm_cast.as_ref(), "timestamp" | "timestamptz");
+
+    match cursor {
+        Some(cur) if !in_pagination && lookback_secs > 0 && is_ts_wm => {
+            let wm_ph = pg_param_placeholder(1, Some(meta.wm_cast.as_ref()));
+            let sql = format!(
+                "SELECT {cols}, {wm_sel}, {tie_sel} \
+                 FROM {fq} \
+                 WHERE {wm} >= ({wm_ph} - INTERVAL '{lb} seconds') \
+                 ORDER BY {wm} ASC, {tie_ord} LIMIT {lim}",
+                cols = meta.select_cols,
+                wm_sel = wm_select,
+                wm = wm_id,
+                tie_sel = tie_select,
+                fq = fq,
+                wm_ph = wm_ph,
+                lb = lookback_secs,
+                tie_ord = tie_order,
+                lim = page_limit,
+            );
+            (sql, vec![cur.wm.clone()])
+        }
+        Some(cur) if cur.ties.len() == meta.tie_cols.len() => {
+            let mut lhs = Vec::with_capacity(1 + meta.tie_cols.len());
+            let mut rhs = Vec::with_capacity(1 + meta.tie_cols.len());
+            let mut params = Vec::with_capacity(1 + meta.tie_cols.len());
+            lhs.push(wm_id.clone());
+            rhs.push(pg_param_placeholder(1, Some(meta.wm_cast.as_ref())));
+            params.push(cur.wm.clone());
+            for (i, ((name, cast), val)) in meta.tie_cols.iter().zip(cur.ties.iter()).enumerate() {
+                lhs.push(escape_pg_ident(name));
+                rhs.push(pg_param_placeholder(i + 2, Some(cast.as_ref())));
+                params.push(val.clone());
+            }
+            let sql = format!(
+                "SELECT {cols}, {wm_sel}, {tie_sel} \
+                 FROM {fq} \
+                 WHERE ({lhs}) > ({rhs}) \
+                 ORDER BY {wm} ASC, {tie_ord} LIMIT {lim}",
+                cols = meta.select_cols,
+                wm_sel = wm_select,
+                wm = wm_id,
+                tie_sel = tie_select,
+                fq = fq,
+                lhs = lhs.join(", "),
+                rhs = rhs.join(", "),
+                tie_ord = tie_order,
+                lim = page_limit,
+            );
+            (sql, params)
+        }
+        Some(cur) => {
+            let wm_ph = pg_param_placeholder(1, Some(meta.wm_cast.as_ref()));
+            let sql = format!(
+                "SELECT {cols}, {wm_sel}, {tie_sel} \
+                 FROM {fq} \
+                 WHERE {wm} > {wm_ph} \
+                 ORDER BY {wm} ASC, {tie_ord} LIMIT {lim}",
+                cols = meta.select_cols,
+                wm_sel = wm_select,
+                wm = wm_id,
+                tie_sel = tie_select,
+                fq = fq,
+                wm_ph = wm_ph,
+                tie_ord = tie_order,
+                lim = page_limit,
+            );
+            (sql, vec![cur.wm.clone()])
+        }
+        None => {
+            let sql = format!(
+                "SELECT {cols}, {wm_sel}, {tie_sel} \
+                 FROM {fq} \
+                 WHERE {wm} IS NOT NULL \
+                 ORDER BY {wm} ASC, {tie_ord} LIMIT {lim}",
+                cols = meta.select_cols,
+                wm_sel = wm_select,
+                wm = wm_id,
+                tie_sel = tie_select,
+                fq = fq,
+                tie_ord = tie_order,
+                lim = page_limit,
+            );
+            (sql, Vec::new())
+        }
+    }
+}
+
+/// Time-ordered bounded deduplicator for PostgreSQL temporal lookback polling.
+/// Prunes entries strictly older than `max_wm - lookback_secs` and evicts only the oldest timestamp
+/// buckets when capped, preventing wholesale `.clear()` infinite re-emission loops.
+#[derive(Debug)]
+pub(crate) struct PgLookbackDedup {
+    by_ts: BTreeMap<PgTimestampOrder, HashSet<(String, Vec<String>)>>,
+    total_len: usize,
+    max_entries: usize,
+}
+
+impl PgLookbackDedup {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            by_ts: BTreeMap::new(),
+            total_len: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, wm: String, ties: Vec<String>) -> bool {
+        let ts_key = parse_pg_timestamp_comparable(&wm).unwrap_or(PgTimestampOrder::NegInfinity);
+        let inserted = self.by_ts.entry(ts_key).or_default().insert((wm, ties));
+        if inserted {
+            self.total_len += 1;
+            self.evict_excess();
+        }
+        inserted
+    }
+
+    pub(crate) fn prune_before(&mut self, cutoff: PgTimestampOrder) {
+        let keep = self.by_ts.split_off(&cutoff);
+        let expired = std::mem::replace(&mut self.by_ts, keep);
+        for (_, set) in expired {
+            self.total_len = self.total_len.saturating_sub(set.len());
+        }
+    }
+
+    fn evict_excess(&mut self) {
+        while self.total_len > self.max_entries {
+            let Some(&oldest_ts) = self.by_ts.keys().next() else {
+                self.total_len = 0;
+                break;
+            };
+            let removed = if let Some(set) = self.by_ts.get_mut(&oldest_ts) {
+                if let Some(item) = set.iter().next().cloned() {
+                    set.remove(&item)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if removed {
+                self.total_len = self.total_len.saturating_sub(1);
+            }
+            if self.by_ts.get(&oldest_ts).is_some_and(|s| s.is_empty()) {
+                self.by_ts.remove(&oldest_ts);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.total_len
+    }
+}
+
+pub(crate) fn should_advance_pg_watermark(
+    prev: Option<&PgStreamCursor>,
+    cur: &PgStreamCursor,
+    use_lookback_dedup: bool,
+    meta: &PgStreamMeta,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    if !use_lookback_dedup {
+        // Without lookback re-scan, SQL `WHERE (wm, ties) > (...)` guarantees native-type monotonic advance.
+        return true;
+    }
+    let wm_ord = match (
+        parse_pg_timestamp_comparable(&cur.wm),
+        parse_pg_timestamp_comparable(&prev.wm),
+    ) {
+        (Some(c), Some(p)) => c.cmp(&p),
+        _ => cur.wm.cmp(&prev.wm),
+    };
+    match wm_ord {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => {
+            if prev.ties.is_empty() && !cur.ties.is_empty() {
+                return true;
+            }
+            if cur.ties.len() < prev.ties.len() {
+                return false;
+            }
+            for (i, (c_tie, p_tie)) in cur.ties.iter().zip(prev.ties.iter()).enumerate() {
+                let cast = meta
+                    .tie_cols
+                    .get(i)
+                    .map(|(_, c)| c.as_ref())
+                    .unwrap_or("text");
+                match compare_pg_typed_value(c_tie, p_tie, cast) {
+                    Ordering::Greater => return true,
+                    Ordering::Less => return false,
+                    Ordering::Equal => continue,
+                }
+            }
+            false
+        }
+    }
+}
+
+pub(crate) fn parse_pg_initial_offsets(
+    initial_offset: Option<serde_json::Value>,
+) -> Result<BTreeMap<String, PgStreamCursor>> {
+    let Some(val) = initial_offset else {
+        return Ok(BTreeMap::new());
+    };
+    if val.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let JsonValue::Object(map) = val else {
+        return Err(anyhow!(
+            "Invalid PostgreSQL initial_offset: expected JSON object"
+        ));
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        match v {
+            JsonValue::String(s) => {
+                out.insert(k, PgStreamCursor { wm: s, ties: Vec::new() });
+            }
+            JsonValue::Object(obj) => {
+                let wm = obj
+                    .get("wm")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Invalid PostgreSQL initial_offset for '{}': missing string 'wm'",
+                            k
+                        )
+                    })?
+                    .to_string();
+                let ties = if let Some(arr) = obj.get("ties").and_then(|x| x.as_array()) {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                } else if let Some(single) = obj.get("tie").and_then(|x| x.as_str()) {
+                    vec![single.to_string()]
+                } else {
+                    Vec::new()
+                };
+                out.insert(k, PgStreamCursor { wm, ties });
+            }
+            _ => {
+                return Err(anyhow!(
+                    "Invalid PostgreSQL initial_offset entry for '{}'",
+                    k
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl StreamingSource for PostgresConnector {
+    async fn run_stream(
+        &self,
+        resources: &[ResourceId],
+        initial_offset: Option<serde_json::Value>,
+        on_message: &mut StreamCallback<'_>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if self.is_pgoutput_mode() {
+            return self
+                .run_pgoutput_stream(resources, initial_offset, on_message, stop_rx)
+                .await;
+        }
+        let wm_col = self
+            .ds
+            .extra_config
+            .get("watermark_column")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("updated_at")
+            .to_string();
+        let poll_secs = self
+            .ds
+            .extra_config
+            .get("poll_interval_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5)
+            .max(1);
+        let lookback_secs = self
+            .ds
+            .extra_config
+            .get("watermark_lookback_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let configured_tie_cols: Vec<String> = match self.ds.extra_config.get("tie_breaker_columns")
+        {
+            Some(JsonValue::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect(),
+            Some(JsonValue::String(s)) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let mut watermarks = parse_pg_initial_offsets(initial_offset)?;
+        let client = self.connect().await?;
+        self.apply_statement_timeout(&client).await?;
+
+        let mut table_metas: BTreeMap<String, PgStreamMeta> = BTreeMap::new();
+        for res in resources {
+            let ts = self.introspect_schema(res).await?;
+            let meta = resolve_pg_stream_meta(res, &ts, &wm_col, &configured_tie_cols)?;
+            table_metas.insert(res.canonical_key(), meta);
+        }
+
+        const PAGE_LIMIT: usize = 5_000;
+        const MAX_SEEN_WINDOW: usize = 50_000;
+        let mut page_cursors: BTreeMap<String, PgStreamCursor> = BTreeMap::new();
+        let mut seen_lookback: BTreeMap<String, PgLookbackDedup> = BTreeMap::new();
+
+        while !*stop_rx.borrow() {
+            let mut hit_page_limit = false;
+            for res in resources {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let schema = self.resolve_schema(res);
+                let fq = format!("{}.{}", escape_pg_ident(&schema), escape_pg_ident(&res.name));
+                let key = res.canonical_key();
+                let meta = &table_metas[&key];
+                let in_pagination = page_cursors.contains_key(&key);
+                let active_cursor = if in_pagination {
+                    page_cursors.get(&key)
+                } else {
+                    watermarks.get(&key)
+                };
+                let (sql, params_owned) = build_pg_stream_query(
+                    &fq,
+                    meta,
+                    active_cursor,
+                    lookback_secs,
+                    in_pagination,
+                    PAGE_LIMIT,
+                );
+                let param_refs: Vec<&(dyn ToSql + Sync)> = params_owned
+                    .iter()
+                    .map(|s| s as &(dyn ToSql + Sync))
+                    .collect();
+                let rows = tokio::time::timeout(self.timeout, client.query(&sql, &param_refs))
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "PostgreSQL stream poll query timed out on {} after {}s",
+                            res,
+                            self.timeout.as_secs()
+                        )
+                    })??;
+                let page_full = rows.len() >= PAGE_LIMIT;
+                if page_full {
+                    hit_page_limit = true;
+                }
+
+                let use_lookback_dedup = lookback_secs > 0
+                    && matches!(meta.wm_cast.as_ref(), "timestamp" | "timestamptz");
+                let seen_set = seen_lookback
+                    .entry(key.clone())
+                    .or_insert_with(|| PgLookbackDedup::new(MAX_SEEN_WINDOW));
+
+                let mut latest_cursor: Option<PgStreamCursor> = None;
+                let now_ms = Utc::now().timestamp_millis();
+                for r in rows {
+                    let wm_text: Option<String> = r.try_get(meta.num_data_cols).ok().flatten();
+                    let mut tie_vals = Vec::with_capacity(meta.tie_cols.len());
+                    for t_idx in 0..meta.tie_cols.len() {
+                        if let Ok(Some(v)) = r.try_get::<_, Option<String>>(meta.num_data_cols + 1 + t_idx) {
+                            tie_vals.push(v);
+                        }
+                    }
+                    if let Some(ref wm_val) = wm_text {
+                        latest_cursor = Some(PgStreamCursor {
+                            wm: wm_val.clone(),
+                            ties: tie_vals.clone(),
+                        });
+                        if use_lookback_dedup
+                            && !seen_set.insert(wm_val.clone(), tie_vals.clone())
+                        {
+                            continue;
+                        }
+                    }
+                    let mut names = Vec::with_capacity(meta.num_data_cols);
+                    let mut vals = Vec::with_capacity(meta.num_data_cols);
+                    for i in 0..meta.num_data_cols {
+                        names.push(r.columns()[i].name().to_string());
+                        vals.push(pg_row_cell(&r, i)?);
+                    }
+                    let rec = RowRecord {
+                        columns: names,
+                        values: vals,
+                    };
+                    on_message(StreamMessage::Change(ChangeEvent {
+                        source_db: res.namespace.clone(),
+                        source_table: res.name.clone(),
+                        op: DmlOp::Insert,
+                        row: rec,
+                        before_row: None,
+                        event_ts_ms: now_ms,
+                        read_ts_ms: now_ms,
+                    }))
+                    .await?;
+                }
+                if let Some(cur) = latest_cursor {
+                    if page_full {
+                        page_cursors.insert(key.clone(), cur.clone());
+                    } else {
+                        page_cursors.remove(&key);
+                    }
+                    let should_advance = should_advance_pg_watermark(
+                        watermarks.get(&key),
+                        &cur,
+                        use_lookback_dedup,
+                        meta,
+                    );
+                    if should_advance {
+                        if use_lookback_dedup {
+                            if let Some(PgTimestampOrder::Finite(max_dt)) =
+                                parse_pg_timestamp_comparable(&cur.wm)
+                            {
+                                let cutoff = PgTimestampOrder::Finite(
+                                    max_dt - chrono::Duration::seconds(lookback_secs as i64 + 1),
+                                );
+                                seen_set.prune_before(cutoff);
+                            }
+                        }
+                        watermarks.insert(key, cur);
+                        let serialized: BTreeMap<String, JsonValue> = watermarks
+                            .iter()
+                            .map(|(k, c)| {
+                                let mut obj = serde_json::json!({
+                                    "wm": c.wm,
+                                    "ties": c.ties,
+                                });
+                                if c.ties.len() == 1 {
+                                    obj["tie"] = JsonValue::String(c.ties[0].clone());
+                                }
+                                (k.clone(), obj)
+                            })
+                            .collect();
+                        on_message(StreamMessage::Offset(serde_json::to_value(&serialized)?))
+                            .await?;
+                    }
+                } else {
+                    page_cursors.remove(&key);
+                }
+            }
+            on_message(StreamMessage::Heartbeat {
+                ts_ms: Utc::now().timestamp_millis(),
+            })
+            .await?;
+            if !hit_page_limit {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(poll_secs)) => {}
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

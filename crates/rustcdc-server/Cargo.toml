@@ -1,0 +1,47 @@
+[package]
+name = "rustcdc-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+argon2.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+cron.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+hmac.workspace = true
+jsonwebtoken.workspace = true
+lettre.workspace = true
+mime_guess.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+rustcdc-connector-api = { path = "../rustcdc-connector-api" }
+rustcdc-connector-doris = { path = "../rustcdc-connector-doris" }
+rustcdc-connector-mysql = { path = "../rustcdc-connector-mysql" }
+rustcdc-connector-postgres = { path = "../rustcdc-connector-postgres" }
+rustcdc-engine = { path = "../rustcdc-engine" }
+rustcdc-protocol = { path = "../rustcdc-protocol" }
+rustcdc-schema = { path = "../rustcdc-schema" }

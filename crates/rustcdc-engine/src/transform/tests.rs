@@ -1,0 +1,586 @@
+use super::*;
+
+#[test]
+fn renders_wedata_date_and_custom_macros() {
+    let mut params = BTreeMap::new();
+    params.insert("dt_tag".into(), "\"${yyyy-MM-dd-1d}\"".into());
+    let sql = render_schedule_macros(
+        "dt = '${yyyyMMdd}' AND prev = '${dt_tag}'",
+        "20261205",
+        &params,
+    );
+    assert_eq!(sql, "dt = '20261205' AND prev = '2026-12-04'");
+}
+
+#[test]
+fn maps_and_transforms_offline_fields() {
+    let row = RowRecord {
+        columns: vec!["customer_id".into(), "account".into()],
+        values: vec![CellValue::Int(42), CellValue::String("  Alice  ".into())],
+    };
+    let mappings = vec![
+        FieldMappingItem {
+            source_column: Some("customer_id".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "user_id".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("account".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "name_upper".into(),
+            target_type: None,
+            transform: Some("trim".into()),
+        },
+        FieldMappingItem {
+            source_column: None,
+            source_type: None,
+            constant_expr: Some("'${yyyy-MM-dd}'".into()),
+            target_column: "biz_dt".into(),
+            target_type: None,
+            transform: None,
+        },
+    ];
+    let mapped = apply_field_mappings(&row, &mappings, "20261205", &BTreeMap::new()).unwrap();
+    assert_eq!(mapped.columns, vec!["user_id", "name_upper", "biz_dt"]);
+    assert_eq!(mapped.values[0], CellValue::Int(42));
+    assert_eq!(mapped.values[1], CellValue::String("Alice".into()));
+    assert_eq!(mapped.values[2], CellValue::String("2026-12-05".into()));
+}
+
+#[test]
+fn all_six_transform_expressions_and_realtime_row_matrix_work() {
+    let row = RowRecord {
+        columns: vec!["name".into(), "dt".into(), "note".into()],
+        values: vec![
+            CellValue::String("  alice_long_name  ".into()),
+            CellValue::String("2026-12-05 14:30:00".into()),
+            CellValue::Null,
+        ],
+    };
+    let mappings = vec![
+        FieldMappingItem {
+            source_column: Some("name".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "u_name".into(),
+            target_type: None,
+            transform: Some("trim|upper|truncate:5".into()),
+        },
+        FieldMappingItem {
+            source_column: Some("name".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "l_name".into(),
+            target_type: None,
+            transform: Some("trim|lower|truncate:5".into()),
+        },
+        FieldMappingItem {
+            source_column: Some("dt".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "dt_fmt".into(),
+            target_type: None,
+            transform: Some("date_format:%Y%m%d".into()),
+        },
+        FieldMappingItem {
+            source_column: Some("note".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "note_def".into(),
+            target_type: None,
+            transform: Some("default:N/A".into()),
+        },
+    ];
+    let out = apply_field_mappings(&row, &mappings, "20261205", &BTreeMap::new()).unwrap();
+    assert_eq!(out.get("u_name"), Some(&CellValue::String("ALICE".into())));
+    assert_eq!(out.get("l_name"), Some(&CellValue::String("alice".into())));
+    assert_eq!(out.get("dt_fmt"), Some(&CellValue::String("20261205".into())));
+    assert_eq!(out.get("note_def"), Some(&CellValue::String("N/A".into())));
+
+    let target_schema = TableSchema {
+        database: "tdb".into(),
+        table: "ttbl".into(),
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+        columns: vec![
+            rustcdc_schema::ColumnSchema {
+                name: "id".into(), raw_column_type: "int".into(), data_type: "int".into(),
+                char_max_len: None, numeric_precision: None, numeric_scale: None, datetime_precision: None,
+                is_unsigned: false, nullable: false, default_value: None, default_is_expr: false,
+                comment: None, is_primary_key: true, pk_ordinal: Some(1), auto_increment: false, is_generated: false,
+            },
+            rustcdc_schema::ColumnSchema {
+                name: "qty".into(), raw_column_type: "int".into(), data_type: "int".into(),
+                char_max_len: None, numeric_precision: None, numeric_scale: None, datetime_precision: None,
+                is_unsigned: false, nullable: false, default_value: None, default_is_expr: false,
+                comment: None, is_primary_key: false, pk_ordinal: None, auto_increment: false, is_generated: false,
+            },
+        ],
+    };
+    let bad_row = RowRecord {
+        columns: vec!["ID".into(), "QTY".into(), "SECRET".into()],
+        values: vec![CellValue::Int(1), CellValue::Null, CellValue::String("x".into())],
+    };
+    let sys_meta = SystemMetadataConfig {
+        enabled: true, include_processing_time: true, processing_time_column: "p_ts".into(),
+        include_op_type: true, include_event_time: true, include_source_db: true, include_source_table: true,
+        include_source_ds_id: false,
+    };
+    let r_drop = prepare_realtime_target_row(
+        &bad_row, "sdb", "stbl", DmlOp::Update, 1_700_000_000_000,
+        CaseStrategy::Lower, &["secret".into()], Some(&target_schema), NotNullEnforcer::Drop, &sys_meta, "UTC",
+    ).unwrap();
+    assert!(r_drop.is_none());
+    let r_err = prepare_realtime_target_row(
+        &bad_row, "sdb", "stbl", DmlOp::Update, 1_700_000_000_000,
+        CaseStrategy::Lower, &["secret".into()], Some(&target_schema), NotNullEnforcer::Error, &sys_meta, "UTC",
+    );
+    assert!(r_err.is_err());
+    let r_utc = prepare_realtime_target_row(
+        &bad_row, "sdb", "stbl", DmlOp::Update, 1_700_000_000_000,
+        CaseStrategy::Lower, &["secret".into()], Some(&target_schema), NotNullEnforcer::Default, &sys_meta, "UTC",
+    ).unwrap().unwrap();
+    let r_cst = prepare_realtime_target_row(
+        &bad_row, "sdb", "stbl", DmlOp::Update, 1_700_000_000_000,
+        CaseStrategy::Lower, &["secret".into()], Some(&target_schema), NotNullEnforcer::Default, &sys_meta, "Asia/Shanghai",
+    ).unwrap().unwrap();
+    assert_eq!(r_utc.get("qty"), Some(&CellValue::Int(0)));
+    assert_eq!(r_utc.get("secret"), None);
+    assert_eq!(r_utc.get("__op_type__"), Some(&CellValue::String("U".into())));
+    assert_eq!(r_utc.get("__src_db__"), Some(&CellValue::String("sdb".into())));
+    assert_eq!(r_utc.get("__src_table__"), Some(&CellValue::String("stbl".into())));
+    assert_ne!(r_utc.get("__event_time__"), r_cst.get("__event_time__"));
+}
+
+#[tokio::test]
+async fn token_bucket_limiter_never_hangs_when_batch_exceeds_rate() {
+    let limiter = TokenBucketLimiter::new(5000, RateLimitUnit::RowsPerSec);
+    let t0 = Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), limiter.acquire(6000, 0))
+        .await
+        .expect("TokenBucketLimiter hung when batch > rate!");
+    assert!(t0.elapsed() >= Duration::from_millis(150));
+}
+
+#[test]
+fn minimal_update_mapping_skips_absent_columns_but_preserves_explicit_null() {
+    let sparse_update = RowRecord {
+        columns: vec!["id".into(), "status".into(), "cleared".into()],
+        values: vec![CellValue::Int(1), CellValue::Int(2), CellValue::Null],
+    };
+    let mappings = vec![
+        FieldMappingItem {
+            source_column: Some("id".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "id".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("status".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "status".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("note".into()), // absent in MINIMAL update
+            source_type: None,
+            constant_expr: None,
+            target_column: "note".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("cleared".into()), // explicitly set to NULL
+            source_type: None,
+            constant_expr: None,
+            target_column: "cleared".into(),
+            target_type: None,
+            transform: None,
+        },
+    ];
+    let out = apply_field_mappings_with_options(
+        &sparse_update,
+        &mappings,
+        "20261206",
+        &BTreeMap::new(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out.columns, vec!["id", "status", "cleared"]);
+    assert_eq!(out.get("note"), None);
+    assert_eq!(out.get("cleared"), Some(&CellValue::Null));
+}
+
+#[test]
+fn row_filter_evaluates_predicates_and_rejects_unsupported_sql() {
+    let f = RowFilterExpr::parse("`active` = 1 AND status IN ('open', 'paid') AND deleted_at IS NULL").unwrap();
+    let r_ok = RowRecord {
+        columns: vec!["active".into(), "status".into(), "deleted_at".into()],
+        values: vec![CellValue::Int(1), CellValue::String("paid".into()), CellValue::Null],
+    };
+    let r_leave = RowRecord {
+        columns: vec!["active".into(), "status".into(), "deleted_at".into()],
+        values: vec![CellValue::Int(2), CellValue::String("paid".into()), CellValue::Null],
+    };
+    assert_eq!(f.eval(&r_ok), Some(true));
+    assert_eq!(f.eval(&r_leave), Some(false));
+
+    // Unsupported SQL functions / subqueries must fail-fast at parse time
+    assert!(RowFilterExpr::parse("LOWER(name) = 'a'").is_err());
+    assert!(RowFilterExpr::parse("id IN (SELECT id FROM other)").is_err());
+}
+
+#[test]
+fn extended_enterprise_transforms_work_accurately() {
+    // Official RFC 1321 MD5 test vectors
+    assert_eq!(
+        apply_single_transform(CellValue::String("".into()), "md5"),
+        CellValue::String("d41d8cd98f00b204e9800998ecf8427e".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("abc".into()), "md5"),
+        CellValue::String("900150983cd24fb0d6963f7d28e17f72".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("abc".into()), "sha256"),
+        CellValue::String(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
+        )
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("13812345678".into()), "mask_phone"),
+        CellValue::String("138****5678".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("320102199001011234".into()), "mask_idcard"),
+        CellValue::String("320102********1234".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("abcdef".into()), "substring:1:3"),
+        CellValue::String("bcd".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("a-1-2".into()), "regex_replace:-=>_"),
+        CellValue::String("a_1_2".into())
+    );
+    assert_eq!(
+        apply_single_transform(
+            CellValue::String(r#"{"user":{"age":30,"tags":["vip"]}}"#.into()),
+            "json_extract:$.user.age"
+        ),
+        CellValue::Int(30)
+    );
+    assert_eq!(
+        apply_single_transform(
+            CellValue::String(r#"{"user":{"age":30,"tags":["vip"]}}"#.into()),
+            "json_extract:user.tags.0"
+        ),
+        CellValue::String("vip".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::Null, "coalesce:fallback"),
+        CellValue::String("fallback".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("42".into()), "cast_int"),
+        CellValue::Int(42)
+    );
+}
+
+#[test]
+fn sql_three_valued_logic_case_insensitive_filter_scheduled_for_and_src_ds_id_work() {
+    // P1: SQL 3VL — NOT(active = 1) evaluates to UNKNOWN (false in WHERE) when active IS NULL
+    let f_not = RowFilterExpr::parse("NOT (active = 1)").unwrap();
+    let row_null = RowRecord {
+        columns: vec!["active".into()],
+        values: vec![CellValue::Null],
+    };
+    let row_zero = RowRecord {
+        columns: vec!["active".into()],
+        values: vec![CellValue::Int(0)],
+    };
+    assert_eq!(f_not.eval(&row_null), Some(false));
+    assert_eq!(f_not.eval(&row_zero), Some(true));
+
+    // P0-8: Case-insensitive comparison aligns with MySQL default _ci collation
+    let f_ci = RowFilterExpr::parse("status = 'PAID'").unwrap();
+    let row_lower = RowRecord {
+        columns: vec!["status".into()],
+        values: vec![CellValue::String("paid".into())],
+    };
+    assert_eq!(f_ci.eval(&row_lower), Some(true));
+
+    // P1: Hourly/minutely schedule macros anchored to exact `scheduled_for`
+    let rendered = render_schedule_macros_at(
+        "dt='${yyyy-MM-dd}' hr='${HH}' prev_hr='${yyyyMMddHH-1h}' ts='${yyyy-MM-dd HH:mm:ss}'",
+        "20261206",
+        Some("2026-12-06T00:15:30"),
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        rendered,
+        "dt='2026-12-06' hr='00' prev_hr='2026120523' ts='2026-12-06 00:15:30'"
+    );
+
+    // Multi-source sharding `__src_ds_id__` injection
+    let sys_meta = SystemMetadataConfig {
+        enabled: true,
+        include_processing_time: false,
+        processing_time_column: "p_ts".into(),
+        include_op_type: false,
+        include_event_time: false,
+        include_source_db: true,
+        include_source_table: true,
+        include_source_ds_id: true,
+    };
+    let out = prepare_realtime_target_row_with_ds(
+        &row_zero,
+        Some(99),
+        "db0",
+        "orders",
+        DmlOp::Insert,
+        1_700_000_000_000,
+        CaseStrategy::Lower,
+        &[],
+        None,
+        NotNullEnforcer::Default,
+        &sys_meta,
+        "UTC",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.get("__src_ds_id__"), Some(&CellValue::Int(99)));
+}
+
+#[test]
+fn where_filter_handles_backslash_utf8_and_i128_snowflake_precision_and_meta_dedup() {
+    // Backslash followed by multi-byte Chinese UTF-8 character MUST NOT panic
+    let f_cn = RowFilterExpr::parse("note = '前\\中文'").unwrap();
+    let row_cn = RowRecord {
+        columns: vec!["note".into()],
+        values: vec![CellValue::String("前中文".into())],
+    };
+    assert_eq!(f_cn.eval(&row_cn), Some(true));
+
+    // 19-digit snowflake IDs beyond f64 53-bit mantissa must compare with exact i128 precision
+    let f_big = RowFilterExpr::parse("id = 9007199254740993").unwrap();
+    let row_eq = RowRecord {
+        columns: vec!["id".into()],
+        values: vec![CellValue::String("9007199254740993".into())],
+    };
+    let row_off_by_one = RowRecord {
+        columns: vec!["id".into()],
+        values: vec![CellValue::String("9007199254740992".into())],
+    };
+    assert_eq!(f_big.eval(&row_eq), Some(true));
+    assert_eq!(f_big.eval(&row_off_by_one), Some(false));
+
+    // Escaped pipe `\|` inside regex_replace stays intact
+    let row_re = RowRecord {
+        columns: vec!["tag".into()],
+        values: vec![CellValue::String("foo_bar".into())],
+    };
+    let mappings = vec![FieldMappingItem {
+        source_column: Some("tag".into()),
+        source_type: None,
+        constant_expr: None,
+        target_column: "tag".into(),
+        target_type: None,
+        transform: Some(r"regex_replace:foo\|bar=>X|upper".into()),
+    }];
+    let mapped = apply_field_mappings(&row_re, &mappings, "20261206", &BTreeMap::new()).unwrap();
+    assert_eq!(mapped.get("tag"), Some(&CellValue::String("X_X".into())));
+
+    // System metadata columns deduplicate instead of appending duplicate column names
+    let row_dup = RowRecord {
+        columns: vec!["id".into(), "__op_type__".into()],
+        values: vec![CellValue::Int(1), CellValue::String("OLD".into())],
+    };
+    let sys_meta = SystemMetadataConfig {
+        enabled: true,
+        include_processing_time: false,
+        processing_time_column: "p_ts".into(),
+        include_op_type: true,
+        include_event_time: false,
+        include_source_db: false,
+        include_source_table: false,
+        include_source_ds_id: false,
+    };
+    let dedup = prepare_realtime_target_row_with_ds(
+        &row_dup,
+        None,
+        "db0",
+        "t0",
+        DmlOp::Insert,
+        1_700_000_000_000,
+        CaseStrategy::Lower,
+        &[],
+        None,
+        NotNullEnforcer::Default,
+        &sys_meta,
+        "UTC",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        dedup
+            .columns
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case("__op_type__"))
+            .count(),
+        1
+    );
+    assert_eq!(dedup.get("__op_type__"), Some(&CellValue::String("I".into())));
+
+    // PostgreSQL zero values
+    assert_eq!(default_zero_value_for_type("int8"), CellValue::Int(0));
+    assert_eq!(default_zero_value_for_type("jsonb"), CellValue::Json(serde_json::json!({})));
+    assert_eq!(default_zero_value_for_type("bytea"), CellValue::Bytes(vec![]));
+    assert_eq!(
+        default_zero_value_for_type("uuid"),
+        CellValue::String("00000000-0000-0000-0000-000000000000".into())
+    );
+}
+
+#[test]
+fn schedule_macros_honor_explicit_biz_date_over_today_scheduled_for() {
+    let rendered = render_schedule_macros_at(
+        "DELETE FROM t WHERE dt='${yyyy-MM-dd}' AND p='${yyyyMMdd-1d}' AND h='${HH}'",
+        "20261101",
+        Some("2026-12-06T19:30:00"),
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        rendered,
+        "DELETE FROM t WHERE dt='2026-11-01' AND p='20261031' AND h='19'"
+    );
+}
+
+#[test]
+fn delete_row_with_null_non_pk_not_null_column_is_not_dropped() {
+    let mut pk = rustcdc_schema::ColumnSchema::from_raw_type("id", "bigint");
+    pk.nullable = false;
+    pk.is_primary_key = true;
+    let mut name = rustcdc_schema::ColumnSchema::from_raw_type("name", "varchar(64)");
+    name.nullable = false;
+    let tgt_schema = TableSchema {
+        database: "ods".into(),
+        table: "users".into(),
+        columns: vec![pk, name],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let sparse_del = RowRecord {
+        columns: vec!["id".into(), "name".into()],
+        values: vec![CellValue::Int(42), CellValue::Null],
+    };
+    let out = prepare_realtime_target_row_with_ds(
+        &sparse_del,
+        None,
+        "src",
+        "users",
+        DmlOp::Delete,
+        1_700_000_000_000,
+        CaseStrategy::KeepSource,
+        &[],
+        Some(&tgt_schema),
+        NotNullEnforcer::Drop,
+        &SystemMetadataConfig::default(),
+        "Asia/Shanghai",
+    )
+    .unwrap();
+    assert!(
+        out.is_some(),
+        "DELETE with null non-PK NOT NULL col MUST NOT be dropped by NotNullEnforcer::Drop"
+    );
+}
+
+#[test]
+fn row_filter_numeric_vs_string_literal_and_high_precision_decimal() {
+    // Numeric column vs numeric string literal aligns with MySQL SQL: 10 > '9' is true
+    let f_num_str = RowFilterExpr::parse("qty > '9'").unwrap();
+    let row_10 = RowRecord {
+        columns: vec!["qty".into()],
+        values: vec![CellValue::Int(10)],
+    };
+    let row_2 = RowRecord {
+        columns: vec!["qty".into()],
+        values: vec![CellValue::Int(2)],
+    };
+    assert_eq!(f_num_str.eval(&row_10), Some(true));
+    assert_eq!(f_num_str.eval(&row_2), Some(false));
+
+    // High-precision Decimal (beyond f64 53-bit mantissa) must compare with exact decimal precision
+    let f_dec_gt = RowFilterExpr::parse("amt > 12345678901234567890.0001").unwrap();
+    let f_dec_eq = RowFilterExpr::parse("amt = 12345678901234567890.00010").unwrap();
+    let row_hi = RowRecord {
+        columns: vec!["amt".into()],
+        values: vec![CellValue::Decimal("12345678901234567890.0002".into())],
+    };
+    let row_eq = RowRecord {
+        columns: vec!["amt".into()],
+        values: vec![CellValue::Decimal("12345678901234567890.0001".into())],
+    };
+    let row_lo = RowRecord {
+        columns: vec!["amt".into()],
+        values: vec![CellValue::Decimal("12345678901234567890.0000".into())],
+    };
+    assert_eq!(f_dec_gt.eval(&row_hi), Some(true));
+    assert_eq!(f_dec_gt.eval(&row_eq), Some(false));
+    assert_eq!(f_dec_gt.eval(&row_lo), Some(false));
+    assert_eq!(f_dec_eq.eval(&row_eq), Some(true));
+    assert_eq!(f_dec_eq.eval(&row_hi), Some(false));
+
+    // Decimal compared against string literal also compares numerically & handles negative values
+    let f_neg = RowFilterExpr::parse("amt < '-9.50'").unwrap();
+    let row_neg_10 = RowRecord {
+        columns: vec!["amt".into()],
+        values: vec![CellValue::Decimal("-10.00".into())],
+    };
+    let row_neg_2 = RowRecord {
+        columns: vec!["amt".into()],
+        values: vec![CellValue::Decimal("-2.00".into())],
+    };
+    assert_eq!(f_neg.eval(&row_neg_10), Some(true));
+    assert_eq!(f_neg.eval(&row_neg_2), Some(false));
+
+    // -0.00 == 0
+    let f_zero = RowFilterExpr::parse("amt = 0").unwrap();
+    let row_neg_zero = RowRecord {
+        columns: vec!["amt".into()],
+        values: vec![CellValue::Decimal("-0.00".into())],
+    };
+    assert_eq!(f_zero.eval(&row_neg_zero), Some(true));
+}
+
+#[test]
+fn estimate_row_bytes_and_filter_referenced_columns_behave_deterministically() {
+    let row = RowRecord {
+        columns: vec!["id".into(), "payload".into(), "raw".into(), "empty".into()],
+        values: vec![
+            CellValue::Int(1),
+            CellValue::String("hello".into()),
+            CellValue::Bytes(vec![1, 2, 3, 4]),
+            CellValue::Null,
+        ],
+    };
+    assert!(estimate_row_bytes(&row) > 10);
+
+    let expr = RowFilterExpr::parse("status = 'ok' AND (STATUS <> 'err' OR score >= 10)").unwrap();
+    let cols = expr.referenced_columns();
+    assert_eq!(cols.len(), 2);
+    assert!(cols.iter().any(|c| c.eq_ignore_ascii_case("status")));
+    assert!(cols.iter().any(|c| c.eq_ignore_ascii_case("score")));
+}

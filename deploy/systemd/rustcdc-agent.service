@@ -1,0 +1,19 @@
+[Unit]
+Description=RustCDC Distributed Sync Agent Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="RUSTCDC_API_URL=http://127.0.0.1:8080"
+Environment="RUSTCDC_NODE_KEY=replace-with-node-key"
+Environment="RUSTCDC_NODE_SECRET=replace-with-node-secret"
+Environment="RUSTCDC_MAX_SLOTS=24"
+Environment="RUSTCDC_WAL_DIR=/var/lib/rustcdc/wal"
+ExecStart=/usr/local/bin/rustcdc agent
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

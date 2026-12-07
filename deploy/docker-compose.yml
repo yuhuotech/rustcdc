@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: rustcdc
+      POSTGRES_USER: rustcdc
+      POSTGRES_PASSWORD: rustcdc_change_me
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rustcdc"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rustcdc:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      RUSTCDC_LISTEN: "0.0.0.0:8080"
+      RUSTCDC_DATABASE_URL: "postgres://rustcdc:rustcdc_change_me@postgres:5432/rustcdc"
+      RUSTCDC_MASTER_KEY: "change-me-to-a-strong-random-master-key"
+      RUSTCDC_PUBLIC_URL: "http://127.0.0.1:8080"
+      RUSTCDC_WAL_DIR: "/var/lib/rustcdc/wal"
+      RUSTCDC_EMBEDDED_AGENT: "true"
+    volumes:
+      - wal_data:/var/lib/rustcdc/wal
+
+volumes:
+  pg_data:
+  wal_data:

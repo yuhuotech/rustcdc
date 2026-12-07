@@ -1,0 +1,818 @@
+use crate::api::middleware::{require_project_perm, require_system_perm};
+use crate::db::now_iso;
+use crate::domain::engines::{advanced_param_catalog, engine_capabilities};
+use crate::domain::rbac::AuthUser;
+use crate::error::{ApiError, ApiResult};
+use crate::services::orchestrator::{enqueue_command, trigger_offline_run};
+use crate::AppState;
+use axum::{
+    extract::{Path, Query, State},
+    response::sse::{Event, KeepAlive, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use futures::stream::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::time::Duration;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/engines", get(get_engines))
+        .route("/advanced-param-catalog", get(get_param_catalog))
+        .route("/audit-logs", get(list_audit_logs))
+        .route("/nodes/{id}/metrics", get(get_node_metrics))
+        .route("/projects/{pid}/overview", get(project_overview))
+        .route("/projects/{pid}/metrics/overview", get(project_overview_metrics))
+        .route("/projects/{pid}/reconcile-jobs", get(list_project_reconcile_jobs))
+        .route("/projects/{pid}/runs", get(list_runs))
+        .route("/projects/{pid}/runs/{run_id}/logs", get(get_run_logs))
+        .route("/projects/{pid}/runs/{run_id}/logs/stream", get(stream_run_logs))
+        .route("/projects/{pid}/runs/{run_id}/stop", post(stop_run))
+        .route("/projects/{pid}/runs/{run_id}/retry", post(retry_run))
+        .route(
+            "/projects/{pid}/tasks/{id}/checkpoint",
+            get(get_task_checkpoint),
+        )
+        .route(
+            "/projects/{pid}/tasks/{id}/table-statuses",
+            get(get_task_table_statuses),
+        )
+        .route(
+            "/projects/{pid}/tasks/{id}/ddl-logs",
+            get(get_task_ddl_logs),
+        )
+        .route(
+            "/projects/{pid}/tasks/{id}/dirty-records",
+            get(get_task_dirty_records),
+        )
+        .route(
+            "/projects/{pid}/tasks/{id}/reconcile-jobs",
+            get(get_task_reconcile_jobs),
+        )
+        .route(
+            "/projects/{pid}/tasks/{id}/metrics",
+            get(get_task_metrics),
+        )
+}
+
+async fn get_engines(_user: AuthUser) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({ "items": engine_capabilities() })))
+}
+
+async fn get_param_catalog(_user: AuthUser) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({ "items": advanced_param_catalog() })))
+}
+
+async fn project_overview(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "project:read").await?;
+
+    let ds_total = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM data_sources WHERE project_id = ?",
+            vec![pid.into()],
+        )
+        .await?;
+    let rt_total = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE project_id = ? AND sync_mode = 'realtime'",
+            vec![pid.into()],
+        )
+        .await?;
+    let rt_running = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE project_id = ? AND sync_mode = 'realtime' AND status IN ('starting', 'running', 'running_snapshot', 'running_incremental')",
+            vec![pid.into()],
+        )
+        .await?;
+    let rt_failed = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE project_id = ? AND sync_mode = 'realtime' AND status = 'failed'",
+            vec![pid.into()],
+        )
+        .await?;
+    let off_total = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE project_id = ? AND sync_mode = 'offline'",
+            vec![pid.into()],
+        )
+        .await?;
+    let nodes_total = state
+        .db
+        .fetch_count("SELECT COUNT(*) AS cnt FROM agent_nodes", vec![])
+        .await?;
+    let nodes_online = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM agent_nodes WHERE status = 'online'",
+            vec![],
+        )
+        .await?;
+    let firing_alerts = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM alert_incidents WHERE status = 'firing' AND (project_id = ? OR project_id IS NULL)",
+            vec![pid.into()],
+        )
+        .await?;
+
+    // Aggregate live RPS/BPS across active realtime tasks in project
+    let active_rt = state
+        .db
+        .fetch_all(
+            "SELECT id, name, status, source_engine, target_engine FROM sync_tasks \
+             WHERE project_id = ? AND sync_mode = 'realtime' ORDER BY id DESC LIMIT 10",
+            vec![pid.into()],
+        )
+        .await?;
+    let mut total_rps = 0.0f64;
+    let mut total_bps = 0.0f64;
+    let mut active_task_cards = Vec::new();
+    for t in active_rt {
+        let tid = t.get_i64("id")?;
+        let mut rps = 0.0;
+        let mut bps = 0.0;
+        let mut lag_ms = 0i64;
+        if let Some(lr) = state
+            .db
+            .fetch_optional(
+                "SELECT business_lag_ms, telemetry_json, rows_written FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                vec![tid.into()],
+            )
+            .await?
+        {
+            lag_ms = lr.get_i64("business_lag_ms").unwrap_or(0);
+            let telem = lr.get_json("telemetry_json");
+            rps = telem.get("rows_per_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            bps = telem.get("bytes_per_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            total_rps += rps;
+            total_bps += bps;
+        }
+        active_task_cards.push(json!({
+            "id": tid,
+            "name": t.get_str("name")?,
+            "status": t.get_str("status")?,
+            "direction": format!("{} -> {}", t.get_str("source_engine")?, t.get_str("target_engine")?),
+            "rps": rps,
+            "bps": bps,
+            "business_lag_ms": lag_ms,
+        }));
+    }
+
+    Ok(Json(json!({
+        "datasource_total": ds_total,
+        "realtime_total": rt_total,
+        "realtime_running": rt_running,
+        "realtime_failed": rt_failed,
+        "offline_total": off_total,
+        "nodes_total": nodes_total,
+        "nodes_online": nodes_online,
+        "firing_alerts": firing_alerts,
+        "total_rps": total_rps,
+        "total_bps": total_bps,
+        "realtime_tasks": active_task_cards,
+    })))
+}
+
+#[derive(Deserialize)]
+struct RunsQuery {
+    task_id: Option<i64>,
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_runs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+    Query(q): Query<RunsQuery>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let lim = q.limit.unwrap_or(50).clamp(1, 200);
+    let rows = match q.task_id {
+        Some(tid) => {
+            state
+                .db
+                .fetch_all(
+                    "SELECT r.*, t.name AS task_name, t.sync_mode FROM sync_runs r \
+                     JOIN sync_tasks t ON t.id = r.task_id \
+                     WHERE t.project_id = ? AND r.task_id = ? ORDER BY r.id DESC LIMIT ?",
+                    vec![pid.into(), tid.into(), lim.into()],
+                )
+                .await?
+        }
+        None => {
+            state
+                .db
+                .fetch_all(
+                    "SELECT r.*, t.name AS task_name, t.sync_mode FROM sync_runs r \
+                     JOIN sync_tasks t ON t.id = r.task_id \
+                     WHERE t.project_id = ? ORDER BY r.id DESC LIMIT ?",
+                    vec![pid.into(), lim.into()],
+                )
+                .await?
+        }
+    };
+    let items: Vec<Value> = rows
+        .into_iter()
+        .filter(|r| {
+            q.status
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_none_or(|st| r.get_str("status").unwrap_or_default() == st)
+        })
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "task_id": r.get_i64("task_id").unwrap_or(0),
+                "task_name": r.get_str("task_name").unwrap_or_default(),
+                "sync_mode": r.get_str("sync_mode").unwrap_or_default(),
+                "node_id": r.get_opt_i64("node_id").ok().flatten(),
+                "run_type": r.get_str("run_type").unwrap_or_default(),
+                "biz_date": r.get_opt_str("biz_date").ok().flatten(),
+                "status": r.get_str("status").unwrap_or_default(),
+                "retry_count": r.get_i64("retry_count").unwrap_or(0),
+                "rows_read": r.get_i64("rows_read").unwrap_or(0),
+                "rows_written": r.get_i64("rows_written").unwrap_or(0),
+                "bytes_written": r.get_i64("bytes_written").unwrap_or(0),
+                "dirty_rows": r.get_i64("dirty_rows").unwrap_or(0),
+                "business_lag_ms": r.get_i64("business_lag_ms").unwrap_or(0),
+                "transport_lag_ms": r.get_i64("transport_lag_ms").unwrap_or(0),
+                "backpressure_pct": r.get_f64("backpressure_pct").unwrap_or(0.0),
+                "rss_mb": r.get_f64("rss_mb").unwrap_or(0.0),
+                "telemetry": r.get_json("telemetry_json"),
+                "error_summary": r.get_opt_str("error_summary").ok().flatten(),
+                "started_at": r.get_opt_str("started_at").ok().flatten(),
+                "finished_at": r.get_opt_str("finished_at").ok().flatten(),
+                "created_at": r.get_str("created_at").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    level: Option<String>,
+    keyword: Option<String>,
+    after_id: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn get_run_logs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, run_id)): Path<(i64, i64)>,
+    Query(q): Query<LogQuery>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let lim = q.limit.unwrap_or(200).clamp(1, 1000);
+    let after_id = q.after_id.unwrap_or(0);
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT l.* FROM sync_run_logs l JOIN sync_tasks t ON t.id = l.task_id \
+             WHERE t.project_id = ? AND l.run_id = ? AND l.id > ? ORDER BY l.id ASC LIMIT ?",
+            vec![pid.into(), run_id.into(), after_id.into(), lim.into()],
+        )
+        .await?;
+    let lvl_filter = q.level.as_deref().map(|s| s.to_ascii_uppercase());
+    let kw_filter = q.keyword.as_deref().map(|s| s.to_ascii_lowercase());
+    let items: Vec<Value> = rows
+        .into_iter()
+        .filter(|r| {
+            if let Some(ref lv) = lvl_filter {
+                if !lv.is_empty() && r.get_str("level").unwrap_or_default().to_ascii_uppercase() != *lv {
+                    return false;
+                }
+            }
+            if let Some(ref kw) = kw_filter {
+                if !kw.is_empty()
+                    && !r
+                        .get_str("message")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains(kw)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "level": r.get_str("level").unwrap_or_default(),
+                "message": r.get_str("message").unwrap_or_default(),
+                "fields": r.get_json("fields_json"),
+                "logged_at": r.get_str("logged_at").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn stream_run_logs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, run_id)): Path<(i64, i64)>,
+    Query(q): Query<LogQuery>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let db = state.db.clone();
+    let cursor_id = q.after_id.unwrap_or(0);
+    let level_filter = q.level.map(|s| s.to_ascii_uppercase());
+    let kw_filter = q.keyword.map(|s| s.to_ascii_lowercase());
+
+    let stream = futures::stream::unfold(
+        (db, cursor_id, 0u32, level_filter, kw_filter),
+        move |(db, mut last_id, mut ticks, level_filter, kw_filter)| async move {
+            if ticks >= 200 {
+                return None;
+            }
+            if ticks > 0 {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            ticks += 1;
+            let rows = db
+                .fetch_all(
+                    "SELECT l.id, l.level, l.message, l.logged_at FROM sync_run_logs l \
+                     JOIN sync_tasks t ON t.id = l.task_id \
+                     WHERE t.project_id = ? AND l.run_id = ? AND l.id > ? ORDER BY l.id ASC LIMIT 200",
+                    vec![pid.into(), run_id.into(), last_id.into()],
+                )
+                .await
+                .unwrap_or_default();
+            let mut batch = Vec::new();
+            for r in rows {
+                let id = r.get_i64("id").unwrap_or(0);
+                if id > last_id {
+                    last_id = id;
+                }
+                let lvl = r.get_str("level").unwrap_or_default();
+                let msg = r.get_str("message").unwrap_or_default();
+                if let Some(ref lf) = level_filter {
+                    if !lf.is_empty() && lvl.to_ascii_uppercase() != *lf {
+                        continue;
+                    }
+                }
+                if let Some(ref kf) = kw_filter {
+                    if !kf.is_empty() && !msg.to_ascii_lowercase().contains(kf) {
+                        continue;
+                    }
+                }
+                batch.push(json!({
+                    "id": id,
+                    "level": lvl,
+                    "message": msg,
+                    "logged_at": r.get_str("logged_at").unwrap_or_default(),
+                }));
+            }
+            let payload = serde_json::to_string(&json!({ "items": batch, "last_id": last_id }))
+                .unwrap_or_else(|_| "{\"items\":[]}".into());
+            Some((
+                Ok(Event::default().event("logs").data(payload)),
+                (db, last_id, ticks, level_filter, kw_filter),
+            ))
+        },
+    );
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+async fn project_overview_metrics(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "project:read").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT m.ts, m.rps, m.bps, m.business_lag_ms, m.transport_lag_ms, m.backpressure_pct \
+             FROM metric_samples m JOIN sync_tasks t ON t.id = m.scope_id \
+             WHERE m.scope_type = 'task' AND t.project_id = ? ORDER BY m.id DESC LIMIT 120",
+            vec![pid.into()],
+        )
+        .await?;
+    let mut items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "ts": r.get_str("ts").unwrap_or_default(),
+                "rps": r.get_f64("rps").unwrap_or(0.0),
+                "bps": r.get_f64("bps").unwrap_or(0.0),
+                "business_lag_ms": r.get_i64("business_lag_ms").unwrap_or(0),
+                "transport_lag_ms": r.get_i64("transport_lag_ms").unwrap_or(0),
+                "backpressure_pct": r.get_f64("backpressure_pct").unwrap_or(0.0),
+            })
+        })
+        .collect();
+    items.reverse();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn get_node_metrics(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Path(node_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT ts, cpu_pct, rss_mb FROM metric_samples WHERE scope_type = 'node' AND scope_id = ? ORDER BY id DESC LIMIT 120",
+            vec![node_id.into()],
+        )
+        .await?;
+    let mut items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "ts": r.get_str("ts").unwrap_or_default(),
+                "cpu_pct": r.get_f64("cpu_pct").unwrap_or(0.0),
+                "rss_mb": r.get_f64("rss_mb").unwrap_or(0.0),
+            })
+        })
+        .collect();
+    items.reverse();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn list_project_reconcile_jobs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT j.*, t.name AS task_name, t.source_engine, t.target_engine \
+             FROM sync_reconcile_jobs j JOIN sync_tasks t ON t.id = j.task_id \
+             WHERE t.project_id = ? ORDER BY j.id DESC LIMIT 100",
+            vec![pid.into()],
+        )
+        .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "task_id": r.get_i64("task_id").unwrap_or(0),
+                "task_name": r.get_str("task_name").unwrap_or_default(),
+                "direction": format!("{} -> {}", r.get_str("source_engine").unwrap_or_default(), r.get_str("target_engine").unwrap_or_default()),
+                "trigger_type": r.get_str("trigger_type").unwrap_or_default(),
+                "mode": r.get_str("mode").unwrap_or_default(),
+                "status": r.get_str("status").unwrap_or_default(),
+                "total_tables": r.get_i64("total_tables").unwrap_or(0),
+                "matched_tables": r.get_i64("matched_tables").unwrap_or(0),
+                "diff_tables": r.get_i64("diff_tables").unwrap_or(0),
+                "details": r.get_json("details_json"),
+                "started_at": r.get_str("started_at").unwrap_or_default(),
+                "finished_at": r.get_opt_str("finished_at").ok().flatten(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn stop_run(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, run_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    let row = state
+        .db
+        .fetch_optional(
+            "SELECT r.task_id, r.node_id, r.fencing_token FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
+            vec![run_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("运行实例不存在"))?;
+    let now = now_iso();
+    state
+        .db
+        .execute(
+            "UPDATE sync_runs SET status = 'stopped', finished_at = ?, updated_at = ? WHERE id = ?",
+            vec![now.clone().into(), now.into(), run_id.into()],
+        )
+        .await?;
+    if let Some(nid) = row.get_opt_i64("node_id")? {
+        let _ = enqueue_command(
+            &state.db,
+            nid,
+            Some(row.get_i64("task_id")?),
+            Some(run_id),
+            "stop",
+            json!({ "fencing_token": row.get_i64("fencing_token")?, "run_id": run_id }),
+            Some(user.id),
+        )
+        .await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn retry_run(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, run_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    let row = state
+        .db
+        .fetch_optional(
+            "SELECT r.* FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
+            vec![run_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("运行实例不存在"))?;
+    let tid = row.get_i64("task_id")?;
+    let biz = row
+        .get_opt_str("biz_date")?
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    let sched_for = row.get_opt_str("scheduled_for")?;
+    let snap = row.get_opt_str("config_snapshot_json")?;
+    let (new_rid, cmd_id) = trigger_offline_run(
+        &state.db,
+        tid,
+        "manual_retry",
+        &biz,
+        sched_for,
+        row.get_i64("retry_count")? + 1,
+        snap,
+        Some(user.id),
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true, "run_id": new_rid, "command_id": cmd_id })))
+}
+
+async fn get_task_checkpoint(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let row = state
+        .db
+        .fetch_optional(
+            "SELECT cp.* FROM sync_checkpoints cp JOIN sync_tasks t ON t.id = cp.task_id WHERE cp.task_id = ? AND t.project_id = ?",
+            vec![id.into(), pid.into()],
+        )
+        .await?;
+    match row {
+        Some(r) => Ok(Json(json!({
+            "exists": true,
+            "fencing_token": r.get_i64("fencing_token")?,
+            "phase": r.get_str("phase")?,
+            "binlog_file": r.get_opt_str("binlog_file")?,
+            "binlog_pos": r.get_opt_i64("binlog_pos")?,
+            "gtid_set": r.get_opt_str("gtid_set")?,
+            "checkpoint": r.get_json("checkpoint_json"),
+            "updated_at": r.get_str("updated_at")?,
+        }))),
+        None => Ok(Json(json!({ "exists": false }))),
+    }
+}
+
+async fn get_task_table_statuses(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT ts.* FROM sync_table_statuses ts JOIN sync_tasks t ON t.id = ts.task_id WHERE ts.task_id = ? AND t.project_id = ? ORDER BY ts.source_db ASC, ts.source_table ASC",
+            vec![id.into(), pid.into()],
+        )
+        .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "source_db": r.get_str("source_db").unwrap_or_default(),
+                "source_table": r.get_str("source_table").unwrap_or_default(),
+                "target_db": r.get_str("target_db").unwrap_or_default(),
+                "target_table": r.get_str("target_table").unwrap_or_default(),
+                "stage": r.get_str("stage").unwrap_or_default(),
+                "snapshot_total_rows": r.get_i64("snapshot_total_rows").unwrap_or(0),
+                "snapshot_done_rows": r.get_i64("snapshot_done_rows").unwrap_or(0),
+                "snapshot_total_bytes": r.get_i64("snapshot_total_bytes").unwrap_or(0),
+                "snapshot_done_bytes": r.get_i64("snapshot_done_bytes").unwrap_or(0),
+                "snapshot_eta_secs": r.get_opt_i64("snapshot_eta_secs").ok().flatten(),
+                "inc_rows": r.get_i64("inc_rows").unwrap_or(0),
+                "last_event_at": r.get_opt_str("last_event_at").ok().flatten(),
+                "last_error": r.get_opt_str("last_error").ok().flatten(),
+                "updated_at": r.get_str("updated_at").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn get_task_ddl_logs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT d.* FROM sync_ddl_logs d JOIN sync_tasks t ON t.id = d.task_id WHERE d.task_id = ? AND t.project_id = ? ORDER BY d.id DESC LIMIT 200",
+            vec![id.into(), pid.into()],
+        )
+        .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "source_db": r.get_str("source_db").unwrap_or_default(),
+                "source_table": r.get_str("source_table").unwrap_or_default(),
+                "ddl_type": r.get_str("ddl_type").unwrap_or_default(),
+                "source_ddl": r.get_str("source_ddl").unwrap_or_default(),
+                "target_ddl": r.get_opt_str("target_ddl").ok().flatten(),
+                "policy_applied": r.get_str("policy_applied").unwrap_or_default(),
+                "status": r.get_str("status").unwrap_or_default(),
+                "error_message": r.get_opt_str("error_message").ok().flatten(),
+                "created_at": r.get_str("created_at").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn get_task_dirty_records(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT d.* FROM sync_dirty_records d JOIN sync_tasks t ON t.id = d.task_id WHERE d.task_id = ? AND t.project_id = ? ORDER BY d.id DESC LIMIT 200",
+            vec![id.into(), pid.into()],
+        )
+        .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "run_id": r.get_opt_i64("run_id").ok().flatten(),
+                "source_db": r.get_str("source_db").unwrap_or_default(),
+                "source_table": r.get_str("source_table").unwrap_or_default(),
+                "reason": r.get_str("reason").unwrap_or_default(),
+                "raw_sample": r.get_json("raw_sample_json"),
+                "external_error_url": r.get_opt_str("external_error_url").ok().flatten(),
+                "created_at": r.get_str("created_at").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn get_task_reconcile_jobs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT j.* FROM sync_reconcile_jobs j JOIN sync_tasks t ON t.id = j.task_id WHERE j.task_id = ? AND t.project_id = ? ORDER BY j.id DESC LIMIT 50",
+            vec![id.into(), pid.into()],
+        )
+        .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "trigger_type": r.get_str("trigger_type").unwrap_or_default(),
+                "mode": r.get_str("mode").unwrap_or_default(),
+                "status": r.get_str("status").unwrap_or_default(),
+                "total_tables": r.get_i64("total_tables").unwrap_or(0),
+                "matched_tables": r.get_i64("matched_tables").unwrap_or(0),
+                "diff_tables": r.get_i64("diff_tables").unwrap_or(0),
+                "details": r.get_json("details_json"),
+                "started_at": r.get_str("started_at").unwrap_or_default(),
+                "finished_at": r.get_opt_str("finished_at").ok().flatten(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn get_task_metrics(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT ts, rps, bps, business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb \
+             FROM metric_samples WHERE scope_type = 'task' AND scope_id = ? ORDER BY id DESC LIMIT 120",
+            vec![id.into()],
+        )
+        .await?;
+    let mut items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "ts": r.get_str("ts").unwrap_or_default(),
+                "rps": r.get_f64("rps").unwrap_or(0.0),
+                "bps": r.get_f64("bps").unwrap_or(0.0),
+                "business_lag_ms": r.get_i64("business_lag_ms").unwrap_or(0),
+                "transport_lag_ms": r.get_i64("transport_lag_ms").unwrap_or(0),
+                "backpressure_pct": r.get_f64("backpressure_pct").unwrap_or(0.0),
+                "rss_mb": r.get_f64("rss_mb").unwrap_or(0.0),
+            })
+        })
+        .collect();
+    items.reverse();
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    project_id: Option<i64>,
+    action: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_audit_logs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult<Json<Value>> {
+    if let Some(pid) = q.project_id {
+        require_project_perm(&state.db, &user, pid, "audit:read").await?;
+    } else {
+        require_system_perm(&user, "audit:read")?;
+    }
+    let lim = q.limit.unwrap_or(100).clamp(1, 500);
+    let rows = match q.project_id {
+        Some(pid) => {
+            state
+                .db
+                .fetch_all(
+                    "SELECT * FROM audit_logs WHERE project_id = ? ORDER BY id DESC LIMIT ?",
+                    vec![pid.into(), lim.into()],
+                )
+                .await?
+        }
+        None => {
+            state
+                .db
+                .fetch_all(
+                    "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
+                    vec![lim.into()],
+                )
+                .await?
+        }
+    };
+    let items: Vec<Value> = rows
+        .into_iter()
+        .filter(|r| {
+            q.action
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_none_or(|a| r.get_str("action").unwrap_or_default().contains(a))
+        })
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "project_id": r.get_opt_i64("project_id").ok().flatten(),
+                "actor_id": r.get_opt_i64("actor_id").ok().flatten(),
+                "actor_name": r.get_opt_str("actor_name").ok().flatten(),
+                "actor_ip": r.get_opt_str("actor_ip").ok().flatten(),
+                "action": r.get_str("action").unwrap_or_default(),
+                "resource_type": r.get_str("resource_type").unwrap_or_default(),
+                "resource_id": r.get_opt_i64("resource_id").ok().flatten(),
+                "detail": r.get_json("detail_json"),
+                "created_at": r.get_str("created_at").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}

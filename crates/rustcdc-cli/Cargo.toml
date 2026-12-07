@@ -1,0 +1,20 @@
+[package]
+name = "rustcdc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustcdc"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rustcdc-agent = { path = "../rustcdc-agent" }
+rustcdc-engine = { path = "../rustcdc-engine" }
+rustcdc-protocol = { path = "../rustcdc-protocol" }
+rustcdc-server = { path = "../rustcdc-server" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
