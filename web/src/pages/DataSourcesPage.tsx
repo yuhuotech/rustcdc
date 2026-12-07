@@ -29,11 +29,13 @@ import {
   CloseCircleOutlined,
   CloudServerOutlined,
   DeleteOutlined,
+  DownloadOutlined,
   EditOutlined,
   EyeOutlined,
   PlusOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
+  UploadOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/client";
@@ -43,6 +45,9 @@ const ENGINE_OPTIONS = [
   { value: "mysql", label: "MySQL / MariaDB / TiDB", defaultPort: 3306 },
   { value: "doris", label: "Apache Doris / StarRocks", defaultPort: 9030 },
   { value: "postgres", label: "PostgreSQL", defaultPort: 5432 },
+  { value: "clickhouse", label: "ClickHouse", defaultPort: 8123 },
+  { value: "hdfs", label: "Apache HDFS / Hive (WebHDFS)", defaultPort: 9870 },
+  { value: "snowflake", label: "Snowflake Cloud DW", defaultPort: 443 },
   { value: "elasticsearch", label: "Elasticsearch / OpenSearch", defaultPort: 9200 },
   { value: "kafka", label: "Apache Kafka / Redpanda / CKafka", defaultPort: 9092 },
   { value: "mongodb", label: "MongoDB", defaultPort: 27017 },
@@ -54,6 +59,18 @@ const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
   mysql: ["charset", "server_id"],
   doris: ["stream_load_format", "be_http_hosts"],
   postgres: ["cdc_mode", "replication_slot", "publication_name", "watermark_column"],
+  clickhouse: ["table_engine", "compress", "soft_delete_column", "watermark_column"],
+  hdfs: [
+    "base_path",
+    "namenode_ha_hosts",
+    "file_format",
+    "hive_style",
+    "parse_hive_partitions",
+    "partition_path",
+    "auth_mode",
+    "datanode_host_override",
+  ],
+  snowflake: ["account", "warehouse", "role", "schema", "token_type"],
   elasticsearch: ["index_prefix", "api_key"],
   kafka: ["brokers", "sasl_mechanism", "sasl_username", "sasl_password", "codec"],
   mongodb: ["mongo_uri", "replica_set", "auth_source"],
@@ -113,6 +130,11 @@ export const DataSourcesPage: React.FC = () => {
   const [nodeCmdResult, setNodeCmdResult] = useState<any | null>(null);
   const pollTimerRef = useRef<number | null>(null);
 
+  // Batch Import / Export Modals
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [importing, setImporting] = useState(false);
+
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
@@ -164,6 +186,15 @@ export const DataSourcesPage: React.FC = () => {
       ex_data_structure: "hash",
       ex_key_template: "{table}:{id}",
       ex_ttl_secs: 0,
+      ex_table_engine: "ReplacingMergeTree",
+      ex_compress: true,
+      ex_base_path: "/user/hive/warehouse",
+      ex_file_format: "parquet",
+      ex_hive_style: true,
+      ex_parse_hive_partitions: true,
+      ex_auth_mode: "simple",
+      ex_schema: "PUBLIC",
+      ex_token_type: "PROGRAMMATIC_ACCESS_TOKEN",
       extra_config_text: "{}",
     });
     setModalOpen(true);
@@ -313,6 +344,56 @@ export const DataSourcesPage: React.FC = () => {
     } catch (e: any) {
       setNodeTesting(false);
       setNodeCmdResult({ status: "failed", message: e.message || "下发指令失败" });
+    }
+  };
+
+  const handleExportAll = async () => {
+    if (!currentProjectId) return;
+    try {
+      const res = await api.get(`/api/v1/projects/${currentProjectId}/data-sources/export`);
+      const blob = new Blob([JSON.stringify(res, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `rustcdc-datasources-project-${currentProjectId}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      message.success(`已导出 ${res.count || 0} 个脱敏数据源模板`);
+    } catch (e: any) {
+      message.error(e.message || "导出失败");
+    }
+  };
+
+  const handleImportAll = async () => {
+    if (!currentProjectId) return;
+    let parsed: any;
+    try {
+      parsed = JSON.parse(importText || "{}");
+    } catch {
+      message.error("请输入合法的 JSON 内容");
+      return;
+    }
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.items) ? parsed.items : null;
+    if (!list) {
+      message.error("JSON 中需包含 items 数组或直接为数据源数组");
+      return;
+    }
+    setImporting(true);
+    try {
+      const res = await api.post(`/api/v1/projects/${currentProjectId}/data-sources/import`, {
+        items: list,
+        skip_existing: true,
+      });
+      message.success(
+        `批量导入完成：新建 ${res.created_count}，跳过同名 ${res.skipped_count}，失败 ${res.failed_count}`,
+      );
+      setImportOpen(false);
+      setImportText("");
+      load();
+    } catch (e: any) {
+      message.error(e.message || "导入失败");
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -617,6 +698,163 @@ export const DataSourcesPage: React.FC = () => {
             </Row>
           </Card>
         );
+      case "clickhouse":
+        return (
+          <Card size="small" title="ClickHouse HTTP 数仓参数" style={{ marginBottom: 16 }}>
+            <Row gutter={12}>
+              <Col span={8}>
+                <Form.Item name="protocol" label="HTTP 协议">
+                  <Select
+                    allowClear
+                    placeholder="http"
+                    options={[
+                      { value: "http", label: "HTTP (8123)" },
+                      { value: "https", label: "HTTPS (8443)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_table_engine" label="自动建表引擎">
+                  <Select
+                    options={[
+                      { value: "ReplacingMergeTree", label: "ReplacingMergeTree (推荐 CDC)" },
+                      { value: "MergeTree", label: "MergeTree (追加分析)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_compress" label="GZIP 压缩写入" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_soft_delete_column" label="软删标记列（可选，如 _is_deleted）">
+                  <Input placeholder="配置后 DELETE 走高频追加写而非 Mutation" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_watermark_column" label="实时增量水位线列（作为源端时）">
+                  <Input placeholder="例如：updated_at" />
+                </Form.Item>
+              </Col>
+            </Row>
+          </Card>
+        );
+      case "hdfs":
+        return (
+          <Card size="small" title="Apache HDFS / Hive (WebHDFS / HttpFS) 参数" style={{ marginBottom: 16 }}>
+            <Row gutter={12}>
+              <Col span={8}>
+                <Form.Item name="protocol" label="协议">
+                  <Select
+                    allowClear
+                    placeholder="http"
+                    options={[
+                      { value: "http", label: "HTTP (WebHDFS 9870)" },
+                      { value: "https", label: "HTTPS (SWebHDFS)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_file_format" label="读写文件格式">
+                  <Select
+                    options={[
+                      { value: "parquet", label: "Apache Parquet (推荐)" },
+                      { value: "jsonl", label: "JSON Lines" },
+                      { value: "csv", label: "CSV" },
+                      { value: "tsv", label: "TSV" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_auth_mode" label="认证方式">
+                  <Select
+                    options={[
+                      { value: "simple", label: "Simple (user.name)" },
+                      { value: "token", label: "Bearer Token (密码框填 Token)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_base_path" label="数仓根路径 (base_path)">
+                  <Input placeholder="/user/hive/warehouse" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_namenode_ha_hosts" label="备用 NameNode HA 地址（可选，逗号分隔）">
+                  <Input placeholder="nn2.internal:9870" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_partition_path" label="写入分区子路径模板（可选）">
+                  <Input placeholder="例如：dt={{date}}" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_datanode_host_override" label="DataNode 跳转地址覆写（跨网段可选）">
+                  <Input placeholder="例如：10.0.0.20:9864" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_hive_style" label="Hive 目录风格 (*.db)" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="ex_parse_hive_partitions"
+                  label="自动解析 Hive 分区列 (k=v)"
+                  valuePropName="checked"
+                >
+                  <Switch />
+                </Form.Item>
+              </Col>
+            </Row>
+          </Card>
+        );
+      case "snowflake":
+        return (
+          <Card size="small" title="Snowflake SQL REST API v2 参数" style={{ marginBottom: 16 }}>
+            <Row gutter={12}>
+              <Col span={12}>
+                <Form.Item name="ex_account" label="Account 标识符（Host 留空时自动拼接）">
+                  <Input placeholder="例如：xy12345.ap-southeast-1" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_warehouse" label="计算仓库 (Warehouse)">
+                  <Input placeholder="例如：COMPUTE_WH" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_schema" label="默认 Schema">
+                  <Input placeholder="PUBLIC" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_role" label="执行角色 (Role)">
+                  <Input placeholder="例如：SYSADMIN" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_token_type" label="Token 类型（密码框填 Token）">
+                  <Select
+                    options={[
+                      { value: "PROGRAMMATIC_ACCESS_TOKEN", label: "PAT (推荐)" },
+                      { value: "OAUTH", label: "OAuth Bearer" },
+                      { value: "KEYPAIR_JWT", label: "Key-Pair JWT" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+          </Card>
+        );
       default:
         return null;
     }
@@ -647,9 +885,17 @@ export const DataSourcesPage: React.FC = () => {
               刷新
             </Button>
           </Space>
-          <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-            新建数据源
-          </Button>
+          <Space wrap>
+            <Button icon={<DownloadOutlined />} onClick={handleExportAll}>
+              导出模板
+            </Button>
+            <Button icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>
+              批量导入
+            </Button>
+            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+              新建数据源
+            </Button>
+          </Space>
         </div>
       </Card>
 
@@ -1018,6 +1264,28 @@ export const DataSourcesPage: React.FC = () => {
           )}
         </Space>
       </Drawer>
+
+      <Modal
+        title="批量导入异构数据源模板 (JSON)"
+        open={importOpen}
+        width={680}
+        onCancel={() => setImportOpen(false)}
+        onOk={handleImportAll}
+        confirmLoading={importing}
+      >
+        <Space direction="vertical" style={{ width: "100%" }}>
+          <Typography.Text type="secondary">
+            粘贴通过「导出模板」生成的 <code>rustcdc-datasources-v1</code> JSON，同名数据源默认自动跳过；导入后请按需补填生产环境密码。
+          </Typography.Text>
+          <Input.TextArea
+            rows={10}
+            style={{ fontFamily: "monospace", fontSize: 12 }}
+            placeholder='{"format":"rustcdc-datasources-v1","items":[{"name":"prod-mysql","engine_type":"mysql","host":"10.0.0.10","port":3306}]}'
+            value={importText}
+            onChange={(e) => setImportText(e.target.value)}
+          />
+        </Space>
+      </Modal>
     </Space>
   );
 };

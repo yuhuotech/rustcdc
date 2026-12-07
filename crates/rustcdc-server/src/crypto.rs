@@ -253,6 +253,162 @@ pub fn merge_masked_json_secrets(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct KeyRotationReport {
+    pub dry_run: bool,
+    pub data_sources_rotated: usize,
+    pub agent_nodes_rotated: usize,
+    pub alert_channels_rotated: usize,
+    pub sso_providers_rotated: usize,
+}
+
+fn reencrypt_field(old_c: &CryptoService, new_c: &CryptoService, raw: &str, label: &str) -> Result<Option<String>> {
+    if raw.is_empty() || !raw.starts_with(ENC_PREFIX) {
+        return Ok(None);
+    }
+    let plain = old_c
+        .decrypt_secret(raw)
+        .with_context(|| format!("failed to decrypt {} with old master key", label))?;
+    let next = new_c.encrypt_secret(&plain)?;
+    Ok(Some(next))
+}
+
+/// Safely rotates all AES-256-GCM encrypted credentials across metadata tables in two phases:
+/// Phase 1 validates decryption of EVERY secret with `old_key`; only if 100% succeed does Phase 2
+/// write re-encrypted values using `new_key` (unless `dry_run` is true).
+pub async fn rotate_master_key_in_db(
+    db: &crate::db::MetaDb,
+    old_key: &str,
+    new_key: &str,
+    dry_run: bool,
+) -> Result<KeyRotationReport> {
+    if old_key.is_empty() || new_key.is_empty() {
+        return Err(anyhow!("old_key and new_key must not be empty"));
+    }
+    if old_key == new_key {
+        return Err(anyhow!("new_key must differ from old_key"));
+    }
+    let old_c = CryptoService::from_master_key(old_key);
+    let new_c = CryptoService::from_master_key(new_key);
+
+    // Phase 1: decrypt & prepare all re-encrypted rows in memory before any write
+    let ds_rows = db
+        .fetch_all(
+            "SELECT id, password_encrypted, extra_config_encrypted FROM data_sources",
+            vec![],
+        )
+        .await?;
+    let mut ds_updates: Vec<(i64, String, String)> = Vec::new();
+    for r in ds_rows {
+        let id = r.get_i64("id")?;
+        let pw = r.get_str("password_encrypted")?;
+        let ex = r.get_str("extra_config_encrypted")?;
+        let new_pw = reencrypt_field(&old_c, &new_c, &pw, &format!("data_sources#{}.password", id))?;
+        let new_ex = reencrypt_field(&old_c, &new_c, &ex, &format!("data_sources#{}.extra_config", id))?;
+        if new_pw.is_some() || new_ex.is_some() {
+            ds_updates.push((id, new_pw.unwrap_or(pw), new_ex.unwrap_or(ex)));
+        }
+    }
+
+    let node_rows = db
+        .fetch_all("SELECT id, node_secret_encrypted FROM agent_nodes", vec![])
+        .await?;
+    let mut node_updates: Vec<(i64, String)> = Vec::new();
+    for r in node_rows {
+        let id = r.get_i64("id")?;
+        let sec = r.get_str("node_secret_encrypted")?;
+        if let Some(new_sec) = reencrypt_field(&old_c, &new_c, &sec, &format!("agent_nodes#{}", id))? {
+            node_updates.push((id, new_sec));
+        }
+    }
+
+    let ch_rows = db
+        .fetch_all("SELECT id, config_encrypted FROM alert_channels", vec![])
+        .await?;
+    let mut ch_updates: Vec<(i64, String)> = Vec::new();
+    for r in ch_rows {
+        let id = r.get_i64("id")?;
+        let cfg = r.get_str("config_encrypted")?;
+        if let Some(new_cfg) = reencrypt_field(&old_c, &new_c, &cfg, &format!("alert_channels#{}", id))? {
+            ch_updates.push((id, new_cfg));
+        }
+    }
+
+    // Optional SSO providers table (if migration 0002 applied)
+    let mut sso_updates: Vec<(i64, String)> = Vec::new();
+    if let Ok(sso_rows) = db
+        .fetch_all("SELECT id, client_secret_encrypted FROM sso_providers", vec![])
+        .await
+    {
+        for r in sso_rows {
+            let id = r.get_i64("id")?;
+            let sec = r.get_str("client_secret_encrypted")?;
+            if let Some(new_sec) =
+                reencrypt_field(&old_c, &new_c, &sec, &format!("sso_providers#{}", id))?
+            {
+                sso_updates.push((id, new_sec));
+            }
+        }
+    }
+
+    let report = KeyRotationReport {
+        dry_run,
+        data_sources_rotated: ds_updates.len(),
+        agent_nodes_rotated: node_updates.len(),
+        alert_channels_rotated: ch_updates.len(),
+        sso_providers_rotated: sso_updates.len(),
+    };
+    if dry_run {
+        return Ok(report);
+    }
+
+    // Phase 2: persist all updated ciphertexts
+    let now = crate::db::now_iso();
+    for (id, pw, ex) in ds_updates {
+        db.execute(
+            "UPDATE data_sources SET password_encrypted = ?, extra_config_encrypted = ?, updated_at = ? WHERE id = ?",
+            vec![pw.into(), ex.into(), now.clone().into(), id.into()],
+        )
+        .await?;
+    }
+    for (id, sec) in node_updates {
+        db.execute(
+            "UPDATE agent_nodes SET node_secret_encrypted = ?, updated_at = ? WHERE id = ?",
+            vec![sec.into(), now.clone().into(), id.into()],
+        )
+        .await?;
+    }
+    for (id, cfg) in ch_updates {
+        db.execute(
+            "UPDATE alert_channels SET config_encrypted = ?, updated_at = ? WHERE id = ?",
+            vec![cfg.into(), now.clone().into(), id.into()],
+        )
+        .await?;
+    }
+    for (id, sec) in sso_updates {
+        db.execute(
+            "UPDATE sso_providers SET client_secret_encrypted = ?, updated_at = ? WHERE id = ?",
+            vec![sec.into(), now.clone().into(), id.into()],
+        )
+        .await?;
+    }
+
+    crate::services::audit::record_audit(
+        db,
+        None,
+        None,
+        Some("cli:rotate-master-key"),
+        None,
+        "system.master_key.rotate",
+        "system",
+        None,
+        serde_json::to_value(&report).unwrap_or_default(),
+    )
+    .await;
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +449,53 @@ mod tests {
         assert_eq!(merged["sasl_password"], "real_password");
         assert_eq!(merged["uri"], "redis://:redis_secret@10.0.0.1:6379/0");
         assert_eq!(merged["brokers"][0], "10.0.0.3:9092");
+    }
+
+    #[tokio::test]
+    async fn master_key_rotation_dry_run_and_apply_work() {
+        let db = crate::db::MetaDb::connect("sqlite::memory:").await.unwrap();
+        db.run_migrations().await.unwrap();
+        let old_key = "old-master-key-111111";
+        let new_key = "new-master-key-222222";
+        let old_c = CryptoService::from_master_key(old_key);
+        let now = crate::db::now_iso();
+
+        let rg_id = db
+            .insert_returning_id(
+                "INSERT INTO resource_groups (name, group_type, max_concurrency, status, created_at, updated_at) VALUES ('rg1', 'mixed', 8, 'active', ?, ?)",
+                vec![now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
+        let node_enc = old_c.encrypt_secret("secret-node-token").unwrap();
+        db.execute(
+            "INSERT INTO agent_nodes (resource_group_id, name, node_key, node_secret_encrypted, status, max_slots, created_at, updated_at) VALUES (?, 'n1', 'nk1', ?, 'offline', 8, ?, ?)",
+            vec![rg_id.into(), node_enc.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+
+        // Wrong old key must fail cleanly before any mutation
+        assert!(rotate_master_key_in_db(&db, "wrong-key", new_key, false).await.is_err());
+
+        // Dry run validates without mutating
+        let dry = rotate_master_key_in_db(&db, old_key, new_key, true).await.unwrap();
+        assert_eq!(dry.agent_nodes_rotated, 1);
+
+        // Apply rotation
+        let applied = rotate_master_key_in_db(&db, old_key, new_key, false).await.unwrap();
+        assert_eq!(applied.agent_nodes_rotated, 1);
+
+        let row = db
+            .fetch_optional("SELECT node_secret_encrypted FROM agent_nodes WHERE node_key = 'nk1'", vec![])
+            .await
+            .unwrap()
+            .unwrap();
+        let new_c = CryptoService::from_master_key(new_key);
+        assert_eq!(
+            new_c.decrypt_secret(&row.get_str("node_secret_encrypted").unwrap()).unwrap(),
+            "secret-node-token"
+        );
+        assert!(old_c.decrypt_secret(&row.get_str("node_secret_encrypted").unwrap()).is_err());
     }
 }

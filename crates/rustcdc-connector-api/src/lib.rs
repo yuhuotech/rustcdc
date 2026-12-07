@@ -124,6 +124,16 @@ pub trait BatchSource: Send + Sync {
 /// Streaming / incremental source interface (Kafka, ES watermark/PIT, MongoDB Change Streams, PG, etc.).
 #[async_trait]
 pub trait StreamingSource: Send + Sync {
+    /// Captures a consistent replication/stream anchor BEFORE initial full snapshot begins
+    /// (e.g., creating a PostgreSQL logical replication slot + recording LSN, or capturing
+    /// MongoDB ReplicaSet `operationTime`) so concurrent writes during full scan are never lost.
+    async fn capture_initial_anchor(
+        &self,
+        _resources: &[ResourceId],
+    ) -> Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
     async fn run_stream(
         &self,
         resources: &[ResourceId],
@@ -177,6 +187,47 @@ pub trait BatchSink: Send + Sync {
                 resource
             ));
         }
+        Ok(())
+    }
+
+    /// Returns true if this sink supports staging-table atomic swap (`sink.atomic-swap=true`).
+    fn supports_atomic_swap(&self) -> bool {
+        false
+    }
+
+    /// Creates and returns a staging resource mirroring `target` so offline load writes into
+    /// an isolated staging table without truncating or disrupting readers on `target`.
+    async fn begin_atomic_swap(
+        &self,
+        target: &ResourceId,
+        _run_id: i64,
+        _pre_sql: Option<&str>,
+    ) -> Result<ResourceId> {
+        Err(anyhow!(
+            "FATAL_POLICY_ERROR: 目标连接器不支持 sink.atomic-swap=true 原子换表 (target={})",
+            target
+        ))
+    }
+
+    /// Atomically swaps `staging` into `target`, drops the replaced table, and runs optional `post_sql`.
+    async fn commit_atomic_swap(
+        &self,
+        target: &ResourceId,
+        _staging: &ResourceId,
+        _post_sql: Option<&str>,
+    ) -> Result<()> {
+        Err(anyhow!(
+            "FATAL_POLICY_ERROR: 目标连接器不支持 sink.atomic-swap=true 原子换表提交 (target={})",
+            target
+        ))
+    }
+
+    /// Best-effort cleanup of an uncommitted staging table on run failure or cancellation.
+    async fn abort_atomic_swap(
+        &self,
+        _target: &ResourceId,
+        _staging: &ResourceId,
+    ) -> Result<()> {
         Ok(())
     }
 }

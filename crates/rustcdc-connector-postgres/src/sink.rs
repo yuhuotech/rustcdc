@@ -249,6 +249,53 @@ pub(crate) fn should_reintrospect_pg_target_schema(target_schema: Option<&TableS
     }
 }
 
+/// Builds a deterministic PostgreSQL identifier (`<= 63` bytes) for atomic-swap staging table.
+pub fn build_pg_staging_table_name(table: &str, run_id: i64) -> String {
+    let prefix = format!("__rcdc_s_{}_", run_id.unsigned_abs());
+    let max_base = 63usize.saturating_sub(prefix.len());
+    let mut base = String::new();
+    for ch in table.chars() {
+        if base.len() + ch.len_utf8() > max_base {
+            break;
+        }
+        base.push(ch);
+    }
+    format!("{}{}", prefix, base)
+}
+
+/// Derives the paired `<= 63`-byte old-table swap identifier from a staging table name.
+pub fn build_pg_old_table_name(staging_table: &str) -> String {
+    if let Some(rest) = staging_table.strip_prefix("__rcdc_s_") {
+        format!("__rcdc_o_{}", rest)
+    } else {
+        let prefix = "__rcdc_o_";
+        let max_base = 63usize.saturating_sub(prefix.len());
+        let mut base = String::new();
+        for ch in staging_table.chars() {
+            if base.len() + ch.len_utf8() > max_base {
+                break;
+            }
+            base.push(ch);
+        }
+        format!("{}{}", prefix, base)
+    }
+}
+
+/// Builds the transactional DDL statements for PostgreSQL atomic table swap.
+pub fn build_pg_atomic_swap_sql(schema: &str, target_table: &str, staging_table: &str) -> Vec<String> {
+    let old_table = build_pg_old_table_name(staging_table);
+    let sc = escape_pg_ident(schema);
+    let tgt = escape_pg_ident(target_table);
+    let stg = escape_pg_ident(staging_table);
+    let old = escape_pg_ident(&old_table);
+    vec![
+        format!("DROP TABLE IF EXISTS {}.{}", sc, old),
+        format!("ALTER TABLE {}.{} RENAME TO {}", sc, tgt, old),
+        format!("ALTER TABLE {}.{} RENAME TO {}", sc, stg, tgt),
+        format!("DROP TABLE {}.{}", sc, old),
+    ]
+}
+
 #[async_trait]
 impl BatchSink for PostgresConnector {
     async fn prepare_target(
@@ -633,6 +680,80 @@ impl BatchSink for PostgresConnector {
                 .await
                 .map_err(|_| anyhow!("PostgreSQL post_sql timed out"))??;
         }
+        Ok(())
+    }
+
+    fn supports_atomic_swap(&self) -> bool {
+        true
+    }
+
+    async fn begin_atomic_swap(
+        &self,
+        target: &ResourceId,
+        run_id: i64,
+        pre_sql: Option<&str>,
+    ) -> Result<ResourceId> {
+        let client = self.connect().await?;
+        if let Some(sql) = pre_sql.map(str::trim).filter(|s| !s.is_empty()) {
+            tokio::time::timeout(self.timeout, client.batch_execute(sql))
+                .await
+                .map_err(|_| anyhow!("PostgreSQL pre_sql timed out"))??;
+        }
+        let schema = self.resolve_schema(target);
+        let staging_name = build_pg_staging_table_name(&target.name, run_id);
+        let sc = escape_pg_ident(&schema);
+        let stg = escape_pg_ident(&staging_name);
+        let tgt = escape_pg_ident(&target.name);
+        let ddl = format!(
+            "DROP TABLE IF EXISTS {sc}.{stg}; CREATE TABLE {sc}.{stg} (LIKE {sc}.{tgt} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES);",
+        );
+        tokio::time::timeout(self.timeout, client.batch_execute(&ddl))
+            .await
+            .map_err(|_| anyhow!("PostgreSQL atomic swap CREATE staging table timed out"))??;
+        Ok(ResourceId::new(&target.namespace, &staging_name))
+    }
+
+    async fn commit_atomic_swap(
+        &self,
+        target: &ResourceId,
+        staging: &ResourceId,
+        post_sql: Option<&str>,
+    ) -> Result<()> {
+        let mut client = self.connect().await?;
+        let schema = self.resolve_schema(target);
+        let stmts = build_pg_atomic_swap_sql(&schema, &target.name, &staging.name);
+        let tx = tokio::time::timeout(self.timeout, client.transaction())
+            .await
+            .map_err(|_| anyhow!("PostgreSQL atomic swap BEGIN timed out"))??;
+        for sql in &stmts {
+            tokio::time::timeout(self.timeout, tx.batch_execute(sql))
+                .await
+                .map_err(|_| anyhow!("PostgreSQL atomic swap statement timed out: {}", sql))??;
+        }
+        tokio::time::timeout(self.timeout, tx.commit())
+            .await
+            .map_err(|_| anyhow!("PostgreSQL atomic swap COMMIT timed out"))??;
+        if let Some(sql) = post_sql.map(str::trim).filter(|s| !s.is_empty()) {
+            tokio::time::timeout(self.timeout, client.batch_execute(sql))
+                .await
+                .map_err(|_| anyhow!("PostgreSQL post_sql timed out"))??;
+        }
+        Ok(())
+    }
+
+    async fn abort_atomic_swap(
+        &self,
+        target: &ResourceId,
+        staging: &ResourceId,
+    ) -> Result<()> {
+        let client = self.connect().await?;
+        let schema = self.resolve_schema(target);
+        let ddl = format!(
+            "DROP TABLE IF EXISTS {}.{}",
+            escape_pg_ident(&schema),
+            escape_pg_ident(&staging.name)
+        );
+        let _ = tokio::time::timeout(self.timeout, client.batch_execute(&ddl)).await;
         Ok(())
     }
 }

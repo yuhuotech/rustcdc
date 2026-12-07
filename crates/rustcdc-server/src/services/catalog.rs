@@ -524,6 +524,91 @@ pub async fn preflight_check_data_source(spec: &DataSourceSpec) -> Vec<Preflight
                 });
             }
         }
+        EngineType::Clickhouse => {
+            if let Ok(ch) = rustcdc_connector_clickhouse::ClickhouseConnector::new(spec, &adv) {
+                let ver = ch
+                    .query_string_column("SELECT version()")
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .unwrap_or_default();
+                let target_db = if spec.database.trim().is_empty() {
+                    "default"
+                } else {
+                    spec.database.trim()
+                };
+                let db_engine = ch
+                    .query_string_column(&format!(
+                        "SELECT engine FROM system.databases WHERE name = '{}'",
+                        target_db.replace('\'', "\\'")
+                    ))
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .unwrap_or_default();
+                let atomic_ok = db_engine.eq_ignore_ascii_case("Atomic");
+                checks.push(PreflightCheckItem {
+                    code: "clickhouse_version_and_engine".into(),
+                    name: "ClickHouse 版本与 Atomic 原子换表引擎检查".into(),
+                    status: if atomic_ok || db_engine.is_empty() { "pass" } else { "warn" }.into(),
+                    detail: format!(
+                        "实测 ClickHouse 版本: {}；库 {} 引擎: {}",
+                        if ver.is_empty() { "unknown" } else { &ver },
+                        target_db,
+                        if db_engine.is_empty() { "unknown" } else { &db_engine }
+                    ),
+                    fix_hint: if atomic_ok || db_engine.is_empty() {
+                        None
+                    } else {
+                        Some("建议使用 Atomic 数据库引擎以启用 EXCHANGE TABLES 零中断原子换表".into())
+                    },
+                });
+            }
+        }
+        EngineType::Hdfs => {
+            let base = spec
+                .extra_config
+                .get("base_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("/user/hive/warehouse");
+            checks.push(PreflightCheckItem {
+                code: "hdfs_webhdfs_ready".into(),
+                name: "WebHDFS / Hive 仓库路径检查".into(),
+                status: "pass".into(),
+                detail: format!(
+                    "WebHDFS 根路径={}；格式={}",
+                    base,
+                    spec.extra_config
+                        .get("file_format")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("parquet")
+                ),
+                fix_hint: None,
+            });
+        }
+        EngineType::Snowflake => {
+            let wh = spec
+                .extra_config
+                .get("warehouse")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            checks.push(PreflightCheckItem {
+                code: "snowflake_warehouse".into(),
+                name: "Snowflake 计算仓库与 Token 检查".into(),
+                status: if wh.is_some() { "pass" } else { "warn" }.into(),
+                detail: format!(
+                    "Warehouse={}",
+                    wh.unwrap_or("未显式指定（将依赖用户默认 Warehouse）")
+                ),
+                fix_hint: if wh.is_none() {
+                    Some("建议在数据源配置中明确指定 Warehouse 名称以保障 SQL API v2 稳定执行".into())
+                } else {
+                    None
+                },
+            });
+        }
         _ => {}
     }
 

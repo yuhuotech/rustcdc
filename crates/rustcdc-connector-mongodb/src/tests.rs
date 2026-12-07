@@ -626,3 +626,51 @@ fn mongodb_change_stream_op_matrix_and_doc_to_row_projection_work() {
     let projected = doc_to_row(&d, &["_id".into(), "missing".into()]);
     assert_eq!(projected.get("missing"), Some(&CellValue::Null));
 }
+
+#[test]
+fn mongodb_pre_snapshot_operation_time_anchor_roundtrips_and_rejects_invalid_offsets() {
+    use crate::cdc::{
+        encode_mongo_operation_time_anchor, extract_mongo_operation_time,
+        parse_mongo_initial_offset, MongoStartPosition,
+    };
+
+    let ts = mongodb::bson::Timestamp {
+        time: 1_765_000_123,
+        increment: 7,
+    };
+    let hello_reply = doc! { "ok": 1, "operationTime": ts };
+    assert_eq!(extract_mongo_operation_time(&hello_reply), Some(ts));
+
+    let cluster_reply = doc! { "ok": 1, "$clusterTime": { "clusterTime": ts } };
+    assert_eq!(extract_mongo_operation_time(&cluster_reply), Some(ts));
+    assert_eq!(extract_mongo_operation_time(&doc! { "ok": 1 }), None);
+
+    let anchor_json = encode_mongo_operation_time_anchor(ts);
+    match parse_mongo_initial_offset(Some(anchor_json)).unwrap() {
+        MongoStartPosition::OperationTime(parsed) => {
+            assert_eq!(parsed.time, 1_765_000_123);
+            assert_eq!(parsed.increment, 7);
+        }
+        other => panic!("expected OperationTime, got {:?}", other),
+    }
+
+    assert!(matches!(
+        parse_mongo_initial_offset(None).unwrap(),
+        MongoStartPosition::None
+    ));
+    let invalid = serde_json::json!({ "bogus": 123 });
+    let err = parse_mongo_initial_offset(Some(invalid)).unwrap_err();
+    assert!(err.to_string().contains("FATAL_POLICY_ERROR"));
+
+    let bad_optime = serde_json::json!({ "__rustcdc_anchor_kind": "operation_time", "time": "bad" });
+    assert!(parse_mongo_initial_offset(Some(bad_optime))
+        .unwrap_err()
+        .to_string()
+        .contains("FATAL_POLICY_ERROR"));
+
+    let valid_token = serde_json::json!({ "_data": "8265432100000000012B022C0100296E5A1004" });
+    assert!(matches!(
+        parse_mongo_initial_offset(Some(valid_token)).unwrap(),
+        MongoStartPosition::ResumeToken(_)
+    ));
+}

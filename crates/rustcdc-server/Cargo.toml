@@ -39,6 +39,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 rustcdc-connector-api = { path = "../rustcdc-connector-api" }
+rustcdc-connector-clickhouse = { path = "../rustcdc-connector-clickhouse" }
 rustcdc-connector-doris = { path = "../rustcdc-connector-doris" }
 rustcdc-connector-mysql = { path = "../rustcdc-connector-mysql" }
 rustcdc-connector-postgres = { path = "../rustcdc-connector-postgres" }

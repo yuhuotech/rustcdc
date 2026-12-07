@@ -1,6 +1,23 @@
-import React, { useState } from "react";
-import { LockOutlined, MailOutlined, RocketOutlined, UserOutlined } from "@ant-design/icons";
-import { Alert, App as AntdApp, Button, Card, Form, Input, Space, Tag, Typography } from "antd";
+import React, { useEffect, useState } from "react";
+import {
+  LockOutlined,
+  MailOutlined,
+  RocketOutlined,
+  SafetyOutlined,
+  UserOutlined,
+} from "@ant-design/icons";
+import {
+  Alert,
+  App as AntdApp,
+  Button,
+  Card,
+  Divider,
+  Form,
+  Input,
+  Space,
+  Tag,
+  Typography,
+} from "antd";
 import { useNavigate } from "react-router-dom";
 import { api, saveTokens } from "../api/client";
 import { useAuth } from "../context/AuthContext";
@@ -10,6 +27,33 @@ export const LoginPage: React.FC = () => {
   const navigate = useNavigate();
   const { message } = AntdApp.useApp();
   const [submitting, setSubmitting] = useState(false);
+  const [ssoProviders, setSsoProviders] = useState<any[]>([]);
+
+  // Handle OIDC SSO callback tokens returned in URL fragment (#sso_access=...&sso_refresh=...)
+  useEffect(() => {
+    const hash = window.location.hash;
+    if (hash && hash.includes("sso_access=")) {
+      const params = new URLSearchParams(hash.slice(1));
+      const acc = params.get("sso_access");
+      const ref = params.get("sso_refresh") || undefined;
+      if (acc) {
+        saveTokens(acc, ref);
+        window.history.replaceState(null, "", window.location.pathname);
+        refreshAuth().then(() => {
+          message.success("企业 SSO 单点登录成功");
+          navigate("/", { replace: true });
+        });
+      }
+    }
+  }, [message, navigate, refreshAuth]);
+
+  useEffect(() => {
+    if (!initialized) return;
+    api
+      .get("/api/v1/auth/sso/providers")
+      .then((res) => setSsoProviders(res.items || []))
+      .catch(() => setSsoProviders([]));
+  }, [initialized]);
 
   const onFinish = async (vals: any) => {
     setSubmitting(true);
@@ -120,6 +164,30 @@ export const LoginPage: React.FC = () => {
             {initialized ? "登 录" : "创建超级管理员并启动平台"}
           </Button>
         </Form>
+
+        {initialized && ssoProviders.length > 0 && (
+          <>
+            <Divider plain style={{ marginTop: 20, marginBottom: 14 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                或使用企业 SSO 单点登录
+              </Typography.Text>
+            </Divider>
+            <Space direction="vertical" style={{ width: "100%" }}>
+              {ssoProviders.map((p) => (
+                <Button
+                  key={p.id}
+                  block
+                  icon={<SafetyOutlined />}
+                  onClick={() => {
+                    window.location.href = `/api/v1/auth/sso/${p.id}/authorize`;
+                  }}
+                >
+                  使用 {p.name} ({String(p.provider_type || "OIDC").toUpperCase()}) 登录
+                </Button>
+              ))}
+            </Space>
+          </>
+        )}
       </Card>
     </div>
   );

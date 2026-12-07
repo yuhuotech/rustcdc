@@ -3352,11 +3352,13 @@ name = "rustcdc-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "rustcdc-agent",
  "rustcdc-engine",
  "rustcdc-protocol",
  "rustcdc-server",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3373,6 +3375,26 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "rustcdc-connector-clickhouse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "flate2",
+ "reqwest",
+ "rustcdc-connector-api",
+ "rustcdc-protocol",
+ "rustcdc-schema",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3410,6 +3432,26 @@ dependencies = [
  "chrono",
  "reqwest",
  "rustcdc-connector-api",
+ "rustcdc-protocol",
+ "rustcdc-schema",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "rustcdc-connector-hdfs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "reqwest",
+ "rustcdc-connector-api",
+ "rustcdc-connector-objectstore",
  "rustcdc-protocol",
  "rustcdc-schema",
  "serde",
@@ -3551,6 +3593,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustcdc-connector-snowflake"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "reqwest",
+ "rustcdc-connector-api",
+ "rustcdc-protocol",
+ "rustcdc-schema",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rustcdc-engine"
 version = "0.1.0"
 dependencies = [
@@ -3566,14 +3625,17 @@ dependencies = [
  "regex",
  "reqwest",
  "rustcdc-connector-api",
+ "rustcdc-connector-clickhouse",
  "rustcdc-connector-doris",
  "rustcdc-connector-elasticsearch",
+ "rustcdc-connector-hdfs",
  "rustcdc-connector-kafka",
  "rustcdc-connector-mongodb",
  "rustcdc-connector-mysql",
  "rustcdc-connector-objectstore",
  "rustcdc-connector-postgres",
  "rustcdc-connector-redis",
+ "rustcdc-connector-snowflake",
  "rustcdc-protocol",
  "rustcdc-schema",
  "serde",
@@ -3644,6 +3706,7 @@ dependencies = [
  "reqwest",
  "rust-embed",
  "rustcdc-connector-api",
+ "rustcdc-connector-clickhouse",
  "rustcdc-connector-doris",
  "rustcdc-connector-mysql",
  "rustcdc-connector-postgres",

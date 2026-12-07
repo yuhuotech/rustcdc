@@ -1,4 +1,4 @@
-use crate::api::middleware::{extract_client_ip, require_project_perm};
+use crate::api::middleware::{extract_client_ip, require_project_perm, require_resource_perm};
 use crate::db::{iso_after_secs, now_iso, DbRow};
 use crate::domain::cron_sched::compute_next_run_at;
 use crate::domain::rbac::AuthUser;
@@ -46,6 +46,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/projects/{pid}/tasks/import", post(import_task))
         .route("/projects/{pid}/tasks/{id}/export", get(export_task))
+        .route("/projects/{pid}/transform/preview", post(preview_transform))
 }
 
 pub fn serialize_task(r: &DbRow) -> Value {
@@ -191,7 +192,7 @@ async fn get_task(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let row = state
         .db
         .fetch_optional(
@@ -386,7 +387,7 @@ async fn update_task(
     headers: HeaderMap,
     Json(body): Json<TaskUpdateIn>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:write").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "write", "task:write").await?;
     let existing = state
         .db
         .fetch_optional(
@@ -515,7 +516,7 @@ async fn delete_task(
     Path((pid, id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:write").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "write", "task:write").await?;
     let existing = state
         .db
         .fetch_optional(
@@ -1160,4 +1161,106 @@ async fn import_task(
     Json(body): Json<TaskCreateIn>,
 ) -> ApiResult<Json<Value>> {
     create_task(State(state), user, Path(pid), headers, Json(body)).await
+}
+
+#[derive(Deserialize)]
+struct TransformPreviewIn {
+    sample_row: serde_json::Map<String, Value>,
+    field_mappings: Vec<rustcdc_protocol::FieldMappingItem>,
+    biz_date: Option<String>,
+    where_filter: Option<String>,
+}
+
+async fn preview_transform(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+    Json(body): Json<TransformPreviewIn>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let mut cols = Vec::with_capacity(body.sample_row.len());
+    let mut vals = Vec::with_capacity(body.sample_row.len());
+    for (k, v) in body.sample_row {
+        cols.push(k);
+        let cell = match v {
+            Value::Null => rustcdc_protocol::CellValue::Null,
+            Value::Bool(b) => rustcdc_protocol::CellValue::Bool(b),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    rustcdc_protocol::CellValue::Int(i)
+                } else if let Some(u) = n.as_u64() {
+                    rustcdc_protocol::CellValue::UInt(u)
+                } else {
+                    rustcdc_protocol::CellValue::Float(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            Value::String(s) => rustcdc_protocol::CellValue::String(s),
+            other => rustcdc_protocol::CellValue::String(other.to_string()),
+        };
+        vals.push(cell);
+    }
+    let input_row = rustcdc_protocol::RowRecord {
+        columns: cols,
+        values: vals,
+    };
+
+    let matched_filter = match body.where_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expr) => {
+            let filter = rustcdc_engine::RowFilterExpr::parse(expr)
+                .map_err(|e| ApiError::unprocessable(format!("行过滤 WHERE 语法错误: {}", e)))?;
+            filter.eval(&input_row).unwrap_or(false)
+        }
+        None => true,
+    };
+
+    let biz = body
+        .biz_date
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    let mapped = if body.field_mappings.is_empty() {
+        input_row
+    } else {
+        rustcdc_engine::apply_field_mappings(
+            &input_row,
+            &body.field_mappings,
+            &biz,
+            &std::collections::BTreeMap::new(),
+        )
+        .map_err(|e| ApiError::unprocessable(format!("字段映射转换失败: {}", e)))?
+    };
+
+    fn cell_to_json(v: rustcdc_protocol::CellValue) -> Value {
+        match v {
+            rustcdc_protocol::CellValue::Null => Value::Null,
+            rustcdc_protocol::CellValue::Bool(b) => Value::Bool(b),
+            rustcdc_protocol::CellValue::Int(i) => json!(i),
+            rustcdc_protocol::CellValue::UInt(u) => json!(u),
+            rustcdc_protocol::CellValue::Float(f) => json!(f),
+            rustcdc_protocol::CellValue::Decimal(d) => Value::String(d),
+            rustcdc_protocol::CellValue::String(s) => Value::String(s),
+            rustcdc_protocol::CellValue::Bytes(b) => Value::String(hex::encode(b)),
+            rustcdc_protocol::CellValue::Json(j) => j,
+            rustcdc_protocol::CellValue::Array(arr) => {
+                Value::Array(arr.into_iter().map(cell_to_json).collect())
+            }
+            rustcdc_protocol::CellValue::Map(map) => {
+                let mut m = serde_json::Map::new();
+                for (k, val) in map {
+                    m.insert(k, cell_to_json(val));
+                }
+                Value::Object(m)
+            }
+        }
+    }
+
+    let mut out_obj = serde_json::Map::new();
+    for (c, v) in mapped.columns.into_iter().zip(mapped.values.into_iter()) {
+        out_obj.insert(c, cell_to_json(v));
+    }
+
+    Ok(Json(json!({
+        "matched_filter": matched_filter,
+        "output_row": Value::Object(out_obj),
+        "biz_date": biz,
+    })))
 }

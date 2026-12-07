@@ -79,8 +79,40 @@ export const SettingsOpenApiPage: React.FC = () => {
   - job_name: 'rustcdc'
     scrape_interval: 15s
     metrics_path: /metrics
+    # 若控制面配置了 RUSTCDC_METRICS_TOKEN，取消下行注释：
+    # authorization:
+    #   credentials: 'your-metrics-bearer-token'
     static_configs:
       - targets: ['${origin.replace(/^https?:\/\//, "")}']`;
+
+  const cliOpsSnippet = `# 1. 主密钥在线安全轮换（先 dry-run 预检，再正式重加密全库凭据）
+rustcdc rotate-master-key --db "$RUSTCDC_DATABASE_URL" \\
+  --old-key "$OLD_MASTER_KEY" --new-key "$NEW_MASTER_KEY" --dry-run
+rustcdc rotate-master-key --db "$RUSTCDC_DATABASE_URL" \\
+  --old-key "$OLD_MASTER_KEY" --new-key "$NEW_MASTER_KEY"
+
+# 2. CI/CD GitOps 离线静态校验导出的任务 JSON（Schema、互斥规则、WHERE、Cron）
+rustcdc validate ./orders-sync.rustcdc.json
+
+# 3. 节点计划维护滚动重启保护（不触发误漂移和误告警）
+rustcdc maintenance --api-url "${origin}" --node-key "$NODE_KEY" --node-secret "$NODE_SECRET" --action enter_restart --ttl-secs 180`;
+
+  const downloadGrafanaDashboard = async () => {
+    try {
+      const resp = await fetch("/api/v1/grafana-dashboard.json");
+      const text = await resp.text();
+      const blob = new Blob([text], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "rustcdc-grafana-dashboard.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      message.success("已下载官方 Grafana Dashboard JSON 模板");
+    } catch (e: any) {
+      message.error(e.message || "下载失败");
+    }
+  };
 
   const curlExample = `# 1. 在「用户与权限 (IAM)」创建个人访问令牌 (PAT: rcdc_pat_...)
 export RUSTCDC_TOKEN="rcdc_pat_xxxxxxxxxxxx"
@@ -242,18 +274,23 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
                 <Space direction="vertical" size={14} style={{ width: "100%" }}>
                   <Card
                     size="small"
-                    title="Prometheus scrape_configs 配置示例"
+                    title="Prometheus scrape_configs 与官方 Grafana Dashboard 模板"
                     extra={
-                      <Button
-                        size="small"
-                        icon={<CopyOutlined />}
-                        onClick={() => {
-                          navigator.clipboard?.writeText(promScrapeYaml);
-                          message.success("已复制配置");
-                        }}
-                      >
-                        复制
-                      </Button>
+                      <Space>
+                        <Button size="small" icon={<DownloadOutlined />} onClick={downloadGrafanaDashboard}>
+                          下载 Grafana 看板 JSON
+                        </Button>
+                        <Button
+                          size="small"
+                          icon={<CopyOutlined />}
+                          onClick={() => {
+                            navigator.clipboard?.writeText(promScrapeYaml);
+                            message.success("已复制配置");
+                          }}
+                        >
+                          复制
+                        </Button>
+                      </Space>
                     }
                   >
                     <div className="code-block">{promScrapeYaml}</div>
@@ -270,24 +307,29 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
               key: "scheduler",
               label: "外部调度器集成 (PAT + API)",
               children: (
-                <Card
-                  size="small"
-                  title="Airflow / DolphinScheduler / CI 调用示例"
-                  extra={
-                    <Button
-                      size="small"
-                      icon={<ApiOutlined />}
-                      onClick={() => {
-                        navigator.clipboard?.writeText(curlExample);
-                        message.success("已复制示例命令");
-                      }}
-                    >
-                      复制命令
-                    </Button>
-                  }
-                >
-                  <div className="code-block">{curlExample}</div>
-                </Card>
+                <Space direction="vertical" size={14} style={{ width: "100%" }}>
+                  <Card
+                    size="small"
+                    title="Airflow / DolphinScheduler / CI 调用示例"
+                    extra={
+                      <Button
+                        size="small"
+                        icon={<ApiOutlined />}
+                        onClick={() => {
+                          navigator.clipboard?.writeText(curlExample);
+                          message.success("已复制示例命令");
+                        }}
+                      >
+                        复制命令
+                      </Button>
+                    }
+                  >
+                    <div className="code-block">{curlExample}</div>
+                  </Card>
+                  <Card size="small" title="CLI 生产运维工具速查（主密钥轮换 / GitOps 校验 / 滚动维护）">
+                    <div className="code-block">{cliOpsSnippet}</div>
+                  </Card>
+                </Space>
               ),
             },
           ]}

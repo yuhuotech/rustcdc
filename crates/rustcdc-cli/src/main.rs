@@ -49,11 +49,31 @@ enum Commands {
         admin_user: Option<String>,
         #[arg(long, env = "RUSTCDC_ADMIN_PASS")]
         admin_pass: Option<String>,
+        /// Optional Bearer token required to scrape Prometheus `/metrics`.
+        #[arg(long, env = "RUSTCDC_METRICS_TOKEN")]
+        metrics_token: Option<String>,
     },
     /// Run metadata database migrations and exit.
     Migrate {
         #[arg(long, env = "RUSTCDC_DATABASE_URL", default_value = "sqlite://./rustcdc.db")]
         db: String,
+    },
+    /// Safely re-encrypt all stored datasource/node/alert/SSO credentials under a new master key.
+    RotateMasterKey {
+        #[arg(long, env = "RUSTCDC_DATABASE_URL", default_value = "sqlite://./rustcdc.db")]
+        db: String,
+        #[arg(long, env = "RUSTCDC_OLD_MASTER_KEY")]
+        old_key: String,
+        #[arg(long, env = "RUSTCDC_NEW_MASTER_KEY")]
+        new_key: String,
+        /// Verify decryption of all secrets without mutating the database.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Statically validate an exported RustCDC task JSON file (for CI/CD GitOps pipelines).
+    Validate {
+        /// Path to task JSON file (supports `rustcdc-task-v1` export or raw config).
+        file: PathBuf,
     },
     /// Run the distributed execution agent supervisor daemon.
     Agent {
@@ -128,6 +148,7 @@ fn main() -> Result<()> {
                 embedded_agent,
                 admin_user,
                 admin_pass,
+                metrics_token,
             } => {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 tokio::spawn(async move {
@@ -143,6 +164,7 @@ fn main() -> Result<()> {
                     wal_dir: wal_dir.to_string_lossy().to_string(),
                     bootstrap_admin_user: admin_user,
                     bootstrap_admin_pass: admin_pass,
+                    metrics_token,
                 };
                 let state = init_app_state(&cfg).await?;
 
@@ -188,6 +210,28 @@ fn main() -> Result<()> {
                 );
                 Ok(())
             }
+            Commands::RotateMasterKey {
+                db,
+                old_key,
+                new_key,
+                dry_run,
+            } => {
+                let meta = rustcdc_server::db::MetaDb::connect(&db).await?;
+                meta.run_migrations().await?;
+                let report =
+                    rustcdc_server::crypto::rotate_master_key_in_db(&meta, &old_key, &new_key, dry_run)
+                        .await?;
+                println!(
+                    "OK: master key rotation {} (data_sources={}, agent_nodes={}, alert_channels={}, sso_providers={})",
+                    if dry_run { "dry-run passed" } else { "completed" },
+                    report.data_sources_rotated,
+                    report.agent_nodes_rotated,
+                    report.alert_channels_rotated,
+                    report.sso_providers_rotated
+                );
+                Ok(())
+            }
+            Commands::Validate { file } => validate_task_file(&file),
             Commands::Agent {
                 api_url,
                 node_key,
@@ -257,6 +301,71 @@ fn main() -> Result<()> {
             }
         }
     })
+}
+
+fn validate_task_file(path: &PathBuf) -> Result<()> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("无法读取文件 {}: {}", path.display(), e))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("JSON 语法错误: {}", e))?;
+
+    let sync_mode = val
+        .get("sync_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if val.get("schedule").is_some() { "offline" } else { "realtime" });
+    let cfg = val.get("config").unwrap_or(&val);
+
+    let mut checks = Vec::new();
+    if sync_mode == "realtime" {
+        let parsed: rustcdc_protocol::RealtimeTaskConfig = serde_json::from_value(cfg.clone())
+            .map_err(|e| anyhow::anyhow!("实时任务配置 Schema 校验失败: {}", e))?;
+        let cfg_str = serde_json::to_string(cfg).unwrap_or_default();
+        if cfg_str.contains("\"exactly_once\"") && cfg_str.contains("group_commit") {
+            anyhow::bail!("规则冲突: Doris 2PC (exactly_once) 与 group_commit 不可同时启用");
+        }
+        for ov in &parsed.target.table_overrides {
+            if let Some(ref wf) = ov.where_filter {
+                if !wf.trim().is_empty() {
+                    rustcdc_engine::RowFilterExpr::parse(wf).map_err(|e| {
+                        anyhow::anyhow!(
+                            "表 {}.{} 的 where_filter 语法无效: {}",
+                            ov.source_db,
+                            ov.source_table,
+                            e
+                        )
+                    })?;
+                }
+            }
+        }
+        if let Some(ref cron) = parsed.reconcile.schedule_cron {
+            if !cron.trim().is_empty() {
+                let s = serde_json::json!({ "schedule_type": "periodic", "cron_expression": cron });
+                rustcdc_server::domain::cron_sched::compute_next_run_at(&s, chrono::Utc::now())
+                    .map_err(|e| anyhow::anyhow!("定时对账 Cron 表达式非法: {}", e))?;
+            }
+        }
+        checks.push(format!("realtime schema ok (task_type={:?})", parsed.task_type));
+    } else {
+        let parsed: rustcdc_protocol::OfflineTaskConfig = serde_json::from_value(cfg.clone())
+            .map_err(|e| anyhow::anyhow!("离线任务配置 Schema 校验失败: {}", e))?;
+        checks.push(format!(
+            "offline schema ok ({}.{} -> {}.{})",
+            parsed.source.database,
+            parsed.source.table,
+            parsed.target.database,
+            parsed.target.table
+        ));
+        if let Some(sched) = val.get("schedule") {
+            if !sched.is_null() {
+                rustcdc_server::domain::cron_sched::compute_next_run_at(sched, chrono::Utc::now())
+                    .map_err(|e| anyhow::anyhow!("调度 Cron/周期配置非法: {}", e))?;
+                checks.push("schedule expression ok".to_string());
+            }
+        }
+    }
+
+    println!("OK: {} 校验通过 [{}]", path.display(), checks.join("; "));
+    Ok(())
 }
 
 fn normalize_local_agent_url(listen: &str, fallback: &str) -> String {

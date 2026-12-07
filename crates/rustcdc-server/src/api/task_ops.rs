@@ -1,4 +1,4 @@
-use crate::api::middleware::{extract_client_ip, require_project_perm};
+use crate::api::middleware::{extract_client_ip, require_resource_perm};
 use crate::db::now_iso;
 use crate::domain::cron_sched::expand_backfill_occurrences;
 use crate::domain::rbac::AuthUser;
@@ -71,7 +71,7 @@ async fn start_task(
     Path((pid, id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let _ = verify_task_in_project(&state, pid, id).await?;
     let (run_id, cmd_id) =
         start_realtime_task(&state.db, id, "start", "realtime_session", Some(user.id), None)
@@ -97,7 +97,7 @@ async fn pause_task(
     Path((pid, id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let node_id = task.get_opt_i64("assigned_node_id")?;
     let tok = task.get_i64("fencing_token")?;
@@ -152,7 +152,7 @@ async fn resume_task(
     Path((pid, id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let _ = verify_task_in_project(&state, pid, id).await?;
     let (run_id, cmd_id) =
         start_realtime_task(&state.db, id, "resume", "realtime_session", Some(user.id), None)
@@ -178,7 +178,7 @@ async fn stop_task(
     Path((pid, id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let old_tok = task.get_i64("fencing_token")?;
     let new_tok = old_tok + 1;
@@ -227,7 +227,7 @@ async fn restart_task(
     Path((pid, id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let _ = verify_task_in_project(&state, pid, id).await?;
     let (run_id, cmd_id) =
         start_realtime_task(&state.db, id, "restart", "realtime_session", Some(user.id), None)
@@ -259,7 +259,7 @@ async fn add_tables(
     headers: HeaderMap,
     Json(body): Json<AddTablesIn>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     if task.get_str("source_engine")? != "mysql" {
         return Err(ApiError::unprocessable(
@@ -306,7 +306,7 @@ async fn recover_table(
     Path((pid, id)): Path<(i64, i64)>,
     Json(body): Json<TableActionIn>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let node_id = task
         .get_opt_i64("assigned_node_id")?
@@ -334,7 +334,7 @@ async fn resnapshot_table(
     Path((pid, id)): Path<(i64, i64)>,
     Json(body): Json<TableActionIn>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let node_id = task
         .get_opt_i64("assigned_node_id")?
@@ -371,7 +371,7 @@ async fn reset_checkpoint(
     headers: HeaderMap,
     Json(body): Json<Option<ResetCheckpointIn>>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let st = task.get_str("status")?;
     if crate::services::orchestrator::is_active_realtime_status(&st) {
@@ -481,7 +481,7 @@ async fn trigger_reconcile(
     Path((pid, id)): Path<(i64, i64)>,
     Json(body): Json<Option<ReconcileIn>>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let rg_id = task.get_opt_i64("resource_group_id")?;
     let node_id = match task.get_opt_i64("assigned_node_id")? {
@@ -535,7 +535,7 @@ async fn repair_reconcile_diff(
     headers: HeaderMap,
     Json(body): Json<RepairDiffIn>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let (src_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
@@ -592,7 +592,7 @@ async fn run_offline_now(
     headers: HeaderMap,
     Json(body): Json<Option<RunNowIn>>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let _ = verify_task_in_project(&state, pid, id).await?;
     let biz_date = body
         .and_then(|b| b.biz_date)
@@ -637,7 +637,7 @@ async fn backfill_offline(
     headers: HeaderMap,
     Json(body): Json<BackfillIn>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let sched = task.get_json("schedule_json");
     let occurrences = expand_backfill_occurrences(&sched, &body.start_date, &body.end_date, 200)

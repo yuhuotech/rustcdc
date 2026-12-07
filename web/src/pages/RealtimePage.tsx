@@ -39,6 +39,7 @@ import {
   Row,
   Select,
   Space,
+  Statistic,
   Steps,
   Switch,
   Table,
@@ -178,6 +179,10 @@ export const RealtimePage: React.FC = () => {
   // Online Add Tables Modal
   const [addTablesText, setAddTablesText] = useState("");
   const [addTablesOpen, setAddTablesOpen] = useState(false);
+
+  // Checkpoint Manual Edit / Reset Modal
+  const [cpResetOpen, setCpResetOpen] = useState(false);
+  const [cpForm] = Form.useForm();
 
   const stopLogStream = useCallback(() => {
     if (sseUnsubRef.current) {
@@ -2152,71 +2157,125 @@ export const RealtimePage: React.FC = () => {
             {
               key: "metrics",
               label: "监控趋势",
-              children: (
-                <Space direction="vertical" size={16} style={{ width: "100%" }}>
-                  <Card size="small" title="吞吐速率趋势 (RPS & KB/s)">
-                    <MetricsChart
-                      height={220}
-                      timestamps={taskMetrics.map((m) => m.ts)}
-                      leftAxisName="RPS"
-                      rightAxisName="KB/s"
-                      series={[
-                        {
-                          name: "吞吐行数",
-                          unit: "行/s",
-                          data: taskMetrics.map((m) => Number((m.rps || 0).toFixed(1))),
-                          color: "#1677ff",
-                          area: true,
-                          yAxisIndex: 0,
-                        },
-                        {
-                          name: "写入带宽",
-                          unit: "KB/s",
-                          data: taskMetrics.map((m) => Number(((m.bps || 0) / 1024).toFixed(1))),
-                          color: "#52c41a",
-                          yAxisIndex: 1,
-                        },
-                      ]}
-                    />
-                  </Card>
-                  <Card size="small" title="延迟与背压趋势 (秒 & %)">
-                    <MetricsChart
-                      height={220}
-                      timestamps={taskMetrics.map((m) => m.ts)}
-                      leftAxisName="延迟(s)"
-                      rightAxisName="背压(%)"
-                      series={[
-                        {
-                          name: "业务延迟",
-                          unit: "s",
-                          data: taskMetrics.map((m) =>
-                            Number(((m.business_lag_ms || 0) / 1000).toFixed(1)),
-                          ),
-                          color: "#faad14",
-                          yAxisIndex: 0,
-                        },
-                        {
-                          name: "传输延迟",
-                          unit: "s",
-                          data: taskMetrics.map((m) =>
-                            Number(((m.transport_lag_ms || 0) / 1000).toFixed(1)),
-                          ),
-                          color: "#722ed1",
-                          yAxisIndex: 0,
-                        },
-                        {
-                          name: "背压比例",
-                          unit: "%",
-                          data: taskMetrics.map((m) => Number((m.backpressure_pct || 0).toFixed(1))),
-                          color: "#ff4d4f",
-                          area: true,
-                          yAxisIndex: 1,
-                        },
-                      ]}
-                    />
-                  </Card>
-                </Space>
-              ),
+              children: (() => {
+                const latestRun = runs[0] || opsTask?.latest_run;
+                const telem = latestRun?.telemetry || {};
+                const lagTrend = String(telem.lag_trend || "caught_up");
+                const trendColor =
+                  lagTrend === "caught_up"
+                    ? "green"
+                    : lagTrend === "draining"
+                    ? "cyan"
+                    : lagTrend === "growing"
+                    ? "red"
+                    : "orange";
+                const etaSecs = telem.catchup_eta_secs;
+                const backlogBytes = Number(telem.backlog_bytes || 0);
+                const backlogText =
+                  backlogBytes >= 1024 * 1024
+                    ? `${(backlogBytes / (1024 * 1024)).toFixed(2)} MB`
+                    : backlogBytes >= 1024
+                    ? `${(backlogBytes / 1024).toFixed(1)} KB`
+                    : `${backlogBytes} B`;
+                return (
+                  <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                    <Row gutter={12}>
+                      <Col span={6}>
+                        <Card size="small">
+                          <Statistic
+                            title="延迟收敛趋势"
+                            value={lagTrend}
+                            valueRender={() => <Tag color={trendColor}>{lagTrend.toUpperCase()}</Tag>}
+                          />
+                        </Card>
+                      </Col>
+                      <Col span={6}>
+                        <Card size="small">
+                          <Statistic
+                            title="预计追平 ETA"
+                            value={etaSecs != null ? `${etaSecs}s` : "已追平"}
+                          />
+                        </Card>
+                      </Col>
+                      <Col span={6}>
+                        <Card size="small">
+                          <Statistic title="Binlog 积压字节" value={backlogText} />
+                        </Card>
+                      </Col>
+                      <Col span={6}>
+                        <Card size="small">
+                          <Statistic
+                            title="Worker RSS 内存"
+                            value={(latestRun?.rss_mb || 0).toFixed(1)}
+                            suffix="MB"
+                          />
+                        </Card>
+                      </Col>
+                    </Row>
+                    <Card size="small" title="吞吐速率趋势 (RPS & KB/s)">
+                      <MetricsChart
+                        height={220}
+                        timestamps={taskMetrics.map((m) => m.ts)}
+                        leftAxisName="RPS"
+                        rightAxisName="KB/s"
+                        series={[
+                          {
+                            name: "吞吐行数",
+                            unit: "行/s",
+                            data: taskMetrics.map((m) => Number((m.rps || 0).toFixed(1))),
+                            color: "#1677ff",
+                            area: true,
+                            yAxisIndex: 0,
+                          },
+                          {
+                            name: "写入带宽",
+                            unit: "KB/s",
+                            data: taskMetrics.map((m) => Number(((m.bps || 0) / 1024).toFixed(1))),
+                            color: "#52c41a",
+                            yAxisIndex: 1,
+                          },
+                        ]}
+                      />
+                    </Card>
+                    <Card size="small" title="延迟与背压趋势 (秒 & %)">
+                      <MetricsChart
+                        height={220}
+                        timestamps={taskMetrics.map((m) => m.ts)}
+                        leftAxisName="延迟(s)"
+                        rightAxisName="背压(%)"
+                        series={[
+                          {
+                            name: "业务延迟",
+                            unit: "s",
+                            data: taskMetrics.map((m) =>
+                              Number(((m.business_lag_ms || 0) / 1000).toFixed(1)),
+                            ),
+                            color: "#faad14",
+                            yAxisIndex: 0,
+                          },
+                          {
+                            name: "传输延迟",
+                            unit: "s",
+                            data: taskMetrics.map((m) =>
+                              Number(((m.transport_lag_ms || 0) / 1000).toFixed(1)),
+                            ),
+                            color: "#722ed1",
+                            yAxisIndex: 0,
+                          },
+                          {
+                            name: "背压比例",
+                            unit: "%",
+                            data: taskMetrics.map((m) => Number((m.backpressure_pct || 0).toFixed(1))),
+                            color: "#ff4d4f",
+                            area: true,
+                            yAxisIndex: 1,
+                          },
+                        ]}
+                      />
+                    </Card>
+                  </Space>
+                );
+              })(),
             },
             {
               key: "tables",
@@ -2295,16 +2354,33 @@ export const RealtimePage: React.FC = () => {
                       {checkpoint?.gtid_set || "-"}
                     </Descriptions.Item>
                   </Descriptions>
-                  <Popconfirm
-                    title="重置断点后下次启动将重新从头同步，确认重置？"
-                    onConfirm={() =>
-                      taskAction(opsTask, "reset-checkpoint", "重置断点", { phase: "reset" })
-                    }
-                  >
-                    <Button danger size="small">
-                      重置中心断点位点
+                  <Space>
+                    <Button
+                      size="small"
+                      icon={<EditOutlined />}
+                      onClick={() => {
+                        cpForm.setFieldsValue({
+                          phase: "incremental",
+                          binlog_file: checkpoint?.binlog_file || "",
+                          binlog_pos: checkpoint?.binlog_pos ?? undefined,
+                          gtid_set: checkpoint?.gtid_set || "",
+                        });
+                        setCpResetOpen(true);
+                      }}
+                    >
+                      编辑 / 定点重置位点
                     </Button>
-                  </Popconfirm>
+                    <Popconfirm
+                      title="彻底清空断点后下次启动将重新从头同步，确认重置？"
+                      onConfirm={() =>
+                        taskAction(opsTask, "reset-checkpoint", "清空重置断点", { phase: "reset" })
+                      }
+                    >
+                      <Button danger size="small">
+                        清空断点位点
+                      </Button>
+                    </Popconfirm>
+                  </Space>
                   <div className="code-block">
                     {JSON.stringify(checkpoint?.checkpoint || {}, null, 2)}
                   </div>
@@ -2662,6 +2738,48 @@ export const RealtimePage: React.FC = () => {
           value={addTablesText}
           onChange={(e) => setAddTablesText(e.target.value)}
         />
+      </Modal>
+
+      <Modal
+        title="手动编辑 / 定点重置断点位点（任务需处于停止状态）"
+        open={cpResetOpen}
+        onCancel={() => setCpResetOpen(false)}
+        onOk={async () => {
+          const v = await cpForm.validateFields();
+          await taskAction(opsTask, "reset-checkpoint", "定点重置断点", {
+            phase: v.phase || "incremental",
+            binlog_file: v.binlog_file?.trim() || null,
+            binlog_pos: v.binlog_pos ?? null,
+            gtid_set: v.gtid_set?.trim() || null,
+          });
+          setCpResetOpen(false);
+        }}
+      >
+        <Form form={cpForm} layout="vertical">
+          <Form.Item name="phase" label="目标阶段">
+            <Select
+              options={[
+                { value: "incremental", label: "incremental (直接从指定位点增量续传)" },
+                { value: "reset", label: "reset (清空从头重新全量+增量)" },
+              ]}
+            />
+          </Form.Item>
+          <Row gutter={12}>
+            <Col span={14}>
+              <Form.Item name="binlog_file" label="Binlog 文件名（可选）">
+                <Input placeholder="mysql-bin.000018" />
+              </Form.Item>
+            </Col>
+            <Col span={10}>
+              <Form.Item name="binlog_pos" label="Binlog Position（可选）">
+                <InputNumber style={{ width: "100%" }} min={4} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="gtid_set" label="GTID Set（可选，优先生效）">
+            <Input.TextArea rows={2} placeholder="uuid:1-2048" />
+          </Form.Item>
+        </Form>
       </Modal>
     </Space>
   );

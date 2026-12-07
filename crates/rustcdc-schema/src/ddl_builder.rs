@@ -242,6 +242,12 @@ pub fn build_create_table_ddl(
         EngineType::Postgres => {
             build_postgres_create_table(src_schema, &active_cols, &effective_pks, opts)
         }
+        EngineType::Clickhouse => {
+            build_clickhouse_create_table(src_schema, &active_cols, &effective_pks, opts)
+        }
+        EngineType::Snowflake => {
+            build_snowflake_create_table(src_schema, &active_cols, &effective_pks, opts)
+        }
         other => build_schemaless_metadata(&active_cols, &effective_pks, opts, other),
     }
 }
@@ -863,6 +869,254 @@ fn build_postgres_create_table(
     }
 }
 
+fn build_clickhouse_create_table(
+    _src_schema: &TableSchema,
+    active_cols: &[&ColumnSchema],
+    effective_pks: &[String],
+    opts: &CreateTableOptions,
+) -> BuiltCreateTable {
+    let mut col_defs: Vec<String> = Vec::with_capacity(active_cols.len() + 6);
+    let mut ordered_col_names: Vec<String> = Vec::new();
+    let mut key_col_names: Vec<String> = Vec::new();
+
+    for col in active_cols {
+        let is_pk = effective_pks
+            .iter()
+            .any(|pk| pk.eq_ignore_ascii_case(&col.name));
+        let base_type = opts
+            .column_type_overrides
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| {
+                map_column_type(
+                    opts.source_engine,
+                    EngineType::Clickhouse,
+                    col,
+                    is_pk,
+                    opts.timestamp_precision_override,
+                )
+                .sql_type
+            });
+        let target_col_name = apply_case(&col.name, opts.case_strategy);
+        ordered_col_names.push(target_col_name.clone());
+        // ClickHouse ORDER BY / sorting key columns must not be Nullable by default.
+        let ch_type = if !is_pk
+            && col.nullable
+            && !base_type.starts_with("Nullable(")
+            && !base_type.starts_with("Array(")
+            && !base_type.starts_with("Map(")
+        {
+            format!("Nullable({})", base_type)
+        } else {
+            base_type
+        };
+        col_defs.push(format!("  {} {}", escape_ident(&target_col_name), ch_type));
+    }
+
+    if opts.system_metadata.enabled {
+        let mut push_meta_col = |raw_name: &str, ch_type: &str| {
+            let col_name = apply_case(raw_name, opts.case_strategy);
+            if !ordered_col_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&col_name))
+            {
+                let is_pk_meta = effective_pks
+                    .iter()
+                    .any(|pk| pk.eq_ignore_ascii_case(raw_name));
+                ordered_col_names.push(col_name.clone());
+                let eff_type = if is_pk_meta {
+                    ch_type.to_string()
+                } else {
+                    format!("Nullable({})", ch_type)
+                };
+                col_defs.push(format!("  {} {}", escape_ident(&col_name), eff_type));
+            }
+        };
+        if opts.system_metadata.include_processing_time {
+            push_meta_col(&opts.system_metadata.processing_time_column, "DateTime64(3)");
+        }
+        if opts.system_metadata.include_op_type {
+            push_meta_col("__op_type__", "String");
+        }
+        if opts.system_metadata.include_event_time {
+            push_meta_col("__event_time__", "DateTime64(3)");
+        }
+        if opts.system_metadata.include_source_db {
+            push_meta_col("__src_db__", "String");
+        }
+        if opts.system_metadata.include_source_table {
+            push_meta_col("__src_table__", "String");
+        }
+        if opts.system_metadata.include_source_ds_id {
+            push_meta_col("__src_ds_id__", "Int64");
+        }
+    }
+
+    for pk in effective_pks {
+        let target_pk = apply_case(pk, opts.case_strategy);
+        if ordered_col_names
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&target_pk))
+            && !key_col_names
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&target_pk))
+        {
+            key_col_names.push(target_pk);
+        }
+    }
+
+    let db_name = if opts.target_db.trim().is_empty() {
+        "default"
+    } else {
+        opts.target_db.trim()
+    };
+    let (engine_clause, order_clause, model) = if !key_col_names.is_empty() {
+        let keys_sql: Vec<String> = key_col_names.iter().map(|k| escape_ident(k)).collect();
+        (
+            "ReplacingMergeTree()",
+            format!("ORDER BY ({})", keys_sql.join(", ")),
+            "CLICKHOUSE_REPLACING",
+        )
+    } else {
+        ("MergeTree()", "ORDER BY tuple()".to_string(), "CLICKHOUSE_MERGETREE")
+    };
+
+    let ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {}.{} (\n{}\n) ENGINE = {}\n{}",
+        escape_ident(db_name),
+        escape_ident(&opts.target_table),
+        col_defs.join(",\n"),
+        engine_clause,
+        order_clause
+    );
+    BuiltCreateTable {
+        ddl,
+        target_model: model.to_string(),
+        ordered_columns: ordered_col_names,
+        key_columns: key_col_names,
+    }
+}
+
+fn build_snowflake_create_table(
+    _src_schema: &TableSchema,
+    active_cols: &[&ColumnSchema],
+    effective_pks: &[String],
+    opts: &CreateTableOptions,
+) -> BuiltCreateTable {
+    let mut col_defs: Vec<String> = Vec::with_capacity(active_cols.len() + 6);
+    let mut ordered_col_names: Vec<String> = Vec::new();
+    let mut key_col_names: Vec<String> = Vec::new();
+
+    for col in active_cols {
+        let is_pk = effective_pks
+            .iter()
+            .any(|pk| pk.eq_ignore_ascii_case(&col.name));
+        let sql_type = opts
+            .column_type_overrides
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| {
+                map_column_type(
+                    opts.source_engine,
+                    EngineType::Snowflake,
+                    col,
+                    is_pk,
+                    opts.timestamp_precision_override,
+                )
+                .sql_type
+            });
+        let target_col_name = apply_case(&col.name, opts.case_strategy);
+        ordered_col_names.push(target_col_name.clone());
+        let null_str = if is_pk || !col.nullable {
+            "NOT NULL"
+        } else {
+            "NULL"
+        };
+        col_defs.push(format!(
+            "  {} {} {}",
+            escape_pg_ident(&target_col_name),
+            sql_type,
+            null_str
+        ));
+    }
+
+    if opts.system_metadata.enabled {
+        let mut push_meta_col = |raw_name: &str, sf_type: &str| {
+            let col_name = apply_case(raw_name, opts.case_strategy);
+            if !ordered_col_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&col_name))
+            {
+                let is_pk_meta = effective_pks
+                    .iter()
+                    .any(|pk| pk.eq_ignore_ascii_case(raw_name));
+                ordered_col_names.push(col_name.clone());
+                col_defs.push(format!(
+                    "  {} {} {}",
+                    escape_pg_ident(&col_name),
+                    sf_type,
+                    if is_pk_meta { "NOT NULL" } else { "NULL" }
+                ));
+            }
+        };
+        if opts.system_metadata.include_processing_time {
+            push_meta_col(&opts.system_metadata.processing_time_column, "TIMESTAMP_NTZ(6)");
+        }
+        if opts.system_metadata.include_op_type {
+            push_meta_col("__op_type__", "VARCHAR(16)");
+        }
+        if opts.system_metadata.include_event_time {
+            push_meta_col("__event_time__", "TIMESTAMP_NTZ(6)");
+        }
+        if opts.system_metadata.include_source_db {
+            push_meta_col("__src_db__", "VARCHAR(128)");
+        }
+        if opts.system_metadata.include_source_table {
+            push_meta_col("__src_table__", "VARCHAR(128)");
+        }
+        if opts.system_metadata.include_source_ds_id {
+            push_meta_col("__src_ds_id__", "NUMBER(38, 0)");
+        }
+    }
+
+    for pk in effective_pks {
+        let target_pk = apply_case(pk, opts.case_strategy);
+        if ordered_col_names
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&target_pk))
+            && !key_col_names
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&target_pk))
+        {
+            key_col_names.push(target_pk);
+        }
+    }
+    if !key_col_names.is_empty() {
+        let pks_escaped: Vec<String> = key_col_names.iter().map(|k| escape_pg_ident(k)).collect();
+        col_defs.push(format!("  PRIMARY KEY ({})", pks_escaped.join(", ")));
+    }
+
+    let schema_name = if opts.target_db.trim().is_empty() {
+        "PUBLIC"
+    } else {
+        opts.target_db.trim()
+    };
+    let ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {}.{} (\n{}\n);",
+        escape_pg_ident(schema_name),
+        escape_pg_ident(&opts.target_table),
+        col_defs.join(",\n")
+    );
+    BuiltCreateTable {
+        ddl,
+        target_model: "SNOWFLAKE".to_string(),
+        ordered_columns: ordered_col_names,
+        key_columns: key_col_names,
+    }
+}
+
 fn build_schemaless_metadata(
     active_cols: &[&ColumnSchema],
     effective_pks: &[String],
@@ -1443,5 +1697,77 @@ mod tests {
             "ddl={}",
             built_p0.ddl
         );
+    }
+
+    #[test]
+    fn builds_clickhouse_replacing_mergetree_and_snowflake_ddl() {
+        let mut id = ColumnSchema::from_raw_type("id", "bigint");
+        id.nullable = false;
+        id.is_primary_key = true;
+        let mut amount = ColumnSchema::from_raw_type("amount", "decimal(18, 4)");
+        amount.nullable = true;
+        let mut created_at = ColumnSchema::from_raw_type("created_at", "datetime(3)");
+        created_at.nullable = true;
+
+        let schema = TableSchema {
+            database: "app".into(),
+            table: "orders".into(),
+            columns: vec![id, amount, created_at],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+
+        let ch_built = build_create_table_ddl(
+            &schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Clickhouse,
+                target_db: "dwd".into(),
+                target_table: "orders".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert_eq!(ch_built.target_model, "CLICKHOUSE_REPLACING");
+        assert!(ch_built.ddl.contains("`id` Int64"), "ddl={}", ch_built.ddl);
+        assert!(
+            ch_built.ddl.contains("`amount` Nullable(Decimal(18, 4))"),
+            "ddl={}",
+            ch_built.ddl
+        );
+        assert!(ch_built.ddl.contains("ENGINE = ReplacingMergeTree()"));
+        assert!(ch_built.ddl.contains("ORDER BY (`id`)"));
+
+        let sf_built = build_create_table_ddl(
+            &schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Snowflake,
+                target_db: "ANALYTICS".into(),
+                target_table: "ORDERS".into(),
+                case_strategy: CaseStrategy::Upper,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert_eq!(sf_built.target_model, "SNOWFLAKE");
+        assert!(sf_built.ddl.contains("\"ID\" NUMBER(38, 0) NOT NULL"), "ddl={}", sf_built.ddl);
+        assert!(sf_built.ddl.contains("\"AMOUNT\" NUMBER(18, 4) NULL"), "ddl={}", sf_built.ddl);
+        assert!(sf_built.ddl.contains("PRIMARY KEY (\"ID\")"));
     }
 }

@@ -387,10 +387,17 @@ pub async fn run_generic_realtime_pipeline(
     let mut cp_state =
         resolve_generic_initial_checkpoint(&wal_path, task_id, fencing_token, initial_checkpoint)?;
     let wal = LocalCheckpointStore::new(wal_path);
-    let need_initial_snapshot = config.source.read_mode == rustcdc_protocol::ReadMode::FullAndIncremental
-        && cp_state.source_offset.is_none()
-        && src_factory.capabilities().batch_source
-        && source_ds.engine_type != EngineType::Kafka;
+    let has_incomplete_snapshot_tables = cp_state
+        .tables
+        .values()
+        .any(|t| matches!(t.stage, TableStage::PendingSnapshot | TableStage::Snapshotting));
+    let need_initial_snapshot =
+        config.source.read_mode == rustcdc_protocol::ReadMode::FullAndIncremental
+            && src_factory.capabilities().batch_source
+            && source_ds.engine_type != EngineType::Kafka
+            && (cp_state.source_offset.is_none()
+                || (cp_state.phase == rustcdc_protocol::TaskPhase::Snapshot
+                    && has_incomplete_snapshot_tables));
     let initial_stage = if need_initial_snapshot {
         TableStage::PendingSnapshot
     } else {
@@ -734,8 +741,45 @@ pub async fn run_generic_realtime_pipeline(
     }
 
     // Unified Initial Full Snapshot -> Streaming Handoff for generic BatchSource-capable engines
-    // (PostgreSQL, MongoDB, Elasticsearch, etc.) when read_mode == FullAndIncremental.
+    // (PostgreSQL, MongoDB, Elasticsearch, ClickHouse, etc.) when read_mode == FullAndIncremental.
+    // Anchor-Before-Snapshot: capture streaming anchor (PG replication slot + LSN / MongoDB operationTime /
+    // watermark cutoff) BEFORE scanning table data, and persist it durably so even a mid-snapshot crash
+    // resumes from the exact pre-snapshot boundary with zero data loss.
     if need_initial_snapshot {
+        let existing_anchor = cp_arc.lock().await.source_offset.clone();
+        if existing_anchor.is_none() {
+            if let Some(anchor) = src_stream.capture_initial_anchor(&resources).await? {
+                {
+                    let mut cp = cp_arc.lock().await;
+                    cp.source_offset = Some(anchor.clone());
+                    cp.phase = rustcdc_protocol::TaskPhase::Snapshot;
+                    cp.updated_at = Utc::now();
+                }
+                *latest_offset.lock().await = Some(anchor.clone());
+                *last_persisted_offset.lock().await = Some(anchor.clone());
+                let cp_snap = cp_arc.lock().await.clone();
+                let wal_disk = wal.clone();
+                let cp_disk = cp_snap.clone();
+                tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk))
+                    .await
+                    .map_err(|e| anyhow!("保存全量前锚点 WAL 线程异常: {}", e))?
+                    .map_err(|e| anyhow!("保存全量前锚点 WAL 失败: {:#}", e))?;
+                if let Some(api) = control_plane {
+                    let _ = api.report_checkpoint(&cp_snap).await;
+                    api.report_log_line(
+                        task_id,
+                        run_id,
+                        fencing_token,
+                        "INFO",
+                        format!(
+                            "已捕获全量前零丢数增量锚点 ({:?}): {}",
+                            source_ds.engine_type, anchor
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
         if let Ok(batch_src) = src_factory.create_batch_source(source_ds, &adv_src) {
             if let Some(api) = control_plane {
                 api.report_log_line(
@@ -916,8 +960,17 @@ pub async fn run_generic_realtime_pipeline(
             {
                 let mut cp = cp_arc.lock().await;
                 cp.phase = rustcdc_protocol::TaskPhase::Incremental;
+                cp.updated_at = Utc::now();
             }
+            let cp_snap = cp_arc.lock().await.clone();
+            let wal_disk = wal.clone();
+            let cp_disk = cp_snap.clone();
+            tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk))
+                .await
+                .map_err(|e| anyhow!("保存快照完成阶段 WAL 线程异常: {}", e))?
+                .map_err(|e| anyhow!("保存快照完成阶段 WAL 失败: {:#}", e))?;
             if let Some(api) = control_plane {
+                let _ = api.report_checkpoint(&cp_snap).await;
                 api.report_log_line(
                     task_id,
                     run_id,
@@ -1382,10 +1435,11 @@ pub async fn run_generic_realtime_pipeline(
         })
     });
 
+    let stream_initial_offset = cp_arc.lock().await.source_offset.clone().or(initial_offset);
     let stream_res = src_stream
         .run_stream(
             &resources,
-            initial_offset,
+            stream_initial_offset,
             &mut on_message,
             internal_stop_rx.clone(),
         )

@@ -704,7 +704,7 @@ async fn agent_report_status(
             .execute(
                 "UPDATE sync_runs SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = COALESCE(?, error_summary), next_retry_at = ?, finished_at = COALESCE(?, finished_at), updated_at = ? WHERE id = ?",
                 vec![
-                    final_run_status.into(),
+                    final_run_status.clone().into(),
                     report.worker_pid.map(|p| p as i64).into(),
                     (report.rows_read as i64).into(),
                     (report.rows_written as i64).into(),
@@ -723,6 +723,57 @@ async fn agent_report_status(
                 ],
             )
             .await?;
+
+        // Fire optional external scheduler completion webhook callback for terminal offline runs
+        if sync_mode == "offline" && matches!(final_run_status.as_str(), "success" | "failed") {
+            let sched_val = task.get_json("schedule_json");
+            let cfg_val = task.get_json("config_json");
+            let cb_url = sched_val
+                .get("callback_webhook_url")
+                .or_else(|| cfg_val.get("callback_webhook_url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .map(String::from);
+            if let Some(url) = cb_url {
+                let cb_secret = sched_val
+                    .get("callback_webhook_secret")
+                    .or_else(|| cfg_val.get("callback_webhook_secret"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let payload = json!({
+                    "event": "offline_run.completed",
+                    "project_id": project_id,
+                    "task_id": report.task_id,
+                    "task_name": task_name,
+                    "run_id": report.run_id,
+                    "status": final_run_status,
+                    "rows_read": report.rows_read,
+                    "rows_written": report.rows_written,
+                    "bytes_written": report.bytes_written,
+                    "dirty_rows": report.dirty_rows,
+                    "error_summary": report.error_summary,
+                    "finished_at": now,
+                });
+                tokio::spawn(async move {
+                    if let Ok(client) = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(10))
+                        .build()
+                    {
+                        let mut req = client
+                            .post(&url)
+                            .header("X-RustCDC-Event", "offline_run.completed")
+                            .json(&payload);
+                        if let Some(sec) = cb_secret.filter(|s| !s.is_empty()) {
+                            req = req.header("X-RustCDC-Webhook-Secret", sec);
+                        }
+                        if let Err(e) = req.send().await {
+                            tracing::warn!("Offline completion webhook to {} failed: {}", url, e);
+                        }
+                    }
+                });
+            }
+        }
     }
 
     // Update task status & lease for realtime tasks

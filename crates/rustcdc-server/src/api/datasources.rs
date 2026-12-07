@@ -1,4 +1,4 @@
-use crate::api::middleware::{extract_client_ip, require_project_perm};
+use crate::api::middleware::{extract_client_ip, require_project_perm, require_resource_perm};
 use crate::crypto::{mask_json_secrets, merge_masked_json_secrets, REDACTED_MASK};
 use crate::db::{now_iso, DbRow};
 use crate::domain::engines::parse_engine_type;
@@ -25,6 +25,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/projects/{pid}/data-sources",
             get(list_data_sources).post(create_data_source),
+        )
+        .route(
+            "/projects/{pid}/data-sources/export",
+            get(export_data_sources),
+        )
+        .route(
+            "/projects/{pid}/data-sources/import",
+            post(import_data_sources),
         )
         .route(
             "/projects/{pid}/data-sources/{id}",
@@ -153,7 +161,7 @@ async fn get_data_source(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    require_resource_perm(&state.db, &user, pid, "datasource", id, "read", "datasource:read").await?;
     let row = state
         .db
         .fetch_optional(
@@ -259,7 +267,7 @@ async fn update_data_source(
     headers: HeaderMap,
     Json(body): Json<DataSourceUpsertIn>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "datasource:write").await?;
+    require_resource_perm(&state.db, &user, pid, "datasource", id, "write", "datasource:write").await?;
     let existing = state
         .db
         .fetch_optional(
@@ -349,7 +357,7 @@ async fn delete_data_source(
     Path((pid, id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "datasource:write").await?;
+    require_resource_perm(&state.db, &user, pid, "datasource", id, "write", "datasource:write").await?;
     let refs = state
         .db
         .fetch_count(
@@ -390,7 +398,7 @@ async fn test_data_source(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    require_resource_perm(&state.db, &user, pid, "datasource", id, "read", "datasource:read").await?;
     let (spec, _) = load_data_source_spec(&state.db, &state.crypto, id, Some(pid)).await?;
     let now = now_iso();
     match ping_data_source(&spec).await {
@@ -524,5 +532,155 @@ async fn batch_create_tables(
         "success_count": success_count,
         "failed_count": failed_count,
         "results": results,
+    })))
+}
+
+async fn export_data_sources(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT * FROM data_sources WHERE project_id = ? ORDER BY id ASC",
+            vec![pid.into()],
+        )
+        .await?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut obj = serialize_data_source(&state, r);
+            if let Some(map) = obj.as_object_mut() {
+                map.remove("id");
+                map.remove("project_id");
+                map.remove("connection_status");
+                map.remove("last_test_message");
+                map.remove("last_tested_at");
+                map.remove("created_at");
+                map.remove("updated_at");
+            }
+            obj
+        })
+        .collect();
+    Ok(Json(json!({
+        "format": "rustcdc-datasources-v1",
+        "exported_at": now_iso(),
+        "count": items.len(),
+        "items": items,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ImportDataSourcesIn {
+    items: Vec<DataSourceUpsertIn>,
+    skip_existing: Option<bool>,
+}
+
+async fn import_data_sources(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<ImportDataSourcesIn>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "datasource:write").await?;
+    let skip_existing = body.skip_existing.unwrap_or(true);
+    let mut created_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut details = Vec::new();
+    let now = now_iso();
+
+    for item in body.items {
+        let name = item.name.trim().to_string();
+        if name.is_empty() {
+            failed_count += 1;
+            details.push(json!({ "name": name, "status": "failed", "error": "名称不能为空" }));
+            continue;
+        }
+        let Some(eng) = parse_engine_type(&item.engine_type) else {
+            failed_count += 1;
+            details.push(json!({ "name": name, "status": "failed", "error": format!("不支持引擎 {}", item.engine_type) }));
+            continue;
+        };
+        let exists = state
+            .db
+            .fetch_optional(
+                "SELECT id FROM data_sources WHERE project_id = ? AND name = ?",
+                vec![pid.into(), name.clone().into()],
+            )
+            .await?;
+        if exists.is_some() && skip_existing {
+            skipped_count += 1;
+            details.push(json!({ "name": name, "status": "skipped", "reason": "同名数据源已存在" }));
+            continue;
+        }
+        let pw_plain = match item.password.as_deref() {
+            None | Some(REDACTED_MASK) => "",
+            Some(p) => p,
+        };
+        let pw_enc = state.crypto.encrypt_secret(pw_plain)?;
+        let extra_str = serde_json::to_string(&item.extra_config.unwrap_or(json!({})))?;
+        let extra_enc = state.crypto.encrypt_secret(&extra_str)?;
+        match state
+            .db
+            .insert_returning_id(
+                "INSERT INTO data_sources \
+                 (project_id, name, engine_type, env_tag, protocol, host, port, http_port, database_name, username, password_encrypted, verify_ssl, extra_config_encrypted, description, status, connection_status, created_by, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'untested', ?, ?, ?)",
+                vec![
+                    pid.into(),
+                    name.clone().into(),
+                    eng.as_str().into(),
+                    item.env_tag.unwrap_or_else(|| "prod".into()).into(),
+                    item.protocol.into(),
+                    item.host.trim().into(),
+                    item.port.into(),
+                    item.http_port.into(),
+                    item.database_name.unwrap_or_default().into(),
+                    item.username.unwrap_or_default().into(),
+                    pw_enc.into(),
+                    item.verify_ssl.unwrap_or(false).into(),
+                    extra_enc.into(),
+                    item.description.into(),
+                    Some(user.id).into(),
+                    now.clone().into(),
+                    now.clone().into(),
+                ],
+            )
+            .await
+        {
+            Ok(id) => {
+                created_count += 1;
+                details.push(json!({ "id": id, "name": name, "status": "created" }));
+            }
+            Err(e) => {
+                failed_count += 1;
+                details.push(json!({ "name": name, "status": "failed", "error": e.to_string() }));
+            }
+        }
+    }
+
+    record_audit(
+        &state.db,
+        Some(pid),
+        Some(user.id),
+        Some(&user.username),
+        extract_client_ip(&headers).as_deref(),
+        "datasource.import",
+        "datasource",
+        None,
+        json!({ "created": created_count, "skipped": skipped_count, "failed": failed_count }),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "created_count": created_count,
+        "skipped_count": skipped_count,
+        "failed_count": failed_count,
+        "details": details,
     })))
 }

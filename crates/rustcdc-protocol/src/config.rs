@@ -27,6 +27,9 @@ pub enum EngineType {
     Postgres,
     Mongodb,
     Redis,
+    Clickhouse,
+    Hdfs,
+    Snowflake,
 }
 
 impl EngineType {
@@ -40,11 +43,21 @@ impl EngineType {
             EngineType::Postgres => "postgres",
             EngineType::Mongodb => "mongodb",
             EngineType::Redis => "redis",
+            EngineType::Clickhouse => "clickhouse",
+            EngineType::Hdfs => "hdfs",
+            EngineType::Snowflake => "snowflake",
         }
     }
 
     pub fn is_relational_sql(&self) -> bool {
-        matches!(self, EngineType::Mysql | EngineType::Doris | EngineType::Postgres)
+        matches!(
+            self,
+            EngineType::Mysql
+                | EngineType::Doris
+                | EngineType::Postgres
+                | EngineType::Clickhouse
+                | EngineType::Snowflake
+        )
     }
 }
 

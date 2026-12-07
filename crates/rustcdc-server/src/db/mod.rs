@@ -15,6 +15,9 @@ pub use row::{DbParam, DbRow};
 const SQLITE_MIGRATION_0001: &str = include_str!("../../migrations/sqlite/0001_init.sql");
 const POSTGRES_MIGRATION_0001: &str = include_str!("../../migrations/postgres/0001_init.sql");
 const MYSQL_MIGRATION_0001: &str = include_str!("../../migrations/mysql/0001_init.sql");
+const SQLITE_MIGRATION_0002: &str = include_str!("../../migrations/sqlite/0002_sso_and_acl.sql");
+const POSTGRES_MIGRATION_0002: &str = include_str!("../../migrations/postgres/0002_sso_and_acl.sql");
+const MYSQL_MIGRATION_0002: &str = include_str!("../../migrations/mysql/0002_sso_and_acl.sql");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DbDialect {
@@ -117,34 +120,45 @@ impl MetaDb {
     }
 
     pub async fn run_migrations(&self) -> Result<()> {
-        let script = match self {
-            MetaDb::Sqlite(_) => SQLITE_MIGRATION_0001,
-            MetaDb::Postgres(_) => POSTGRES_MIGRATION_0001,
-            MetaDb::MySql(_) => MYSQL_MIGRATION_0001,
+        let scripts: [(&str, &str); 2] = match self {
+            MetaDb::Sqlite(_) => [
+                ("0001_init", SQLITE_MIGRATION_0001),
+                ("0002_sso_and_acl", SQLITE_MIGRATION_0002),
+            ],
+            MetaDb::Postgres(_) => [
+                ("0001_init", POSTGRES_MIGRATION_0001),
+                ("0002_sso_and_acl", POSTGRES_MIGRATION_0002),
+            ],
+            MetaDb::MySql(_) => [
+                ("0001_init", MYSQL_MIGRATION_0001),
+                ("0002_sso_and_acl", MYSQL_MIGRATION_0002),
+            ],
         };
-        let stmts = split_sql_statements(script);
-        for stmt in stmts {
-            self.execute_raw(&stmt).await.with_context(|| {
-                format!(
-                    "migration failed on {} statement: {}",
-                    self.dialect().as_str(),
-                    &stmt[..stmt.len().min(120)]
+        for (version, script) in scripts {
+            let stmts = split_sql_statements(script);
+            for stmt in stmts {
+                self.execute_raw(&stmt).await.with_context(|| {
+                    format!(
+                        "migration {} failed on {} statement: {}",
+                        version,
+                        self.dialect().as_str(),
+                        &stmt[..stmt.len().min(120)]
+                    )
+                })?;
+            }
+            let existing = self
+                .fetch_optional(
+                    "SELECT version FROM schema_migrations WHERE version = ?",
+                    vec![version.into()],
                 )
-            })?;
-        }
-        // Record migration idempotently
-        let existing = self
-            .fetch_optional(
-                "SELECT version FROM schema_migrations WHERE version = ?",
-                vec!["0001_init".into()],
-            )
-            .await?;
-        if existing.is_none() {
-            self.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-                vec!["0001_init".into(), now_iso().into()],
-            )
-            .await?;
+                .await?;
+            if existing.is_none() {
+                self.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                    vec![version.into(), now_iso().into()],
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -460,10 +474,10 @@ mod tests {
             tables.sort();
             tables
         }
-        let sq = extract_tables(SQLITE_MIGRATION_0001);
-        let pg = extract_tables(POSTGRES_MIGRATION_0001);
-        let my = extract_tables(MYSQL_MIGRATION_0001);
-        assert!(sq.len() >= 25);
+        let sq = extract_tables(&format!("{}\n{}", SQLITE_MIGRATION_0001, SQLITE_MIGRATION_0002));
+        let pg = extract_tables(&format!("{}\n{}", POSTGRES_MIGRATION_0001, POSTGRES_MIGRATION_0002));
+        let my = extract_tables(&format!("{}\n{}", MYSQL_MIGRATION_0001, MYSQL_MIGRATION_0002));
+        assert!(sq.len() >= 28);
         assert_eq!(sq, pg, "SQLite and PostgreSQL table sets must match 100%");
         assert_eq!(sq, my, "SQLite and MySQL 8.0 table sets must match 100%");
     }

@@ -29,6 +29,7 @@ import {
   DeleteOutlined,
   DiffOutlined,
   EditOutlined,
+  ExperimentOutlined,
   FormOutlined,
   HistoryOutlined,
   PlayCircleOutlined,
@@ -50,6 +51,13 @@ const TRANSFORM_OPTIONS = [
   { value: "sha256", label: "sha256 (SHA-256 哈希)" },
   { value: "mask_phone", label: "mask_phone (手机号脱敏)" },
   { value: "mask_idcard", label: "mask_idcard (身份证脱敏)" },
+  { value: "substring:0:10", label: "substring:start:len (截取子串)" },
+  { value: "coalesce:N/A", label: "coalesce:val (空值填充默认)" },
+  { value: "truncate:64", label: "truncate:N (最大长度截断)" },
+  { value: "regex_replace:foo=>bar", label: "regex_replace:pat=>repl (正则替换)" },
+  { value: "json_extract:$.key", label: "json_extract:$.path (JSON 提取)" },
+  { value: "date_format:%Y-%m-%d", label: "date_format:%Y-%m-%d (日期格式化)" },
+  { value: "trim|mask_phone", label: "trim|mask_phone (管道串联示例)" },
 ];
 
 export const OfflinePage: React.FC = () => {
@@ -95,6 +103,15 @@ export const OfflinePage: React.FC = () => {
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffData, setDiffData] = useState<any | null>(null);
   const [diffLabel, setDiffLabel] = useState<string>("");
+
+  // Transform Dry-Run Preview Modal
+  const [tfPreviewOpen, setTfPreviewOpen] = useState(false);
+  const [tfSampleText, setTfSampleText] = useState<string>(
+    JSON.stringify({ id: 1001, phone: " 13800138000 ", payload: "{\"city\":\"Shenzhen\"}", status: 1 }, null, 2),
+  );
+  const [tfWhereExpr, setTfWhereExpr] = useState<string>("");
+  const [tfPreviewResult, setTfPreviewResult] = useState<any | null>(null);
+  const [tfPreviewLoading, setTfPreviewLoading] = useState(false);
 
   const loadAll = useCallback(async () => {
     if (!currentProjectId) return;
@@ -164,6 +181,8 @@ export const OfflinePage: React.FC = () => {
         self_dependency: v.self_dependency,
         max_retries: v.max_retries ?? 3,
         retry_wait_minutes: 5,
+        callback_webhook_url: v.callback_webhook_url?.trim() || null,
+        callback_webhook_secret: v.callback_webhook_secret?.trim() || null,
       },
     };
   };
@@ -208,6 +227,8 @@ export const OfflinePage: React.FC = () => {
         cron_expression: s.cron_expression || "",
         self_dependency: s.self_dependency || "serial_on_success",
         max_retries: s.max_retries ?? 3,
+        callback_webhook_url: s.callback_webhook_url || "",
+        callback_webhook_secret: s.callback_webhook_secret || "",
       });
       setFieldMappings(c.field_mappings || []);
       const mode = task.config_mode === "script" ? "script" : "form";
@@ -871,6 +892,16 @@ export const OfflinePage: React.FC = () => {
                 >
                   手动添加映射
                 </Button>
+                <Button
+                  size="small"
+                  icon={<ExperimentOutlined />}
+                  onClick={() => {
+                    setTfPreviewResult(null);
+                    setTfPreviewOpen(true);
+                  }}
+                >
+                  在线试跑转换预览
+                </Button>
                 {fieldMappings.length > 0 && (
                   <Button size="small" danger onClick={() => setFieldMappings([])}>
                     清空映射 ({fieldMappings.length})
@@ -929,12 +960,13 @@ export const OfflinePage: React.FC = () => {
                       ),
                     },
                     {
-                      title: "清洗/脱敏函数",
+                      title: "清洗/脱敏函数（支持 | 管道串联）",
                       render: (_: any, r: any, idx: number) => (
-                        <Select
+                        <AutoComplete
                           size="small"
-                          style={{ width: 190 }}
+                          style={{ width: 220 }}
                           value={r.transform || ""}
+                          placeholder="如 trim|mask_phone"
                           options={TRANSFORM_OPTIONS}
                           onChange={(val) => {
                             const next = [...fieldMappings];
@@ -1027,6 +1059,21 @@ export const OfflinePage: React.FC = () => {
               <Form.Item name="cron_expression" label="自定义 Cron 表达式（可选，填写后优先于周期配置）">
                 <Input placeholder="例如：0 30 2 * * ? *" />
               </Form.Item>
+              <Row gutter={12}>
+                <Col span={16}>
+                  <Form.Item
+                    name="callback_webhook_url"
+                    label="运行完成回调 Webhook URL（可选，供 Airflow / DolphinScheduler / 业务系统接收终态通知）"
+                  >
+                    <Input placeholder="https://scheduler.internal/hooks/rustcdc-done" />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item name="callback_webhook_secret" label="回调签名密钥 (可选)">
+                    <Input.Password placeholder="通过 X-RustCDC-Webhook-Secret 发送" />
+                  </Form.Item>
+                </Col>
+              </Row>
             </>
           )}
         </Form>
@@ -1287,6 +1334,84 @@ export const OfflinePage: React.FC = () => {
             <Input.TextArea rows={5} placeholder={"shop.users\nshop.orders"} />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* Transform & Row Filter Dry-Run Preview Modal */}
+      <Modal
+        title="字段映射、清洗管道与行过滤在线试跑预览"
+        open={tfPreviewOpen}
+        width={760}
+        onCancel={() => setTfPreviewOpen(false)}
+        footer={[
+          <Button key="close" onClick={() => setTfPreviewOpen(false)}>
+            关闭
+          </Button>,
+          <Button
+            key="run"
+            type="primary"
+            icon={<ExperimentOutlined />}
+            loading={tfPreviewLoading}
+            onClick={async () => {
+              if (!currentProjectId) return;
+              let sampleRow: any;
+              try {
+                sampleRow = JSON.parse(tfSampleText || "{}");
+              } catch {
+                message.error("样本行必须是合法 JSON 对象");
+                return;
+              }
+              setTfPreviewLoading(true);
+              try {
+                const res = await api.post(
+                  `/api/v1/projects/${currentProjectId}/transform/preview`,
+                  {
+                    sample_row: sampleRow,
+                    field_mappings: fieldMappings.filter((m) => m.target_column?.trim()),
+                    where_filter: tfWhereExpr.trim() || null,
+                  },
+                );
+                setTfPreviewResult(res);
+              } catch (e: any) {
+                message.error(e.message || "试跑预览失败");
+              } finally {
+                setTfPreviewLoading(false);
+              }
+            }}
+          >
+            执行引擎试跑
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+          <Typography.Text type="secondary">
+            由后端 Rust 同步引擎直接执行当前配置的字段映射与全部 12 项内置清洗管道（如 <code>trim|mask_phone</code>、<code>json_extract:$.city</code>、<code>date_format:%Y-%m-%d</code>）。
+          </Typography.Text>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Typography.Text strong>输入样本行 (JSON)</Typography.Text>
+              <Input.TextArea
+                rows={7}
+                style={{ fontFamily: "monospace", fontSize: 12, marginTop: 6 }}
+                value={tfSampleText}
+                onChange={(e) => setTfSampleText(e.target.value)}
+              />
+            </Col>
+            <Col span={12}>
+              <Typography.Text strong>试跑转换结果</Typography.Text>
+              <div className="code-block" style={{ minHeight: 158, maxHeight: 200, overflowY: "auto", marginTop: 6 }}>
+                {tfPreviewResult
+                  ? JSON.stringify(tfPreviewResult, null, 2)
+                  : "点击右下角「执行引擎试跑」查看真实输出结果"}
+              </div>
+            </Col>
+          </Row>
+          <Input
+            addonBefore="可选行过滤 WHERE"
+            placeholder="例如：status = 1 AND id > 100"
+            value={tfWhereExpr}
+            onChange={(e) => setTfWhereExpr(e.target.value)}
+          />
+        </Space>
       </Modal>
     </Space>
   );

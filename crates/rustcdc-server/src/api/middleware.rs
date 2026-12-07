@@ -198,6 +198,56 @@ pub async fn require_project_perm(
     }
 }
 
+/// Evaluates fine-grained resource-level ACL (`resource_acls`) layered over project RBAC:
+/// 1. `is_super_admin` always passes.
+/// 2. Explicit `deny` ACL for `(project_id, resource_type, resource_id, user.id)` matching `action` rejects.
+/// 3. Explicit `allow` ACL matching `action` grants access even if project role lacks `fallback_perm`.
+/// 4. Otherwise falls back to standard `require_project_perm`.
+pub async fn require_resource_perm(
+    db: &MetaDb,
+    user: &AuthUser,
+    project_id: i64,
+    resource_type: &str,
+    resource_id: i64,
+    action: &str, // "read" | "write" | "operate"
+    fallback_perm: &str,
+) -> ApiResult<()> {
+    if user.is_super_admin {
+        return Ok(());
+    }
+    if let Ok(Some(row)) = db
+        .fetch_optional(
+            "SELECT effect, actions_json FROM resource_acls \
+             WHERE project_id = ? AND resource_type = ? AND resource_id = ? AND user_id = ?",
+            vec![
+                project_id.into(),
+                resource_type.into(),
+                resource_id.into(),
+                user.id.into(),
+            ],
+        )
+        .await
+    {
+        let effect = row.get_str("effect").unwrap_or_default();
+        let actions: Vec<String> =
+            serde_json::from_str(&row.get_str("actions_json").unwrap_or_else(|_| "[]".into()))
+                .unwrap_or_default();
+        let matched = actions.iter().any(|a| a == "*" || a == action);
+        if matched {
+            if effect == "deny" {
+                return Err(ApiError::forbidden(format!(
+                    "细粒度 ACL 策略拒绝访问 {} #{} ({})",
+                    resource_type, resource_id, action
+                )));
+            }
+            if effect == "allow" {
+                return Ok(());
+            }
+        }
+    }
+    require_project_perm(db, user, project_id, fallback_perm).await
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthenticatedAgentNode {
     pub id: i64,

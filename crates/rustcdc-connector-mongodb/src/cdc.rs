@@ -186,8 +186,125 @@ pub fn map_change_stream_event(
     )
 }
 
+const MONGO_OPTIME_ANCHOR_KIND: &str = "operation_time";
+
+/// Parsed initial starting position for a MongoDB Change Stream.
+#[derive(Debug, Clone)]
+pub enum MongoStartPosition {
+    None,
+    ResumeToken(mongodb::change_stream::event::ResumeToken),
+    OperationTime(mongodb::bson::Timestamp),
+}
+
+/// Extracts `operationTime` (or `$clusterTime.clusterTime`) from a MongoDB `hello`/`ping` command reply.
+pub fn extract_mongo_operation_time(reply: &Document) -> Option<mongodb::bson::Timestamp> {
+    if let Ok(ts) = reply.get_timestamp("operationTime") {
+        return Some(ts);
+    }
+    if let Ok(ct_doc) = reply.get_document("$clusterTime") {
+        if let Ok(ts) = ct_doc.get_timestamp("clusterTime") {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+/// Encodes a MongoDB `bson::Timestamp` into our structured pre-snapshot anchor JSON.
+pub fn encode_mongo_operation_time_anchor(ts: mongodb::bson::Timestamp) -> serde_json::Value {
+    serde_json::json!({
+        "__rustcdc_anchor_kind": MONGO_OPTIME_ANCHOR_KIND,
+        "time": ts.time,
+        "increment": ts.increment,
+    })
+}
+
+/// Parses either a pre-snapshot `operationTime` anchor or a native MongoDB `ResumeToken`.
+pub fn parse_mongo_initial_offset(
+    initial_offset: Option<serde_json::Value>,
+) -> Result<MongoStartPosition> {
+    let Some(off_val) = initial_offset else {
+        return Ok(MongoStartPosition::None);
+    };
+    if off_val.is_null() {
+        return Ok(MongoStartPosition::None);
+    }
+    if let Some(obj) = off_val.as_object() {
+        if obj
+            .get("__rustcdc_anchor_kind")
+            .and_then(|v| v.as_str())
+            .is_some_and(|k| k == MONGO_OPTIME_ANCHOR_KIND)
+        {
+            let time = obj
+                .get("time")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "FATAL_POLICY_ERROR: 无效的 MongoDB operationTime 锚点 (缺少合法 u32 time)"
+                    )
+                })?;
+            let increment = obj
+                .get("increment")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "FATAL_POLICY_ERROR: 无效的 MongoDB operationTime 锚点 (缺少合法 u32 increment)"
+                    )
+                })?;
+            return Ok(MongoStartPosition::OperationTime(
+                mongodb::bson::Timestamp { time, increment },
+            ));
+        }
+        if !obj.contains_key("_data") {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 无效的 MongoDB Change Stream ResumeToken (缺少 _data 字段)，拒绝静默从最新位点跳过历史变更"
+            ));
+        }
+    }
+    let tok = serde_json::from_value::<mongodb::change_stream::event::ResumeToken>(off_val)
+        .map_err(|e| {
+            anyhow!(
+                "FATAL_POLICY_ERROR: 无效的 MongoDB Change Stream ResumeToken，拒绝静默从最新位点跳过历史变更: {}",
+                e
+            )
+        })?;
+    Ok(MongoStartPosition::ResumeToken(tok))
+}
+
 #[async_trait]
 impl StreamingSource for MongoDbConnector {
+    async fn capture_initial_anchor(
+        &self,
+        _resources: &[ResourceId],
+    ) -> Result<Option<serde_json::Value>> {
+        let client = self.get_client().await?;
+        let reply = tokio::time::timeout(
+            self.timeout,
+            client.database("admin").run_command(doc! { "hello": 1 }),
+        )
+        .await
+        .map_err(|_| anyhow!("MongoDB hello command timed out while capturing pre-snapshot operationTime"))?
+        .context("MongoDB hello command failed while capturing pre-snapshot operationTime")?;
+        if let Some(op_time) = extract_mongo_operation_time(&reply) {
+            return Ok(Some(encode_mongo_operation_time_anchor(op_time)));
+        }
+        // Fallback: ping reply on replica sets also carries operationTime / $clusterTime
+        let ping_reply = tokio::time::timeout(
+            self.timeout,
+            client.database("admin").run_command(doc! { "ping": 1 }),
+        )
+        .await
+        .map_err(|_| anyhow!("MongoDB ping timed out while capturing pre-snapshot operationTime"))?
+        .context("MongoDB ping failed while capturing pre-snapshot operationTime")?;
+        if let Some(op_time) = extract_mongo_operation_time(&ping_reply) {
+            return Ok(Some(encode_mongo_operation_time_anchor(op_time)));
+        }
+        Err(anyhow!(
+            "FATAL_POLICY_ERROR: MongoDB 节点未返回 operationTime / $clusterTime，请确认已部署为 ReplicaSet 或 Sharded Cluster 以支持零丢数 Change Stream"
+        ))
+    }
+
     async fn run_stream(
         &self,
         resources: &[ResourceId],
@@ -211,22 +328,7 @@ impl StreamingSource for MongoDbConnector {
             res_lookup.insert((db_name, res.name.clone()), res.clone());
         }
 
-        let resume_token: Option<mongodb::change_stream::event::ResumeToken> = match initial_offset
-        {
-            Some(off_val) if !off_val.is_null() => {
-                let tok = serde_json::from_value::<mongodb::change_stream::event::ResumeToken>(
-                    off_val,
-                )
-                .map_err(|e| {
-                    anyhow!(
-                        "FATAL_POLICY_ERROR: 无效的 MongoDB Change Stream ResumeToken，拒绝静默从最新位点跳过历史变更: {}",
-                        e
-                    )
-                })?;
-                Some(tok)
-            }
-            _ => None,
-        };
+        let start_pos = parse_mongo_initial_offset(initial_offset)?;
 
         const WATCH_MAX_AWAIT: Duration = Duration::from_secs(5);
         let watch_rpc_timeout = self.timeout.max(WATCH_MAX_AWAIT + Duration::from_secs(15));
@@ -241,8 +343,14 @@ impl StreamingSource for MongoDbConnector {
                 .watch()
                 .full_document(FullDocumentType::UpdateLookup)
                 .max_await_time(WATCH_MAX_AWAIT);
-            if let Some(tok) = resume_token {
-                watch = watch.resume_after(tok);
+            match start_pos {
+                MongoStartPosition::ResumeToken(tok) => {
+                    watch = watch.resume_after(tok);
+                }
+                MongoStartPosition::OperationTime(ts) => {
+                    watch = watch.start_at_operation_time(ts);
+                }
+                MongoStartPosition::None => {}
             }
             tokio::time::timeout(watch_rpc_timeout, watch)
                 .await
@@ -259,8 +367,14 @@ impl StreamingSource for MongoDbConnector {
                 .pipeline(pipeline)
                 .full_document(FullDocumentType::UpdateLookup)
                 .max_await_time(WATCH_MAX_AWAIT);
-            if let Some(tok) = resume_token {
-                watch = watch.resume_after(tok);
+            match start_pos {
+                MongoStartPosition::ResumeToken(tok) => {
+                    watch = watch.resume_after(tok);
+                }
+                MongoStartPosition::OperationTime(ts) => {
+                    watch = watch.start_at_operation_time(ts);
+                }
+                MongoStartPosition::None => {}
             }
             tokio::time::timeout(watch_rpc_timeout, watch)
                 .await
@@ -276,8 +390,14 @@ impl StreamingSource for MongoDbConnector {
                 .pipeline(pipeline)
                 .full_document(FullDocumentType::UpdateLookup)
                 .max_await_time(WATCH_MAX_AWAIT);
-            if let Some(tok) = resume_token {
-                watch = watch.resume_after(tok);
+            match start_pos {
+                MongoStartPosition::ResumeToken(tok) => {
+                    watch = watch.resume_after(tok);
+                }
+                MongoStartPosition::OperationTime(ts) => {
+                    watch = watch.start_at_operation_time(ts);
+                }
+                MongoStartPosition::None => {}
             }
             tokio::time::timeout(watch_rpc_timeout, watch)
                 .await

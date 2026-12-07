@@ -26,14 +26,17 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 rustcdc-connector-api = { path = "../rustcdc-connector-api" }
+rustcdc-connector-clickhouse = { path = "../rustcdc-connector-clickhouse" }
 rustcdc-connector-doris = { path = "../rustcdc-connector-doris" }
 rustcdc-connector-elasticsearch = { path = "../rustcdc-connector-elasticsearch" }
+rustcdc-connector-hdfs = { path = "../rustcdc-connector-hdfs" }
 rustcdc-connector-kafka = { path = "../rustcdc-connector-kafka" }
 rustcdc-connector-mongodb = { path = "../rustcdc-connector-mongodb" }
 rustcdc-connector-mysql = { path = "../rustcdc-connector-mysql" }
 rustcdc-connector-objectstore = { path = "../rustcdc-connector-objectstore" }
 rustcdc-connector-postgres = { path = "../rustcdc-connector-postgres" }
 rustcdc-connector-redis = { path = "../rustcdc-connector-redis" }
+rustcdc-connector-snowflake = { path = "../rustcdc-connector-snowflake" }
 rustcdc-protocol = { path = "../rustcdc-protocol" }
 rustcdc-schema = { path = "../rustcdc-schema" }
 

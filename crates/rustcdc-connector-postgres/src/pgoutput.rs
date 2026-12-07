@@ -403,14 +403,7 @@ impl PostgresConnector {
             || self.ds.extra_config.contains_key("replication_slot")
     }
 
-    /// Runs PostgreSQL native `pgoutput` logical replication via crash-safe `peek -> downstream emit -> advance`.
-    pub(crate) async fn run_pgoutput_stream(
-        &self,
-        resources: &[ResourceId],
-        initial_offset: Option<serde_json::Value>,
-        on_message: &mut StreamCallback<'_>,
-        mut stop_rx: watch::Receiver<bool>,
-    ) -> Result<()> {
+    fn pgoutput_config(&self) -> (String, String, bool, u64) {
         let slot_name = self
             .ds
             .extra_config
@@ -442,21 +435,19 @@ impl PostgresConnector {
             .and_then(|v| v.as_u64())
             .unwrap_or(1000)
             .clamp(200, 30_000);
+        (slot_name, pub_name, auto_create_slot, poll_ms)
+    }
 
-        let client = self.connect().await?;
-        self.apply_statement_timeout(&client).await?;
-
-        // Build subscribed table lookup set
-        let mut subscribed: BTreeMap<(String, String), ResourceId> = BTreeMap::new();
-        for res in resources {
-            let schema = self.resolve_schema(res);
-            subscribed.insert(
-                (schema.to_ascii_lowercase(), res.name.to_ascii_lowercase()),
-                res.clone(),
-            );
-        }
-
-        // Ensure publication exists (if auto_create_slot enabled)
+    /// Ensures the PostgreSQL publication and logical replication slot exist, returning the
+    /// slot's anchored LSN (newly created slot LSN or existing `confirmed_flush_lsn` / current WAL LSN).
+    async fn ensure_pgoutput_publication_and_slot(
+        &self,
+        client: &tokio_postgres::Client,
+        resources: &[ResourceId],
+        slot_name: &str,
+        pub_name: &str,
+        auto_create_slot: bool,
+    ) -> Result<String> {
         if auto_create_slot {
             let pub_exists = client
                 .query_opt(
@@ -478,7 +469,7 @@ impl PostgresConnector {
                     .collect();
                 let create_pub_sql = format!(
                     "CREATE PUBLICATION {} FOR TABLE {}",
-                    escape_pg_ident(&pub_name),
+                    escape_pg_ident(pub_name),
                     tbl_list.join(", ")
                 );
                 client
@@ -487,32 +478,123 @@ impl PostgresConnector {
                     .with_context(|| format!("failed to auto-create publication '{}'", pub_name))?;
                 info!("Auto-created PostgreSQL publication '{}'", pub_name);
             }
-
-            let slot_exists = client
-                .query_opt(
-                    "SELECT 1 FROM pg_replication_slots WHERE slot_name = $1",
-                    &[&slot_name],
-                )
-                .await?
-                .is_some();
-            if !slot_exists {
-                client
-                    .query_one(
-                        "SELECT lsn::text FROM pg_create_logical_replication_slot($1, 'pgoutput')",
-                        &[&slot_name],
-                    )
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "failed to auto-create logical replication slot '{}' (verify wal_level=logical and REPLICATION privilege)",
-                            slot_name
-                        )
-                    })?;
-                info!("Auto-created PostgreSQL logical replication slot '{}'", slot_name);
-            }
         }
 
-        // If we resumed with a confirmed LSN in checkpoint, advance slot past already-committed LSN
+        let existing_slot = client
+            .query_opt(
+                "SELECT confirmed_flush_lsn::text, restart_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+                &[&slot_name],
+            )
+            .await?;
+
+        if let Some(row) = existing_slot {
+            let confirmed: Option<String> = row.get(0);
+            let restart: Option<String> = row.get(1);
+            if let Some(lsn) = confirmed.or(restart) {
+                return Ok(lsn);
+            }
+            let cur = client
+                .query_one("SELECT pg_current_wal_lsn()::text", &[])
+                .await?;
+            return Ok(cur.get::<_, String>(0));
+        }
+
+        if !auto_create_slot {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: PostgreSQL logical replication slot '{}' does not exist and auto_create_slot=false",
+                slot_name
+            ));
+        }
+
+        let created = client
+            .query_one(
+                "SELECT lsn::text FROM pg_create_logical_replication_slot($1, 'pgoutput')",
+                &[&slot_name],
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to auto-create logical replication slot '{}' (verify wal_level=logical and REPLICATION privilege)",
+                    slot_name
+                )
+            })?;
+        let lsn: String = created.get(0);
+        info!(
+            "Auto-created PostgreSQL logical replication slot '{}' anchored at lsn={}",
+            slot_name, lsn
+        );
+        Ok(lsn)
+    }
+
+    /// Creates/verifies publication & logical slot BEFORE initial full snapshot starts, anchoring
+    /// the exact WAL LSN so concurrent writes during full scan are retained by PostgreSQL WAL
+    /// and replayed idempotently during streaming handoff (zero data loss).
+    pub(crate) async fn capture_pgoutput_initial_anchor(
+        &self,
+        resources: &[ResourceId],
+    ) -> Result<serde_json::Value> {
+        let (slot_name, pub_name, auto_create_slot, _) = self.pgoutput_config();
+        let client = self.connect().await?;
+        self.apply_statement_timeout(&client).await?;
+        let slot_lsn = self
+            .ensure_pgoutput_publication_and_slot(
+                &client,
+                resources,
+                &slot_name,
+                &pub_name,
+                auto_create_slot,
+            )
+            .await?;
+        // Capture current WAL LSN right before snapshot begins: any transaction committed
+        // strictly before snapshot is already in snapshot; any concurrent transaction committing
+        // during/after snapshot has LSN >= current_lsn and is retained by the slot.
+        let current_lsn: String = client
+            .query_one("SELECT pg_current_wal_lsn()::text", &[])
+            .await
+            .map(|r| r.get(0))
+            .unwrap_or(slot_lsn);
+        Ok(json!({
+            "mode": "pgoutput",
+            "slot": slot_name,
+            "publication": pub_name,
+            "lsn": current_lsn,
+            "anchored_before_snapshot": true,
+        }))
+    }
+
+    /// Runs PostgreSQL native `pgoutput` logical replication via crash-safe `peek -> downstream emit -> advance`.
+    pub(crate) async fn run_pgoutput_stream(
+        &self,
+        resources: &[ResourceId],
+        initial_offset: Option<serde_json::Value>,
+        on_message: &mut StreamCallback<'_>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let (slot_name, pub_name, auto_create_slot, poll_ms) = self.pgoutput_config();
+
+        let client = self.connect().await?;
+        self.apply_statement_timeout(&client).await?;
+
+        // Build subscribed table lookup set
+        let mut subscribed: BTreeMap<(String, String), ResourceId> = BTreeMap::new();
+        for res in resources {
+            let schema = self.resolve_schema(res);
+            subscribed.insert(
+                (schema.to_ascii_lowercase(), res.name.to_ascii_lowercase()),
+                res.clone(),
+            );
+        }
+
+        self.ensure_pgoutput_publication_and_slot(
+            &client,
+            resources,
+            &slot_name,
+            &pub_name,
+            auto_create_slot,
+        )
+        .await?;
+
+        // If we resumed with a confirmed LSN in checkpoint, advance slot up to already-committed LSN
         if let Some(confirmed_lsn) = initial_offset
             .as_ref()
             .and_then(|v| v.get("lsn"))

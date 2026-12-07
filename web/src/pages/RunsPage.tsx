@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  DownloadOutlined,
   FileTextOutlined,
   RedoOutlined,
   ReloadOutlined,
@@ -283,6 +284,24 @@ export const RunsPage: React.FC = () => {
           />
           <Button icon={<ReloadOutlined />} onClick={() => curRun && loadLogs(curRun)}>
             刷新日志
+          </Button>
+          <Button
+            icon={<DownloadOutlined />}
+            disabled={logs.length === 0}
+            onClick={() => {
+              const content = logs
+                .map((l) => `[${l.logged_at}] [${l.level}] ${l.message}`)
+                .join("\n");
+              const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = `rustcdc-run-${curRun?.id || "logs"}.log`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+          >
+            下载日志
           </Button>
           <Space size={6}>
             <Switch checked={liveTail} onChange={(c) => setLiveTail(c)} />

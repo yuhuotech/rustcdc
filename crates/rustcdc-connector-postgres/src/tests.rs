@@ -848,3 +848,31 @@ fn pg_resolve_schema_tls_disable_pk_norm_stream_fallback_and_binary_decode_error
     assert!(decode_pg_timestamptz_binary(&[0u8; 4]).is_err());
     assert!(decode_pg_time_binary(&(-1i64).to_be_bytes()).is_err());
 }
+
+#[test]
+fn pg_atomic_swap_identifiers_respect_63_byte_limit_and_generate_transactional_sql() {
+    use crate::sink::{
+        build_pg_atomic_swap_sql, build_pg_old_table_name, build_pg_staging_table_name,
+    };
+
+    let long_name = "very_long_production_analytics_fact_orders_daily_partitioned_table_name_v2";
+    let stg = build_pg_staging_table_name(long_name, 987654321);
+    let old = build_pg_old_table_name(&stg);
+    assert!(stg.len() <= 63, "staging len {} > 63", stg.len());
+    assert!(old.len() <= 63, "old len {} > 63", old.len());
+    assert_ne!(stg, old);
+    assert!(stg.starts_with("__rcdc_s_987654321_"));
+    assert!(old.starts_with("__rcdc_o_987654321_"));
+
+    // Multi-byte UTF-8 table name truncates safely on char boundary
+    let utf8_name = "订单流水统计宽表_".repeat(6);
+    let stg_utf8 = build_pg_staging_table_name(&utf8_name, 42);
+    assert!(stg_utf8.len() <= 63);
+
+    let stmts = build_pg_atomic_swap_sql("public", "orders", "__rcdc_s_42_orders");
+    assert_eq!(stmts.len(), 4);
+    assert_eq!(stmts[0], r#"DROP TABLE IF EXISTS "public"."__rcdc_o_42_orders""#);
+    assert_eq!(stmts[1], r#"ALTER TABLE "public"."orders" RENAME TO "__rcdc_o_42_orders""#);
+    assert_eq!(stmts[2], r#"ALTER TABLE "public"."__rcdc_s_42_orders" RENAME TO "orders""#);
+    assert_eq!(stmts[3], r#"DROP TABLE "public"."__rcdc_o_42_orders""#);
+}

@@ -23,14 +23,6 @@ pub(crate) async fn run_generic_offline_pipeline(
     mut stop_rx: watch::Receiver<bool>,
     timezone: &str,
 ) -> Result<TableSchema> {
-    if adv_tgt.atomic_swap && config.target.truncate_before_write {
-        return Err(anyhow!(
-            "FATAL_POLICY_ERROR: 通用连接器离线流水线暂不支持 sink.atomic-swap=true 原子换表，拒绝静默降级为原地清表 TRUNCATE (target={:?} {}.{})",
-            target_ds.engine_type,
-            config.target.database,
-            config.target.table
-        ));
-    }
     check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
     let reg = build_default_registry();
     let src_factory = reg.get(source_ds.engine_type)?;
@@ -40,6 +32,16 @@ pub(crate) async fn run_generic_offline_pipeline(
     let tgt_catalog = tgt_factory.create_catalog(target_ds, adv_tgt)?;
     let src_batch = src_factory.create_batch_source(source_ds, adv_src)?;
     let tgt_sink = tgt_factory.create_batch_sink(target_ds, adv_tgt)?;
+
+    let use_atomic_swap = adv_tgt.atomic_swap && config.target.truncate_before_write;
+    if use_atomic_swap && !tgt_sink.supports_atomic_swap() {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 目标连接器 {:?} 暂不支持 sink.atomic-swap=true 原子换表，拒绝静默降级为原地清表 TRUNCATE ({}.{})",
+            target_ds.engine_type,
+            config.target.database,
+            config.target.table
+        ));
+    }
 
     let src_res = ResourceId::new(&config.source.database, &config.source.table);
     let tgt_res = ResourceId::new(&config.target.database, &config.target.table);
@@ -92,9 +94,30 @@ pub(crate) async fn run_generic_offline_pipeline(
         &ddl_schema,
     );
 
-    tgt_sink
-        .prepare_target(&tgt_res, config.target.truncate_before_write, rendered_pre_sql)
-        .await?;
+    let (write_res, staging_res) = if use_atomic_swap {
+        let stg = tgt_sink
+            .begin_atomic_swap(&tgt_res, run_id, rendered_pre_sql)
+            .await?;
+        if let Some(cp) = control_plane {
+            cp.report_log_line(
+                task_id,
+                run_id,
+                fencing_token,
+                "INFO",
+                format!(
+                    "已启用原子换表 (atomic_swap=true)，先写入临时表 {}，完成后原子切换至 {}",
+                    stg, tgt_res
+                ),
+            )
+            .await;
+        }
+        (stg.clone(), Some(stg))
+    } else {
+        tgt_sink
+            .prepare_target(&tgt_res, config.target.truncate_before_write, rendered_pre_sql)
+            .await?;
+        (tgt_res.clone(), None)
+    };
 
     let read_cols: Vec<String> = if config.field_mappings.is_empty() {
         src_schema.columns.iter().map(|c| c.name.clone()).collect()
@@ -177,7 +200,7 @@ pub(crate) async fn run_generic_offline_pipeline(
         let src_batch_c = src_batch.clone();
         let tgt_sink_c = tgt_sink.clone();
         let src_res_c = src_res.clone();
-        let tgt_res_c = tgt_res.clone();
+        let tgt_res_c = write_res.clone();
         let read_cols_c = read_cols.clone();
         let cfg_c = config.clone();
         let biz_date_c = biz_date.to_string();
@@ -405,21 +428,62 @@ pub(crate) async fn run_generic_offline_pipeline(
         warn!("finish_splits cleanup failed (non-fatal): {}", e);
     }
     if let Some(e) = first_err {
+        if let Some(ref stg) = staging_res {
+            let _ = tgt_sink.abort_atomic_swap(&tgt_res, stg).await;
+        }
         return Err(e);
     }
-    check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
+    if let Err(e) = check_offline_lease_and_fencing(control_plane, fencing_triggered) {
+        if let Some(ref stg) = staging_res {
+            let _ = tgt_sink.abort_atomic_swap(&tgt_res, stg).await;
+        }
+        return Err(e);
+    }
     if *stop_rx.borrow() {
+        if let Some(ref stg) = staging_res {
+            let _ = tgt_sink.abort_atomic_swap(&tgt_res, stg).await;
+        }
         return Err(anyhow!("Offline run cancelled by operator"));
     }
 
-    check_dirty_threshold(
+    if let Err(e) = check_dirty_threshold(
         counters.dirty_rows.load(Ordering::Relaxed),
         counters.rows_read.load(Ordering::Relaxed),
         config.channel.dirty_threshold,
         config.channel.dirty_threshold_unit,
-    )?;
+    ) {
+        if let Some(ref stg) = staging_res {
+            let _ = tgt_sink.abort_atomic_swap(&tgt_res, stg).await;
+        }
+        return Err(e);
+    }
 
-    check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
-    tgt_sink.finalize_target(&tgt_res, rendered_post_sql).await?;
+    if let Err(e) = check_offline_lease_and_fencing(control_plane, fencing_triggered) {
+        if let Some(ref stg) = staging_res {
+            let _ = tgt_sink.abort_atomic_swap(&tgt_res, stg).await;
+        }
+        return Err(e);
+    }
+    if let Some(ref stg) = staging_res {
+        if let Err(e) = tgt_sink
+            .commit_atomic_swap(&tgt_res, stg, rendered_post_sql)
+            .await
+        {
+            let _ = tgt_sink.abort_atomic_swap(&tgt_res, stg).await;
+            return Err(e);
+        }
+        if let Some(cp) = control_plane {
+            cp.report_log_line(
+                task_id,
+                run_id,
+                fencing_token,
+                "INFO",
+                format!("原子换表提交成功: {} -> {}", stg, tgt_res),
+            )
+            .await;
+        }
+    } else {
+        tgt_sink.finalize_target(&tgt_res, rendered_post_sql).await?;
+    }
     Ok(target_schema)
 }

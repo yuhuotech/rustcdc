@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use rustcdc_connector_api::CatalogClient;
+use rustcdc_connector_clickhouse::ClickhouseConnector;
 use rustcdc_connector_doris::DorisSqlClient;
 use rustcdc_connector_mysql::MysqlClient;
+use rustcdc_connector_postgres::PostgresConnector;
 use rustcdc_protocol::{
     DataSourceSpec, EffectiveAdvancedParams, EngineType, ReconcileMode, ReconcileReportRequest,
     ReconcileTableResult, ResourceId,
@@ -52,10 +54,19 @@ pub async fn run_reconciliation(
     .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileDialect {
+    MysqlOrDoris,
+    Postgres,
+    Clickhouse,
+}
+
 #[derive(Clone)]
 enum ReconcileClient {
     Mysql(MysqlClient),
     Doris(DorisSqlClient),
+    Postgres(PostgresConnector),
+    Clickhouse(ClickhouseConnector),
     Generic {
         engine: EngineType,
         catalog: Arc<dyn CatalogClient>,
@@ -63,6 +74,18 @@ enum ReconcileClient {
 }
 
 impl ReconcileClient {
+    fn dialect(&self) -> ReconcileDialect {
+        match self {
+            Self::Postgres(_) => ReconcileDialect::Postgres,
+            Self::Clickhouse(_) => ReconcileDialect::Clickhouse,
+            _ => ReconcileDialect::MysqlOrDoris,
+        }
+    }
+
+    fn requires_md5_hash(&self) -> bool {
+        matches!(self, Self::Postgres(_) | Self::Clickhouse(_))
+    }
+
     fn connect(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams, timezone: &str) -> Result<Self> {
         let eff_tz = if timezone.trim().is_empty() {
             "Asia/Shanghai"
@@ -72,6 +95,8 @@ impl ReconcileClient {
         match ds.engine_type {
             EngineType::Mysql => Ok(Self::Mysql(MysqlClient::connect(ds, adv, eff_tz)?)),
             EngineType::Doris => Ok(Self::Doris(DorisSqlClient::connect(ds, adv)?)),
+            EngineType::Postgres => Ok(Self::Postgres(PostgresConnector::new(ds, adv)?)),
+            EngineType::Clickhouse => Ok(Self::Clickhouse(ClickhouseConnector::new(ds, adv)?)),
             other => {
                 let reg = build_default_registry();
                 let catalog = reg.get(other)?.create_catalog(ds, adv)?;
@@ -87,6 +112,14 @@ impl ReconcileClient {
         match self {
             Self::Mysql(c) => c.count_rows(db, tbl, where_clause).await,
             Self::Doris(c) => c.count_rows(db, tbl, where_clause).await,
+            Self::Postgres(c) => c
+                .count_rows(&ResourceId::new(db, tbl), where_clause)
+                .await?
+                .ok_or_else(|| anyhow!("PostgreSQL count_rows returned None")),
+            Self::Clickhouse(c) => c
+                .count_rows(&ResourceId::new(db, tbl), where_clause)
+                .await?
+                .ok_or_else(|| anyhow!("ClickHouse count_rows returned None")),
             Self::Generic { engine, catalog } => catalog
                 .count_rows(&ResourceId::new(db, tbl), where_clause)
                 .await?
@@ -98,6 +131,8 @@ impl ReconcileClient {
         match self {
             Self::Mysql(c) => c.introspect_table_schema(db, tbl).await,
             Self::Doris(c) => c.introspect_table_schema(db, tbl).await,
+            Self::Postgres(c) => c.introspect_schema(&ResourceId::new(db, tbl)).await,
+            Self::Clickhouse(c) => c.introspect_schema(&ResourceId::new(db, tbl)).await,
             Self::Generic { catalog, .. } => {
                 catalog.introspect_schema(&ResourceId::new(db, tbl)).await
             }
@@ -108,6 +143,8 @@ impl ReconcileClient {
         match self {
             Self::Mysql(c) => c.query_scalar_string(sql).await,
             Self::Doris(c) => c.query_scalar_string(sql).await,
+            Self::Postgres(c) => c.probe_scalar_text(sql).await,
+            Self::Clickhouse(c) => Ok(c.query_string_column(sql).await?.into_iter().next()),
             Self::Generic { engine, .. } => Err(anyhow!(
                 "SQL checksum/sample reconciliation is not supported for {:?}",
                 engine
@@ -119,6 +156,8 @@ impl ReconcileClient {
         match self {
             Self::Mysql(c) => c.query_string_column(sql).await,
             Self::Doris(c) => c.query_string_column(sql).await,
+            Self::Postgres(c) => c.query_string_column(sql).await,
+            Self::Clickhouse(c) => c.query_string_column(sql).await,
             Self::Generic { engine, .. } => Err(anyhow!(
                 "SQL sample diff reconciliation is not supported for {:?}",
                 engine
@@ -308,6 +347,7 @@ async fn reconcile_single_pair(
                             resolved.missing_on_target.join(", ")
                         ));
                     }
+                    let use_md5 = src_client.requires_md5_hash() || tgt_client.requires_md5_hash();
                     if !resolved.src_cols.is_empty() && resolved.src_cols.len() == resolved.tgt_cols.len() {
                         match (
                             compute_pk_checksum(
@@ -316,6 +356,7 @@ async fn reconcile_single_pair(
                                 &pair.source_table,
                                 &resolved.src_cols,
                                 pair.where_clause.as_deref(),
+                                use_md5,
                             )
                             .await,
                             compute_pk_checksum(
@@ -324,6 +365,7 @@ async fn reconcile_single_pair(
                                 &pair.target_table,
                                 &resolved.tgt_cols,
                                 pair.target_where_clause.as_deref(),
+                                use_md5,
                             )
                             .await,
                         ) {
@@ -370,6 +412,7 @@ async fn reconcile_single_pair(
                             resolved.missing_on_target.join(", ")
                         ));
                     }
+                    let use_md5 = src_client.requires_md5_hash() || tgt_client.requires_md5_hash();
                     if !src_pks.is_empty() && src_pks.len() == tgt_pks.len() {
                         match (
                             fetch_sample_row_digests(
@@ -380,6 +423,7 @@ async fn reconcile_single_pair(
                                 &resolved.src_cols,
                                 pair.where_clause.as_deref(),
                                 500,
+                                use_md5,
                             )
                             .await,
                             fetch_sample_row_digests(
@@ -390,6 +434,7 @@ async fn reconcile_single_pair(
                                 &resolved.tgt_cols,
                                 pair.target_where_clause.as_deref(),
                                 500,
+                                use_md5,
                             )
                             .await,
                         ) {
@@ -728,30 +773,250 @@ fn normalized_col_expr(col: &str, data_type: &str) -> String {
     )
 }
 
+fn normalized_col_expr_pg(col: &str, data_type: &str) -> String {
+    let esc = col.replace('"', "\"\"");
+    let cast_expr = match data_type.to_ascii_lowercase().as_str() {
+        "datetime" | "datetimev2" | "timestamp" | "timestamptz" | "timestamp without time zone"
+        | "timestamp with time zone" => {
+            format!("to_char(\"{esc}\", 'YYYY-MM-DD HH24:MI:SS')")
+        }
+        "float" | "double" | "real" | "double precision" | "float4" | "float8" => {
+            format!("CAST(round(CAST(\"{esc}\" AS numeric), 6) AS text)")
+        }
+        "boolean" | "bool" => format!("CASE WHEN \"{esc}\" THEN '1' ELSE '0' END"),
+        _ => format!("CAST(\"{esc}\" AS text)"),
+    };
+    format!(
+        "CASE WHEN \"{esc}\" IS NULL THEN '__XSYNC_NULL__' ELSE char_length({cast_expr})::text || ':' || {cast_expr} END"
+    )
+}
+
+fn normalized_col_expr_ch(col: &str, data_type: &str) -> String {
+    let esc = col.replace('`', "``");
+    let low = data_type.to_ascii_lowercase();
+    let cast_expr = if low.contains("datetime") || low.contains("timestamp") {
+        format!("formatDateTime(`{esc}`, '%Y-%m-%d %H:%M:%S')")
+    } else if low.contains("float") || low.contains("double") {
+        format!("toString(round(`{esc}`, 6))")
+    } else if low == "bool" || low == "boolean" {
+        format!("if(`{esc}`, '1', '0')")
+    } else {
+        format!("toString(`{esc}`)")
+    };
+    format!(
+        "if(isNull(`{esc}`), '__XSYNC_NULL__', concat(toString(lengthUTF8({cast_expr})), ':', {cast_expr}))"
+    )
+}
+
+fn build_checksum_sql_dialect(
+    dialect: ReconcileDialect,
+    use_md5: bool,
+    db: &str,
+    tbl: &str,
+    cols: &[(String, String)],
+    where_clause: Option<&str>,
+) -> String {
+    match dialect {
+        ReconcileDialect::Postgres => {
+            let col_exprs: Vec<String> = cols
+                .iter()
+                .map(|(c, dt)| normalized_col_expr_pg(c, dt))
+                .collect();
+            let schema = if db.trim().is_empty() { "public" } else { db.trim() };
+            let base = format!(
+                "SELECT COALESCE(SUM((('x' || substr(md5(concat_ws('|', {})), 1, 8))::bit(32)::bigint) & 4294967295), 0)::text FROM \"{}\".\"{}\"",
+                col_exprs.join(", "),
+                schema.replace('"', "\"\""),
+                tbl.replace('"', "\"\"")
+            );
+            match where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+                Some(w) => format!("{} WHERE ({})", base, w),
+                None => base,
+            }
+        }
+        ReconcileDialect::Clickhouse => {
+            let col_exprs: Vec<String> = cols
+                .iter()
+                .map(|(c, dt)| normalized_col_expr_ch(c, dt))
+                .collect();
+            let eff_db = if db.trim().is_empty() { "default" } else { db.trim() };
+            let base = format!(
+                "SELECT toString(sum(toUInt64(reinterpretAsUInt32(reverse(substring(MD5(concatWithSeparator('|', {})), 1, 4)))))) FROM `{}`.`{}`",
+                col_exprs.join(", "),
+                eff_db.replace('`', "``"),
+                tbl.replace('`', "``")
+            );
+            match where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+                Some(w) => format!("{} WHERE ({})", base, w),
+                None => base,
+            }
+        }
+        ReconcileDialect::MysqlOrDoris => {
+            let col_exprs: Vec<String> = cols
+                .iter()
+                .map(|(c, dt)| normalized_col_expr(c, dt))
+                .collect();
+            let agg_expr = if use_md5 {
+                format!("CONV(SUBSTR(MD5(CONCAT_WS('|', {})), 1, 8), 16, 10)", col_exprs.join(", "))
+            } else {
+                format!("CRC32(CONCAT_WS('|', {}))", col_exprs.join(", "))
+            };
+            let base = format!(
+                "SELECT CAST(COALESCE(SUM({}), 0) AS CHAR) FROM `{}`.`{}`",
+                agg_expr,
+                db.replace('`', "``"),
+                tbl.replace('`', "``")
+            );
+            match where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+                Some(w) => format!("{} WHERE ({})", base, w),
+                None => base,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn build_checksum_sql(
     db: &str,
     tbl: &str,
     cols: &[(String, String)],
     where_clause: Option<&str>,
 ) -> String {
-    // Distinguish NULL from empty string using a dedicated sentinel and length prefix to prevent
-    // separator collision between adjacent columns, with cross-engine normalized formatting.
-    let col_exprs: Vec<String> = cols
-        .iter()
-        .map(|(c, dt)| normalized_col_expr(c, dt))
-        .collect();
-    let base = format!(
-        "SELECT CAST(COALESCE(SUM(CRC32(CONCAT_WS('|', {}))), 0) AS CHAR) FROM `{}`.`{}`",
-        col_exprs.join(", "),
-        db.replace('`', "``"),
-        tbl.replace('`', "``")
-    );
-    match where_clause.map(str::trim).filter(|w| !w.is_empty()) {
-        Some(w) => format!("{} WHERE ({})", base, w),
-        None => base,
+    build_checksum_sql_dialect(ReconcileDialect::MysqlOrDoris, false, db, tbl, cols, where_clause)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sample_row_digest_sql_dialect(
+    dialect: ReconcileDialect,
+    use_md5: bool,
+    db: &str,
+    tbl: &str,
+    pks: &[String],
+    compare_cols: &[(String, String)],
+    where_clause: Option<&str>,
+    limit: usize,
+    descending: bool,
+) -> String {
+    let dir = if descending { "DESC" } else { "ASC" };
+    match dialect {
+        ReconcileDialect::Postgres => {
+            let pk_exprs: Vec<String> = pks
+                .iter()
+                .map(|c| {
+                    let esc = c.replace('"', "\"\"");
+                    format!(
+                        "CASE WHEN \"{esc}\" IS NULL THEN '__XSYNC_NULL__' ELSE char_length(CAST(\"{esc}\" AS text))::text || ':' || CAST(\"{esc}\" AS text) END"
+                    )
+                })
+                .collect();
+            let row_digest_expr = if compare_cols.is_empty() {
+                "'0'".to_string()
+            } else {
+                let col_exprs: Vec<String> = compare_cols
+                    .iter()
+                    .map(|(c, dt)| normalized_col_expr_pg(c, dt))
+                    .collect();
+                format!("md5(concat_ws('|', {}))", col_exprs.join(", "))
+            };
+            let order_cols: Vec<String> = pks
+                .iter()
+                .map(|c| format!("\"{}\" {}", c.replace('"', "\"\""), dir))
+                .collect();
+            let schema = if db.trim().is_empty() { "public" } else { db.trim() };
+            let mut sql = format!(
+                "SELECT concat_ws('|', {}) || '@@' || {} FROM \"{}\".\"{}\"",
+                pk_exprs.join(", "),
+                row_digest_expr,
+                schema.replace('"', "\"\""),
+                tbl.replace('"', "\"\"")
+            );
+            if let Some(w) = where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+                sql.push_str(&format!(" WHERE ({})", w));
+            }
+            sql.push_str(&format!(" ORDER BY {} LIMIT {}", order_cols.join(", "), limit));
+            sql
+        }
+        ReconcileDialect::Clickhouse => {
+            let pk_exprs: Vec<String> = pks
+                .iter()
+                .map(|c| {
+                    let esc = c.replace('`', "``");
+                    format!(
+                        "if(isNull(`{esc}`), '__XSYNC_NULL__', concat(toString(lengthUTF8(toString(`{esc}`))), ':', toString(`{esc}`)))"
+                    )
+                })
+                .collect();
+            let row_digest_expr = if compare_cols.is_empty() {
+                "'0'".to_string()
+            } else {
+                let col_exprs: Vec<String> = compare_cols
+                    .iter()
+                    .map(|(c, dt)| normalized_col_expr_ch(c, dt))
+                    .collect();
+                format!("lower(hex(MD5(concatWithSeparator('|', {}))))", col_exprs.join(", "))
+            };
+            let order_cols: Vec<String> = pks
+                .iter()
+                .map(|c| format!("`{}` {}", c.replace('`', "``"), dir))
+                .collect();
+            let eff_db = if db.trim().is_empty() { "default" } else { db.trim() };
+            let mut sql = format!(
+                "SELECT concat(concatWithSeparator('|', {}), '@@', {}) FROM `{}`.`{}`",
+                pk_exprs.join(", "),
+                row_digest_expr,
+                eff_db.replace('`', "``"),
+                tbl.replace('`', "``")
+            );
+            if let Some(w) = where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+                sql.push_str(&format!(" WHERE ({})", w));
+            }
+            sql.push_str(&format!(" ORDER BY {} LIMIT {}", order_cols.join(", "), limit));
+            sql
+        }
+        ReconcileDialect::MysqlOrDoris => {
+            let pk_exprs: Vec<String> = pks
+                .iter()
+                .map(|c| {
+                    let esc = c.replace('`', "``");
+                    format!(
+                        "CASE WHEN `{esc}` IS NULL THEN '__XSYNC_NULL__' ELSE CONCAT(CHAR_LENGTH(CAST(`{esc}` AS CHAR)), ':', CAST(`{esc}` AS CHAR)) END"
+                    )
+                })
+                .collect();
+            let row_digest_expr = if compare_cols.is_empty() {
+                "'0'".to_string()
+            } else {
+                let col_exprs: Vec<String> = compare_cols
+                    .iter()
+                    .map(|(c, dt)| normalized_col_expr(c, dt))
+                    .collect();
+                if use_md5 {
+                    format!("MD5(CONCAT_WS('|', {}))", col_exprs.join(", "))
+                } else {
+                    format!("CAST(CRC32(CONCAT_WS('|', {})) AS CHAR)", col_exprs.join(", "))
+                }
+            };
+            let order_cols: Vec<String> = pks
+                .iter()
+                .map(|c| format!("`{}` {}", c.replace('`', "``"), dir))
+                .collect();
+            let mut sql = format!(
+                "SELECT CONCAT(CONCAT_WS('|', {}), '@@', {}) FROM `{}`.`{}`",
+                pk_exprs.join(", "),
+                row_digest_expr,
+                db.replace('`', "``"),
+                tbl.replace('`', "``")
+            );
+            if let Some(w) = where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+                sql.push_str(&format!(" WHERE ({})", w));
+            }
+            sql.push_str(&format!(" ORDER BY {} LIMIT {}", order_cols.join(", "), limit));
+            sql
+        }
     }
 }
 
+#[cfg(test)]
 fn build_sample_row_digest_sql(
     db: &str,
     tbl: &str,
@@ -761,43 +1026,17 @@ fn build_sample_row_digest_sql(
     limit: usize,
     descending: bool,
 ) -> String {
-    // Length-prefix each composite PK component so keys like ("a|b", "c") and ("a", "b|c")
-    // never collide after CONCAT_WS('|', ...).
-    let pk_exprs: Vec<String> = pks
-        .iter()
-        .map(|c| {
-            let esc = c.replace('`', "``");
-            format!(
-                "CASE WHEN `{esc}` IS NULL THEN '__XSYNC_NULL__' ELSE CONCAT(CHAR_LENGTH(CAST(`{esc}` AS CHAR)), ':', CAST(`{esc}` AS CHAR)) END"
-            )
-        })
-        .collect();
-    let row_digest_expr = if compare_cols.is_empty() {
-        "'0'".to_string()
-    } else {
-        let col_exprs: Vec<String> = compare_cols
-            .iter()
-            .map(|(c, dt)| normalized_col_expr(c, dt))
-            .collect();
-        format!("CAST(CRC32(CONCAT_WS('|', {})) AS CHAR)", col_exprs.join(", "))
-    };
-    let dir = if descending { "DESC" } else { "ASC" };
-    let order_cols: Vec<String> = pks
-        .iter()
-        .map(|c| format!("`{}` {}", c.replace('`', "``"), dir))
-        .collect();
-    let mut sql = format!(
-        "SELECT CONCAT(CONCAT_WS('|', {}), '@@', {}) FROM `{}`.`{}`",
-        pk_exprs.join(", "),
-        row_digest_expr,
-        db.replace('`', "``"),
-        tbl.replace('`', "``")
-    );
-    if let Some(w) = where_clause.map(str::trim).filter(|w| !w.is_empty()) {
-        sql.push_str(&format!(" WHERE ({})", w));
-    }
-    sql.push_str(&format!(" ORDER BY {} LIMIT {}", order_cols.join(", "), limit));
-    sql
+    build_sample_row_digest_sql_dialect(
+        ReconcileDialect::MysqlOrDoris,
+        false,
+        db,
+        tbl,
+        pks,
+        compare_cols,
+        where_clause,
+        limit,
+        descending,
+    )
 }
 
 async fn compute_pk_checksum(
@@ -806,12 +1045,14 @@ async fn compute_pk_checksum(
     tbl: &str,
     cols: &[(String, String)],
     where_clause: Option<&str>,
+    use_md5: bool,
 ) -> Result<String> {
-    let sql = build_checksum_sql(db, tbl, cols, where_clause);
+    let sql = build_checksum_sql_dialect(client.dialect(), use_md5, db, tbl, cols, where_clause);
     let val = client.query_scalar_string(&sql).await?;
     Ok(val.unwrap_or_else(|| "0".to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_sample_row_digests(
     client: &ReconcileClient,
     db: &str,
@@ -820,13 +1061,32 @@ async fn fetch_sample_row_digests(
     compare_cols: &[(String, String)],
     where_clause: Option<&str>,
     per_end_limit: usize,
+    use_md5: bool,
 ) -> Result<BTreeMap<String, String>> {
-    // Sample both head (oldest PKs) and tail (latest PKs), capturing PK -> row CRC32 digest so
+    // Sample both head (oldest PKs) and tail (latest PKs), capturing PK -> row digest so
     // SampleRowDiff detects BOTH missing keys AND differing business column values (F-1).
-    let head_sql =
-        build_sample_row_digest_sql(db, tbl, pks, compare_cols, where_clause, per_end_limit, false);
-    let tail_sql =
-        build_sample_row_digest_sql(db, tbl, pks, compare_cols, where_clause, per_end_limit, true);
+    let head_sql = build_sample_row_digest_sql_dialect(
+        client.dialect(),
+        use_md5,
+        db,
+        tbl,
+        pks,
+        compare_cols,
+        where_clause,
+        per_end_limit,
+        false,
+    );
+    let tail_sql = build_sample_row_digest_sql_dialect(
+        client.dialect(),
+        use_md5,
+        db,
+        tbl,
+        pks,
+        compare_cols,
+        where_clause,
+        per_end_limit,
+        true,
+    );
     let mut map = BTreeMap::new();
     for entry in client
         .query_string_column(&head_sql)
@@ -905,10 +1165,19 @@ pub async fn run_diff_repair(
         let filter = if single_pk {
             let escaped = raw_key.replace('\'', "''");
             let col = &pk_columns[0];
-            if source_ds.engine_type == EngineType::Postgres {
-                format!("\"{}\"::text = '{}'", col.replace('"', "\"\""), escaped)
-            } else {
-                format!("CAST(`{}` AS CHAR) = '{}'", col.replace('`', "``"), escaped)
+            match source_ds.engine_type {
+                EngineType::Postgres => {
+                    format!("\"{}\"::text = '{}'", col.replace('"', "\"\""), escaped)
+                }
+                EngineType::Clickhouse => {
+                    format!("toString(`{}`) = '{}'", col.replace('`', "``"), escaped)
+                }
+                EngineType::Snowflake => {
+                    format!("CAST(\"{}\" AS VARCHAR) = '{}'", col.replace('"', "\"\""), escaped)
+                }
+                _ => {
+                    format!("CAST(`{}` AS CHAR) = '{}'", col.replace('`', "``"), escaped)
+                }
             }
         } else {
             failed_keys.push(format!("{}(复合主键暂请使用单表重刷全量)", raw_key));
@@ -1028,5 +1297,75 @@ mod tests {
         assert!(sample_sql.contains("CRC32("));
         assert!(sample_sql.contains("CHAR_LENGTH(CAST(`tenant` AS CHAR))"));
         assert!(sample_sql.contains("CHAR_LENGTH(CAST(`id` AS CHAR))"));
+    }
+
+    #[test]
+    fn postgres_and_clickhouse_checksum_and_sample_digest_sql_use_cross_engine_md5() {
+        let cols = vec![
+            ("id".to_string(), "bigint".to_string()),
+            ("created_at".to_string(), "timestamp".to_string()),
+            ("active".to_string(), "boolean".to_string()),
+        ];
+        let pg_ck = build_checksum_sql_dialect(
+            ReconcileDialect::Postgres,
+            true,
+            "public",
+            "orders",
+            &cols,
+            Some("id > 0"),
+        );
+        assert!(pg_ck.contains("md5(concat_ws('|'"));
+        assert!(pg_ck.contains("to_char(\"created_at\", 'YYYY-MM-DD HH24:MI:SS')"));
+        assert!(pg_ck.contains("FROM \"public\".\"orders\" WHERE (id > 0)"));
+
+        let ch_ck = build_checksum_sql_dialect(
+            ReconcileDialect::Clickhouse,
+            true,
+            "dwd",
+            "orders",
+            &cols,
+            None,
+        );
+        assert!(ch_ck.contains("MD5(concatWithSeparator('|'"));
+        assert!(ch_ck.contains("formatDateTime(`created_at`, '%Y-%m-%d %H:%M:%S')"));
+        assert!(ch_ck.contains("FROM `dwd`.`orders`"));
+
+        let my_ck = build_checksum_sql_dialect(
+            ReconcileDialect::MysqlOrDoris,
+            true,
+            "ods",
+            "orders",
+            &cols,
+            None,
+        );
+        assert!(my_ck.contains("CONV(SUBSTR(MD5(CONCAT_WS('|'"));
+
+        let pg_sample = build_sample_row_digest_sql_dialect(
+            ReconcileDialect::Postgres,
+            true,
+            "public",
+            "orders",
+            &["id".into()],
+            &cols,
+            None,
+            100,
+            true,
+        );
+        assert!(pg_sample.contains("|| '@@' || md5("));
+        assert!(pg_sample.contains("ORDER BY \"id\" DESC LIMIT 100"));
+
+        let ch_sample = build_sample_row_digest_sql_dialect(
+            ReconcileDialect::Clickhouse,
+            true,
+            "dwd",
+            "orders",
+            &["id".into()],
+            &cols,
+            None,
+            100,
+            false,
+        );
+        assert!(ch_sample.contains("lower(hex(MD5(concatWithSeparator('|'"));
+        assert!(ch_sample.contains("ORDER BY `id` ASC LIMIT 100"));
     }
 }

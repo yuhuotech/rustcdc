@@ -1,17 +1,20 @@
 use anyhow::Result;
 use std::sync::Arc;
 use rustcdc_connector_api::ConnectorRegistry;
+use rustcdc_connector_clickhouse::ClickhouseConnectorFactory;
 use rustcdc_connector_doris::DorisConnectorFactory;
 use rustcdc_connector_elasticsearch::ElasticsearchConnectorFactory;
+use rustcdc_connector_hdfs::HdfsConnectorFactory;
 use rustcdc_connector_kafka::KafkaConnectorFactory;
 use rustcdc_connector_mongodb::MongoDbConnectorFactory;
 use rustcdc_connector_mysql::MysqlConnectorFactory;
 use rustcdc_connector_objectstore::ObjectStoreConnectorFactory;
 use rustcdc_connector_postgres::PostgresConnectorFactory;
 use rustcdc_connector_redis::RedisConnectorFactory;
+use rustcdc_connector_snowflake::SnowflakeConnectorFactory;
 use rustcdc_protocol::{DataSourceSpec, EffectiveAdvancedParams};
 
-/// Builds the default `ConnectorRegistry` containing all 8 compiled-in pure-Rust connectors.
+/// Builds the default `ConnectorRegistry` containing all 11 compiled-in pure-Rust connectors.
 pub fn build_default_registry() -> ConnectorRegistry {
     let mut reg = ConnectorRegistry::new();
     reg.register(Arc::new(MysqlConnectorFactory));
@@ -22,6 +25,9 @@ pub fn build_default_registry() -> ConnectorRegistry {
     reg.register(Arc::new(PostgresConnectorFactory));
     reg.register(Arc::new(MongoDbConnectorFactory));
     reg.register(Arc::new(RedisConnectorFactory));
+    reg.register(Arc::new(ClickhouseConnectorFactory));
+    reg.register(Arc::new(HdfsConnectorFactory));
+    reg.register(Arc::new(SnowflakeConnectorFactory));
     reg
 }
 
@@ -40,9 +46,9 @@ mod tests {
     use rustcdc_protocol::EngineType;
 
     #[test]
-    fn default_registry_registers_all_eight_engines() {
+    fn default_registry_registers_all_eleven_engines() {
         let reg = build_default_registry();
-        assert_eq!(reg.registered_engines().len(), 8);
+        assert_eq!(reg.registered_engines().len(), 11);
         assert!(reg.get(EngineType::Mysql).unwrap().capabilities().streaming_source);
         assert!(reg.get(EngineType::Doris).unwrap().capabilities().batch_sink);
         assert!(reg.get(EngineType::Elasticsearch).unwrap().capabilities().batch_source);
@@ -52,5 +58,11 @@ mod tests {
         assert!(reg.get(EngineType::Mongodb).unwrap().capabilities().streaming_source);
         let redis_cap = reg.get(EngineType::Redis).unwrap().capabilities();
         assert!(!redis_cap.batch_source && redis_cap.batch_sink && redis_cap.streaming_sink);
+        let ch_cap = reg.get(EngineType::Clickhouse).unwrap().capabilities();
+        assert!(ch_cap.batch_source && ch_cap.batch_sink && ch_cap.streaming_source && ch_cap.supports_ddl);
+        let hdfs_cap = reg.get(EngineType::Hdfs).unwrap().capabilities();
+        assert!(hdfs_cap.batch_source && hdfs_cap.batch_sink && !hdfs_cap.streaming_source);
+        let sf_cap = reg.get(EngineType::Snowflake).unwrap().capabilities();
+        assert!(sf_cap.batch_source && sf_cap.batch_sink && sf_cap.supports_ddl && sf_cap.supports_upsert);
     }
 }

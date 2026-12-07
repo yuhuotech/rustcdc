@@ -83,6 +83,7 @@ async fn full_control_plane_and_agent_protocol_e2e() {
         wal_dir: "/tmp/rustcdc-test-wal".into(),
         bootstrap_admin_user: None,
         bootstrap_admin_pass: None,
+        metrics_token: None,
     };
     let state = init_app_state(&cfg).await.unwrap();
     let app = build_router(state);
@@ -579,4 +580,161 @@ async fn full_control_plane_and_agent_protocol_e2e() {
     let (st, oapi) = send_json(&app, Method::GET, "/api/v1/openapi.json", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(oapi["openapi"], "3.1.0");
+
+    // 14. Transform & RowFilter dry-run preview
+    let (st, tf_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/transform/preview", pid),
+        Some(&admin_token),
+        Some(json!({
+            "sample_row": { "phone": " 13800138000 ", "status": 1 },
+            "where_filter": "status = 1",
+            "field_mappings": [
+                { "source_column": "phone", "target_column": "masked_phone", "transform": "trim|mask_phone" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tf_res["matched_filter"], true);
+    assert_eq!(tf_res["output_row"]["masked_phone"], "138****8000");
+
+    // 15. Data source template export & batch import
+    let (st, ds_exp) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/data-sources/export", pid),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ds_exp["format"], "rustcdc-datasources-v1");
+    assert!(ds_exp["count"].as_u64().unwrap() >= 2);
+
+    let (st, ds_imp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources/import", pid),
+        Some(&admin_token),
+        Some(json!({
+            "skip_existing": true,
+            "items": [
+                { "name": "imported-redis-cache", "engine_type": "redis", "host": "127.0.0.1", "port": 6379 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ds_imp["created_count"], 1);
+
+    // 16. Enterprise OIDC SSO provider CRUD & public listing
+    let (st, sso_c) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sso-providers",
+        Some(&admin_token),
+        Some(json!({
+            "name": "Corp Keycloak",
+            "provider_type": "oidc",
+            "issuer_url": "https://sso.example.com/realms/prod",
+            "client_id": "rustcdc-console",
+            "client_secret": "oidc-secret-xyz",
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sso_c["id"].as_i64().unwrap() > 0);
+    let (st, sso_pub) = send_json(&app, Method::GET, "/api/v1/auth/sso/providers", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sso_pub["items"].as_array().unwrap().len(), 1);
+
+    // 17. Fine-grained resource ACL (explicit deny overrides viewer read)
+    let (st, acl_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/acls", pid),
+        Some(&admin_token),
+        Some(json!({
+            "resource_type": "datasource",
+            "resource_id": src_ds_id,
+            "user_id": viewer_uid,
+            "effect": "deny",
+            "actions": ["read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let acl_id = acl_res["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/data-sources/{}", pid, src_ds_id),
+        Some(&viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{}/acls/{}", pid, acl_id),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 18. Granular Prometheus /metrics & Grafana dashboard template
+    let (st, prom_v) = send_json(&app, Method::GET, "/metrics", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let prom_txt = prom_v["_raw"].as_str().unwrap_or("");
+    assert!(prom_txt.contains("rustcdc_node_cpu_percent"));
+    assert!(prom_txt.contains("rustcdc_task_rps"));
+
+    let (st, graf) = send_json(&app, Method::GET, "/api/v1/grafana-dashboard.json", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(graf["uid"], "rustcdc-overview-v1");
+
+    // 19. 11-engine capability matrix & ClickHouse / HDFS / Snowflake data source CRUD
+    let (st, eng_res) = send_json(&app, Method::GET, "/api/v1/engines", Some(&admin_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let engines = eng_res["items"].as_array().unwrap();
+    assert_eq!(engines.len(), 11);
+    for expected in ["clickhouse", "hdfs", "snowflake"] {
+        assert!(
+            engines.iter().any(|e| e["engine"] == expected),
+            "missing engine {}",
+            expected
+        );
+    }
+
+    for (name, eng, host, port, db) in [
+        ("prod-clickhouse-dw", "clickhouse", "10.0.1.10", 8123, "dwd"),
+        ("prod-hdfs-hive", "hdfs", "10.0.1.20", 9870, "/user/hive/warehouse"),
+        ("prod-snowflake-dw", "snowflake", "xy12345.snowflakecomputing.com", 443, "PROD_DW"),
+    ] {
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/projects/{}/data-sources", pid),
+            Some(&admin_token),
+            Some(json!({
+                "name": name,
+                "engine_type": eng,
+                "host": host,
+                "port": port,
+                "database_name": db,
+                "username": "svc",
+                "password": "secret"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "failed creating {} ds: {:?}", eng, created);
+        assert_eq!(created["engine_type"], eng);
+    }
 }

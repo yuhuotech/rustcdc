@@ -385,6 +385,105 @@ pub(crate) fn parse_pg_initial_offsets(
 
 #[async_trait]
 impl StreamingSource for PostgresConnector {
+    async fn capture_initial_anchor(
+        &self,
+        resources: &[ResourceId],
+    ) -> Result<Option<serde_json::Value>> {
+        if self.is_pgoutput_mode() {
+            return Ok(Some(self.capture_pgoutput_initial_anchor(resources).await?));
+        }
+        let wm_col = self
+            .ds
+            .extra_config
+            .get("watermark_column")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("updated_at")
+            .to_string();
+        let configured_tie_cols: Vec<String> = match self.ds.extra_config.get("tie_breaker_columns")
+        {
+            Some(JsonValue::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect(),
+            Some(JsonValue::String(s)) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let client = self.connect().await?;
+        self.apply_statement_timeout(&client).await?;
+        let mut anchors: BTreeMap<String, JsonValue> = BTreeMap::new();
+        for res in resources {
+            let ts = self.introspect_schema(res).await?;
+            let meta = resolve_pg_stream_meta(res, &ts, &wm_col, &configured_tie_cols)?;
+            let is_ts_wm = matches!(meta.wm_cast.as_ref(), "timestamp" | "timestamptz");
+            if is_ts_wm {
+                let row = client
+                    .query_one(
+                        "SELECT (CURRENT_TIMESTAMP - INTERVAL '1 second')::text",
+                        &[],
+                    )
+                    .await?;
+                let wm: String = row.get(0);
+                anchors.insert(res.canonical_key(), serde_json::json!({ "wm": wm }));
+            } else {
+                let schema = self.resolve_schema(res);
+                let fq = format!("{}.{}", escape_pg_ident(&schema), escape_pg_ident(&res.name));
+                let wm_id = escape_pg_ident(&meta.wm_col_name);
+                let tie_select = meta
+                    .tie_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, cast))| {
+                        let ident = escape_pg_ident(name);
+                        if cast.as_ref() == "bytea" {
+                            format!("encode({}, 'hex') AS __t_{}", ident, i)
+                        } else {
+                            format!("({})::text AS __t_{}", ident, i)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let tie_order_desc = meta
+                    .tie_cols
+                    .iter()
+                    .map(|(name, _)| format!("{} DESC", escape_pg_ident(name)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT {}::text, {} FROM {} WHERE {} IS NOT NULL ORDER BY {} DESC, {} LIMIT 1",
+                    wm_id, tie_select, fq, wm_id, wm_id, tie_order_desc
+                );
+                if let Some(row) = client.query_opt(&sql, &[]).await? {
+                    if let Ok(Some(wm)) = row.try_get::<_, Option<String>>(0) {
+                        let mut ties = Vec::with_capacity(meta.tie_cols.len());
+                        for idx in 0..meta.tie_cols.len() {
+                            if let Ok(Some(v)) = row.try_get::<_, Option<String>>(1 + idx) {
+                                ties.push(v);
+                            }
+                        }
+                        anchors.insert(
+                            res.canonical_key(),
+                            serde_json::json!({ "wm": wm, "ties": ties }),
+                        );
+                    }
+                }
+            }
+        }
+        if anchors.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(serde_json::to_value(anchors)?))
+        }
+    }
+
     async fn run_stream(
         &self,
         resources: &[ResourceId],

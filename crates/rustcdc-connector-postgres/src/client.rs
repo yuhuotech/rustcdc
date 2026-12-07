@@ -176,6 +176,21 @@ impl PostgresConnector {
         Ok(row.and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten()))
     }
 
+    pub async fn query_string_column(&self, sql: &str) -> Result<Vec<String>> {
+        let client = self.connect().await?;
+        self.apply_statement_timeout(&client).await?;
+        let rows = tokio::time::timeout(self.timeout, client.query(sql, &[]))
+            .await
+            .map_err(|_| anyhow!("PostgreSQL column query timed out"))??;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            if let Ok(Some(s)) = r.try_get::<_, Option<String>>(0) {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn connect(&self) -> Result<Client> {
         let mut cfg = tokio_postgres::Config::new();
         cfg.host(&self.ds.host);

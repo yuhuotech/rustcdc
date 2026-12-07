@@ -49,10 +49,12 @@ pub fn to_canonical(src_engine: EngineType, col: &ColumnSchema) -> CanonicalLogi
         EngineType::Postgres => pg_to_canonical(&dt, &raw_lower, col, &parsed),
         EngineType::Elasticsearch => es_to_canonical(&dt),
         EngineType::Mongodb => mongo_to_canonical(&dt),
+        EngineType::Clickhouse => clickhouse_to_canonical(&dt, &raw_lower, col),
+        EngineType::Snowflake => snowflake_to_canonical(&dt, &raw_lower, col, &parsed),
         EngineType::Mysql | EngineType::Doris => {
             sql_to_canonical(&dt, is_unsigned, col, &parsed)
         }
-        EngineType::Kafka | EngineType::Cos | EngineType::Redis => {
+        EngineType::Kafka | EngineType::Cos | EngineType::Hdfs | EngineType::Redis => {
             generic_to_canonical(&dt, col, &parsed)
         }
     }
@@ -305,6 +307,182 @@ fn mongo_to_canonical(dt: &str) -> CanonicalLogicalType {
     }
 }
 
+fn unwrap_clickhouse_wrapper(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("nullable(").and_then(|_| {
+            s.get(9..s.len().saturating_sub(1))
+        }) {
+            if s.ends_with(')') {
+                s = rest.trim().to_string();
+                continue;
+            }
+        }
+        if let Some(rest) = lower.strip_prefix("lowcardinality(").and_then(|_| {
+            s.get(15..s.len().saturating_sub(1))
+        }) {
+            if s.ends_with(')') {
+                s = rest.trim().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+fn clickhouse_to_canonical(
+    dt: &str,
+    raw_lower: &str,
+    col: &ColumnSchema,
+) -> CanonicalLogicalType {
+    let eff = unwrap_clickhouse_wrapper(if !raw_lower.is_empty() { raw_lower } else { dt });
+    let eff_lower = eff.to_ascii_lowercase();
+    let parsed = parse_sql_type(&eff_lower);
+    let base = parsed.base_type.as_str();
+    match base {
+        "bool" | "boolean" => CanonicalLogicalType::Boolean,
+        "int8" => CanonicalLogicalType::Int8,
+        "int16" => CanonicalLogicalType::Int16,
+        "int32" => CanonicalLogicalType::Int32,
+        "int64" => CanonicalLogicalType::Int64,
+        "int128" | "int256" => CanonicalLogicalType::Int128,
+        "uint8" => CanonicalLogicalType::UInt8,
+        "uint16" => CanonicalLogicalType::UInt16,
+        "uint32" => CanonicalLogicalType::UInt32,
+        "uint64" | "uint128" | "uint256" => CanonicalLogicalType::UInt64,
+        "float32" => CanonicalLogicalType::Float32,
+        "float64" => CanonicalLogicalType::Float64,
+        "decimal" | "decimal32" | "decimal64" | "decimal128" | "decimal256" => {
+            let (default_p, p_idx, s_idx) = match base {
+                "decimal32" => (9, None, Some(0)),
+                "decimal64" => (18, None, Some(0)),
+                "decimal128" => (38, None, Some(0)),
+                "decimal256" => (38, None, Some(0)),
+                _ => (18, Some(0), Some(1)),
+            };
+            let p = col
+                .numeric_precision
+                .or_else(|| p_idx.and_then(|i| parsed.args.get(i)).map(|v| *v as u32))
+                .unwrap_or(default_p);
+            let s = col
+                .numeric_scale
+                .or_else(|| s_idx.and_then(|i| parsed.args.get(i)).map(|v| *v as u32))
+                .unwrap_or(0);
+            CanonicalLogicalType::Decimal {
+                precision: p,
+                scale: s,
+            }
+        }
+        "date" | "date32" => CanonicalLogicalType::Date,
+        "datetime" => CanonicalLogicalType::Timestamp {
+            precision: 0,
+            with_tz: eff_lower.contains('\''),
+        },
+        "datetime64" => CanonicalLogicalType::Timestamp {
+            precision: col
+                .datetime_precision
+                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .unwrap_or(3)
+                .min(6),
+            with_tz: eff_lower.contains('\''),
+        },
+        "uuid" => CanonicalLogicalType::Varchar { max_chars: 36 },
+        "fixedstring" => CanonicalLogicalType::Char {
+            max_chars: parsed.args.first().copied().unwrap_or(16).max(1),
+        },
+        "array" => CanonicalLogicalType::Array,
+        "map" => CanonicalLogicalType::Map,
+        "tuple" => CanonicalLogicalType::Struct,
+        "json" | "object" => CanonicalLogicalType::Json,
+        _ => CanonicalLogicalType::String,
+    }
+}
+
+fn snowflake_to_canonical(
+    dt: &str,
+    raw_lower: &str,
+    col: &ColumnSchema,
+    parsed: &crate::types::ParsedSqlType,
+) -> CanonicalLogicalType {
+    let base = if !dt.is_empty() {
+        dt
+    } else {
+        parsed.base_type.as_str()
+    };
+    if raw_lower.starts_with("timestamp_tz") || raw_lower.starts_with("timestamp_ltz") {
+        return CanonicalLogicalType::Timestamp {
+            precision: col
+                .datetime_precision
+                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .unwrap_or(6)
+                .min(6),
+            with_tz: true,
+        };
+    }
+    if raw_lower.starts_with("timestamp_ntz") || base == "timestamp" || base == "datetime" {
+        return CanonicalLogicalType::Timestamp {
+            precision: col
+                .datetime_precision
+                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .unwrap_or(6)
+                .min(6),
+            with_tz: false,
+        };
+    }
+    match base {
+        "boolean" | "bool" => CanonicalLogicalType::Boolean,
+        "tinyint" | "byteint" => CanonicalLogicalType::Int8,
+        "smallint" => CanonicalLogicalType::Int16,
+        "int" | "integer" => CanonicalLogicalType::Int32,
+        "bigint" => CanonicalLogicalType::Int64,
+        "float" | "float4" => CanonicalLogicalType::Float32,
+        "double" | "double precision" | "float8" | "real" => CanonicalLogicalType::Float64,
+        "number" | "decimal" | "numeric" | "fixed" => {
+            let p = col
+                .numeric_precision
+                .or_else(|| parsed.args.first().map(|v| *v as u32))
+                .unwrap_or(38);
+            let s = col
+                .numeric_scale
+                .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+                .unwrap_or(0);
+            if s == 0 && p <= 9 {
+                CanonicalLogicalType::Int32
+            } else if s == 0 && p <= 18 {
+                CanonicalLogicalType::Int64
+            } else {
+                CanonicalLogicalType::Decimal {
+                    precision: p,
+                    scale: s,
+                }
+            }
+        }
+        "date" => CanonicalLogicalType::Date,
+        "time" => CanonicalLogicalType::Time {
+            precision: col.datetime_precision.unwrap_or(0).min(6),
+        },
+        "binary" | "varbinary" => CanonicalLogicalType::Binary,
+        "variant" | "object" => CanonicalLogicalType::Json,
+        "array" => CanonicalLogicalType::Array,
+        "char" | "character" | "nchar" => CanonicalLogicalType::Char {
+            max_chars: col
+                .char_max_len
+                .or_else(|| parsed.args.first().copied())
+                .unwrap_or(1)
+                .max(1),
+        },
+        "varchar" | "nvarchar" | "nvarchar2" | "char varying" | "character varying" => {
+            match col.char_max_len.or_else(|| parsed.args.first().copied()) {
+                Some(n) if n > 0 && n <= 65_535 => CanonicalLogicalType::Varchar { max_chars: n },
+                _ => CanonicalLogicalType::String,
+            }
+        }
+        _ => CanonicalLogicalType::String,
+    }
+}
+
 fn generic_to_canonical(
     dt: &str,
     col: &ColumnSchema,
@@ -362,10 +540,14 @@ pub fn from_canonical(
         EngineType::Doris => canonical_to_doris(canonical, is_key_col, ts_prec_override),
         EngineType::Mysql => canonical_to_mysql(canonical, is_key_col, ts_prec_override),
         EngineType::Postgres => canonical_to_postgres(canonical, ts_prec_override),
+        EngineType::Clickhouse => canonical_to_clickhouse(canonical, ts_prec_override),
+        EngineType::Snowflake => canonical_to_snowflake(canonical, ts_prec_override),
         EngineType::Elasticsearch => canonical_to_es(canonical, is_key_col),
-        EngineType::Kafka | EngineType::Cos | EngineType::Mongodb | EngineType::Redis => {
-            canonical_to_logical(canonical)
-        }
+        EngineType::Kafka
+        | EngineType::Cos
+        | EngineType::Hdfs
+        | EngineType::Mongodb
+        | EngineType::Redis => canonical_to_logical(canonical),
     }
 }
 
@@ -681,6 +863,107 @@ fn canonical_to_postgres(
     }
 }
 
+fn canonical_to_clickhouse(
+    canonical: &CanonicalLogicalType,
+    ts_prec_override: Option<u8>,
+) -> MappedType {
+    let sql = match canonical {
+        CanonicalLogicalType::Boolean => "Bool".into(),
+        CanonicalLogicalType::Int8 => "Int8".into(),
+        CanonicalLogicalType::Int16 => "Int16".into(),
+        CanonicalLogicalType::Int32 => "Int32".into(),
+        CanonicalLogicalType::Int64 => "Int64".into(),
+        CanonicalLogicalType::Int128 => "Int128".into(),
+        CanonicalLogicalType::UInt8 => "UInt8".into(),
+        CanonicalLogicalType::UInt16 => "UInt16".into(),
+        CanonicalLogicalType::UInt32 => "UInt32".into(),
+        CanonicalLogicalType::UInt64 => "UInt64".into(),
+        CanonicalLogicalType::Float32 => "Float32".into(),
+        CanonicalLogicalType::Float64 => "Float64".into(),
+        CanonicalLogicalType::Decimal { precision, scale } => {
+            if *precision == 0 || *precision > 38 || *scale > *precision {
+                "String".into()
+            } else {
+                format!("Decimal({}, {})", precision, scale)
+            }
+        }
+        CanonicalLogicalType::Date => "Date32".into(),
+        CanonicalLogicalType::Timestamp { precision, .. } => {
+            let fsp = ts_prec_override.unwrap_or(*precision).min(6);
+            if fsp > 0 {
+                format!("DateTime64({})", fsp)
+            } else {
+                "DateTime".into()
+            }
+        }
+        CanonicalLogicalType::Char { .. }
+        | CanonicalLogicalType::Varchar { .. }
+        | CanonicalLogicalType::Time { .. }
+        | CanonicalLogicalType::String
+        | CanonicalLogicalType::Binary
+        | CanonicalLogicalType::Json
+        | CanonicalLogicalType::Array
+        | CanonicalLogicalType::Map
+        | CanonicalLogicalType::Struct => "String".into(),
+    };
+    MappedType {
+        sql_type: sql,
+        doris_key_eligible: true,
+        doris_default_eligible: false,
+    }
+}
+
+fn canonical_to_snowflake(
+    canonical: &CanonicalLogicalType,
+    ts_prec_override: Option<u8>,
+) -> MappedType {
+    let sql = match canonical {
+        CanonicalLogicalType::Boolean => "BOOLEAN".into(),
+        CanonicalLogicalType::Int8 | CanonicalLogicalType::UInt8 => "NUMBER(5, 0)".into(),
+        CanonicalLogicalType::Int16 | CanonicalLogicalType::UInt16 => "NUMBER(10, 0)".into(),
+        CanonicalLogicalType::Int32 | CanonicalLogicalType::UInt32 => "NUMBER(18, 0)".into(),
+        CanonicalLogicalType::Int64 | CanonicalLogicalType::UInt64 => "NUMBER(38, 0)".into(),
+        CanonicalLogicalType::Int128 => "NUMBER(38, 0)".into(),
+        CanonicalLogicalType::Float32 | CanonicalLogicalType::Float64 => "DOUBLE".into(),
+        CanonicalLogicalType::Decimal { precision, scale } => {
+            if *precision == 0 || *precision > 38 || *scale > *precision {
+                "VARCHAR".into()
+            } else {
+                format!("NUMBER({}, {})", precision, scale)
+            }
+        }
+        CanonicalLogicalType::Char { max_chars } => {
+            format!("VARCHAR({})", (*max_chars).clamp(1, 16_777_216))
+        }
+        CanonicalLogicalType::Varchar { max_chars } => {
+            format!("VARCHAR({})", (*max_chars).clamp(1, 16_777_216))
+        }
+        CanonicalLogicalType::Date => "DATE".into(),
+        CanonicalLogicalType::Time { precision } => {
+            format!("TIME({})", (*precision).min(6))
+        }
+        CanonicalLogicalType::Timestamp { precision, with_tz } => {
+            let fsp = ts_prec_override.unwrap_or(*precision).min(6);
+            if *with_tz {
+                format!("TIMESTAMP_TZ({})", fsp)
+            } else {
+                format!("TIMESTAMP_NTZ({})", fsp)
+            }
+        }
+        CanonicalLogicalType::Binary => "BINARY".into(),
+        CanonicalLogicalType::Json | CanonicalLogicalType::Map | CanonicalLogicalType::Struct => {
+            "VARIANT".into()
+        }
+        CanonicalLogicalType::Array => "ARRAY".into(),
+        CanonicalLogicalType::String => "VARCHAR".into(),
+    };
+    MappedType {
+        sql_type: sql,
+        doris_key_eligible: true,
+        doris_default_eligible: false,
+    }
+}
+
 fn canonical_to_es(canonical: &CanonicalLogicalType, is_key_col: bool) -> MappedType {
     let sql = match canonical {
         CanonicalLogicalType::Boolean => "boolean",
@@ -879,6 +1162,45 @@ mod tests {
             map_column_type(EngineType::Postgres, EngineType::Mysql, &pg_fixed, false, None)
                 .sql_type,
             "DECIMAL(20, 6)"
+        );
+    }
+
+    #[test]
+    fn clickhouse_snowflake_and_hdfs_canonical_roundtrips_work() {
+        let ch_nullable = ColumnSchema::from_raw_type("price", "Nullable(Decimal(18, 4))");
+        assert_eq!(
+            map_column_type(EngineType::Clickhouse, EngineType::Postgres, &ch_nullable, false, None)
+                .sql_type,
+            "NUMERIC(18, 4)"
+        );
+        let ch_lowcard = ColumnSchema::from_raw_type("dt", "LowCardinality(DateTime64(3, 'UTC'))");
+        assert_eq!(
+            map_column_type(EngineType::Clickhouse, EngineType::Snowflake, &ch_lowcard, false, None)
+                .sql_type,
+            "TIMESTAMP_TZ(3)"
+        );
+        let mysql_id = ColumnSchema::from_raw_type("id", "bigint unsigned");
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Clickhouse, &mysql_id, true, None)
+                .sql_type,
+            "UInt64"
+        );
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Snowflake, &mysql_id, true, None)
+                .sql_type,
+            "NUMBER(38, 0)"
+        );
+        let sf_variant = ColumnSchema::from_raw_type("meta", "VARIANT");
+        assert_eq!(
+            map_column_type(EngineType::Snowflake, EngineType::Postgres, &sf_variant, false, None)
+                .sql_type,
+            "JSONB"
+        );
+        let hdfs_ts = ColumnSchema::from_raw_type("ts", "timestamp");
+        assert_eq!(
+            map_column_type(EngineType::Hdfs, EngineType::Clickhouse, &hdfs_ts, false, None)
+                .sql_type,
+            "DateTime64(3)"
         );
     }
 }

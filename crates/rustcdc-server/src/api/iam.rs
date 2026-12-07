@@ -35,6 +35,11 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api-tokens", get(list_api_tokens).post(create_api_token))
         .route("/api-tokens/{id}", delete(revoke_api_token))
+        .route(
+            "/projects/{pid}/acls",
+            get(list_resource_acls).post(upsert_resource_acl),
+        )
+        .route("/projects/{pid}/acls/{id}", delete(delete_resource_acl))
 }
 
 async fn list_permissions(_user: AuthUser) -> ApiResult<Json<Value>> {
@@ -249,6 +254,8 @@ async fn list_users(State(state): State<AppState>, user: AuthUser) -> ApiResult<
             "display_name": r.get_str("display_name")?,
             "status": r.get_str("status")?,
             "is_super_admin": r.get_bool("is_super_admin")?,
+            "failed_login_count": r.get_i64("failed_login_count").unwrap_or(0),
+            "locked_until": r.get_opt_str("locked_until").ok().flatten(),
             "system_roles": sys_roles,
             "last_login_at": r.get_opt_str("last_login_at")?,
             "created_at": r.get_str("created_at")?,
@@ -338,6 +345,7 @@ struct UpdateUserIn {
     status: Option<String>,
     is_super_admin: Option<bool>,
     system_role_ids: Option<Vec<i64>>,
+    unlock: Option<bool>,
 }
 
 async fn update_user(
@@ -363,20 +371,37 @@ async fn update_user(
         return Err(ApiError::bad_request("不能禁用自身账号或取消自身超级管理员权限"));
     }
     let now = now_iso();
-    state
-        .db
-        .execute(
-            "UPDATE users SET display_name = ?, email = ?, status = ?, is_super_admin = ?, updated_at = ? WHERE id = ?",
-            vec![
-                display.into(),
-                email.into(),
-                status.into(),
-                is_super.into(),
-                now.clone().into(),
-                target_id.into(),
-            ],
-        )
-        .await?;
+    if body.unlock.unwrap_or(false) {
+        state
+            .db
+            .execute(
+                "UPDATE users SET display_name = ?, email = ?, status = ?, is_super_admin = ?, failed_login_count = 0, locked_until = NULL, updated_at = ? WHERE id = ?",
+                vec![
+                    display.into(),
+                    email.into(),
+                    status.into(),
+                    is_super.into(),
+                    now.clone().into(),
+                    target_id.into(),
+                ],
+            )
+            .await?;
+    } else {
+        state
+            .db
+            .execute(
+                "UPDATE users SET display_name = ?, email = ?, status = ?, is_super_admin = ?, updated_at = ? WHERE id = ?",
+                vec![
+                    display.into(),
+                    email.into(),
+                    status.into(),
+                    is_super.into(),
+                    now.clone().into(),
+                    target_id.into(),
+                ],
+            )
+            .await?;
+    }
     if let Some(rids) = body.system_role_ids {
         state
             .db
@@ -831,6 +856,144 @@ async fn revoke_api_token(
         .execute(
             "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ?",
             vec![now_iso().into(), id.into(), user.id.into()],
+        )
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_resource_acls(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "project:manage").await?;
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT a.*, u.username, u.display_name FROM resource_acls a \
+             JOIN users u ON u.id = a.user_id \
+             WHERE a.project_id = ? ORDER BY a.id DESC",
+            vec![pid.into()],
+        )
+        .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get_i64("id").unwrap_or(0),
+                "project_id": r.get_i64("project_id").unwrap_or(0),
+                "resource_type": r.get_str("resource_type").unwrap_or_default(),
+                "resource_id": r.get_i64("resource_id").unwrap_or(0),
+                "user_id": r.get_i64("user_id").unwrap_or(0),
+                "username": r.get_str("username").unwrap_or_default(),
+                "display_name": r.get_str("display_name").unwrap_or_default(),
+                "effect": r.get_str("effect").unwrap_or_else(|_| "allow".into()),
+                "actions": r.get_json("actions_json"),
+                "created_at": r.get_str("created_at").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct ResourceAclUpsertIn {
+    resource_type: String, // "datasource" | "task"
+    resource_id: i64,
+    user_id: i64,
+    effect: String, // "allow" | "deny"
+    actions: Vec<String>,
+}
+
+async fn upsert_resource_acl(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<ResourceAclUpsertIn>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "project:manage").await?;
+    let rtype = body.resource_type.trim().to_ascii_lowercase();
+    if rtype != "datasource" && rtype != "task" {
+        return Err(ApiError::bad_request("resource_type 仅支持 datasource 或 task"));
+    }
+    let effect = body.effect.trim().to_ascii_lowercase();
+    if effect != "allow" && effect != "deny" {
+        return Err(ApiError::bad_request("effect 仅支持 allow 或 deny"));
+    }
+    if body.actions.is_empty() {
+        return Err(ApiError::bad_request("至少选择一个权限动作 (read/write/operate)"));
+    }
+    let actions_json = serde_json::to_string(&body.actions)?;
+    let now = now_iso();
+    let existing = state
+        .db
+        .fetch_optional(
+            "SELECT id FROM resource_acls WHERE project_id = ? AND resource_type = ? AND resource_id = ? AND user_id = ?",
+            vec![
+                pid.into(),
+                rtype.clone().into(),
+                body.resource_id.into(),
+                body.user_id.into(),
+            ],
+        )
+        .await?;
+    let acl_id = if let Some(row) = existing {
+        let aid = row.get_i64("id")?;
+        state
+            .db
+            .execute(
+                "UPDATE resource_acls SET effect = ?, actions_json = ?, updated_at = ? WHERE id = ?",
+                vec![effect.clone().into(), actions_json.into(), now.into(), aid.into()],
+            )
+            .await?;
+        aid
+    } else {
+        state
+            .db
+            .insert_returning_id(
+                "INSERT INTO resource_acls (project_id, resource_type, resource_id, user_id, effect, actions_json, created_by, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    pid.into(),
+                    rtype.clone().into(),
+                    body.resource_id.into(),
+                    body.user_id.into(),
+                    effect.clone().into(),
+                    actions_json.into(),
+                    Some(user.id).into(),
+                    now.clone().into(),
+                    now.into(),
+                ],
+            )
+            .await?
+    };
+    record_audit(
+        &state.db,
+        Some(pid),
+        Some(user.id),
+        Some(&user.username),
+        extract_client_ip(&headers).as_deref(),
+        "iam.acl.upsert",
+        &rtype,
+        Some(body.resource_id),
+        json!({ "user_id": body.user_id, "effect": effect, "actions": body.actions }),
+    )
+    .await;
+    Ok(Json(json!({ "id": acl_id, "ok": true })))
+}
+
+async fn delete_resource_acl(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "project:manage").await?;
+    state
+        .db
+        .execute(
+            "DELETE FROM resource_acls WHERE id = ? AND project_id = ?",
+            vec![id.into(), pid.into()],
         )
         .await?;
     Ok(Json(json!({ "ok": true })))

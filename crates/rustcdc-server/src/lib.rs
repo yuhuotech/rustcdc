@@ -23,6 +23,7 @@ pub struct AppState {
     pub cpu_tracker: NodeCpuTracker,
     pub public_api_url: String,
     pub default_wal_dir: String,
+    pub metrics_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,7 @@ pub struct ServerConfig {
     pub wal_dir: String,
     pub bootstrap_admin_user: Option<String>,
     pub bootstrap_admin_pass: Option<String>,
+    pub metrics_token: Option<String>,
 }
 
 /// Initializes metadata DB, runs dialect migrations, seeds defaults, and builds `AppState`.
@@ -56,6 +58,12 @@ pub async fn init_app_state(cfg: &ServerConfig) -> Result<AppState> {
         cpu_tracker: NodeCpuTracker::default(),
         public_api_url: cfg.public_api_url.trim_end_matches('/').to_string(),
         default_wal_dir: cfg.wal_dir.clone(),
+        metrics_token: cfg
+            .metrics_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
     })
 }
 

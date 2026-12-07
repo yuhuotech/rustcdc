@@ -6,19 +6,20 @@ pub mod datasources;
 pub mod iam;
 pub mod middleware;
 pub mod runs_and_obs;
+pub mod sso;
 pub mod task_ops;
 pub mod tasks;
 
 use crate::AppState;
 use axum::{
     extract::State,
-    http::{header, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use rust_embed::Embed;
-use serde_json::json;
+use serde_json::{json, Value};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -31,9 +32,11 @@ struct WebAssets;
 pub fn build_router(state: AppState) -> Router {
     let api_v1 = Router::new()
         .route("/openapi.json", get(openapi_spec))
+        .route("/grafana-dashboard.json", get(grafana_dashboard))
         .nest("/auth", auth::router())
         .nest("/agent", agent::router())
         .merge(iam::router())
+        .merge(sso::router())
         .merge(datasources::router())
         .merge(tasks::router())
         .merge(task_ops::router())
@@ -66,6 +69,47 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn openapi_spec() -> impl IntoResponse {
+    let mut paths = serde_json::Map::new();
+    for (path, spec) in [
+        ("/healthz", json!({ "get": { "summary": "Service health check" } })),
+        ("/metrics", json!({ "get": { "summary": "Prometheus granular metrics scrape endpoint (optional Bearer token)" } })),
+        ("/api/v1/grafana-dashboard.json", json!({ "get": { "summary": "Download official Grafana dashboard template" } })),
+        ("/api/v1/auth/status", json!({ "get": { "summary": "Initialization status" } })),
+        ("/api/v1/auth/login", json!({ "post": { "summary": "Login and issue JWT + Refresh token" } })),
+        ("/api/v1/auth/me", json!({ "get": { "summary": "Current user profile and workspace roles" } })),
+        ("/api/v1/auth/sso/providers", json!({ "get": { "summary": "List enabled OIDC/OAuth2 SSO providers for login" } })),
+        ("/api/v1/auth/sso/{id}/authorize", json!({ "get": { "summary": "Redirect to OIDC/OAuth2 authorization endpoint" } })),
+        ("/api/v1/auth/sso/{id}/callback", json!({ "get": { "summary": "OIDC/OAuth2 authorization code callback" } })),
+        ("/api/v1/sso-providers", json!({ "get": { "summary": "Admin list SSO providers" }, "post": { "summary": "Create OIDC/OAuth2 SSO provider" } })),
+        ("/api/v1/engines", json!({ "get": { "summary": "Supported connector capabilities matrix (8 engines)" } })),
+        ("/api/v1/projects/{pid}/data-sources", json!({ "get": { "summary": "List data sources" }, "post": { "summary": "Create data source" } })),
+        ("/api/v1/projects/{pid}/data-sources/export", json!({ "get": { "summary": "Export redacted data source templates" } })),
+        ("/api/v1/projects/{pid}/data-sources/import", json!({ "post": { "summary": "Batch import data sources" } })),
+        ("/api/v1/projects/{pid}/data-sources/{id}/test", json!({ "post": { "summary": "Test data source connectivity" } })),
+        ("/api/v1/projects/{pid}/data-sources/{id}/preflight", json!({ "post": { "summary": "Run live CDC preflight checks" } })),
+        ("/api/v1/projects/{pid}/acls", json!({ "get": { "summary": "List fine-grained resource ACLs" }, "post": { "summary": "Grant or deny resource-level ACL" } })),
+        ("/api/v1/projects/{pid}/tasks", json!({ "get": { "summary": "List realtime/offline sync tasks" }, "post": { "summary": "Create sync task" } })),
+        ("/api/v1/projects/{pid}/transform/preview", json!({ "post": { "summary": "Dry-run field mapping, transform pipelines, and row filters" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/submit", json!({ "post": { "summary": "Publish task version" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/start", json!({ "post": { "summary": "Start realtime CDC task" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/pause", json!({ "post": { "summary": "Pause realtime CDC task" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/stop", json!({ "post": { "summary": "Stop realtime CDC task" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/run-now", json!({ "post": { "summary": "Trigger offline task immediately" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/backfill", json!({ "post": { "summary": "Expand and trigger historical backfill" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/reconcile", json!({ "post": { "summary": "Trigger data reconciliation" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/reconcile/repair", json!({ "post": { "summary": "Repair mismatched diff primary keys" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/versions/diff", json!({ "get": { "summary": "Diff two task versions" } })),
+        ("/api/v1/projects/{pid}/runs/{run_id}/logs/stream", json!({ "get": { "summary": "SSE real-time run log stream" } })),
+        ("/api/v1/projects/{pid}/alert-channels", json!({ "get": { "summary": "List alert channels" }, "post": { "summary": "Create Feishu/DingTalk/WeCom/Slack/Webhook/Email channel" } })),
+        ("/api/v1/projects/{pid}/alert-rules", json!({ "get": { "summary": "List alert rules" }, "post": { "summary": "Create alert rule" } })),
+        ("/api/v1/projects/{pid}/alert-incidents", json!({ "get": { "summary": "List alert incidents" } })),
+        ("/api/v1/resource-groups", json!({ "get": { "summary": "List resource groups" }, "post": { "summary": "Create resource group" } })),
+        ("/api/v1/nodes", json!({ "get": { "summary": "List execution agent nodes" }, "post": { "summary": "Register agent node" } })),
+        ("/api/v1/audit-logs", json!({ "get": { "summary": "Query platform audit logs" } })),
+    ] {
+        paths.insert(path.to_string(), spec);
+    }
+
     Json(json!({
         "openapi": "3.1.0",
         "info": {
@@ -80,38 +124,41 @@ async fn openapi_spec() -> impl IntoResponse {
             }
         },
         "security": [{ "BearerAuth": [] }],
-        "paths": {
-            "/healthz": { "get": { "summary": "Service health check" } },
-            "/metrics": { "get": { "summary": "Prometheus metrics scrape endpoint" } },
-            "/api/v1/auth/status": { "get": { "summary": "Initialization status" } },
-            "/api/v1/auth/login": { "post": { "summary": "Login and issue JWT + Refresh token" } },
-            "/api/v1/auth/me": { "get": { "summary": "Current user profile and workspace roles" } },
-            "/api/v1/engines": { "get": { "summary": "Supported connector capabilities matrix (8 engines)" } },
-            "/api/v1/projects/{pid}/data-sources": { "get": { "summary": "List data sources" }, "post": { "summary": "Create data source" } },
-            "/api/v1/projects/{pid}/data-sources/{id}/test": { "post": { "summary": "Test data source connectivity" } },
-            "/api/v1/projects/{pid}/data-sources/{id}/preflight": { "post": { "summary": "Run live CDC preflight checks" } },
-            "/api/v1/projects/{pid}/tasks": { "get": { "summary": "List realtime/offline sync tasks" }, "post": { "summary": "Create sync task" } },
-            "/api/v1/projects/{pid}/tasks/{id}/submit": { "post": { "summary": "Publish task version" } },
-            "/api/v1/projects/{pid}/tasks/{id}/start": { "post": { "summary": "Start realtime CDC task" } },
-            "/api/v1/projects/{pid}/tasks/{id}/pause": { "post": { "summary": "Pause realtime CDC task" } },
-            "/api/v1/projects/{pid}/tasks/{id}/stop": { "post": { "summary": "Stop realtime CDC task" } },
-            "/api/v1/projects/{pid}/tasks/{id}/run-now": { "post": { "summary": "Trigger offline task immediately" } },
-            "/api/v1/projects/{pid}/tasks/{id}/backfill": { "post": { "summary": "Expand and trigger historical backfill" } },
-            "/api/v1/projects/{pid}/tasks/{id}/reconcile": { "post": { "summary": "Trigger data reconciliation" } },
-            "/api/v1/projects/{pid}/tasks/{id}/reconcile/repair": { "post": { "summary": "Repair mismatched diff primary keys" } },
-            "/api/v1/projects/{pid}/tasks/{id}/versions/diff": { "get": { "summary": "Diff two task versions" } },
-            "/api/v1/projects/{pid}/runs/{run_id}/logs/stream": { "get": { "summary": "SSE real-time run log stream" } },
-            "/api/v1/projects/{pid}/alert-channels": { "get": { "summary": "List alert channels" }, "post": { "summary": "Create Feishu/DingTalk/WeCom/Slack/Webhook/Email channel" } },
-            "/api/v1/projects/{pid}/alert-rules": { "get": { "summary": "List alert rules" }, "post": { "summary": "Create alert rule" } },
-            "/api/v1/projects/{pid}/alert-incidents": { "get": { "summary": "List alert incidents" } },
-            "/api/v1/resource-groups": { "get": { "summary": "List resource groups" }, "post": { "summary": "Create resource group" } },
-            "/api/v1/nodes": { "get": { "summary": "List execution agent nodes" }, "post": { "summary": "Register agent node" } },
-            "/api/v1/audit-logs": { "get": { "summary": "Query platform audit logs" } }
-        }
+        "paths": Value::Object(paths)
     }))
 }
 
-async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse {
+async fn grafana_dashboard() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        include_str!("../../../../deploy/grafana/rustcdc-dashboard.json"),
+    )
+}
+
+fn prom_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
+}
+
+async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(ref expected) = state.metrics_token {
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if provided != expected {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                "unauthorized: valid RUSTCDC_METRICS_TOKEN required",
+            )
+                .into_response();
+        }
+    }
+
     let nodes_total = state
         .db
         .fetch_count("SELECT COUNT(*) AS cnt FROM agent_nodes", vec![])
@@ -155,7 +202,7 @@ async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse 
         .await
         .unwrap_or(0);
 
-    let body = format!(
+    let mut body = format!(
         "# HELP rustcdc_nodes_total Total registered agent nodes\n\
          # TYPE rustcdc_nodes_total gauge\n\
          rustcdc_nodes_total {nodes_total}\n\
@@ -176,6 +223,89 @@ async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse 
          rustcdc_alerts_firing {alerts_firing}\n"
     );
 
+    // Per-node granular gauges
+    if let Ok(node_rows) = state
+        .db
+        .fetch_all(
+            "SELECT id, name, status, cpu_usage, mem_usage_mb, used_slots, max_slots FROM agent_nodes ORDER BY id ASC",
+            vec![],
+        )
+        .await
+    {
+        if !node_rows.is_empty() {
+            body.push_str("# HELP rustcdc_node_cpu_percent Agent node CPU usage percentage\n# TYPE rustcdc_node_cpu_percent gauge\n");
+            body.push_str("# HELP rustcdc_node_memory_mb Agent node memory usage in MB\n# TYPE rustcdc_node_memory_mb gauge\n");
+            body.push_str("# HELP rustcdc_node_used_slots Agent node occupied worker slots\n# TYPE rustcdc_node_used_slots gauge\n");
+            body.push_str("# HELP rustcdc_node_max_slots Agent node max worker slots\n# TYPE rustcdc_node_max_slots gauge\n");
+            for r in node_rows {
+                let id = r.get_i64("id").unwrap_or(0);
+                let name = prom_escape(&r.get_str("name").unwrap_or_default());
+                let st = prom_escape(&r.get_str("status").unwrap_or_default());
+                let cpu = r.get_f64("cpu_usage").unwrap_or(0.0);
+                let mem = r.get_i64("mem_usage_mb").unwrap_or(0);
+                let used = r.get_i64("used_slots").unwrap_or(0);
+                let max_s = r.get_i64("max_slots").unwrap_or(0);
+                body.push_str(&format!(
+                    "rustcdc_node_cpu_percent{{node_id=\"{id}\",name=\"{name}\",status=\"{st}\"}} {cpu:.2}\n\
+                     rustcdc_node_memory_mb{{node_id=\"{id}\",name=\"{name}\"}} {mem}\n\
+                     rustcdc_node_used_slots{{node_id=\"{id}\",name=\"{name}\"}} {used}\n\
+                     rustcdc_node_max_slots{{node_id=\"{id}\",name=\"{name}\"}} {max_s}\n"
+                ));
+            }
+        }
+    }
+
+    // Per-task realtime telemetry gauges
+    if let Ok(task_rows) = state
+        .db
+        .fetch_all(
+            "SELECT id, name, source_engine, target_engine, status FROM sync_tasks WHERE sync_mode = 'realtime' ORDER BY id ASC LIMIT 200",
+            vec![],
+        )
+        .await
+    {
+        if !task_rows.is_empty() {
+            body.push_str("# HELP rustcdc_task_rps Realtime task throughput in rows per second\n# TYPE rustcdc_task_rps gauge\n");
+            body.push_str("# HELP rustcdc_task_bps Realtime task throughput in bytes per second\n# TYPE rustcdc_task_bps gauge\n");
+            body.push_str("# HELP rustcdc_task_business_lag_ms Realtime task business lag in milliseconds\n# TYPE rustcdc_task_business_lag_ms gauge\n");
+            body.push_str("# HELP rustcdc_task_transport_lag_ms Realtime task transport lag in milliseconds\n# TYPE rustcdc_task_transport_lag_ms gauge\n");
+            body.push_str("# HELP rustcdc_task_backpressure_percent Realtime task worker backpressure percentage\n# TYPE rustcdc_task_backpressure_percent gauge\n");
+            body.push_str("# HELP rustcdc_task_rss_mb Realtime task worker RSS memory in MB\n# TYPE rustcdc_task_rss_mb gauge\n");
+            for t in task_rows {
+                let tid = t.get_i64("id").unwrap_or(0);
+                let name = prom_escape(&t.get_str("name").unwrap_or_default());
+                let src = prom_escape(&t.get_str("source_engine").unwrap_or_default());
+                let tgt = prom_escape(&t.get_str("target_engine").unwrap_or_default());
+                let st = prom_escape(&t.get_str("status").unwrap_or_default());
+                if let Ok(Some(lr)) = state
+                    .db
+                    .fetch_optional(
+                        "SELECT business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb, telemetry_json \
+                         FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                        vec![tid.into()],
+                    )
+                    .await
+                {
+                    let telem = lr.get_json("telemetry_json");
+                    let rps = telem.get("rows_per_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let bps = telem.get("bytes_per_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let blag = lr.get_i64("business_lag_ms").unwrap_or(0);
+                    let tlag = lr.get_i64("transport_lag_ms").unwrap_or(0);
+                    let bp = lr.get_f64("backpressure_pct").unwrap_or(0.0);
+                    let rss = lr.get_f64("rss_mb").unwrap_or(0.0);
+                    body.push_str(&format!(
+                        "rustcdc_task_rps{{task_id=\"{tid}\",name=\"{name}\",source=\"{src}\",target=\"{tgt}\",status=\"{st}\"}} {rps:.2}\n\
+                         rustcdc_task_bps{{task_id=\"{tid}\",name=\"{name}\"}} {bps:.2}\n\
+                         rustcdc_task_business_lag_ms{{task_id=\"{tid}\",name=\"{name}\"}} {blag}\n\
+                         rustcdc_task_transport_lag_ms{{task_id=\"{tid}\",name=\"{name}\"}} {tlag}\n\
+                         rustcdc_task_backpressure_percent{{task_id=\"{tid}\",name=\"{name}\"}} {bp:.2}\n\
+                         rustcdc_task_rss_mb{{task_id=\"{tid}\",name=\"{name}\"}} {rss:.2}\n"
+                    ));
+                }
+            }
+        }
+    }
+
     (
         StatusCode::OK,
         [(
@@ -184,6 +314,7 @@ async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse 
         )],
         body,
     )
+        .into_response()
 }
 
 async fn serve_embedded_spa(uri: Uri) -> Response {
