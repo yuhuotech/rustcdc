@@ -29,36 +29,17 @@ import {
   DeleteOutlined,
   DiffOutlined,
   EditOutlined,
-  ExperimentOutlined,
   FormOutlined,
   HistoryOutlined,
   PlayCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
-  SwapOutlined,
   TableOutlined,
   UnorderedListOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/client";
+import { FieldMapperEditor, type FieldMappingRow } from "../components/FieldMapperEditor";
 import { useAuth } from "../context/AuthContext";
-
-const TRANSFORM_OPTIONS = [
-  { value: "", label: "无转换（原值映射）" },
-  { value: "trim", label: "trim (去首尾空格)" },
-  { value: "upper", label: "upper (转大写)" },
-  { value: "lower", label: "lower (转小写)" },
-  { value: "md5", label: "md5 (MD5 哈希)" },
-  { value: "sha256", label: "sha256 (SHA-256 哈希)" },
-  { value: "mask_phone", label: "mask_phone (手机号脱敏)" },
-  { value: "mask_idcard", label: "mask_idcard (身份证脱敏)" },
-  { value: "substring:0:10", label: "substring:start:len (截取子串)" },
-  { value: "coalesce:N/A", label: "coalesce:val (空值填充默认)" },
-  { value: "truncate:64", label: "truncate:N (最大长度截断)" },
-  { value: "regex_replace:foo=>bar", label: "regex_replace:pat=>repl (正则替换)" },
-  { value: "json_extract:$.key", label: "json_extract:$.path (JSON 提取)" },
-  { value: "date_format:%Y-%m-%d", label: "date_format:%Y-%m-%d (日期格式化)" },
-  { value: "trim|mask_phone", label: "trim|mask_phone (管道串联示例)" },
-];
 
 export const OfflinePage: React.FC = () => {
   const { currentProjectId } = useAuth();
@@ -75,14 +56,20 @@ export const OfflinePage: React.FC = () => {
   const [configMode, setConfigMode] = useState<"form" | "script">("form");
   const [scriptText, setScriptText] = useState<string>("");
   const [form] = Form.useForm();
-  const [fieldMappings, setFieldMappings] = useState<any[]>([]);
+  const [fieldMappings, setFieldMappings] = useState<FieldMappingRow[]>([]);
+  const watchSrcDsId = Form.useWatch("source_ds_id", form);
+  const watchSrcDb = Form.useWatch("source_db", form);
+  const watchSrcTable = Form.useWatch("source_table", form);
+  const watchTgtDsId = Form.useWatch("target_ds_id", form);
+  const watchTgtDb = Form.useWatch("target_db", form);
+  const watchTgtTable = Form.useWatch("target_table", form);
+  const watchWhereClause = Form.useWatch("where_clause", form);
 
   // Live Catalog discovery states for Source & Target
   const [srcNamespaces, setSrcNamespaces] = useState<string[]>([]);
   const [srcTables, setSrcTables] = useState<string[]>([]);
   const [tgtNamespaces, setTgtNamespaces] = useState<string[]>([]);
   const [tgtTables, setTgtTables] = useState<string[]>([]);
-  const [autoMappingLoading, setAutoMappingLoading] = useState(false);
 
   // Backfill Modal
   const [backfillOpen, setBackfillOpen] = useState(false);
@@ -103,15 +90,6 @@ export const OfflinePage: React.FC = () => {
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffData, setDiffData] = useState<any | null>(null);
   const [diffLabel, setDiffLabel] = useState<string>("");
-
-  // Transform Dry-Run Preview Modal
-  const [tfPreviewOpen, setTfPreviewOpen] = useState(false);
-  const [tfSampleText, setTfSampleText] = useState<string>(
-    JSON.stringify({ id: 1001, phone: " 13800138000 ", payload: "{\"city\":\"Shenzhen\"}", status: 1 }, null, 2),
-  );
-  const [tfWhereExpr, setTfWhereExpr] = useState<string>("");
-  const [tfPreviewResult, setTfPreviewResult] = useState<any | null>(null);
-  const [tfPreviewLoading, setTfPreviewLoading] = useState(false);
 
   const loadAll = useCallback(async () => {
     if (!currentProjectId) return;
@@ -334,78 +312,6 @@ export const OfflinePage: React.FC = () => {
       else setTgtTables(res.items || []);
     } catch (e: any) {
       message.error(e.message || "拉取表列表失败");
-    }
-  };
-
-  // Auto-map columns from source & target schema
-  const handleAutoMapColumns = async (strategy: "same_name" | "same_row") => {
-    if (!currentProjectId) return;
-    const v = form.getFieldsValue(true);
-    if (!v.source_ds_id || !v.source_db || !v.source_table) {
-      message.warning("请先填写源数据源、源库和源表");
-      return;
-    }
-    setAutoMappingLoading(true);
-    try {
-      const srcSchema = await api.get(
-        `/api/v1/projects/${currentProjectId}/data-sources/${v.source_ds_id}/schema?namespace=${encodeURIComponent(v.source_db)}&resource=${encodeURIComponent(v.source_table)}`,
-      );
-      const srcCols: any[] = srcSchema.columns || [];
-
-      let tgtCols: any[] = [];
-      if (v.target_ds_id && v.target_db && v.target_table) {
-        try {
-          const tgtSchema = await api.get(
-            `/api/v1/projects/${currentProjectId}/data-sources/${v.target_ds_id}/schema?namespace=${encodeURIComponent(v.target_db)}&resource=${encodeURIComponent(v.target_table)}`,
-          );
-          tgtCols = tgtSchema.columns || [];
-        } catch {
-          // target table may not exist yet (auto_create_table=true)
-        }
-      }
-
-      if (strategy === "same_name") {
-        const tgtByLower = new Map<string, any>();
-        for (const tc of tgtCols) {
-          tgtByLower.set(String(tc.name).toLowerCase(), tc);
-        }
-        const mapped = srcCols.map((sc) => {
-          const match = tgtByLower.get(String(sc.name).toLowerCase());
-          return {
-            source_column: sc.name,
-            source_type: sc.column_type || null,
-            constant_expr: "",
-            target_column: match ? match.name : sc.name,
-            target_type: match ? match.column_type || null : null,
-            transform: "",
-          };
-        });
-        setFieldMappings(mapped);
-        message.success(
-          `已完成同名自动映射（源表 ${srcCols.length} 列${tgtCols.length > 0 ? `，目标表 ${tgtCols.length} 列` : "，目标表尚不存在将按源列名建表"}）`,
-        );
-      } else {
-        const maxLen = Math.max(srcCols.length, tgtCols.length);
-        const mapped = [];
-        for (let i = 0; i < maxLen; i++) {
-          const sc = srcCols[i];
-          const tc = tgtCols[i];
-          mapped.push({
-            source_column: sc?.name || "",
-            source_type: sc?.column_type || null,
-            constant_expr: "",
-            target_column: tc?.name || sc?.name || "",
-            target_type: tc?.column_type || null,
-            transform: "",
-          });
-        }
-        setFieldMappings(mapped);
-        message.success(`已完成同行顺序映射（共 ${mapped.length} 行）`);
-      }
-    } catch (e: any) {
-      message.error(e.message || "自动拉取列信息失败");
-    } finally {
-      setAutoMappingLoading(false);
     }
   };
 
@@ -861,136 +767,21 @@ export const OfflinePage: React.FC = () => {
                 </Col>
               </Row>
 
-              <Divider orientation="left">字段映射与轻量清洗转换（留空默认全列同名映射）</Divider>
-              <Space style={{ marginBottom: 8 }} wrap>
-                <Button
-                  size="small"
-                  type="primary"
-                  ghost
-                  icon={<SwapOutlined />}
-                  loading={autoMappingLoading}
-                  onClick={() => handleAutoMapColumns("same_name")}
-                >
-                  拉取列并同名映射
-                </Button>
-                <Button
-                  size="small"
-                  loading={autoMappingLoading}
-                  onClick={() => handleAutoMapColumns("same_row")}
-                >
-                  拉取列并同行映射
-                </Button>
-                <Button
-                  size="small"
-                  icon={<PlusOutlined />}
-                  onClick={() =>
-                    setFieldMappings([
-                      ...fieldMappings,
-                      { source_column: "", target_column: "", constant_expr: "", transform: "" },
-                    ])
-                  }
-                >
-                  手动添加映射
-                </Button>
-                <Button
-                  size="small"
-                  icon={<ExperimentOutlined />}
-                  onClick={() => {
-                    setTfPreviewResult(null);
-                    setTfPreviewOpen(true);
-                  }}
-                >
-                  在线试跑转换预览
-                </Button>
-                {fieldMappings.length > 0 && (
-                  <Button size="small" danger onClick={() => setFieldMappings([])}>
-                    清空映射 ({fieldMappings.length})
-                  </Button>
-                )}
-              </Space>
-              {fieldMappings.length > 0 && (
-                <Table
-                  rowKey={(_, idx) => String(idx)}
-                  size="small"
-                  pagination={false}
-                  dataSource={fieldMappings}
-                  columns={[
-                    {
-                      title: "源列",
-                      render: (_: any, r: any, idx: number) => (
-                        <Input
-                          size="small"
-                          value={r.source_column}
-                          placeholder="源字段（常量留空）"
-                          onChange={(e) => {
-                            const next = [...fieldMappings];
-                            next[idx] = { ...next[idx], source_column: e.target.value };
-                            setFieldMappings(next);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "常量 / 宏表达式",
-                      render: (_: any, r: any, idx: number) => (
-                        <Input
-                          size="small"
-                          value={r.constant_expr}
-                          placeholder="例如 ${yyyyMMdd}"
-                          onChange={(e) => {
-                            const next = [...fieldMappings];
-                            next[idx] = { ...next[idx], constant_expr: e.target.value };
-                            setFieldMappings(next);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "目标列",
-                      render: (_: any, r: any, idx: number) => (
-                        <Input
-                          size="small"
-                          value={r.target_column}
-                          onChange={(e) => {
-                            const next = [...fieldMappings];
-                            next[idx] = { ...next[idx], target_column: e.target.value };
-                            setFieldMappings(next);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "清洗/脱敏函数（支持 | 管道串联）",
-                      render: (_: any, r: any, idx: number) => (
-                        <AutoComplete
-                          size="small"
-                          style={{ width: 220 }}
-                          value={r.transform || ""}
-                          placeholder="如 trim|mask_phone"
-                          options={TRANSFORM_OPTIONS}
-                          onChange={(val) => {
-                            const next = [...fieldMappings];
-                            next[idx] = { ...next[idx], transform: val || null };
-                            setFieldMappings(next);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "",
-                      width: 50,
-                      render: (_: any, __: any, idx: number) => (
-                        <Button
-                          size="small"
-                          danger
-                          icon={<DeleteOutlined />}
-                          onClick={() => setFieldMappings(fieldMappings.filter((_, i) => i !== idx))}
-                        />
-                      ),
-                    },
-                  ]}
-                />
-              )}
+              <Divider orientation="left">字段映射与清洗转换（支持非关系型嵌套路径与 JSON 样本提取）</Divider>
+              <FieldMapperEditor
+                projectId={currentProjectId || undefined}
+                sourceDsId={watchSrcDsId}
+                sourceDb={watchSrcDb}
+                sourceTable={watchSrcTable}
+                sourceEngine={dataSources.find((d) => d.id === watchSrcDsId)?.engine_type}
+                targetDsId={watchTgtDsId}
+                targetDb={watchTgtDb}
+                targetTable={watchTgtTable}
+                targetEngine={dataSources.find((d) => d.id === watchTgtDsId)?.engine_type}
+                value={fieldMappings}
+                onChange={setFieldMappings}
+                defaultWhereFilter={watchWhereClause || ""}
+              />
 
               <Divider orientation="left">通道限流与定时调度配置</Divider>
               <Row gutter={12}>
@@ -1334,84 +1125,6 @@ export const OfflinePage: React.FC = () => {
             <Input.TextArea rows={5} placeholder={"shop.users\nshop.orders"} />
           </Form.Item>
         </Form>
-      </Modal>
-
-      {/* Transform & Row Filter Dry-Run Preview Modal */}
-      <Modal
-        title="字段映射、清洗管道与行过滤在线试跑预览"
-        open={tfPreviewOpen}
-        width={760}
-        onCancel={() => setTfPreviewOpen(false)}
-        footer={[
-          <Button key="close" onClick={() => setTfPreviewOpen(false)}>
-            关闭
-          </Button>,
-          <Button
-            key="run"
-            type="primary"
-            icon={<ExperimentOutlined />}
-            loading={tfPreviewLoading}
-            onClick={async () => {
-              if (!currentProjectId) return;
-              let sampleRow: any;
-              try {
-                sampleRow = JSON.parse(tfSampleText || "{}");
-              } catch {
-                message.error("样本行必须是合法 JSON 对象");
-                return;
-              }
-              setTfPreviewLoading(true);
-              try {
-                const res = await api.post(
-                  `/api/v1/projects/${currentProjectId}/transform/preview`,
-                  {
-                    sample_row: sampleRow,
-                    field_mappings: fieldMappings.filter((m) => m.target_column?.trim()),
-                    where_filter: tfWhereExpr.trim() || null,
-                  },
-                );
-                setTfPreviewResult(res);
-              } catch (e: any) {
-                message.error(e.message || "试跑预览失败");
-              } finally {
-                setTfPreviewLoading(false);
-              }
-            }}
-          >
-            执行引擎试跑
-          </Button>,
-        ]}
-      >
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
-          <Typography.Text type="secondary">
-            由后端 Rust 同步引擎直接执行当前配置的字段映射与全部 12 项内置清洗管道（如 <code>trim|mask_phone</code>、<code>json_extract:$.city</code>、<code>date_format:%Y-%m-%d</code>）。
-          </Typography.Text>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Typography.Text strong>输入样本行 (JSON)</Typography.Text>
-              <Input.TextArea
-                rows={7}
-                style={{ fontFamily: "monospace", fontSize: 12, marginTop: 6 }}
-                value={tfSampleText}
-                onChange={(e) => setTfSampleText(e.target.value)}
-              />
-            </Col>
-            <Col span={12}>
-              <Typography.Text strong>试跑转换结果</Typography.Text>
-              <div className="code-block" style={{ minHeight: 158, maxHeight: 200, overflowY: "auto", marginTop: 6 }}>
-                {tfPreviewResult
-                  ? JSON.stringify(tfPreviewResult, null, 2)
-                  : "点击右下角「执行引擎试跑」查看真实输出结果"}
-              </div>
-            </Col>
-          </Row>
-          <Input
-            addonBefore="可选行过滤 WHERE"
-            placeholder="例如：status = 1 AND id > 100"
-            value={tfWhereExpr}
-            onChange={(e) => setTfWhereExpr(e.target.value)}
-          />
-        </Space>
       </Modal>
     </Space>
   );

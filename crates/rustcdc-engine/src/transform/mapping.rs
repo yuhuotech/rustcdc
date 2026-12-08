@@ -262,15 +262,23 @@ pub fn apply_field_mappings_with_options_at_tz(
 
     for m in mappings {
         let mut cell = if let Some(src_col) = m.source_column.as_deref().filter(|s| !s.is_empty()) {
-            let found = if let Some(idx_map) = &col_index {
+            let direct = if let Some(idx_map) = &col_index {
                 idx_map
                     .get(&src_col.to_ascii_lowercase())
                     .and_then(|&i| row.values.get(i))
+                    .cloned()
             } else {
-                row.get(src_col)
+                row.get(src_col).cloned()
             };
+            let found = direct.or_else(|| {
+                if src_col.contains('.') || src_col.contains('[') || src_col.starts_with('$') {
+                    row.get_path(src_col)
+                } else {
+                    None
+                }
+            });
             match found {
-                Some(v) => v.clone(),
+                Some(v) => v,
                 None if skip_absent_source_cols => continue,
                 None => CellValue::Null,
             }

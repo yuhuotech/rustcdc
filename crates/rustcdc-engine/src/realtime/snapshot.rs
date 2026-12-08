@@ -185,10 +185,9 @@ pub(super) async fn prepare_table_meta_with_cache(
         }
     };
 
-    let ddl_schema = if config.task_type == TaskType::SingleTable
-        && !config.target.field_mappings.is_empty()
-    {
-        project_realtime_single_table_schema(&source_schema, &config.target.field_mappings)
+    let eff_mappings = effective_realtime_table_mappings(config, override_cfg.as_ref());
+    let ddl_schema = if !eff_mappings.is_empty() {
+        project_realtime_single_table_schema(&source_schema, eff_mappings)
     } else {
         source_schema.clone()
     };
@@ -239,8 +238,7 @@ pub(super) async fn prepare_table_meta_with_cache(
                     || override_cfg
                         .as_ref()
                         .is_some_and(|o| !o.excluded_columns.is_empty())
-                    || (config.task_type == TaskType::SingleTable
-                        && !config.target.field_mappings.is_empty());
+                    || !eff_mappings.is_empty();
                 if cached.table_model.as_deref() == Some("UNIQUE_MOR") && may_need_partial_cols {
                     cached.table_model = dc
                         .confirm_table_model(&target_db, &target_table, cached.table_model.clone())
@@ -598,8 +596,11 @@ pub(super) async fn snapshot_single_table(
                         metrics_b.rows_read.fetch_add(count, Ordering::Relaxed);
                         let mut events = Vec::with_capacity(batch.len());
                         let now_ms = Utc::now().timestamp_millis();
-                        let apply_mappings = cfg_b.task_type == TaskType::SingleTable
-                            && !cfg_b.target.field_mappings.is_empty();
+                        let eff_mappings = effective_realtime_table_mappings(
+                            &cfg_b,
+                            meta_b.override_cfg.as_ref(),
+                        );
+                        let apply_mappings = !eff_mappings.is_empty();
                         let biz_dt = if apply_mappings {
                             current_biz_date_in_tz(&cfg_b.source.timezone)
                         } else {
@@ -610,7 +611,7 @@ pub(super) async fn snapshot_single_table(
                             let mapped_base = if apply_mappings {
                                 apply_field_mappings(
                                     &row,
-                                    &cfg_b.target.field_mappings,
+                                    eff_mappings,
                                     &biz_dt,
                                     &empty_params,
                                 )?
@@ -964,8 +965,11 @@ pub(super) async fn snapshot_single_table(
                         metrics_b.rows_read.fetch_add(count, Ordering::Relaxed);
                         let mut events = Vec::with_capacity(batch.len());
                         let now_ms = Utc::now().timestamp_millis();
-                        let apply_mappings = cfg_b.task_type == TaskType::SingleTable
-                            && !cfg_b.target.field_mappings.is_empty();
+                        let eff_mappings = effective_realtime_table_mappings(
+                            &cfg_b,
+                            meta_b.override_cfg.as_ref(),
+                        );
+                        let apply_mappings = !eff_mappings.is_empty();
                         let biz_dt = if apply_mappings {
                             current_biz_date_in_tz(&cfg_b.source.timezone)
                         } else {
@@ -976,7 +980,7 @@ pub(super) async fn snapshot_single_table(
                             let mapped_base = if apply_mappings {
                                 apply_field_mappings(
                                     &row,
-                                    &cfg_b.target.field_mappings,
+                                    eff_mappings,
                                     &biz_dt,
                                     &empty_params,
                                 )?

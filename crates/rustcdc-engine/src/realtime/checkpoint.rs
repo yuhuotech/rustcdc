@@ -433,6 +433,21 @@ pub(super) fn is_xsync_system_or_internal_column(name: &str, sys_meta: &SystemMe
     !pt_col.is_empty() && name.eq_ignore_ascii_case(pt_col)
 }
 
+pub(super) fn effective_realtime_table_mappings<'a>(
+    config: &'a RealtimeTaskConfig,
+    override_cfg: Option<&'a TableMappingOverride>,
+) -> &'a [rustcdc_protocol::FieldMappingItem] {
+    if let Some(ov) = override_cfg {
+        if !ov.field_mappings.is_empty() {
+            return &ov.field_mappings;
+        }
+    }
+    if config.task_type == TaskType::SingleTable && !config.target.field_mappings.is_empty() {
+        return &config.target.field_mappings;
+    }
+    &[]
+}
+
 /// Verifies whether a resumed table whose checkpoint is missing `source_columns` (legacy checkpoint
 /// or prior compact-upload loss) can be safely auto-repaired from the live source schema without
 /// risking column misalignment while replaying pending Binlog events.
@@ -462,10 +477,9 @@ pub(super) fn verify_legacy_schema_matches_target(
         return Err("目标表此前不存在或列定义为空，无法反向校验历史列结构".to_string());
     }
 
-    let ddl_schema = if config.task_type == TaskType::SingleTable
-        && !config.target.field_mappings.is_empty()
-    {
-        project_realtime_single_table_schema(source_schema, &config.target.field_mappings)
+    let eff_mappings = effective_realtime_table_mappings(config, override_cfg);
+    let ddl_schema = if !eff_mappings.is_empty() {
+        project_realtime_single_table_schema(source_schema, eff_mappings)
     } else {
         source_schema.clone()
     };

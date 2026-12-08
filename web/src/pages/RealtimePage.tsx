@@ -14,6 +14,7 @@ import {
   PlusOutlined,
   ReloadOutlined,
   StopOutlined,
+  SwapOutlined,
   SyncOutlined,
   ThunderboltOutlined,
   ToolOutlined,
@@ -49,6 +50,7 @@ import {
   Typography,
 } from "antd";
 import { api } from "../api/client";
+import { FieldMapperEditor, type FieldMappingRow } from "../components/FieldMapperEditor";
 import { MetricsChart } from "../components/MetricsChart";
 import { useAuth } from "../context/AuthContext";
 import { subscribeRunLogsStream, type StreamLogItem } from "../utils/sseLogs";
@@ -94,6 +96,7 @@ interface TableOverrideRow {
   buckets: string;
   excluded_columns: string;
   where_filter: string;
+  field_mappings: FieldMappingRow[];
 }
 
 interface AdvParamRow {
@@ -120,9 +123,11 @@ export const RealtimePage: React.FC = () => {
   const [form] = Form.useForm();
   const watchTaskType = Form.useWatch("task_type", form);
   const watchSourceDsId = Form.useWatch("source_ds_id", form);
+  const watchTargetDsId = Form.useWatch("target_ds_id", form);
   const watchScopeMode = Form.useWatch("scope_mode", form);
   const watchStartupMode = Form.useWatch("startup_mode", form);
   const watchSysMetaEnabled = Form.useWatch("sys_meta_enabled", form);
+  const watchCustomDbName = Form.useWatch("custom_db_name", form);
 
   // Interactive Catalog Picker in Step 2
   const [srcNamespaces, setSrcNamespaces] = useState<string[]>([]);
@@ -131,8 +136,10 @@ export const RealtimePage: React.FC = () => {
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [selectedTables, setSelectedTables] = useState<{ database: string; table: string }[]>([]);
 
-  // Step 3 table overrides & mapping preview
+  // Step 3 table overrides, global/per-table field mappings & mapping preview
   const [tableOverrides, setTableOverrides] = useState<TableOverrideRow[]>([]);
+  const [globalFieldMappings, setGlobalFieldMappings] = useState<FieldMappingRow[]>([]);
+  const [overrideMapperIdx, setOverrideMapperIdx] = useState<number | null>(null);
   const [previewItems, setPreviewItems] = useState<any[]>([]);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [batchCreating, setBatchCreating] = useState(false);
@@ -391,8 +398,9 @@ export const RealtimePage: React.FC = () => {
             : [],
           buckets: o.buckets?.trim() || null,
           where_filter: o.where_filter?.trim() || null,
+          field_mappings: (o.field_mappings || []).filter((m) => m.target_column?.trim()),
         })),
-      field_mappings: [],
+      field_mappings: globalFieldMappings.filter((m) => m.target_column?.trim()),
       advanced_params: targetAdv,
     };
   };
@@ -474,6 +482,8 @@ export const RealtimePage: React.FC = () => {
     setSrcTables([]);
     setSelectedTables([]);
     setTableOverrides([]);
+    setGlobalFieldMappings([]);
+    setOverrideMapperIdx(null);
     setPreviewItems([]);
     setAdvParams([]);
     form.resetFields();
@@ -558,8 +568,13 @@ export const RealtimePage: React.FC = () => {
         buckets: o.buckets || "",
         excluded_columns: (o.excluded_columns || []).join(","),
         where_filter: o.where_filter || "",
+        field_mappings: Array.isArray(o.field_mappings) ? o.field_mappings : [],
       })),
     );
+    setGlobalFieldMappings(
+      Array.isArray(c.target?.field_mappings) ? c.target.field_mappings : [],
+    );
+    setOverrideMapperIdx(null);
 
     const parsedAdv: AdvParamRow[] = [];
     for (const [scope, map] of [
@@ -1527,29 +1542,63 @@ export const RealtimePage: React.FC = () => {
 
             <Card
               size="small"
-              title={`单表定制覆写 (${tableOverrides.length})`}
+              title={`单表定制覆写与按表字段映射 (${tableOverrides.length})`}
               extra={
-                <Button
-                  size="small"
-                  icon={<PlusOutlined />}
-                  onClick={() =>
-                    setTableOverrides((prev) => [
-                      ...prev,
-                      {
-                        source_db: pickerNs || form.getFieldValue("source_db") || "",
-                        source_table: "",
-                        target_db: "",
-                        target_table: "",
-                        custom_primary_keys: "",
-                        buckets: "",
-                        excluded_columns: "",
-                        where_filter: "",
-                      },
-                    ])
-                  }
-                >
-                  添加单表覆写
-                </Button>
+                <Space size={6}>
+                  {selectedTables.length > 0 && (
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setTableOverrides((prev) => {
+                          const existing = new Set(
+                            prev.map((o) => `${o.source_db}.${o.source_table}`.toLowerCase()),
+                          );
+                          const additions: TableOverrideRow[] = selectedTables
+                            .filter(
+                              (t) =>
+                                !existing.has(`${t.database}.${t.table}`.toLowerCase()),
+                            )
+                            .map((t) => ({
+                              source_db: t.database,
+                              source_table: t.table,
+                              target_db: "",
+                              target_table: "",
+                              custom_primary_keys: "",
+                              buckets: "",
+                              excluded_columns: "",
+                              where_filter: "",
+                              field_mappings: [],
+                            }));
+                          return [...prev, ...additions];
+                        });
+                      }}
+                    >
+                      导入已选表 ({selectedTables.length})
+                    </Button>
+                  )}
+                  <Button
+                    size="small"
+                    icon={<PlusOutlined />}
+                    onClick={() =>
+                      setTableOverrides((prev) => [
+                        ...prev,
+                        {
+                          source_db: pickerNs || form.getFieldValue("source_db") || "",
+                          source_table: "",
+                          target_db: "",
+                          target_table: "",
+                          custom_primary_keys: "",
+                          buckets: "",
+                          excluded_columns: "",
+                          where_filter: "",
+                          field_mappings: [],
+                        },
+                      ])
+                    }
+                  >
+                    添加单表覆写
+                  </Button>
+                </Space>
               }
               style={{ marginBottom: 14 }}
             >
@@ -1656,6 +1705,21 @@ export const RealtimePage: React.FC = () => {
                       ),
                     },
                     {
+                      title: "字段映射",
+                      width: 112,
+                      render: (_: any, r: TableOverrideRow, i: number) => (
+                        <Button
+                          size="small"
+                          type={r.field_mappings?.length ? "primary" : "default"}
+                          ghost={Boolean(r.field_mappings?.length)}
+                          icon={<SwapOutlined />}
+                          onClick={() => setOverrideMapperIdx(i)}
+                        >
+                          {r.field_mappings?.length ? `已配 ${r.field_mappings.length} 列` : "配置映射"}
+                        </Button>
+                      ),
+                    },
+                    {
                       title: "",
                       width: 44,
                       render: (_: any, __: any, i: number) => (
@@ -1673,6 +1737,75 @@ export const RealtimePage: React.FC = () => {
                 />
               )}
             </Card>
+
+            <Card
+              size="small"
+              title={`全局字段映射与清洗（共 ${globalFieldMappings.length} 列；多表场景优先使用上方单表映射）`}
+              style={{ marginBottom: 14 }}
+            >
+              <FieldMapperEditor
+                compact
+                projectId={currentProjectId || undefined}
+                sourceDsId={watchSourceDsId}
+                sourceDb={selectedTables[0]?.database || pickerNs || form.getFieldValue("source_db") || "_default"}
+                sourceTable={selectedTables[0]?.table || srcTables[0] || ""}
+                sourceEngine={dataSources.find((d) => d.id === watchSourceDsId)?.engine_type}
+                targetDsId={watchTargetDsId}
+                targetDb={watchCustomDbName || selectedTables[0]?.database || pickerNs || "_default"}
+                targetTable={selectedTables[0]?.table || srcTables[0] || ""}
+                targetEngine={dataSources.find((d) => d.id === watchTargetDsId)?.engine_type}
+                value={globalFieldMappings}
+                onChange={setGlobalFieldMappings}
+              />
+            </Card>
+
+            {/* Per-Table Field Mapping Drawer */}
+            <Drawer
+              title={
+                overrideMapperIdx !== null && tableOverrides[overrideMapperIdx]
+                  ? `按表字段映射 - ${tableOverrides[overrideMapperIdx].source_db || "_default"}.${tableOverrides[overrideMapperIdx].source_table || "(未填表名)"}`
+                  : "按表字段映射"
+              }
+              open={overrideMapperIdx !== null}
+              width={960}
+              onClose={() => setOverrideMapperIdx(null)}
+              extra={
+                <Button type="primary" onClick={() => setOverrideMapperIdx(null)}>
+                  完成
+                </Button>
+              }
+            >
+              {overrideMapperIdx !== null && tableOverrides[overrideMapperIdx] && (
+                <FieldMapperEditor
+                  projectId={currentProjectId || undefined}
+                  sourceDsId={watchSourceDsId}
+                  sourceDb={tableOverrides[overrideMapperIdx].source_db || "_default"}
+                  sourceTable={tableOverrides[overrideMapperIdx].source_table}
+                  sourceEngine={dataSources.find((d) => d.id === watchSourceDsId)?.engine_type}
+                  targetDsId={watchTargetDsId}
+                  targetDb={
+                    tableOverrides[overrideMapperIdx].target_db ||
+                    watchCustomDbName ||
+                    tableOverrides[overrideMapperIdx].source_db ||
+                    "_default"
+                  }
+                  targetTable={
+                    tableOverrides[overrideMapperIdx].target_table ||
+                    tableOverrides[overrideMapperIdx].source_table
+                  }
+                  targetEngine={dataSources.find((d) => d.id === watchTargetDsId)?.engine_type}
+                  value={tableOverrides[overrideMapperIdx].field_mappings || []}
+                  onChange={(nextRows) => {
+                    setTableOverrides((prev) =>
+                      prev.map((row, idx) =>
+                        idx === overrideMapperIdx ? { ...row, field_mappings: nextRows } : row,
+                      ),
+                    );
+                  }}
+                  defaultWhereFilter={tableOverrides[overrideMapperIdx].where_filter || ""}
+                />
+              )}
+            </Drawer>
 
             <Card
               size="small"

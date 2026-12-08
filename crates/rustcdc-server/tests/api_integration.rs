@@ -581,17 +581,24 @@ async fn full_control_plane_and_agent_protocol_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(oapi["openapi"], "3.1.0");
 
-    // 14. Transform & RowFilter dry-run preview
+    // 14. Transform & RowFilter dry-run preview (including nested ES/MongoDB document paths)
     let (st, tf_res) = send_json(
         &app,
         Method::POST,
         &format!("/api/v1/projects/{}/transform/preview", pid),
         Some(&admin_token),
         Some(json!({
-            "sample_row": { "phone": " 13800138000 ", "status": 1 },
+            "sample_row": {
+                "phone": " 13800138000 ",
+                "status": 1,
+                "user": { "address": { "city": "Shanghai" } },
+                "items": [{ "sku": "sku-88" }]
+            },
             "where_filter": "status = 1",
             "field_mappings": [
-                { "source_column": "phone", "target_column": "masked_phone", "transform": "trim|mask_phone" }
+                { "source_column": "phone", "target_column": "masked_phone", "transform": "trim|mask_phone" },
+                { "source_column": "user.address.city", "target_column": "city" },
+                { "source_column": "items[0].sku", "target_column": "first_sku", "transform": "upper" }
             ]
         })),
     )
@@ -599,6 +606,8 @@ async fn full_control_plane_and_agent_protocol_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tf_res["matched_filter"], true);
     assert_eq!(tf_res["output_row"]["masked_phone"], "138****8000");
+    assert_eq!(tf_res["output_row"]["city"], "Shanghai");
+    assert_eq!(tf_res["output_row"]["first_sku"], "SKU-88");
 
     // 15. Data source template export & batch import
     let (st, ds_exp) = send_json(

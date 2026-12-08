@@ -584,3 +584,72 @@ fn estimate_row_bytes_and_filter_referenced_columns_behave_deterministically() {
     assert!(cols.iter().any(|c| c.eq_ignore_ascii_case("status")));
     assert!(cols.iter().any(|c| c.eq_ignore_ascii_case("score")));
 }
+
+#[test]
+fn apply_field_mappings_supports_nested_es_mongo_paths_and_transforms() {
+    let row = RowRecord {
+        columns: vec!["_id".into(), "user".into(), "items".into()],
+        values: vec![
+            CellValue::String("65f0a1".into()),
+            CellValue::Json(serde_json::json!({
+                "name": "  alice ",
+                "phone": "13812345678",
+                "address": { "city": "Beijing" }
+            })),
+            CellValue::Json(serde_json::json!([
+                { "sku": "sku-99", "qty": 3 }
+            ])),
+        ],
+    };
+    let mappings = vec![
+        FieldMappingItem {
+            source_column: Some("_id".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "doc_id".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("user.name".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "user_name".into(),
+            target_type: None,
+            transform: Some("trim|upper".into()),
+        },
+        FieldMappingItem {
+            source_column: Some("$.user.phone".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "user_phone_masked".into(),
+            target_type: None,
+            transform: Some("mask_phone".into()),
+        },
+        FieldMappingItem {
+            source_column: Some("user.address.city".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "city".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("items[0].sku".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "first_sku".into(),
+            target_type: None,
+            transform: Some("upper".into()),
+        },
+    ];
+    let mapped = apply_field_mappings(&row, &mappings, "20261208", &BTreeMap::new()).unwrap();
+    assert_eq!(mapped.get("doc_id"), Some(&CellValue::String("65f0a1".into())));
+    assert_eq!(mapped.get("user_name"), Some(&CellValue::String("ALICE".into())));
+    assert_eq!(
+        mapped.get("user_phone_masked"),
+        Some(&CellValue::String("138****5678".into()))
+    );
+    assert_eq!(mapped.get("city"), Some(&CellValue::String("Beijing".into())));
+    assert_eq!(mapped.get("first_sku"), Some(&CellValue::String("SKU-99".into())));
+}

@@ -59,7 +59,7 @@ const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
   mysql: ["charset", "server_id"],
   doris: ["stream_load_format", "be_http_hosts"],
   postgres: ["cdc_mode", "replication_slot", "publication_name", "watermark_column"],
-  clickhouse: ["table_engine", "compress", "soft_delete_column", "watermark_column"],
+  clickhouse: ["table_engine", "cluster_name", "compress", "soft_delete_column", "watermark_column"],
   hdfs: [
     "base_path",
     "namenode_ha_hosts",
@@ -71,7 +71,7 @@ const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
     "datanode_host_override",
   ],
   snowflake: ["account", "warehouse", "role", "schema", "token_type"],
-  elasticsearch: ["index_prefix", "api_key"],
+  elasticsearch: ["index_prefix", "api_key", "partial_update"],
   kafka: ["brokers", "sasl_mechanism", "sasl_username", "sasl_password", "codec"],
   mongodb: ["mongo_uri", "replica_set", "auth_source"],
   cos: ["region", "bucket", "format", "path_style"],
@@ -569,6 +569,16 @@ export const DataSourcesPage: React.FC = () => {
                   <Input.Password placeholder="加密存储" />
                 </Form.Item>
               </Col>
+              <Col span={24}>
+                <Form.Item
+                  name="ex_partial_update"
+                  label="UPDATE 事件使用 ES 局部更新（update + doc_as_upsert，避免覆盖未同步字段）"
+                  valuePropName="checked"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Switch />
+                </Form.Item>
+              </Col>
             </Row>
           </Card>
         );
@@ -729,13 +739,18 @@ export const DataSourcesPage: React.FC = () => {
                   <Switch />
                 </Form.Item>
               </Col>
-              <Col span={12}>
-                <Form.Item name="ex_soft_delete_column" label="软删标记列（可选，如 _is_deleted）">
-                  <Input placeholder="配置后 DELETE 走高频追加写而非 Mutation" />
+              <Col span={8}>
+                <Form.Item name="ex_cluster_name" label="分布式集群名 (ON CLUSTER，可选)">
+                  <Input placeholder="例如：default_cluster" />
                 </Form.Item>
               </Col>
-              <Col span={12}>
-                <Form.Item name="ex_watermark_column" label="实时增量水位线列（作为源端时）">
+              <Col span={8}>
+                <Form.Item name="ex_soft_delete_column" label="软删标记列（可选，如 _is_deleted）">
+                  <Input placeholder="DELETE 走高频追加写" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_watermark_column" label="增量水位线列（作为源端时）">
                   <Input placeholder="例如：updated_at" />
                 </Form.Item>
               </Col>

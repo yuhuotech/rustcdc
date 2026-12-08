@@ -124,9 +124,23 @@ pub(crate) async fn run_generic_offline_pipeline(
     } else {
         let mut set = Vec::new();
         for m in &config.field_mappings {
-            if let Some(sc) = m.source_column.as_deref().filter(|s| !s.is_empty()) {
-                if !set.iter().any(|x: &String| x.eq_ignore_ascii_case(sc)) {
-                    set.push(sc.to_string());
+            if let Some(sc) = m.source_column.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let is_nested_path = sc.contains('.') || sc.contains('[') || sc.starts_with('$');
+                let col_to_read = if is_nested_path
+                    && source_ds.engine_type != EngineType::Elasticsearch
+                {
+                    // For MongoDB/SQL/Kafka/HDFS, fetch the top-level root column/document so
+                    // `RowRecord::get_path` can traverse nested objects & arrays cleanly.
+                    rustcdc_protocol::extract_root_column_name(sc)
+                } else {
+                    sc.strip_prefix("$.")
+                        .or_else(|| sc.strip_prefix('$'))
+                        .unwrap_or(sc)
+                };
+                if !col_to_read.is_empty()
+                    && !set.iter().any(|x: &String| x.eq_ignore_ascii_case(col_to_read))
+                {
+                    set.push(col_to_read.to_string());
                 }
             }
         }

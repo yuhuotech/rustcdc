@@ -132,6 +132,34 @@ pub(crate) fn split_bulk_items_by_unique_id(items: Vec<BulkPendingItem>) -> Vec<
     split_bulk_items(items, usize::MAX)
 }
 
+/// Inserts a JSON value into a nested JSON object tree when `path` contains dots (e.g. `user.name`).
+pub fn insert_nested_json_path(obj: &mut Map<String, JsonValue>, path: &str, val: JsonValue) {
+    if !path.contains('.') {
+        obj.insert(path.to_string(), val);
+        return;
+    }
+    let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 {
+        obj.insert(path.to_string(), val);
+        return;
+    }
+    let mut cur = obj;
+    for seg in &parts[..parts.len() - 1] {
+        let entry = cur
+            .entry((*seg).to_string())
+            .or_insert_with(|| JsonValue::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = JsonValue::Object(Map::new());
+        }
+        if let Some(sub) = entry.as_object_mut() {
+            cur = sub;
+        } else {
+            return;
+        }
+    }
+    cur.insert(parts[parts.len() - 1].to_string(), val);
+}
+
 #[async_trait]
 impl BatchSink for ElasticsearchConnector {
     async fn prepare_target(
@@ -248,20 +276,46 @@ impl BatchSink for ElasticsearchConnector {
                 continue;
             }
 
-            let meta = match &doc_id {
-                Some(id) => serde_json::json!({ "index": { "_index": index, "_id": id } }),
-                None => serde_json::json!({ "index": { "_index": index } }),
-            };
-            let mut chunk = serde_json::to_string(&meta)?;
-            chunk.push('\n');
+            let partial_update = self
+                .ds
+                .extra_config
+                .get("partial_update")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let mut doc = Map::with_capacity(row.columns.len());
             for (c, v) in row.columns.iter().zip(row.values.iter()) {
                 if c == "_id" || c == "_index" {
                     continue;
                 }
-                doc.insert(c.clone(), v.to_json_value());
+                insert_nested_json_path(&mut doc, c, v.to_json_value());
             }
+
+            if partial_update && *op == DmlOp::Update && doc_id.is_some() {
+                let id = doc_id.as_ref().unwrap();
+                let meta = serde_json::json!({ "update": { "_index": index, "_id": id } });
+                let mut chunk = serde_json::to_string(&meta)?;
+                chunk.push('\n');
+                let body = serde_json::json!({
+                    "doc": JsonValue::Object(doc),
+                    "doc_as_upsert": true
+                });
+                chunk.push_str(&serde_json::to_string(&body)?);
+                chunk.push('\n');
+                to_send.push(BulkPendingItem {
+                    event_idx: orig_idx,
+                    doc_id,
+                    ndjson_chunk: chunk,
+                });
+                continue;
+            }
+
+            let meta = match &doc_id {
+                Some(id) => serde_json::json!({ "index": { "_index": index, "_id": id } }),
+                None => serde_json::json!({ "index": { "_index": index } }),
+            };
+            let mut chunk = serde_json::to_string(&meta)?;
+            chunk.push('\n');
             chunk.push_str(&serde_json::to_string(&JsonValue::Object(doc))?);
             chunk.push('\n');
             to_send.push(BulkPendingItem {

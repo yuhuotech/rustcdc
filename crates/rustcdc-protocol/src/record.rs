@@ -173,6 +173,43 @@ impl RowRecord {
             .and_then(|idx| self.values.get(idx))
     }
 
+    /// Resolves either a top-level column or a nested path expression such as
+    /// `user.profile.city`, `$.user.name`, `items[0].sku`, or `items.0.sku` across
+    /// `CellValue::Map`, `CellValue::Json`, `CellValue::Array`, and JSON-encoded strings.
+    pub fn get_path(&self, path: &str) -> Option<CellValue> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Fast path: exact match (covers both flat columns and already-flattened dotted keys like ES `user.name`)
+        if let Some(v) = self.get(trimmed) {
+            return Some(v.clone());
+        }
+        let normalized = trimmed
+            .strip_prefix("$.")
+            .or_else(|| trimmed.strip_prefix('$'))
+            .unwrap_or(trimmed)
+            .trim_start_matches('.');
+        if normalized.is_empty() {
+            return None;
+        }
+        if let Some(v) = self.get(normalized) {
+            return Some(v.clone());
+        }
+        let tokens = parse_path_tokens(normalized);
+        if tokens.is_empty() {
+            return None;
+        }
+        let PathToken::Key(root_key) = &tokens[0] else {
+            return None;
+        };
+        let mut cur = self.get(root_key)?.clone();
+        for tok in &tokens[1..] {
+            cur = descend_cell(cur, tok)?;
+        }
+        Some(cur)
+    }
+
     /// Distinguishes `Null` / missing columns (`None`) from empty string `""` (`Some("")`)
     /// so primary-key folding never collides null and empty keys.
     pub fn primary_key_tuple(&self, pk_cols: &[String]) -> Vec<Option<String>> {
@@ -180,6 +217,163 @@ impl RowRecord {
             .iter()
             .map(|pk| self.get(pk).and_then(|v| v.to_display_string()))
             .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathToken {
+    Key(String),
+    Index(usize),
+}
+
+fn parse_path_tokens(path: &str) -> Vec<PathToken> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = path.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '.' => {
+                if !cur.is_empty() {
+                    out.push(PathToken::Key(std::mem::take(&mut cur)));
+                }
+            }
+            '[' => {
+                if !cur.is_empty() {
+                    out.push(PathToken::Key(std::mem::take(&mut cur)));
+                }
+                let mut idx_buf = String::new();
+                for inner in chars.by_ref() {
+                    if inner == ']' {
+                        break;
+                    }
+                    idx_buf.push(inner);
+                }
+                let trimmed = idx_buf.trim().trim_matches('\'').trim_matches('"');
+                if let Ok(idx) = trimmed.parse::<usize>() {
+                    out.push(PathToken::Index(idx));
+                } else if !trimmed.is_empty() {
+                    out.push(PathToken::Key(trimmed.to_string()));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(PathToken::Key(cur));
+    }
+    out
+}
+
+fn descend_json(val: &JsonValue, tok: &PathToken) -> Option<CellValue> {
+    match (val, tok) {
+        (JsonValue::Object(map), PathToken::Key(k)) => map
+            .get(k)
+            .or_else(|| map.iter().find(|(ek, _)| ek.eq_ignore_ascii_case(k)).map(|(_, v)| v))
+            .cloned()
+            .map(CellValue::from_json_value),
+        (JsonValue::Array(arr), PathToken::Index(idx)) => {
+            arr.get(*idx).cloned().map(CellValue::from_json_value)
+        }
+        (JsonValue::Array(arr), PathToken::Key(k)) => k
+            .parse::<usize>()
+            .ok()
+            .and_then(|idx| arr.get(idx))
+            .cloned()
+            .map(CellValue::from_json_value),
+        _ => None,
+    }
+}
+
+fn descend_cell(cell: CellValue, tok: &PathToken) -> Option<CellValue> {
+    match cell {
+        CellValue::Map(map) => match tok {
+            PathToken::Key(k) => map
+                .get(k)
+                .or_else(|| map.iter().find(|(ek, _)| ek.eq_ignore_ascii_case(k)).map(|(_, v)| v))
+                .cloned(),
+            PathToken::Index(_) => None,
+        },
+        CellValue::Array(arr) => match tok {
+            PathToken::Index(idx) => arr.into_iter().nth(*idx),
+            PathToken::Key(k) => k.parse::<usize>().ok().and_then(|idx| arr.into_iter().nth(idx)),
+        },
+        CellValue::Json(j) => descend_json(&j, tok),
+        CellValue::String(s) => {
+            let t = s.trim();
+            if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'))
+            {
+                let parsed: JsonValue = serde_json::from_str(t).ok()?;
+                descend_json(&parsed, tok)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts the top-level root column name from a potentially nested path expression
+/// (e.g. `$.user.profile.city` -> `user`, `items[0].sku` -> `items`).
+pub fn extract_root_column_name(path: &str) -> &str {
+    let trimmed = path.trim();
+    let stripped = trimmed
+        .strip_prefix("$.")
+        .or_else(|| trimmed.strip_prefix('$'))
+        .unwrap_or(trimmed)
+        .trim_start_matches('.');
+    match stripped.find(['.', '[']) {
+        Some(idx) if idx > 0 => &stripped[..idx],
+        _ => stripped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_record_get_path_extracts_nested_map_json_array_and_json_string() {
+        let mut addr = BTreeMap::new();
+        addr.insert("city".to_string(), CellValue::String("Shanghai".to_string()));
+        let mut user = BTreeMap::new();
+        user.insert("name".to_string(), CellValue::String("Alice".to_string()));
+        user.insert("addr".to_string(), CellValue::Map(addr));
+
+        let row = RowRecord {
+            columns: vec![
+                "_id".into(),
+                "user".into(),
+                "items".into(),
+                "raw_meta".into(),
+                "flat.dotted".into(),
+            ],
+            values: vec![
+                CellValue::String("doc-1".into()),
+                CellValue::Map(user),
+                CellValue::Json(serde_json::json!([
+                    { "sku": "SKU-001", "price": 99 },
+                    { "sku": "SKU-002", "price": 199 }
+                ])),
+                CellValue::String(r#"{"channel":{"code":"wechat"}}"#.into()),
+                CellValue::Int(42),
+            ],
+        };
+
+        assert_eq!(row.get_path("_id"), Some(CellValue::String("doc-1".into())));
+        assert_eq!(row.get_path("user.name"), Some(CellValue::String("Alice".into())));
+        assert_eq!(row.get_path("$.user.addr.city"), Some(CellValue::String("Shanghai".into())));
+        assert_eq!(row.get_path("items[0].sku"), Some(CellValue::String("SKU-001".into())));
+        assert_eq!(row.get_path("items.1.price"), Some(CellValue::Int(199)));
+        assert_eq!(
+            row.get_path("raw_meta.channel.code"),
+            Some(CellValue::String("wechat".into()))
+        );
+        assert_eq!(row.get_path("flat.dotted"), Some(CellValue::Int(42)));
+        assert_eq!(row.get_path("user.nonexistent"), None);
+
+        assert_eq!(extract_root_column_name("$.user.addr.city"), "user");
+        assert_eq!(extract_root_column_name("items[0].sku"), "items");
+        assert_eq!(extract_root_column_name("_id"), "_id");
     }
 }
 

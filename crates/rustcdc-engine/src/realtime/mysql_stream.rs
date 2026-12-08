@@ -585,13 +585,15 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                     let now_ms = Utc::now().timestamp_millis();
                                     metrics_m.record_source_event(ev.event_ts_ms, now_ms);
 
-                                    let mapped_base = if cfg_m.task_type == TaskType::SingleTable
-                                        && !cfg_m.target.field_mappings.is_empty()
-                                    {
+                                    let eff_mappings = effective_realtime_table_mappings(
+                                        &cfg_m,
+                                        meta.override_cfg.as_ref(),
+                                    );
+                                    let mapped_base = if !eff_mappings.is_empty() {
                                         let biz_dt = current_biz_date_in_tz(&cfg_m.source.timezone);
                                         apply_field_mappings_with_options(
                                             &filtered_row,
-                                            &cfg_m.target.field_mappings,
+                                            eff_mappings,
                                             &biz_dt,
                                             &BTreeMap::new(),
                                             effective_op == DmlOp::Update

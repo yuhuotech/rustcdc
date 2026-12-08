@@ -157,6 +157,17 @@ impl ClickhouseConnector {
         format!("{}.{}", escape_ch_ident(&db), escape_ch_ident(&res.name))
     }
 
+    fn on_cluster_clause(&self) -> String {
+        self.ds
+            .extra_config
+            .get("cluster_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!(" ON CLUSTER {}", escape_ch_ident(c)))
+            .unwrap_or_default()
+    }
+
     fn build_request(&self, extra_params: &[(&str, &str)]) -> reqwest::RequestBuilder {
         let mut url = url::Url::parse(&self.base_url).expect("valid ClickHouse base URL");
         {
@@ -503,13 +514,20 @@ impl CatalogClient for ClickhouseConnector {
         opts: &CreateTableOptions,
     ) -> Result<()> {
         let db = self.resolve_database(resource);
-        let create_db = format!("CREATE DATABASE IF NOT EXISTS {}", escape_ch_ident(&db));
+        let on_cluster = self.on_cluster_clause();
+        let create_db = format!("CREATE DATABASE IF NOT EXISTS {}{}", escape_ch_ident(&db), on_cluster);
         self.execute_sql(&create_db).await?;
         let mut ch_opts = opts.clone();
         ch_opts.target_engine = EngineType::Clickhouse;
         ch_opts.target_db = db;
         ch_opts.target_table = resource.name.clone();
         let mut ddl = build_create_table_ddl(source_schema, &ch_opts).ddl;
+        if !on_cluster.is_empty() {
+            let prefix = format!("CREATE TABLE IF NOT EXISTS {}", self.fq_table(resource));
+            if ddl.starts_with(&prefix) {
+                ddl = ddl.replacen(&prefix, &format!("{}{}", prefix, on_cluster), 1);
+            }
+        }
         if let Some(engine_override) = self
             .ds
             .extra_config
@@ -721,7 +739,11 @@ impl BatchSink for ClickhouseConnector {
             self.execute_sql(sql).await?;
         }
         if truncate_before_write {
-            let sql = format!("TRUNCATE TABLE IF EXISTS {}", self.fq_table(resource));
+            let sql = format!(
+                "TRUNCATE TABLE IF EXISTS {}{}",
+                self.fq_table(resource),
+                self.on_cluster_clause()
+            );
             self.execute_sql(&sql).await?;
         }
         Ok(())
@@ -884,11 +906,13 @@ impl BatchSink for ClickhouseConnector {
         let db = self.resolve_database(target);
         let stg_name = build_ch_staging_table_name(&target.name, run_id);
         let stg_res = ResourceId::new(&db, &stg_name);
-        self.execute_sql(&format!("DROP TABLE IF EXISTS {}", self.fq_table(&stg_res)))
+        let on_cluster = self.on_cluster_clause();
+        self.execute_sql(&format!("DROP TABLE IF EXISTS {}{}", self.fq_table(&stg_res), on_cluster))
             .await?;
         self.execute_sql(&format!(
-            "CREATE TABLE {} AS {}",
+            "CREATE TABLE {}{} AS {}",
             self.fq_table(&stg_res),
+            on_cluster,
             self.fq_table(target)
         ))
         .await?;
@@ -905,14 +929,16 @@ impl BatchSink for ClickhouseConnector {
         staging: &ResourceId,
         post_sql: Option<&str>,
     ) -> Result<()> {
+        let on_cluster = self.on_cluster_clause();
         let exchange_sql = format!(
-            "EXCHANGE TABLES {} AND {}",
+            "EXCHANGE TABLES {} AND {}{}",
             self.fq_table(target),
-            self.fq_table(staging)
+            self.fq_table(staging),
+            on_cluster
         );
         self.execute_sql(&exchange_sql).await?;
         let _ = self
-            .execute_sql(&format!("DROP TABLE IF EXISTS {}", self.fq_table(staging)))
+            .execute_sql(&format!("DROP TABLE IF EXISTS {}{}", self.fq_table(staging), on_cluster))
             .await;
         if let Some(sql) = post_sql.map(str::trim).filter(|s| !s.is_empty()) {
             self.execute_sql(sql).await?;
@@ -926,7 +952,11 @@ impl BatchSink for ClickhouseConnector {
         staging: &ResourceId,
     ) -> Result<()> {
         let _ = self
-            .execute_sql(&format!("DROP TABLE IF EXISTS {}", self.fq_table(staging)))
+            .execute_sql(&format!(
+                "DROP TABLE IF EXISTS {}{}",
+                self.fq_table(staging),
+                self.on_cluster_clause()
+            ))
             .await;
         Ok(())
     }

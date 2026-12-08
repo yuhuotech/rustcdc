@@ -1182,22 +1182,7 @@ async fn preview_transform(
     let mut vals = Vec::with_capacity(body.sample_row.len());
     for (k, v) in body.sample_row {
         cols.push(k);
-        let cell = match v {
-            Value::Null => rustcdc_protocol::CellValue::Null,
-            Value::Bool(b) => rustcdc_protocol::CellValue::Bool(b),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    rustcdc_protocol::CellValue::Int(i)
-                } else if let Some(u) = n.as_u64() {
-                    rustcdc_protocol::CellValue::UInt(u)
-                } else {
-                    rustcdc_protocol::CellValue::Float(n.as_f64().unwrap_or(0.0))
-                }
-            }
-            Value::String(s) => rustcdc_protocol::CellValue::String(s),
-            other => rustcdc_protocol::CellValue::String(other.to_string()),
-        };
-        vals.push(cell);
+        vals.push(rustcdc_protocol::CellValue::from_json_value(v));
     }
     let input_row = rustcdc_protocol::RowRecord {
         columns: cols,

@@ -674,3 +674,44 @@ fn mongodb_pre_snapshot_operation_time_anchor_roundtrips_and_rejects_invalid_off
         MongoStartPosition::ResumeToken(_)
     ));
 }
+
+#[test]
+fn mongodb_nested_schema_flattening_and_dot_path_row_doc_roundtrip() {
+    let sample = doc! {
+        "_id": "u1",
+        "user": {
+            "name": "Alice",
+            "profile": { "city": "Shenzhen", "level": 5i32 }
+        }
+    };
+    let types = infer_mongo_field_types(&[sample.clone()]);
+    assert_eq!(types.get("user").map(String::as_str), Some("object"));
+    assert_eq!(types.get("user.name").map(String::as_str), Some("string"));
+    assert_eq!(types.get("user.profile.city").map(String::as_str), Some("string"));
+    assert_eq!(types.get("user.profile.level").map(String::as_str), Some("int"));
+
+    let projected = doc_to_row(
+        &sample,
+        &[
+            "_id".into(),
+            "user.name".into(),
+            "user.profile.city".into(),
+            "user.profile.level".into(),
+        ],
+    );
+    assert_eq!(projected.get("user.name"), Some(&CellValue::String("Alice".into())));
+    assert_eq!(
+        projected.get("user.profile.city"),
+        Some(&CellValue::String("Shenzhen".into()))
+    );
+    assert_eq!(projected.get("user.profile.level"), Some(&CellValue::Int(5)));
+
+    // Writing dotted columns back reconstructs nested BSON objects
+    let rebuilt = row_to_doc(&projected).unwrap();
+    let user_doc = rebuilt.get_document("user").unwrap();
+    assert_eq!(user_doc.get_str("name").unwrap(), "Alice");
+    assert_eq!(
+        user_doc.get_document("profile").unwrap().get_str("city").unwrap(),
+        "Shenzhen"
+    );
+}

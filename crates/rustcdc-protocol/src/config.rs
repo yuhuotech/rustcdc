@@ -406,6 +406,9 @@ pub struct TableMappingOverride {
     pub buckets: Option<String>,
     #[serde(default)]
     pub where_filter: Option<String>,
+    /// Per-table explicit field mappings (overrides global `target.field_mappings` for this table).
+    #[serde(default)]
+    pub field_mappings: Vec<FieldMappingItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

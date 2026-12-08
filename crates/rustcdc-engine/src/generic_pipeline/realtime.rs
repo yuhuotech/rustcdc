@@ -244,6 +244,7 @@ pub async fn run_generic_realtime_pipeline(
         TableSchema,
         Option<RowFilterExpr>,
         Vec<String>,
+        Vec<rustcdc_protocol::FieldMappingItem>,
     );
     let mut target_schemas: HashMap<String, GenericTargetEntry> = HashMap::new();
     for res in &resources {
@@ -311,8 +312,12 @@ pub async fn run_generic_realtime_pipeline(
         let excl_cols = table_ov
             .map(|o| o.excluded_columns.clone())
             .unwrap_or_default();
-        let ddl_schema = if !config.target.field_mappings.is_empty() {
-            project_schema_for_mappings(&src_schema, &config.target.field_mappings)
+        let eff_mappings = table_ov
+            .filter(|o| !o.field_mappings.is_empty())
+            .map(|o| o.field_mappings.clone())
+            .unwrap_or_else(|| config.target.field_mappings.clone());
+        let ddl_schema = if !eff_mappings.is_empty() {
+            project_schema_for_mappings(&src_schema, &eff_mappings)
         } else {
             src_schema.clone()
         };
@@ -379,6 +384,7 @@ pub async fn run_generic_realtime_pipeline(
                 tgt_schema,
                 row_filter,
                 excl_cols,
+                eff_mappings,
             ),
         );
     }
@@ -541,7 +547,7 @@ pub async fn run_generic_realtime_pipeline(
                     if events.is_empty() {
                         continue;
                     }
-                    let Some((cp_key, src_res, tgt_res, tgt_schema, _, _)) =
+                    let Some((cp_key, src_res, tgt_res, tgt_schema, _, _, _)) =
                         target_schemas_arc.get(&tkey)
                     else {
                         continue;
@@ -801,7 +807,7 @@ pub async fn run_generic_realtime_pipeline(
                     break;
                 }
                 let lookup_key = generic_table_lookup_key(&res.namespace, &res.name);
-                let Some((cp_key, _src_res, tgt_res, tgt_schema, row_filter, excl_cols)) =
+                let Some((cp_key, _src_res, tgt_res, tgt_schema, row_filter, excl_cols, table_mappings)) =
                     target_schemas_arc.get(&lookup_key)
                 else {
                     continue;
@@ -843,6 +849,7 @@ pub async fn run_generic_realtime_pipeline(
                     let cfg_c = config.clone();
                     let row_filter_c = row_filter.clone();
                     let excl_cols_c = excl_cols.clone();
+                    let table_mappings_c = table_mappings.clone();
                     let rows_read_c = rows_read.clone();
                     let rows_written_c = rows_written.clone();
                     let bytes_written_c = bytes_written.clone();
@@ -861,6 +868,7 @@ pub async fn run_generic_realtime_pipeline(
                             let cfg_c = cfg_c.clone();
                             let row_filter_c = row_filter_c.clone();
                             let excl_cols_c = excl_cols_c.clone();
+                            let table_mappings_c = table_mappings_c.clone();
                             let rows_read_c = rows_read_c.clone();
                             let rows_written_c = rows_written_c.clone();
                             let bytes_written_c = bytes_written_c.clone();
@@ -895,8 +903,36 @@ pub async fn run_generic_realtime_pipeline(
                                     } else {
                                         row
                                     };
+                                    let mapped_row = if !table_mappings_c.is_empty() {
+                                        let filtered_mappings: Vec<_> = if excl_cols_c.is_empty() {
+                                            table_mappings_c.clone()
+                                        } else {
+                                            table_mappings_c
+                                                .iter()
+                                                .filter(|m| {
+                                                    !m.source_column.as_deref().is_some_and(|sc| {
+                                                        excl_cols_c
+                                                            .iter()
+                                                            .any(|ex| ex.eq_ignore_ascii_case(sc))
+                                                    })
+                                                })
+                                                .cloned()
+                                                .collect()
+                                        };
+                                        apply_field_mappings_with_options_at_tz(
+                                            &pre_row,
+                                            &filtered_mappings,
+                                            "",
+                                            None,
+                                            &BTreeMap::new(),
+                                            false,
+                                            eff_tz,
+                                        )?
+                                    } else {
+                                        pre_row
+                                    };
                                     let Some(prepared) = prepare_realtime_target_row_with_ds(
-                                        &pre_row,
+                                        &mapped_row,
                                         Some(src_ds_id),
                                         &src_db,
                                         &src_tbl,
@@ -1222,7 +1258,7 @@ pub async fn run_generic_realtime_pipeline(
                         }
                         return Ok(());
                     };
-                    if let Some((_, _, _, tgt_schema, row_filter, excl_cols)) =
+                    if let Some((_, _, _, tgt_schema, row_filter, excl_cols, table_mappings)) =
                         target_schemas_m.get(&key)
                     {
                         let (eff_op, raw_row) = if let Some(rf) = row_filter {
@@ -1317,13 +1353,11 @@ pub async fn run_generic_realtime_pipeline(
                         } else {
                             cfg_m.source.timezone.as_str()
                         };
-                        let mapped = if !cfg_m.target.field_mappings.is_empty() {
+                        let mapped = if !table_mappings.is_empty() {
                             let filtered_mappings: Vec<_> = if excl_cols.is_empty() {
-                                cfg_m.target.field_mappings.clone()
+                                table_mappings.clone()
                             } else {
-                                cfg_m
-                                    .target
-                                    .field_mappings
+                                table_mappings
                                     .iter()
                                     .filter(|m| {
                                         !m.source_column.as_deref().is_some_and(|sc| {

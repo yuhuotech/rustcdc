@@ -241,6 +241,55 @@ pub fn prepare_mongo_write_doc(
     Ok((doc, key_val))
 }
 
+/// Looks up a field or dot-separated nested path (e.g. `user.profile.city`) inside a BSON Document.
+pub fn get_bson_path<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
+    if let Some(direct) = doc.get(path) {
+        return Some(direct);
+    }
+    let mut cur_doc = doc;
+    let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        let val = cur_doc.get(*part)?;
+        if idx + 1 == parts.len() {
+            return Some(val);
+        }
+        match val {
+            Bson::Document(sub) => cur_doc = sub,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Inserts a BSON value into a nested document structure when `path` contains dots (e.g. `user.name`).
+pub fn insert_nested_bson_path(doc: &mut Document, path: &str, val: Bson) {
+    if !path.contains('.') {
+        doc.insert(path.to_string(), val);
+        return;
+    }
+    let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 {
+        doc.insert(path.to_string(), val);
+        return;
+    }
+    let mut cur = doc;
+    for seg in &parts[..parts.len() - 1] {
+        let needs_doc = !matches!(cur.get(*seg), Some(Bson::Document(_)));
+        if needs_doc {
+            cur.insert((*seg).to_string(), Bson::Document(Document::new()));
+        }
+        if let Some(Bson::Document(sub)) = cur.get_mut(*seg) {
+            cur = sub;
+        } else {
+            return;
+        }
+    }
+    cur.insert(parts[parts.len() - 1].to_string(), val);
+}
+
 pub fn doc_to_row(doc: &Document, columns: &[String]) -> RowRecord {
     if columns.is_empty() {
         let mut cols = Vec::with_capacity(doc.len());
@@ -256,7 +305,7 @@ pub fn doc_to_row(doc: &Document, columns: &[String]) -> RowRecord {
     }
     let vals = columns
         .iter()
-        .map(|c| doc.get(c).map(bson_to_cell).unwrap_or(CellValue::Null))
+        .map(|c| get_bson_path(doc, c).map(bson_to_cell).unwrap_or(CellValue::Null))
         .collect();
     RowRecord {
         columns: columns.to_vec(),
@@ -267,7 +316,7 @@ pub fn doc_to_row(doc: &Document, columns: &[String]) -> RowRecord {
 pub fn row_to_doc(row: &RowRecord) -> Result<Document> {
     let mut d = Document::new();
     for (c, v) in row.columns.iter().zip(row.values.iter()) {
-        d.insert(c.clone(), cell_to_bson(v)?);
+        insert_nested_bson_path(&mut d, c, cell_to_bson(v)?);
     }
     Ok(d)
 }
@@ -288,18 +337,38 @@ fn bson_type_name(val: &Bson) -> &'static str {
     }
 }
 
-/// Samples actual field BSON types (including `_id`) from documents first, only falling back
-/// to `"objectId"` for `_id` when no non-null `_id` was observed (e.g. empty collection).
+fn collect_mongo_doc_fields(
+    prefix: &str,
+    doc: &Document,
+    depth: usize,
+    out: &mut BTreeMap<String, String>,
+) {
+    const MAX_DEPTH: usize = 5;
+    for (k, v) in doc {
+        if matches!(v, Bson::Null | Bson::Undefined) {
+            continue;
+        }
+        let full_key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{}.{}", prefix, k)
+        };
+        out.entry(full_key.clone())
+            .or_insert_with(|| bson_type_name(v).to_string());
+        if let Bson::Document(sub) = v {
+            if depth < MAX_DEPTH && !sub.is_empty() {
+                collect_mongo_doc_fields(&full_key, sub, depth + 1, out);
+            }
+        }
+    }
+}
+
+/// Samples actual field BSON types (including `_id` and recursively flattened nested sub-document
+/// paths up to depth 5) from documents, only falling back to `"objectId"` for `_id` when unseen.
 pub(crate) fn infer_mongo_field_types(docs: &[Document]) -> BTreeMap<String, String> {
     let mut field_types: BTreeMap<String, String> = BTreeMap::new();
     for d in docs {
-        for (k, v) in d {
-            if !matches!(v, Bson::Null | Bson::Undefined) {
-                field_types
-                    .entry(k.clone())
-                    .or_insert_with(|| bson_type_name(v).to_string());
-            }
-        }
+        collect_mongo_doc_fields("", d, 0, &mut field_types);
     }
     field_types
         .entry("_id".to_string())

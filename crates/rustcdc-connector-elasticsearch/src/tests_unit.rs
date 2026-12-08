@@ -341,4 +341,14 @@ fn es_offset_config_watermark_cmp_and_doc_id_pure_helpers() {
     assert!(tracker.contains("d1", 200));
     tracker.clear();
     assert_eq!(tracker.len(), 0);
+
+    // insert_nested_json_path reconstructs nested JSON objects for dotted target fields
+    let mut doc = serde_json::Map::new();
+    crate::sink::insert_nested_json_path(&mut doc, "user.profile.city", serde_json::json!("Hangzhou"));
+    crate::sink::insert_nested_json_path(&mut doc, "user.name", serde_json::json!("Bob"));
+    crate::sink::insert_nested_json_path(&mut doc, "amount", serde_json::json!(99.5));
+    let root = serde_json::Value::Object(doc);
+    assert_eq!(root.pointer("/user/profile/city").and_then(|v| v.as_str()), Some("Hangzhou"));
+    assert_eq!(root.pointer("/user/name").and_then(|v| v.as_str()), Some("Bob"));
+    assert_eq!(root.pointer("/amount").and_then(|v| v.as_f64()), Some(99.5));
 }
