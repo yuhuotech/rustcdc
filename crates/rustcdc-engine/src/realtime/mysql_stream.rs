@@ -105,6 +105,8 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
     } = ctx;
     let source_row_image = source_row_image.to_string();
     let base_server_id = adv.resolved_server_id(task_id);
+    let tx_spill_dir = PathBuf::from(wal_dir).join(format!("tx_spill_task_{}", task_id));
+    cleanup_stale_tx_spill_files(&tx_spill_dir);
 
     let mut reconnect_backoff_secs = 2u64;
     loop {
@@ -241,7 +243,26 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
             .unwrap_or(false);
 
         let schemas_for_filter = schemas.clone();
+        let schemas_for_before = schemas.clone();
         let matcher_for_filter = scope_matcher.clone();
+        let row_filter_overrides: Arc<Vec<(String, String)>> = Arc::new(
+            config
+                .target
+                .table_overrides
+                .iter()
+                .filter(|ov| {
+                    ov.where_filter
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+                .map(|ov| {
+                    (
+                        ov.source_db.to_ascii_lowercase(),
+                        ov.source_table.to_ascii_lowercase(),
+                    )
+                })
+                .collect(),
+        );
         let active_ts_filter = Arc::new(AtomicI64::new(timestamp_filter_ms.unwrap_or(0)));
         let active_ts_filter_skip = active_ts_filter.clone();
         let row_skip_for_pred = row_skip.clone();
@@ -250,6 +271,10 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                 .with_heartbeat_interval_ms(adv.heartbeat_interval_ms)
                 .with_timezone(config.source.timezone.clone())
                 .with_min_event_ts_ms(timestamp_filter_ms)
+                .with_max_tx_buffer_bytes(adv.binlog_max_tx_bytes)
+                .with_tx_spill_dir(tx_spill_dir.clone())
+                .with_tx_spill_threshold_bytes(adv.binlog_tx_spill_threshold_bytes)
+                .with_streaming_large_tx(true)
                 .with_table_filter(move |db, tbl| {
                     let lkey = table_lookup_key(db, tbl);
                     schemas_for_filter
@@ -258,6 +283,19 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                         .map(|g| g.contains_key(&lkey))
                         .unwrap_or(false)
                         || matcher_for_filter.matches(db, tbl)
+                })
+                .with_before_row_predicate(move |db, tbl| {
+                    let lkey = table_lookup_key(db, tbl);
+                    if let Ok(g) = schemas_for_before.read() {
+                        if let Some(meta) = g.get(&lkey) {
+                            return meta.row_filter.is_some();
+                        }
+                    }
+                    let db_l = db.to_ascii_lowercase();
+                    let tbl_l = tbl.to_ascii_lowercase();
+                    row_filter_overrides
+                        .iter()
+                        .any(|(d, t)| d == &db_l && t == &tbl_l)
                 })
                 .with_row_skip_predicate(move |db, tbl, pos, tx_gtid, ev_ts_ms| {
                     let min_ts = active_ts_filter_skip.load(Ordering::Relaxed);
@@ -371,9 +409,12 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                             BinlogMessage::Transaction {
                                 events: tx_events,
                                 position: tx_pos,
+                                label_pos,
                                 tx_gtid,
                                 event_ts_ms: tx_event_ts_ms,
                                 bytes_read,
+                                chunk_seq,
+                                is_tx_end,
                             } => {
                                 if bytes_read > 0 {
                                     metrics_m
@@ -382,7 +423,25 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                 }
                                 metrics_m.record_stream_position(&tx_pos);
                                 if let Some(ts) = tx_event_ts_ms {
-                                    metrics_m.record_source_event(ts, Utc::now().timestamp_millis());
+                                    let min_ts = ts_filter_m.load(Ordering::Relaxed);
+                                    let crossed = metrics_m.record_source_event_respecting_cutoff(
+                                        ts,
+                                        Utc::now().timestamp_millis(),
+                                        min_ts,
+                                    );
+                                    if crossed
+                                        && ts_filter_m
+                                            .compare_exchange(
+                                                min_ts,
+                                                0,
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                    {
+                                        cp_m.lock().await.timestamp_filter_ms = None;
+                                        metrics_m.reset_lag_tracker();
+                                    }
                                 }
 
                                 // Prepare all rows of this committed MySQL transaction first so we can
@@ -410,6 +469,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                             .is_ok()
                                         {
                                             cp_m.lock().await.timestamp_filter_ms = None;
+                                            metrics_m.reset_lag_tracker();
                                         }
                                     }
                                     // Honor WeData filtered_ops (drop selected DML operations)
@@ -638,6 +698,154 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                 let due_cp =
                                     last_cp_m.lock().await.elapsed() >= checkpoint_interval;
                                 let mut table_counts: HashMap<String, (u64, i64)> = HashMap::new();
+
+                                if let Some(seq) = chunk_seq {
+                                    // Streamed or spilled large transaction delivered in deterministic chunks:
+                                    // hold `flush_lock` across enqueue + flush so the background
+                                    // periodic flusher can NEVER prematurely advance `cp.binlog`
+                                    // on an intermediate chunk (`is_tx_end == false`).
+                                    let _fl_guard = flush_lock_m.lock().await;
+                                    if seq == 0 {
+                                        // Drain prior normal transactions cleanly first so every
+                                        // chunk of this large transaction starts from an empty
+                                        // buffer and generates crash-stable 2PC labels on replay.
+                                        let pre_outcome = flush_all_buffers(
+                                            task_id,
+                                            run_id,
+                                            fencing_token,
+                                            &buffers_m,
+                                            Some(&row_skip_m),
+                                            &schemas_m,
+                                            &tgt_m,
+                                            &sink_m,
+                                            &cfg_m,
+                                            &adv_m,
+                                            &cp_m,
+                                            &pl_m,
+                                            &wal_m,
+                                            &metrics_m,
+                                            api_m.as_ref(),
+                                        )
+                                        .await?;
+                                        if let Some(committed) = pre_outcome.committed_pos {
+                                            advance_safe_global_binlog_pos(
+                                                &cp_m, &buffers_m, &committed,
+                                            )
+                                            .await;
+                                        }
+                                    }
+
+                                    {
+                                        let mut bstate = buffers_m.lock().await;
+                                        for (key, effective_op, target_row, ev_ts_ms, read_ts_ms) in
+                                            prepared_rows
+                                        {
+                                            let entry = table_counts
+                                                .entry(key.clone())
+                                                .or_insert((0, ev_ts_ms));
+                                            entry.0 += 1;
+                                            entry.1 = entry.1.max(ev_ts_ms);
+                                            if bstate.deferred_snapshotting.contains_key(&key) {
+                                                bstate.push_deferred(
+                                                    &key,
+                                                    tx_gtid.clone(),
+                                                    Some(tx_pos.clone()),
+                                                    effective_op,
+                                                    target_row,
+                                                )?;
+                                            } else {
+                                                let (_, _, total_rows, _) = bstate.push_event(
+                                                    key,
+                                                    effective_op,
+                                                    target_row,
+                                                    read_ts_ms,
+                                                );
+                                                let bp_x10 = ((total_rows as u64)
+                                                    .saturating_mul(1000)
+                                                    / (adv_m.sink_max_rows.max(1) as u64))
+                                                    .min(1000);
+                                                metrics_m
+                                                    .backpressure_pct_x10
+                                                    .store(bp_x10, Ordering::Relaxed);
+                                            }
+                                        }
+                                        bstate.latest_pos = Some(tx_pos);
+                                    }
+
+                                    if !table_counts.is_empty() {
+                                        let mut cp_guard = cp_m.lock().await;
+                                        for (key, (cnt, last_ev_ts)) in table_counts {
+                                            if let Some(t) = cp_guard.tables.get_mut(&key) {
+                                                t.inc_rows += cnt;
+                                                t.last_event_ts_ms = Some(last_ev_ts);
+                                            }
+                                        }
+                                    }
+
+                                    let outcome = match flush_all_buffers_with_tx_chunk(
+                                        task_id,
+                                        run_id,
+                                        fencing_token,
+                                        &buffers_m,
+                                        Some(&row_skip_m),
+                                        &schemas_m,
+                                        &tgt_m,
+                                        &sink_m,
+                                        &cfg_m,
+                                        &adv_m,
+                                        &cp_m,
+                                        &pl_m,
+                                        &wal_m,
+                                        &metrics_m,
+                                        api_m.as_ref(),
+                                        Some(seq),
+                                        label_pos.as_ref(),
+                                        is_tx_end,
+                                    )
+                                    .await
+                                    {
+                                        Ok(o) => o,
+                                        Err(e) => {
+                                            // Prevent the outer reconnect handler from flushing
+                                            // a partial large-tx chunk with `advance_checkpoint=true`.
+                                            if cp_m.lock().await.pending_2pc_txns.is_empty() {
+                                                buffers_m.lock().await.clear_active();
+                                            }
+                                            return Err(e);
+                                        }
+                                    };
+                                    *last_fl_m.lock().await = Instant::now();
+                                    let commit_ms = Utc::now().timestamp_millis();
+                                    if outcome.had_data {
+                                        let ref_ts =
+                                            outcome.oldest_read_ts_ms.unwrap_or(last_read_ts_ms);
+                                        metrics_m
+                                            .transport_lag_ms
+                                            .store((commit_ms - ref_ts).max(0), Ordering::Relaxed);
+                                    } else {
+                                        metrics_m.transport_lag_ms.store(0, Ordering::Relaxed);
+                                    }
+                                    if is_tx_end {
+                                        if let Some(committed) = outcome.committed_pos {
+                                            advance_safe_global_binlog_pos(
+                                                &cp_m, &buffers_m, &committed,
+                                            )
+                                            .await;
+                                        }
+                                        if due_cp {
+                                            persist_checkpoint_locked(
+                                                &cp_m,
+                                                &pl_m,
+                                                &wal_m,
+                                                api_m.as_ref(),
+                                            )
+                                            .await?;
+                                            *last_cp_m.lock().await = Instant::now();
+                                        }
+                                    }
+                                    return Ok(());
+                                }
+
                                 let should_flush = {
                                     let mut bstate = buffers_m.lock().await;
                                     let mut hit_threshold = false;
@@ -751,10 +959,12 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                 tx_gtid: ddl_tx_gtid,
                             } => {
                                 metrics_m.record_stream_position(&ddl_pos);
-                                if ddl_ts_ms > 0 {
-                                    metrics_m.record_source_event(ddl_ts_ms, Utc::now().timestamp_millis());
-                                }
                                 let min_ts = ts_filter_m.load(Ordering::Relaxed);
+                                let crossed = metrics_m.record_source_event_respecting_cutoff(
+                                    ddl_ts_ms,
+                                    Utc::now().timestamp_millis(),
+                                    min_ts,
+                                );
                                 if min_ts > 0 && ddl_ts_ms > 0 && ddl_ts_ms < min_ts {
                                     // Historical DDL strictly BEFORE StartupMode::Timestamp cutoff (CORE-P0-11):
                                     // `meta.source_schema` already reflects the latest introspected schema at startup;
@@ -773,12 +983,13 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                     }
                                     return Ok(());
                                 }
-                                if min_ts > 0 && ddl_ts_ms >= min_ts {
+                                if crossed {
                                     if ts_filter_m
                                         .compare_exchange(min_ts, 0, Ordering::Relaxed, Ordering::Relaxed)
                                         .is_ok()
                                     {
                                         cp_m.lock().await.timestamp_filter_ms = None;
+                                        metrics_m.reset_lag_tracker();
                                     }
                                 }
 
@@ -906,15 +1117,19 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                 }
                                 metrics_m.record_stream_position(&pos);
                                 if let Some(ts) = event_ts_ms {
-                                    metrics_m.record_source_event(ts, Utc::now().timestamp_millis());
                                     let min_ts = ts_filter_m.load(Ordering::Relaxed);
-                                    if min_ts > 0 && ts >= min_ts {
-                                        if ts_filter_m
+                                    let crossed = metrics_m.record_source_event_respecting_cutoff(
+                                        ts,
+                                        Utc::now().timestamp_millis(),
+                                        min_ts,
+                                    );
+                                    if crossed
+                                        && ts_filter_m
                                             .compare_exchange(min_ts, 0, Ordering::Relaxed, Ordering::Relaxed)
                                             .is_ok()
-                                        {
-                                            cp_m.lock().await.timestamp_filter_ms = None;
-                                        }
+                                    {
+                                        cp_m.lock().await.timestamp_filter_ms = None;
+                                        metrics_m.reset_lag_tracker();
                                     }
                                 }
                                 // Record latest committed tx position inside the SAME lock as event buffers
@@ -1009,6 +1224,16 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                 }
                                 // Only clear business & transport lag AFTER buffers flushed cleanly
                                 metrics_m.record_binlog_heartbeat(ts_ms, &pos);
+                                let min_ts = ts_filter_m.load(Ordering::Relaxed);
+                                if min_ts > 0
+                                    && ts_ms >= min_ts
+                                    && metrics_m.business_lag_ms.load(Ordering::Relaxed) == 0
+                                    && ts_filter_m
+                                        .compare_exchange(min_ts, 0, Ordering::Relaxed, Ordering::Relaxed)
+                                        .is_ok()
+                                {
+                                    cp_m.lock().await.timestamp_filter_ms = None;
+                                }
                                 if buffers_m.lock().await.is_empty() {
                                     metrics_m.transport_lag_ms.store(0, Ordering::Relaxed);
                                 }
@@ -1048,7 +1273,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
             Err(err) => {
                 let err_str = format!("{:#}", err);
                 if err_str.contains("FENCING_CONFLICT")
-                    || err_str.contains(FATAL_POLICY_PREFIX)
+                    || is_fatal_realtime_error(&err_str)
                     || err_str.contains("DDL synchronization halted")
                     || err_str.contains("NOT NULL violation")
                 {

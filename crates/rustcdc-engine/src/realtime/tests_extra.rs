@@ -1216,3 +1216,50 @@ fn sync_row_skip_skips_snapshotting_and_pin_pos_prefers_comparable_snap_low_wm()
     };
     assert_eq!(resolve_dynamic_pin_pos(&snap_wm, &incomparable), incomparable);
 }
+
+#[test]
+fn startup_timestamp_fast_forward_ignores_pre_cutoff_lag_and_chunk_eo_labels_are_stable() {
+    let m = SharedMetrics::new(30_000);
+    let mut cp = CheckpointState::new(1, 1);
+    cp.phase = TaskPhase::Incremental;
+
+    let now_ms: i64 = 1_765_000_000_000;
+    let cutoff_ms: i64 = now_ms - 2 * 3_600_000;
+    let old_event_ms: i64 = now_ms - 118 * 3_600_000;
+
+    m.binlog_read_bytes.store(500_000_000, Ordering::Relaxed);
+    let crossed_old = m.record_source_event_respecting_cutoff(old_event_ms, now_ms, cutoff_ms);
+    assert!(!crossed_old);
+    assert_eq!(m.business_lag_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(m.last_event_ts_ms.load(Ordering::Relaxed), 0);
+    let (telem_pre, _, _) = m.build_telemetry_at(5_000, now_ms, "running_incremental", &cp, 0);
+    assert_eq!(telem_pre.lag_trend.as_deref(), Some("unknown"));
+
+    let crossed_now =
+        m.record_source_event_respecting_cutoff(cutoff_ms + 1_000, now_ms, cutoff_ms);
+    assert!(crossed_now);
+    assert_eq!(
+        m.business_lag_ms.load(Ordering::Relaxed),
+        2 * 3_600_000 - 1_000
+    );
+    m.reset_lag_tracker();
+
+    let pos = BinlogPosition {
+        file: "mysql-bin.000099".into(),
+        pos: 123_456,
+        gtid_set: Some("uuid:1-99".into()),
+    };
+    let legacy = deterministic_eo_label(7, 1, "app", "big", "ods", "big", Some(&pos), 0);
+    let none_chunk =
+        deterministic_eo_label_with_chunk(7, 1, "app", "big", "ods", "big", Some(&pos), 0, None);
+    let chunk0 =
+        deterministic_eo_label_with_chunk(7, 1, "app", "big", "ods", "big", Some(&pos), 0, Some(0));
+    let chunk0_replay =
+        deterministic_eo_label_with_chunk(7, 1, "app", "big", "ods", "big", Some(&pos), 0, Some(0));
+    let chunk1 =
+        deterministic_eo_label_with_chunk(7, 1, "app", "big", "ods", "big", Some(&pos), 0, Some(1));
+    assert_eq!(legacy, none_chunk);
+    assert_eq!(chunk0, chunk0_replay);
+    assert_ne!(chunk0, none_chunk);
+    assert_ne!(chunk0, chunk1);
+}

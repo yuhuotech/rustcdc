@@ -266,6 +266,8 @@ pub fn advanced_param_catalog() -> Vec<AdvancedParamDoc> {
         AdvancedParamDoc { key: "scan.incremental.snapshot.chunk.size", scope: "source", default_value: "20000", description: "MySQL 无锁全量快照每分片行数" },
         AdvancedParamDoc { key: "scan.snapshot.fetch.size", scope: "source", default_value: "10000", description: "单次快照 SELECT 分页拉取行数" },
         AdvancedParamDoc { key: "server-id", scope: "source", default_value: "auto", description: "MySQL Binlog 从库 server-id（支持单值或区间）" },
+        AdvancedParamDoc { key: "binlog.tx-buffer.spill-threshold-mb", scope: "source", default_value: "64", description: "单事务内存缓冲超过该阈值 (MB) 时，普通大事务自动切无上限流式直推，XA/Savepoint 事务自动溢写临时文件" },
+        AdvancedParamDoc { key: "binlog.tx-buffer.max-mb", scope: "source", default_value: "2048", description: "XA/Savepoint 特殊大事务临时缓冲总上限 (MB，范围 16~32768；普通 BEGIN 大事务走流式直推不受此限制)" },
         AdvancedParamDoc { key: "sink.buffer-flush.max-rows", scope: "target", default_value: "50000", description: "目标端攒批刷新最大行数" },
         AdvancedParamDoc { key: "sink.buffer-flush.max-bytes", scope: "target", default_value: "10485760", description: "目标端攒批刷新最大字节数（默认 10MB）" },
         AdvancedParamDoc { key: "sink.buffer-flush.interval", scope: "target", default_value: "5s", description: "目标端攒批刷新最大时间间隔" },

@@ -4,7 +4,10 @@ use crate::domain::cron_sched::compute_next_run_at;
 use crate::domain::rbac::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::services::audit::record_audit;
-use crate::services::orchestrator::{is_active_realtime_status, TASK_LOCK_TTL_SECS};
+use crate::services::orchestrator::{
+    is_active_realtime_status, is_node_reachable_row, is_realtime_in_crash_restart_window,
+    TASK_LOCK_TTL_SECS,
+};
 use crate::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -131,15 +134,19 @@ async fn enrich_task_json(
     obj["has_unpublished_changes"] = json!(has_unpublished);
     obj["lag_alert_threshold_secs"] = json!(lag_threshold_secs);
 
+    let mut node_reachable = false;
     if let Some(nid) = r.get_opt_i64("assigned_node_id").ok().flatten() {
         if let Some(nrow) = db
             .fetch_optional(
-                "SELECT name FROM agent_nodes WHERE id = ?",
+                "SELECT name, status, last_heartbeat_at FROM agent_nodes WHERE id = ?",
                 vec![nid.into()],
             )
             .await?
         {
             obj["assigned_node_name"] = json!(nrow.get_str("name").unwrap_or_default());
+            let nst = nrow.get_str("status").unwrap_or_default();
+            let hb = nrow.get_opt_str("last_heartbeat_at").ok().flatten();
+            node_reachable = is_node_reachable_row(&nst, hb.as_deref());
         }
     }
 
@@ -160,14 +167,20 @@ async fn enrich_task_json(
     let mut session_written = 0i64;
     let mut session_dirty = 0i64;
 
+    let mut auto_restarting = false;
+
     if let Some(latest_run) = db
         .fetch_optional(
-            "SELECT id, status, worker_pid, rows_read, rows_written, bytes_written, dirty_rows, business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb, telemetry_json, started_at, finished_at, updated_at \
+            "SELECT id, node_id, fencing_token, status, worker_pid, rows_read, rows_written, bytes_written, dirty_rows, business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb, restart_count, error_summary, config_snapshot_json, telemetry_json, started_at, finished_at, updated_at \
              FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
             vec![tid.into()],
         )
         .await?
     {
+        auto_restarting = r.get_str("sync_mode").unwrap_or_default() == "realtime"
+            && status == "failed"
+            && node_reachable
+            && is_realtime_in_crash_restart_window(r, &latest_run);
         session_read = latest_run.get_i64("rows_read").unwrap_or(0);
         session_written = latest_run.get_i64("rows_written").unwrap_or(0);
         session_dirty = latest_run.get_i64("dirty_rows").unwrap_or(0);
@@ -206,11 +219,13 @@ async fn enrich_task_json(
             "transport_lag_ms": latest_run.get_i64("transport_lag_ms").unwrap_or(0),
             "backpressure_pct": latest_run.get_f64("backpressure_pct").unwrap_or(0.0),
             "rss_mb": latest_run.get_f64("rss_mb").unwrap_or(0.0),
+            "restart_count": latest_run.get_i64("restart_count").unwrap_or(0),
             "telemetry": latest_run.get_json("telemetry_json"),
             "started_at": latest_run.get_opt_str("started_at").ok().flatten(),
             "finished_at": latest_run.get_opt_str("finished_at").ok().flatten(),
         });
     }
+    obj["auto_restarting"] = json!(auto_restarting);
 
     let agg_row = if let Some(ref ra) = reset_at {
         db.fetch_optional(

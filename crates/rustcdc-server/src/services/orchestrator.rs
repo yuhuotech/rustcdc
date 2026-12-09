@@ -1,5 +1,5 @@
 use crate::crypto::CryptoService;
-use crate::db::{iso_after_secs, iso_before_secs, now_iso, MetaDb};
+use crate::db::{iso_after_secs, iso_before_secs, now_iso, DbRow, MetaDb};
 use crate::domain::cron_sched::compute_next_run_at;
 use crate::error::{ApiError, ApiResult};
 use crate::services::alerting::{emit_alert, AlertEmitInput};
@@ -26,6 +26,95 @@ pub const ACTIVE_REALTIME_STATUSES: &[&str] = &[
 
 pub fn is_active_realtime_status(s: &str) -> bool {
     ACTIVE_REALTIME_STATUSES.contains(&s)
+}
+
+pub fn is_node_reachable_row(status: &str, last_heartbeat_at: Option<&str>) -> bool {
+    if matches!(status, "disabled" | "offline") {
+        return false;
+    }
+    let Some(hb) = last_heartbeat_at else {
+        return false;
+    };
+    hb >= iso_before_secs(NODE_HEARTBEAT_TIMEOUT_SECS).as_str()
+}
+
+const NON_RETRYABLE_REALTIME_ERROR_MARKERS: &[&str] = &[
+    "FATAL_POLICY_ERROR",
+    "exceeded max_restart_attempts",
+    "ERROR 42000 (1227)",
+    "ERROR 42000 (1044)",
+    "ERROR 42000 (1142)",
+    "ERROR 28000 (1045)",
+    "log_bin may be OFF",
+];
+
+/// Returns true for deterministic policy/privilege/exhausted-retry errors that must not auto-restart.
+pub fn is_non_retryable_realtime_error(err_txt: Option<&str>) -> bool {
+    let Some(txt) = err_txt else {
+        return false;
+    };
+    NON_RETRYABLE_REALTIME_ERROR_MARKERS
+        .iter()
+        .any(|marker| txt.contains(marker))
+}
+
+/// Returns true when a failed realtime run is still within Manager's short in-place crash restart window.
+pub fn is_realtime_in_crash_restart_window(task: &DbRow, run: &DbRow) -> bool {
+    if task.get_str("sync_mode").unwrap_or_default() != "realtime" {
+        return false;
+    }
+    let task_status = task.get_str("status").unwrap_or_default();
+    let run_status = run.get_str("status").unwrap_or_default();
+    if task_status != "failed" && run_status != "failed" {
+        return false;
+    }
+    let task_node = task.get_opt_i64("assigned_node_id").ok().flatten();
+    let run_node = run.get_opt_i64("node_id").ok().flatten();
+    if run_node.is_none() || run_node != task_node {
+        return false;
+    }
+    if run.get_i64("fencing_token").unwrap_or(0) != task.get_i64("fencing_token").unwrap_or(0) {
+        return false;
+    }
+    let Some(fin_str) = run.get_opt_str("finished_at").ok().flatten() else {
+        return false;
+    };
+    let Ok(fin_dt) = chrono::DateTime::parse_from_rfc3339(&fin_str) else {
+        return false;
+    };
+    if (Utc::now() - fin_dt.with_timezone(&Utc)).num_seconds() > 120 {
+        return false;
+    }
+    let err_txt = run
+        .get_opt_str("error_summary")
+        .ok()
+        .flatten()
+        .or_else(|| task.get_opt_str("last_error").ok().flatten());
+    if is_non_retryable_realtime_error(err_txt.as_deref()) {
+        return false;
+    }
+    let cfg_val = run
+        .get_opt_str("config_snapshot_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .or_else(|| {
+            task.get_opt_str("published_config_json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        })
+        .unwrap_or_else(|| task.get_json("config_json"));
+    let max_restarts = cfg_val
+        .get("runtime")
+        .and_then(|rt| rt.get("max_restart_attempts"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(-1);
+    let restart_count = run.get_i64("restart_count").unwrap_or(0);
+    if max_restarts >= 0 && restart_count >= max_restarts {
+        return false;
+    }
+    true
 }
 
 /// Checks whether an offline task config is a non-idempotent append write (forbids blind auto-retry after partial write).
@@ -314,10 +403,12 @@ pub async fn trigger_offline_run(
 }
 
 /// Builds a strongly-typed `WorkerBootstrapPayload` for `rustcdc-agent` to pipe over stdin into an isolated Worker.
+#[allow(clippy::too_many_arguments)]
 pub async fn build_worker_bootstrap_payload(
     db: &MetaDb,
     crypto: &CryptoService,
     api_base_url: &str,
+    node_id: i64,
     node_key: &str,
     node_secret: &str,
     wal_dir: &str,
@@ -338,11 +429,54 @@ pub async fn build_worker_bootstrap_payload(
 
     let run_opt = match run_id {
         Some(rid) if rid > 0 => {
-            db.fetch_optional(
-                "SELECT * FROM sync_runs WHERE id = ? AND task_id = ?",
-                vec![rid.into(), task_id.into()],
-            )
-            .await?
+            let run = db
+                .fetch_optional(
+                    "SELECT * FROM sync_runs WHERE id = ? AND task_id = ?",
+                    vec![rid.into(), task_id.into()],
+                )
+                .await?
+                .ok_or_else(|| ApiError::not_found("运行实例不存在"))?;
+            if run.get_opt_i64("node_id")? != Some(node_id) {
+                return Err(ApiError::forbidden("Run is not assigned to this node"));
+            }
+            let task_status = task.get_str("status")?;
+            let run_status = run.get_str("status")?;
+            if sync_mode == SyncMode::Offline {
+                if !matches!(run_status.as_str(), "pending" | "starting" | "running") {
+                    return Err(ApiError::conflict(format!(
+                        "Offline run #{} is not runnable ({})",
+                        rid, run_status
+                    )));
+                }
+            } else {
+                if matches!(
+                    task_status.as_str(),
+                    "draft" | "stopped" | "paused" | "pausing" | "recovering"
+                ) || matches!(
+                    run_status.as_str(),
+                    "stopped" | "paused" | "success" | "retried"
+                ) {
+                    return Err(ApiError::conflict(format!(
+                        "Realtime task #{} / run #{} is not runnable (task={}, run={})",
+                        task_id, rid, task_status, run_status
+                    )));
+                }
+                if task.get_i64("fencing_token")? != run.get_i64("fencing_token")? {
+                    return Err(ApiError::conflict(format!(
+                        "Realtime task #{} / run #{} fencing_token mismatch",
+                        task_id, rid
+                    )));
+                }
+                if task_status == "failed" || run_status == "failed" {
+                    if !is_realtime_in_crash_restart_window(&task, &run) {
+                        return Err(ApiError::conflict(format!(
+                            "Realtime task #{} / run #{} is failed and not eligible for bootstrap",
+                            task_id, rid
+                        )));
+                    }
+                }
+            }
+            Some(run)
         }
         _ => None,
     };

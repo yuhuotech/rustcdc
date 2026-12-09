@@ -6,6 +6,7 @@ import {
   DownloadOutlined,
   EllipsisOutlined,
   LockOutlined,
+  PauseCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
   RollbackOutlined,
@@ -259,7 +260,7 @@ export const RealtimePage: React.FC = () => {
   }, [loadAll, dataRevision.realtime_tasks]);
 
   const hasActiveTask = useMemo(
-    () => tasks.some((item) => ACTIVE_LIST_STATUSES.has(item.status)),
+    () => tasks.some((item) => ACTIVE_LIST_STATUSES.has(item.status) || Boolean(item.auto_restarting)),
     [tasks],
   );
 
@@ -1104,6 +1105,11 @@ export const RealtimePage: React.FC = () => {
                           <span className={`ddp-ops-badge ddp-ops-badge--${info.tone}`}>
                             {info.labelKey ? t(info.labelKey) : s}
                           </span>
+                          {r.auto_restarting && (
+                            <span className="ddp-ops-badge ddp-ops-badge--amber">
+                              退避重启中
+                            </span>
+                          )}
                           {r.is_submitted && (
                             <span className="rt-ver-pill">
                               v{r.published_version ?? r.current_version}
@@ -1205,6 +1211,7 @@ export const RealtimePage: React.FC = () => {
                     const isPaused = r.status === "paused";
                     const isRecovering = r.status === "recovering";
                     const isPausing = r.status === "pausing";
+                    const isFailed = r.status === "failed";
                     const isDraft = r.status === "draft";
                     const isLockedByMe = r.lock_user_id && user && r.lock_user_id === user.id;
                     const hasUnpub = Boolean(
@@ -1317,7 +1324,23 @@ export const RealtimePage: React.FC = () => {
                                     },
                                   ]
                                 : []),
-                              ...(active || isPaused
+                              ...(isFailed
+                                ? [
+                                    {
+                                      key: "pause",
+                                      icon: <PauseCircleOutlined />,
+                                      label: t("realtime.pauseBtn"),
+                                      onClick: () =>
+                                        confirmTaskAction(r, "pause", {
+                                          title: "确认暂停实时同步任务？",
+                                          content: `任务「${r.name}」当前处于异常状态，暂停后将立即终止后台自动重启与频繁重启告警，保留当前同步位点并置为已暂停。`,
+                                          okText: "确认暂停",
+                                          label: t("realtime.pauseBtn"),
+                                        }),
+                                    },
+                                  ]
+                                : []),
+                              ...(active || isPaused || isFailed
                                 ? [
                                     {
                                       key: "stop",
@@ -1327,7 +1350,9 @@ export const RealtimePage: React.FC = () => {
                                       onClick: () =>
                                         confirmTaskAction(r, "stop", {
                                           title: "确认停止实时同步任务？",
-                                          content: `停止后任务「${r.name}」将下线，故障恢复不会自动拉起，后续需手动点击「启动」。`,
+                                          content: isFailed
+                                            ? `停止后将立即终止任务「${r.name}」的异常自动重启并彻底下线，不再继续拉起或触发频繁重启告警，后续须手动点击「启动」。`
+                                            : `停止后任务「${r.name}」将下线，故障恢复不会自动拉起，后续需手动点击「启动」。`,
                                           okText: "确认停止",
                                           label: t("common.stop"),
                                           danger: true,

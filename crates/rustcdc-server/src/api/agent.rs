@@ -443,6 +443,7 @@ async fn agent_task_bootstrap(
         &state.db,
         &state.crypto,
         &state.public_api_url,
+        node.id,
         &node.node_key,
         &node.node_secret,
         &state.default_wal_dir,
@@ -651,10 +652,56 @@ async fn agent_report_status(
         return Err(ApiError::conflict("Stale fencing_token rejected"));
     }
 
-    let norm_status = if report.status == "running" && sync_mode == "realtime" {
+    let is_crash_event = matches!(report.status.as_str(), "worker_crash" | "restart_burst");
+    let norm_status = if is_crash_event {
+        "failed"
+    } else if report.status == "running" && sync_mode == "realtime" {
         "running_incremental"
     } else {
         report.status.as_str()
+    };
+
+    let task_status = task.get_str("status").unwrap_or_default();
+    let is_active_report = matches!(
+        norm_status,
+        "starting" | "running" | "running_snapshot" | "running_incremental"
+    );
+    if sync_mode == "realtime"
+        && matches!(task_status.as_str(), "draft" | "stopped" | "paused" | "recovering")
+    {
+        if is_active_report {
+            return Err(ApiError::conflict(format!(
+                "Realtime task #{} is {}; active status '{}' rejected",
+                report.task_id, task_status, report.status
+            )));
+        }
+        return Ok(Json(json!({ "ok": true })));
+    }
+
+    let prev_run = if report.run_id > 0 {
+        state
+            .db
+            .fetch_optional(
+                "SELECT status, retry_count, restart_count, rows_read, rows_written, bytes_written, dirty_rows, error_summary, finished_at, config_snapshot_json FROM sync_runs WHERE id = ? AND task_id = ?",
+                vec![report.run_id.into(), report.task_id.into()],
+            )
+            .await?
+    } else {
+        None
+    };
+
+    let existing_err = prev_run
+        .as_ref()
+        .and_then(|r| r.get_opt_str("error_summary").ok().flatten())
+        .or_else(|| task.get_opt_str("last_error").ok().flatten());
+    let effective_error = if is_crash_event
+        && existing_err
+            .as_deref()
+            .is_some_and(|e| !e.is_empty() && !e.starts_with("Worker pid="))
+    {
+        existing_err.clone()
+    } else {
+        report.error_summary.clone()
     };
 
     let telem_str = report
@@ -666,20 +713,66 @@ async fn agent_report_status(
     // Update run record
     if report.run_id > 0 {
         let is_terminal = matches!(norm_status, "success" | "failed" | "stopped" | "paused");
-        let finished = if is_terminal { Some(now.clone()) } else { None };
+        let prev_finished = prev_run
+            .as_ref()
+            .and_then(|r| r.get_opt_str("finished_at").ok().flatten());
+        let resumed_after_crash = !is_crash_event
+            && prev_finished.is_some()
+            && matches!(norm_status, "starting" | "running_snapshot" | "running_incremental");
+        let next_restart_count = prev_run
+            .as_ref()
+            .and_then(|r| r.get_i64("restart_count").ok())
+            .unwrap_or(0)
+            + if resumed_after_crash { 1 } else { 0 };
+        let next_finished_at = if is_terminal {
+            Some(now.clone())
+        } else if resumed_after_crash {
+            None
+        } else {
+            prev_finished
+        };
+        let next_rows_read = if is_crash_event {
+            prev_run.as_ref().and_then(|r| r.get_i64("rows_read").ok()).unwrap_or(0)
+        } else {
+            prev_run
+                .as_ref()
+                .and_then(|r| r.get_i64("rows_read").ok())
+                .unwrap_or(0)
+                .max(report.rows_read as i64)
+        };
+        let next_rows_written = if is_crash_event {
+            prev_run.as_ref().and_then(|r| r.get_i64("rows_written").ok()).unwrap_or(0)
+        } else {
+            prev_run
+                .as_ref()
+                .and_then(|r| r.get_i64("rows_written").ok())
+                .unwrap_or(0)
+                .max(report.rows_written as i64)
+        };
+        let next_bytes_written = if is_crash_event {
+            prev_run.as_ref().and_then(|r| r.get_i64("bytes_written").ok()).unwrap_or(0)
+        } else {
+            prev_run
+                .as_ref()
+                .and_then(|r| r.get_i64("bytes_written").ok())
+                .unwrap_or(0)
+                .max(report.bytes_written as i64)
+        };
+        let next_dirty_rows = if is_crash_event {
+            prev_run.as_ref().and_then(|r| r.get_i64("dirty_rows").ok()).unwrap_or(0)
+        } else {
+            prev_run
+                .as_ref()
+                .and_then(|r| r.get_i64("dirty_rows").ok())
+                .unwrap_or(0)
+                .max(report.dirty_rows as i64)
+        };
         let mut final_run_status = norm_status.to_string();
         let mut next_retry_at: Option<String> = None;
 
         // Offline auto-retry with non-idempotent append guard
         if sync_mode == "offline" && norm_status == "failed" {
-            if let Some(run_row) = state
-                .db
-                .fetch_optional(
-                    "SELECT retry_count, config_snapshot_json FROM sync_runs WHERE id = ?",
-                    vec![report.run_id.into()],
-                )
-                .await?
-            {
+            if let Some(ref run_row) = prev_run {
                 let sched_val = task.get_json("schedule_json");
                 let max_retries = sched_val
                     .get("max_retries")
@@ -702,22 +795,23 @@ async fn agent_report_status(
         state
             .db
             .execute(
-                "UPDATE sync_runs SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = COALESCE(?, error_summary), next_retry_at = ?, finished_at = COALESCE(?, finished_at), updated_at = ? WHERE id = ?",
+                "UPDATE sync_runs SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, restart_count = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = ?, next_retry_at = ?, finished_at = ?, updated_at = ? WHERE id = ?",
                 vec![
                     final_run_status.clone().into(),
                     report.worker_pid.map(|p| p as i64).into(),
-                    (report.rows_read as i64).into(),
-                    (report.rows_written as i64).into(),
-                    (report.bytes_written as i64).into(),
-                    (report.dirty_rows as i64).into(),
+                    next_rows_read.into(),
+                    next_rows_written.into(),
+                    next_bytes_written.into(),
+                    next_dirty_rows.into(),
                     report.business_lag_ms.into(),
                     report.transport_lag_ms.into(),
                     report.backpressure_pct.into(),
                     report.rss_mb.into(),
+                    next_restart_count.into(),
                     telem_str.clone().into(),
-                    report.error_summary.clone().into(),
+                    effective_error.clone().into(),
                     next_retry_at.into(),
-                    finished.into(),
+                    next_finished_at.into(),
                     now.clone().into(),
                     report.run_id.into(),
                 ],
@@ -786,6 +880,14 @@ async fn agent_report_status(
         } else {
             None
         };
+        let task_last_error = if matches!(
+            norm_status,
+            "running_snapshot" | "running_incremental" | "paused" | "stopped" | "recovering"
+        ) {
+            report.error_summary.clone()
+        } else {
+            effective_error.clone()
+        };
         state
             .db
             .execute(
@@ -793,7 +895,7 @@ async fn agent_report_status(
                 vec![
                     norm_status.into(),
                     lease_exp.into(),
-                    report.error_summary.clone().into(),
+                    task_last_error.into(),
                     now.clone().into(),
                     report.task_id.into(),
                 ],
@@ -890,16 +992,26 @@ async fn agent_report_status(
 
     // Standalone Alerting Evaluation (all 12 realtime + 4 offline metrics with dynamic rule thresholds)
     if norm_status == "failed" {
-        let err_msg = report
-            .error_summary
+        let err_msg = effective_error
             .clone()
+            .or_else(|| report.error_summary.clone())
             .unwrap_or_else(|| "Worker 异常退出".into());
-        let ev_type = if err_msg.contains("脏数据") || err_msg.to_ascii_lowercase().contains("dirty") {
-            "dirty_threshold_exceeded"
-        } else if err_msg.contains("崩溃") || err_msg.to_ascii_lowercase().contains("crash") {
+        let ev_type = if report.status == "restart_burst" {
+            "restart_burst"
+        } else if report.status == "worker_crash"
+            || err_msg.contains("崩溃")
+            || err_msg.to_ascii_lowercase().contains("crash")
+        {
             "worker_crash"
+        } else if err_msg.contains("脏数据") || err_msg.to_ascii_lowercase().contains("dirty") {
+            "dirty_threshold_exceeded"
         } else {
             "task_failed"
+        };
+        let alert_title = if ev_type == "restart_burst" {
+            format!("实时任务频繁重启: {}", task_name)
+        } else {
+            format!("同步任务运行失败: {}", task_name)
         };
         let _ = emit_alert(
             &state.db,
@@ -911,7 +1023,7 @@ async fn agent_report_status(
                 scope: sync_mode.clone(),
                 event_type: ev_type.into(),
                 severity: "critical".into(),
-                title: format!("同步任务运行失败: {}", task_name),
+                title: alert_title,
                 message: err_msg,
                 payload: json!({ "task_id": report.task_id, "run_id": report.run_id }),
                 cooldown_secs: 300,

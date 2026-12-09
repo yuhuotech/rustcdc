@@ -832,6 +832,8 @@ pub struct EffectiveAdvancedParams {
     pub newly_added_table_enabled: bool,
     pub multi_table_key_columns: BTreeMap<String, String>,
     pub heartbeat_interval_ms: u64,
+    pub binlog_max_tx_bytes: usize,
+    pub binlog_tx_spill_threshold_bytes: usize,
     pub server_id: Option<u32>,
     pub server_id_range: Option<(u32, u32)>,
     pub managed_memory_fraction: f64,
@@ -866,6 +868,8 @@ impl Default for EffectiveAdvancedParams {
             newly_added_table_enabled: true,
             multi_table_key_columns: BTreeMap::new(),
             heartbeat_interval_ms: 30_000,
+            binlog_max_tx_bytes: 2 * 1024 * 1024 * 1024,
+            binlog_tx_spill_threshold_bytes: 64 * 1024 * 1024,
             server_id: None,
             server_id_range: None,
             managed_memory_fraction: 0.1,
@@ -928,6 +932,37 @@ impl EffectiveAdvancedParams {
                         if let Ok(ms) = v.parse::<u64>() {
                             if ms >= 1000 {
                                 eff.heartbeat_interval_ms = ms;
+                            }
+                        }
+                    }
+                    "binlog.tx-buffer.max-bytes" => {
+                        if let Ok(n) = v.parse::<usize>() {
+                            if n >= 16 * 1024 * 1024 {
+                                eff.binlog_max_tx_bytes = n.min(32 * 1024 * 1024 * 1024);
+                            }
+                        }
+                    }
+                    "binlog.tx-buffer.max-mb" => {
+                        if let Ok(mb) = v.parse::<usize>() {
+                            if mb >= 16 {
+                                eff.binlog_max_tx_bytes =
+                                    mb.saturating_mul(1024 * 1024).min(32 * 1024 * 1024 * 1024);
+                            }
+                        }
+                    }
+                    "binlog.tx-buffer.spill-threshold-bytes" => {
+                        if let Ok(n) = v.parse::<usize>() {
+                            if n >= 4 * 1024 * 1024 {
+                                eff.binlog_tx_spill_threshold_bytes =
+                                    n.min(1024 * 1024 * 1024);
+                            }
+                        }
+                    }
+                    "binlog.tx-buffer.spill-threshold-mb" => {
+                        if let Ok(mb) = v.parse::<usize>() {
+                            if mb >= 4 {
+                                eff.binlog_tx_spill_threshold_bytes =
+                                    mb.saturating_mul(1024 * 1024).min(1024 * 1024 * 1024);
                             }
                         }
                     }
@@ -1217,6 +1252,30 @@ mod tests {
         assert_eq!(eff.resolved_server_id(2), 5402);
         assert_eq!(eff.resolved_server_id(11), 5400);
         assert_ne!(eff.resolved_server_id(1), eff.resolved_server_id(2));
+    }
+
+    #[test]
+    fn parses_binlog_tx_buffer_and_spill_limits() {
+        let def = EffectiveAdvancedParams::default();
+        assert_eq!(def.binlog_max_tx_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(def.binlog_tx_spill_threshold_bytes, 64 * 1024 * 1024);
+
+        let map_mb = parse_kv_lines(
+            "binlog.tx-buffer.max-mb=4096\nbinlog.tx-buffer.spill-threshold-mb=128\n",
+        );
+        let eff_mb = EffectiveAdvancedParams::from_maps(&[&map_mb]);
+        assert_eq!(eff_mb.binlog_max_tx_bytes, 4096 * 1024 * 1024);
+        assert_eq!(eff_mb.binlog_tx_spill_threshold_bytes, 128 * 1024 * 1024);
+
+        let map_too_small = parse_kv_lines(
+            "binlog.tx-buffer.max-mb=1\nbinlog.tx-buffer.spill-threshold-mb=1\n",
+        );
+        let eff_small = EffectiveAdvancedParams::from_maps(&[&map_too_small]);
+        assert_eq!(eff_small.binlog_max_tx_bytes, def.binlog_max_tx_bytes);
+        assert_eq!(
+            eff_small.binlog_tx_spill_threshold_bytes,
+            def.binlog_tx_spill_threshold_bytes
+        );
     }
 
     #[test]

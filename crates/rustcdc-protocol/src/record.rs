@@ -378,7 +378,7 @@ mod tests {
 }
 
 /// Single change event flowing through realtime CDC pipelines.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeEvent {
     pub source_db: String,
     pub source_table: String,

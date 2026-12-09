@@ -5,8 +5,8 @@ use crate::domain::rbac::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::services::audit::record_audit;
 use crate::services::orchestrator::{
-    close_open_realtime_runs, enqueue_command, select_best_node, start_realtime_task,
-    trigger_offline_run,
+    close_open_realtime_runs, enqueue_command, is_active_realtime_status, is_node_reachable_row,
+    select_best_node, start_realtime_task, trigger_offline_run,
 };
 use crate::AppState;
 use axum::{
@@ -99,28 +99,77 @@ async fn pause_task(
 ) -> ApiResult<Json<Value>> {
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
+    if task.get_str("sync_mode")? != "realtime" {
+        return Err(ApiError::bad_request("仅实时同步任务支持暂停操作"));
+    }
+    let task_status = task.get_str("status")?;
     let node_id = task.get_opt_i64("assigned_node_id")?;
     let tok = task.get_i64("fencing_token")?;
     let now = now_iso();
 
-    if let Some(nid) = node_id {
+    let reachable_node_id = if let Some(nid) = node_id {
+        if let Some(nrow) = state
+            .db
+            .fetch_optional(
+                "SELECT status, last_heartbeat_at FROM agent_nodes WHERE id = ?",
+                vec![nid.into()],
+            )
+            .await?
+        {
+            let nst = nrow.get_str("status").unwrap_or_default();
+            let hb = nrow.get_opt_str("last_heartbeat_at").ok().flatten();
+            if is_node_reachable_row(&nst, hb.as_deref()) {
+                Some(nid)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let is_running_or_pausing = is_active_realtime_status(&task_status) || task_status == "pausing";
+    if !is_running_or_pausing || reachable_node_id.is_none() {
+        // Cancel pending un-dispatched commands and also instruct reachable nodes to evict
+        // any backoff-restarting worker for failed/recovering tasks so slots & alerts stop immediately.
         state
             .db
             .execute(
-                "UPDATE sync_tasks SET status = 'pausing', updated_at = ? WHERE id = ?",
-                vec![now.into(), id.into()],
+                "UPDATE agent_commands SET status = 'failed', message = '用户暂停任务，取消待执行指令', updated_at = ? \
+                 WHERE task_id = ? AND status = 'pending' AND command_type NOT IN ('pause', 'stop')",
+                vec![now.clone().into(), id.into()],
             )
             .await?;
-        let cmd_id = enqueue_command(
-            &state.db,
-            nid,
-            Some(id),
-            None,
-            "pause",
-            json!({ "fencing_token": tok, "reason": "user_pause" }),
-            Some(user.id),
-        )
-        .await?;
+
+        let mut cmd_id: Option<i64> = None;
+        if matches!(task_status.as_str(), "failed" | "recovering") {
+            if let Some(nid) = reachable_node_id {
+                cmd_id = Some(
+                    enqueue_command(
+                        &state.db,
+                        nid,
+                        Some(id),
+                        None,
+                        "pause",
+                        json!({ "fencing_token": tok, "reason": "user_pause" }),
+                        Some(user.id),
+                    )
+                    .await?,
+                );
+            }
+        }
+
+        close_open_realtime_runs(&state.db, id, "paused", "用户暂停任务").await?;
+        let new_tok = tok + 1;
+        state
+            .db
+            .execute(
+                "UPDATE sync_tasks SET status = 'paused', fencing_token = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+                vec![new_tok.into(), now.into(), id.into()],
+            )
+            .await?;
         record_audit(
             &state.db,
             Some(pid),
@@ -130,20 +179,43 @@ async fn pause_task(
             "task.pause",
             "task",
             Some(id),
-            json!({ "command_id": cmd_id }),
+            json!({ "immediate": true, "command_id": cmd_id }),
         )
         .await;
-        Ok(Json(json!({ "ok": true, "command_id": cmd_id })))
-    } else {
-        state
-            .db
-            .execute(
-                "UPDATE sync_tasks SET status = 'paused', updated_at = ? WHERE id = ?",
-                vec![now.into(), id.into()],
-            )
-            .await?;
-        Ok(Json(json!({ "ok": true })))
+        return Ok(Json(json!({ "ok": true, "status": "paused", "command_id": cmd_id })));
     }
+
+    let nid = reachable_node_id.unwrap();
+    state
+        .db
+        .execute(
+            "UPDATE sync_tasks SET status = 'pausing', updated_at = ? WHERE id = ?",
+            vec![now.into(), id.into()],
+        )
+        .await?;
+    let cmd_id = enqueue_command(
+        &state.db,
+        nid,
+        Some(id),
+        None,
+        "pause",
+        json!({ "fencing_token": tok, "reason": "user_pause" }),
+        Some(user.id),
+    )
+    .await?;
+    record_audit(
+        &state.db,
+        Some(pid),
+        Some(user.id),
+        Some(&user.username),
+        extract_client_ip(&headers).as_deref(),
+        "task.pause",
+        "task",
+        Some(id),
+        json!({ "command_id": cmd_id }),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true, "status": "pausing", "command_id": cmd_id })))
 }
 
 async fn resume_task(
@@ -183,18 +255,29 @@ async fn stop_task(
     let old_tok = task.get_i64("fencing_token")?;
     let new_tok = old_tok + 1;
     let node_id = task.get_opt_i64("assigned_node_id")?;
+    let now = now_iso();
+
+    state
+        .db
+        .execute(
+            "UPDATE agent_commands SET status = 'failed', message = '用户停止任务，取消待执行指令', updated_at = ? \
+             WHERE task_id = ? AND status = 'pending' AND command_type != 'stop'",
+            vec![now.clone().into(), id.into()],
+        )
+        .await?;
 
     close_open_realtime_runs(&state.db, id, "stopped", "用户手动停止").await?;
     state
         .db
         .execute(
             "UPDATE sync_tasks SET status = 'stopped', fencing_token = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
-            vec![new_tok.into(), now_iso().into(), id.into()],
+            vec![new_tok.into(), now.into(), id.into()],
         )
         .await?;
 
+    let mut cmd_id: Option<i64> = None;
     if let Some(nid) = node_id {
-        let _ = enqueue_command(
+        if let Ok(cid) = enqueue_command(
             &state.db,
             nid,
             Some(id),
@@ -203,7 +286,10 @@ async fn stop_task(
             json!({ "fencing_token": old_tok }),
             Some(user.id),
         )
-        .await;
+        .await
+        {
+            cmd_id = Some(cid);
+        }
     }
 
     record_audit(
@@ -215,10 +301,10 @@ async fn stop_task(
         "task.stop",
         "task",
         Some(id),
-        json!({}),
+        json!({ "command_id": cmd_id }),
     )
     .await;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "status": "stopped", "command_id": cmd_id })))
 }
 
 async fn restart_task(

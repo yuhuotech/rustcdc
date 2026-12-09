@@ -92,6 +92,50 @@ pub(super) async fn flush_all_buffers(
     metrics: &Arc<SharedMetrics>,
     control_plane: Option<&ControlPlaneClient>,
 ) -> Result<FlushOutcome> {
+    flush_all_buffers_with_tx_chunk(
+        task_id,
+        run_id,
+        fencing_token,
+        buffers,
+        row_skip,
+        schemas,
+        target_ds,
+        sink,
+        config,
+        adv,
+        checkpoint,
+        persist_lock,
+        wal,
+        metrics,
+        control_plane,
+        None,
+        None,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn flush_all_buffers_with_tx_chunk(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    buffers: &SharedBuffers,
+    row_skip: Option<&SharedRowSkip>,
+    schemas: &SharedSchemas,
+    target_ds: &DataSourceSpec,
+    sink: &RealtimeSinkClient,
+    config: &RealtimeTaskConfig,
+    adv: &EffectiveAdvancedParams,
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    persist_lock: &Arc<Mutex<()>>,
+    wal: &LocalCheckpointStore,
+    metrics: &Arc<SharedMetrics>,
+    control_plane: Option<&ControlPlaneClient>,
+    tx_chunk_seq: Option<u32>,
+    label_pos_override: Option<&BinlogPosition>,
+    advance_checkpoint: bool,
+) -> Result<FlushOutcome> {
     let DrainedFlushBatch {
         tables: drained,
         pos: drained_pos,
@@ -99,7 +143,7 @@ pub(super) async fn flush_all_buffers(
     } = buffers.lock().await.drain_for_flush();
     if drained.is_empty() {
         return Ok(FlushOutcome {
-            committed_pos: drained_pos,
+            committed_pos: if advance_checkpoint { drained_pos } else { None },
             oldest_read_ts_ms,
             had_data: false,
         });
@@ -107,7 +151,8 @@ pub(super) async fn flush_all_buffers(
 
     let use_2pc = config.source.consistency == ConsistencySemantics::ExactlyOnce
         && target_ds.engine_type == EngineType::Doris;
-    if use_2pc && drained_pos.is_none() {
+    let eo_label_pos: Option<&BinlogPosition> = label_pos_override.or(drained_pos.as_ref());
+    if use_2pc && eo_label_pos.is_none() {
         // Defensive guard (CORE-P0-02): never attempt 2PC without a complete transaction binlog position
         // and never kill the task with FATAL_POLICY_ERROR on timer ticks; restore rows for the next tx boundary.
         let restore: Vec<(String, Vec<(DmlOp, RowRecord)>)> = drained.into_iter().collect();
@@ -143,7 +188,7 @@ pub(super) async fn flush_all_buffers(
             let cfg_c = config.clone();
             let metrics_c = metrics.clone();
             let api_c = control_plane.cloned();
-            let pos_c = if use_2pc { drained_pos.clone() } else { None };
+            let pos_c = if use_2pc { eo_label_pos.cloned() } else { None };
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
                 let events = fold_batch_by_primary_key(
@@ -151,7 +196,7 @@ pub(super) async fn flush_all_buffers(
                     &meta.target_schema.primary_keys,
                     fold_mode,
                 );
-                let res = write_events_to_target(
+                let res = write_events_to_target_with_chunk(
                     task_id,
                     run_id,
                     fencing_token,
@@ -163,6 +208,7 @@ pub(super) async fn flush_all_buffers(
                     api_c.as_ref(),
                     use_2pc,
                     pos_c.as_ref(),
+                    tx_chunk_seq,
                 )
                 .await;
                 (key, meta, events, res)
@@ -278,6 +324,7 @@ pub(super) async fn flush_all_buffers(
                     loader,
                     precommitted_2pc,
                     &drained_pos,
+                    advance_checkpoint,
                     inc_parallelism,
                     buffers,
                     row_skip,
@@ -312,7 +359,7 @@ pub(super) async fn flush_all_buffers(
                 fold_mode,
             );
 
-            let write_res = write_events_to_target(
+            let write_res = write_events_to_target_with_chunk(
                 task_id,
                 run_id,
                 fencing_token,
@@ -323,7 +370,8 @@ pub(super) async fn flush_all_buffers(
                 metrics,
                 control_plane,
                 use_2pc,
-                if use_2pc { drained_pos.as_ref() } else { None },
+                if use_2pc { eo_label_pos } else { None },
+                tx_chunk_seq,
             )
             .await;
 
@@ -465,6 +513,7 @@ pub(super) async fn flush_all_buffers(
                     loader,
                     precommitted_2pc,
                     &drained_pos,
+                    advance_checkpoint,
                     inc_parallelism,
                     buffers,
                     row_skip,
@@ -489,18 +538,20 @@ pub(super) async fn flush_all_buffers(
         return Err(err);
     }
 
-    if let Some(ref dpos) = drained_pos {
-        if !committed_tables.is_empty() {
-            let mut cp = checkpoint.lock().await;
-            for tk in &committed_tables {
-                if let Some(t) = cp.tables.get_mut(tk) {
-                    if t.stage == TableStage::Streaming {
-                        t.committed_pos = Some(dpos.clone());
+    if advance_checkpoint {
+        if let Some(ref dpos) = drained_pos {
+            if !committed_tables.is_empty() {
+                let mut cp = checkpoint.lock().await;
+                for tk in &committed_tables {
+                    if let Some(t) = cp.tables.get_mut(tk) {
+                        if t.stage == TableStage::Streaming {
+                            t.committed_pos = Some(dpos.clone());
+                        }
                     }
                 }
-            }
-            if let Some(rs) = row_skip {
-                sync_row_skip_from_checkpoint(rs, &cp);
+                if let Some(rs) = row_skip {
+                    sync_row_skip_from_checkpoint(rs, &cp);
+                }
             }
         }
     }
@@ -509,7 +560,7 @@ pub(super) async fn flush_all_buffers(
     let bp_x10 = ((rem_rows as u64).saturating_mul(1000) / (adv.sink_max_rows.max(1) as u64)).min(1000);
     metrics.backpressure_pct_x10.store(bp_x10, Ordering::Relaxed);
     Ok(FlushOutcome {
-        committed_pos: drained_pos,
+        committed_pos: if advance_checkpoint { drained_pos } else { None },
         oldest_read_ts_ms,
         had_data: true,
     })
@@ -550,6 +601,7 @@ pub(super) async fn commit_precommitted_2pc_batch(
     loader: &DorisStreamLoader,
     mut precommitted_2pc: Vec<Precommitted2PcTable>,
     drained_pos: &Option<BinlogPosition>,
+    advance_checkpoint: bool,
     inc_parallelism: usize,
     buffers: &SharedBuffers,
     row_skip: Option<&SharedRowSkip>,
@@ -577,7 +629,11 @@ pub(super) async fn commit_precommitted_2pc_batch(
     {
         let mut cp = checkpoint.lock().await;
         cp.pending_2pc_txns = wal_txns;
-        cp.pending_2pc_target_pos = drained_pos.clone();
+        cp.pending_2pc_target_pos = if advance_checkpoint {
+            drained_pos.clone()
+        } else {
+            None
+        };
         cp.pending_2pc_committed_any = false;
     }
     // Fail-closed BEFORE commit decision: require BOTH local WAL fsync and remote control-plane sync
@@ -662,19 +718,21 @@ pub(super) async fn commit_precommitted_2pc_batch(
         cp.pending_2pc_txns.clear();
         cp.pending_2pc_target_pos = None;
         cp.pending_2pc_committed_any = false;
-        if let Some(ref dpos) = drained_pos {
-            let safe_wms = merge_snapshot_low_watermarks(&cp, &active_wms);
-            cp.binlog = Some(compute_safe_global_binlog_pos(dpos, &safe_wms));
-            for tk in committed_tables.iter() {
-                if let Some(t) = cp.tables.get_mut(tk) {
-                    if t.stage == TableStage::Streaming {
-                        t.committed_pos = Some(dpos.clone());
+        if advance_checkpoint {
+            if let Some(ref dpos) = drained_pos {
+                let safe_wms = merge_snapshot_low_watermarks(&cp, &active_wms);
+                cp.binlog = Some(compute_safe_global_binlog_pos(dpos, &safe_wms));
+                for tk in committed_tables.iter() {
+                    if let Some(t) = cp.tables.get_mut(tk) {
+                        if t.stage == TableStage::Streaming {
+                            t.committed_pos = Some(dpos.clone());
+                        }
                     }
                 }
             }
-        }
-        if let Some(rs) = row_skip {
-            sync_row_skip_from_checkpoint(rs, &cp);
+            if let Some(rs) = row_skip {
+                sync_row_skip_from_checkpoint(rs, &cp);
+            }
         }
     }
     persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
@@ -724,7 +782,7 @@ pub(super) async fn write_events_to_target(
     use_2pc: bool,
     deterministic_pos: Option<&BinlogPosition>,
 ) -> Result<Vec<(i64, String)>> {
-    write_events_to_target_ex(
+    write_events_to_target_inner(
         task_id,
         run_id,
         fencing_token,
@@ -737,6 +795,40 @@ pub(super) async fn write_events_to_target(
         use_2pc,
         deterministic_pos,
         None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_events_to_target_with_chunk(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    sink: &RealtimeSinkClient,
+    meta: &TableRuntimeMeta,
+    events: &[(DmlOp, RowRecord)],
+    config: &RealtimeTaskConfig,
+    metrics: &Arc<SharedMetrics>,
+    control_plane: Option<&ControlPlaneClient>,
+    use_2pc: bool,
+    deterministic_pos: Option<&BinlogPosition>,
+    tx_chunk_seq: Option<u32>,
+) -> Result<Vec<(i64, String)>> {
+    write_events_to_target_inner(
+        task_id,
+        run_id,
+        fencing_token,
+        sink,
+        meta,
+        events,
+        config,
+        metrics,
+        control_plane,
+        use_2pc,
+        deterministic_pos,
+        None,
+        tx_chunk_seq,
     )
     .await
 }
@@ -755,6 +847,40 @@ pub(super) async fn write_events_to_target_ex(
     use_2pc: bool,
     deterministic_pos: Option<&BinlogPosition>,
     snapshot_chunk_id: Option<u64>,
+) -> Result<Vec<(i64, String)>> {
+    write_events_to_target_inner(
+        task_id,
+        run_id,
+        fencing_token,
+        sink,
+        meta,
+        events,
+        config,
+        metrics,
+        control_plane,
+        use_2pc,
+        deterministic_pos,
+        snapshot_chunk_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_events_to_target_inner(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    sink: &RealtimeSinkClient,
+    meta: &TableRuntimeMeta,
+    events: &[(DmlOp, RowRecord)],
+    config: &RealtimeTaskConfig,
+    metrics: &Arc<SharedMetrics>,
+    control_plane: Option<&ControlPlaneClient>,
+    use_2pc: bool,
+    deterministic_pos: Option<&BinlogPosition>,
+    snapshot_chunk_id: Option<u64>,
+    tx_chunk_seq: Option<u32>,
 ) -> Result<Vec<(i64, String)>> {
     if events.is_empty() {
         return Ok(Vec::new());
@@ -840,7 +966,7 @@ pub(super) async fn write_events_to_target_ex(
                             ));
                         }
                         // Deterministic crash-stable label across restarts for Doris Label idempotency (P0-5 / CORE-P0-6)
-                        deterministic_eo_label(
+                        deterministic_eo_label_with_chunk(
                             task_id,
                             config.source.data_source_id,
                             &meta.source_db,
@@ -849,6 +975,7 @@ pub(super) async fn write_events_to_target_ex(
                             &meta.target_table,
                             deterministic_pos,
                             slice_idx,
+                            tx_chunk_seq,
                         )
                     }
                 } else {

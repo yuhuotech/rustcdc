@@ -626,3 +626,28 @@ fn doris_2pc_visible_check_and_non_ignorable_errors() {
     assert!(!is_non_ignorable_write_error("Data truncated for column x"));
 }
 
+#[test]
+fn fatal_realtime_error_classifies_mysql_privilege_and_auth_failures() {
+    assert!(is_fatal_realtime_error(
+        "StartupMode::Timestamp requires SHOW BINARY LOGS privilege: Server error: `ERROR 42000 (1227): Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation'"
+    ));
+    assert!(is_fatal_realtime_error(
+        "Server error: `ERROR 28000 (1045): Access denied for user 'sync'@'10.0.0.1' (using password: YES)'"
+    ));
+    assert!(is_fatal_realtime_error(
+        "Server error: `ERROR 42000 (1044): Access denied for user 'sync'@'%' to database 'app'`"
+    ));
+    assert!(is_fatal_realtime_error(
+        "Server error: `ERROR 42000 (1142): SELECT command denied to user 'sync'@'%' for table 'orders'`"
+    ));
+    assert!(is_fatal_realtime_error(
+        "SHOW BINARY LOG STATUS / SHOW MASTER STATUS returned empty (log_bin may be OFF)"
+    ));
+    assert!(is_fatal_realtime_error("FATAL_POLICY_ERROR: invalid regex"));
+
+    // Transient network/server errors MUST remain retryable
+    assert!(!is_fatal_realtime_error("Connection refused (os error 111)"));
+    assert!(!is_fatal_realtime_error("MySQL server has gone away"));
+    assert!(!is_fatal_realtime_error("Stream Load HTTP 503 Service Unavailable"));
+}
+

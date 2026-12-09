@@ -273,6 +273,15 @@ impl SharedMetrics {
             .unwrap_or(true)
     }
 
+    pub(super) fn reset_lag_tracker(&self) {
+        if let Ok(mut g) = self.telemetry.lock() {
+            g.lag_tracker.reset();
+            g.last_backlog_probe = None;
+            g.pending_probe_for_tracker = None;
+            g.last_produce_bps = None;
+        }
+    }
+
     pub(super) fn record_source_event(&self, event_ts_ms: i64, now_ms: i64) {
         if event_ts_ms <= 0 {
             return;
@@ -285,6 +294,29 @@ impl SharedMetrics {
         if lag > 5_000 {
             self.last_caught_up_heartbeat_ms.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// Records a source event timestamp while respecting an active `StartupMode::Timestamp`
+    /// fast-forward cutoff (`min_ts_ms`).
+    ///
+    /// Events strictly before `min_ts_ms` only refresh `last_stream_progress_ms` without polluting
+    /// `business_lag_ms` or `last_source_clock_ms`. Returns `true` when an active cutoff has been
+    /// reached (`min_ts_ms > 0 && event_ts_ms >= min_ts_ms`).
+    pub(super) fn record_source_event_respecting_cutoff(
+        &self,
+        event_ts_ms: i64,
+        now_ms: i64,
+        min_ts_ms: i64,
+    ) -> bool {
+        if event_ts_ms <= 0 {
+            return false;
+        }
+        if min_ts_ms > 0 && event_ts_ms < min_ts_ms {
+            self.last_stream_progress_ms.store(now_ms, Ordering::Relaxed);
+            return false;
+        }
+        self.record_source_event(event_ts_ms, now_ms);
+        min_ts_ms > 0
     }
 
     pub(super) fn record_heartbeat(&self, ts_ms: i64) {
@@ -427,7 +459,9 @@ impl SharedMetrics {
         let snap = compute_snapshot_progress(cp, &table_sessions, rates, session_baseline);
 
         let live_backlog = g.live_backlog_bytes(mono_ms, binlog_read_bytes);
-        let has_stream_sample = last_clk > 0 || last_ev > 0 || binlog_read_bytes > 0;
+        // Require a genuine post-cutoff source event or heartbeat clock before feeding LagCatchupTracker
+        // so pre-cutoff timestamp fast-forwarding never injects synthetic (lag=0, huge_backlog) points.
+        let has_stream_sample = last_clk > 0 || last_ev > 0;
         let lag_est = if status == "running_incremental" || cp.phase == TaskPhase::Incremental {
             if has_stream_sample {
                 // Feed ONLY genuine fresh backlog probes into LagCatchupTracker (None on non-probe ticks)

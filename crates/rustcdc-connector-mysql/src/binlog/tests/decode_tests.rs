@@ -496,3 +496,96 @@ fn pure_time_tz_decimal_jsonb_and_lenenc_decoders() {
     );
     assert!(decode_raw_jsonb_bytes(&[0xFF]).is_err());
 }
+
+#[test]
+fn update_omits_before_row_when_not_retained_while_preserving_pk_change_detection() {
+    use crate::binlog::row_convert::binlog_rows_to_events_with_tz_opts;
+
+    let mut id_col = ColumnSchema::from_raw_type("id", "bigint");
+    id_col.is_primary_key = true;
+    let body_col = ColumnSchema::from_raw_type("body", "longtext");
+    let schema = TableSchema {
+        database: "app".into(),
+        table: "docs".into(),
+        columns: vec![id_col, body_col],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let empty_cols: std::sync::Arc<[mysql_async::Column]> = Vec::new().into_boxed_slice().into();
+
+    let before_same_pk = BinlogRow::new(
+        vec![
+            Some(BinlogValue::Value(Value::Int(42))),
+            Some(BinlogValue::Value(Value::Bytes(b"old-big-payload".to_vec()))),
+        ],
+        empty_cols.clone(),
+    );
+    let after_same_pk = BinlogRow::new(
+        vec![
+            Some(BinlogValue::Value(Value::Int(42))),
+            Some(BinlogValue::Value(Value::Bytes(b"new-big-payload".to_vec()))),
+        ],
+        empty_cols.clone(),
+    );
+    let evs_no_before = binlog_rows_to_events_with_tz_opts(
+        Some(&before_same_pk),
+        Some(&[0, 1]),
+        Some(&after_same_pk),
+        Some(&[0, 1]),
+        2,
+        DmlOp::Update,
+        Some(&schema),
+        "Asia/Shanghai",
+        false,
+    )
+    .unwrap();
+    assert_eq!(evs_no_before.len(), 1);
+    assert_eq!(evs_no_before[0].0, DmlOp::Update);
+    assert_eq!(evs_no_before[0].1.values[1], CellValue::String("new-big-payload".into()));
+    assert!(evs_no_before[0].2.is_none(), "before_row must be omitted when retain_before_row=false");
+
+    let evs_with_before = binlog_rows_to_events_with_tz_opts(
+        Some(&before_same_pk),
+        Some(&[0, 1]),
+        Some(&after_same_pk),
+        Some(&[0, 1]),
+        2,
+        DmlOp::Update,
+        Some(&schema),
+        "Asia/Shanghai",
+        true,
+    )
+    .unwrap();
+    assert_eq!(evs_with_before.len(), 1);
+    assert_eq!(
+        evs_with_before[0].2.as_ref().unwrap().values[1],
+        CellValue::String("old-big-payload".into())
+    );
+
+    let after_new_pk = BinlogRow::new(
+        vec![
+            Some(BinlogValue::Value(Value::Int(99))),
+            Some(BinlogValue::Value(Value::Bytes(b"moved-payload".to_vec()))),
+        ],
+        empty_cols,
+    );
+    let evs_pk_split = binlog_rows_to_events_with_tz_opts(
+        Some(&before_same_pk),
+        Some(&[0, 1]),
+        Some(&after_new_pk),
+        Some(&[0, 1]),
+        2,
+        DmlOp::Update,
+        Some(&schema),
+        "Asia/Shanghai",
+        false,
+    )
+    .unwrap();
+    assert_eq!(evs_pk_split.len(), 2);
+    assert_eq!(evs_pk_split[0].0, DmlOp::Delete);
+    assert_eq!(evs_pk_split[0].1.values[0], CellValue::Int(42));
+    assert_eq!(evs_pk_split[1].0, DmlOp::Insert);
+    assert_eq!(evs_pk_split[1].1.values[0], CellValue::Int(99));
+}

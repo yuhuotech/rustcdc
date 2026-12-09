@@ -31,10 +31,17 @@ pub(super) async fn catchup_single_table_binlog(
         .is_some_and(|s| !s.trim().is_empty());
     let sdb_l = meta.source_db.to_ascii_lowercase();
     let stbl_l = meta.source_table.to_ascii_lowercase();
+    let needs_before_row = meta.row_filter.is_some();
+    let catchup_spill_dir =
+        std::env::temp_dir().join(format!("rustcdc_tx_spill_catchup_{}", task_id));
     let mut consumer =
         MysqlBinlogConsumer::new(source_ds.clone(), catchup_server_id, start_pos, use_gtid)
             .with_heartbeat_interval_ms(adv.heartbeat_interval_ms.min(5_000))
             .with_timezone(config.source.timezone.clone())
+            .with_max_tx_buffer_bytes(adv.binlog_max_tx_bytes)
+            .with_tx_spill_dir(catchup_spill_dir)
+            .with_tx_spill_threshold_bytes(adv.binlog_tx_spill_threshold_bytes)
+            .with_before_row_predicate(move |_, _| needs_before_row)
             .with_table_filter(move |db, tbl| {
                 db.eq_ignore_ascii_case(&sdb_l) && tbl.eq_ignore_ascii_case(&stbl_l)
             });
@@ -98,6 +105,7 @@ pub(super) async fn catchup_single_table_binlog(
                             events,
                             position,
                             tx_gtid,
+                            is_tx_end,
                             ..
                         } => {
                             // Partition strictly at `end_m`: transactions strictly after `end_m`
@@ -190,7 +198,7 @@ pub(super) async fn catchup_single_table_binlog(
                                     }
                                 }
                             }
-                            if position.has_reached(&end_m) {
+                            if is_tx_end && position.has_reached(&end_m) {
                                 let _ = ltx_m.send(true);
                             }
                         }

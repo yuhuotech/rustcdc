@@ -542,10 +542,11 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
     }
   }, [open, taskId, loadAll, stopLogStream]);
 
-  // Auto-poll every 5s while drawer is open and task is active (cancellable, pauses when tab hidden)
+  // Auto-poll every 5s while drawer is open and task is active or crash-restarting (cancellable, pauses when tab hidden)
   const taskStatus = task?.status;
+  const isAutoRestarting = Boolean(task?.auto_restarting);
   useEffect(() => {
-    if (!open || !taskId || !taskStatus || !ACTIVE_STATUSES.has(taskStatus)) return;
+    if (!open || !taskId || !taskStatus || (!ACTIVE_STATUSES.has(taskStatus) && !isAutoRestarting)) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const tick = async () => {
@@ -566,7 +567,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [open, taskId, taskStatus, pollActive]);
+  }, [open, taskId, taskStatus, isAutoRestarting, pollActive]);
 
   // Live SSE log stream subscription when toggled ON
   useEffect(() => {
@@ -724,6 +725,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
   const isPausing = status === "pausing";
   const isPaused = status === "paused";
   const isRecovering = status === "recovering";
+  const isFailed = status === "failed";
   const isDraft = status === "draft";
   const isStoppedOrFailed = !isRunning && !isStarting && !isPausing && !isPaused && !isRecovering;
 
@@ -921,6 +923,11 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                   {statusMeta.label}
                 </span>
               )}
+              {isAutoRestarting && (
+                <span className="ddp-ops-badge ddp-ops-badge--amber">
+                  后台退避重启中
+                </span>
+              )}
             </div>
             <div className="ddp-ops-header-right">
               {taskId && (
@@ -1007,7 +1014,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     {isRecovering ? "立即恢复" : "恢复"}
                   </Button>
                 )}
-                {isRunning && (
+                {(isRunning || isFailed) && (
                   <Button
                     size="small"
                     icon={<PauseCircleOutlined />}
@@ -1015,7 +1022,9 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     onClick={() =>
                       setConfirmAction({
                         title: "确认暂停实时同步任务？",
-                        description: `任务「${task.name}」将落盘当前同步位点并平滑停止消费，暂停期间同步延迟会增长，后续需手动点击「恢复」继续。`,
+                        description: isFailed
+                          ? `任务「${task.name}」当前处于异常状态，暂停后将立即终止后台自动重启与频繁重启告警，保留当前同步位点并置为已暂停，排查修复后可点击「恢复」继续。`
+                          : `任务「${task.name}」将落盘当前同步位点并平滑停止消费，暂停期间同步延迟会增长，后续需手动点击「恢复」继续。`,
                         confirmLabel: "确认暂停",
                         actionLabel: "暂停",
                         run: () => postTaskAction(task.id, "pause"),
@@ -1048,7 +1057,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     重启
                   </Button>
                 )}
-                {(isRunning || isStarting || isPausing || isPaused || isRecovering) && (
+                {(isRunning || isStarting || isPausing || isPaused || isRecovering || isFailed) && (
                   <Button
                     size="small"
                     danger
@@ -1057,7 +1066,9 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     onClick={() =>
                       setConfirmAction({
                         title: "确认停止实时同步任务？",
-                        description: `停止后任务「${task.name}」将下线，节点重启或故障恢复均不会自动拉起，后续须手动点击「启动」。`,
+                        description: isFailed
+                          ? `停止后将立即终止任务「${task.name}」的异常自动重启并彻底下线，不再继续拉起或触发频繁重启告警，后续须手动点击「启动」。`
+                          : `停止后任务「${task.name}」将下线，节点重启或故障恢复均不会自动拉起，后续须手动点击「启动」。`,
                         confirmLabel: "确认停止",
                         destructive: true,
                         actionLabel: "停止",
@@ -1216,6 +1227,14 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                       style={{ width: `${Math.max(1, Math.min(100, snapPct))}%` }}
                     />
                   </div>
+                </div>
+              )}
+
+              {isAutoRestarting && (
+                <div className="ddp-ops-amber-banner">
+                  节点仍在按指数退避策略自动重试拉起 Worker
+                  {latestRun?.restart_count ? `（已自动重启 ${latestRun.restart_count} 次）` : ""}
+                  ，期间可能持续触发频繁重启告警；如需终止重试，请点击上方「暂停」或「停止」。
                 </div>
               )}
 

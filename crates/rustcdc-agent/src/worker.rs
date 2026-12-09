@@ -807,14 +807,19 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
             } else if msg.contains("FENCING_CONFLICT") {
                 warn!("Worker exiting with code 49 (fencing conflict): {}", msg);
                 Ok(49)
-            } else if msg.contains(FATAL_POLICY_PREFIX) {
+            } else if rustcdc_engine::is_fatal_realtime_error(&msg) {
+                let fatal_msg = if msg.contains(FATAL_POLICY_PREFIX) {
+                    msg
+                } else {
+                    format!("{} {}", FATAL_POLICY_PREFIX, msg)
+                };
                 error!(
                     "Worker task={} exiting with code 42 (non-retryable policy/config error): {}",
-                    payload.task_id, msg
+                    payload.task_id, fatal_msg
                 );
                 // Always guarantee primary control-plane handle reports terminal `failed` status
                 // before returning code 42 (including errors originating from extra shards or early checks).
-                report_worker_terminal_failure(&api, &payload, &msg).await;
+                report_worker_terminal_failure(&api, &payload, &fatal_msg).await;
                 Ok(42)
             } else {
                 error!("Worker task={} failed: {}", payload.task_id, msg);

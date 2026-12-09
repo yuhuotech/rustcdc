@@ -23,8 +23,9 @@ use tokio::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use rustcdc_connector_doris::{DorisBatchRowRef, DorisSqlClient, DorisStreamLoader};
 use rustcdc_connector_mysql::{
-    compute_binlog_backlog_bytes, compute_effective_page_limit, eligible_keyset_pk_columns,
-    intra_chunk_pk_pagination_columns, plan_mysql_chunks_with_bounds, read_mysql_chunk_in_batches,
+    cleanup_stale_tx_spill_files, compute_binlog_backlog_bytes, compute_effective_page_limit,
+    eligible_keyset_pk_columns, intra_chunk_pk_pagination_columns,
+    locate_binlog_file_for_timestamp, plan_mysql_chunks_with_bounds, read_mysql_chunk_in_batches,
     read_mysql_table_keyset_pages, write_mysql_batch_with_schema_and_deadline, BinlogMessage,
     MysqlBinlogConsumer, MysqlClient,
 };
@@ -46,6 +47,17 @@ use rustcdc_schema::{
 
 /// Prefix used to classify non-retryable policy/configuration failures so worker exits with code 42.
 pub const FATAL_POLICY_PREFIX: &str = "FATAL_POLICY_ERROR:";
+
+/// Returns true for deterministic policy, privilege, auth, or binlog-disabled errors that
+/// cannot self-heal via automatic restarts and must fail fast with exit code 42.
+pub fn is_fatal_realtime_error(msg: &str) -> bool {
+    msg.contains(FATAL_POLICY_PREFIX)
+        || msg.contains("ERROR 42000 (1227)")
+        || msg.contains("ERROR 42000 (1044)")
+        || msg.contains("ERROR 42000 (1142)")
+        || msg.contains("ERROR 28000 (1045)")
+        || msg.contains("log_bin may be OFF")
+}
 
 /// Hard memory bounds for deferred CDC queues held during dynamic AddTables / Resnapshot / Recover.
 const MAX_DEFERRED_ROWS: usize = 200_000;
@@ -148,8 +160,16 @@ pub async fn run_realtime_task(
             .await
         }
     };
-    if let Err(ref err) = res {
-        let msg = format!("{:#}", err);
+    if let Err(err) = res {
+        let raw_msg = format!("{:#}", err);
+        let is_fatal_non_prefixed = !raw_msg.contains("FENCING_CONFLICT")
+            && !raw_msg.contains(FATAL_POLICY_PREFIX)
+            && is_fatal_realtime_error(&raw_msg);
+        let msg = if is_fatal_non_prefixed {
+            format!("{} {}", FATAL_POLICY_PREFIX, raw_msg)
+        } else {
+            raw_msg
+        };
         if !msg.contains("FENCING_CONFLICT") {
             if let Some(api) = control_plane {
                 api.report_log_line(
@@ -175,14 +195,19 @@ pub async fn run_realtime_task(
                         transport_lag_ms: 0,
                         backpressure_pct: 0.0,
                         rss_mb: 0.0,
-                        error_summary: Some(msg),
+                        error_summary: Some(msg.clone()),
                         table_statuses: vec![],
                         telemetry: None,
                     })
                     .await;
             }
         }
+        return Err(if is_fatal_non_prefixed {
+            anyhow!("{}", msg)
+        } else {
+            err
+        });
     }
-    res
+    Ok(())
 }
 

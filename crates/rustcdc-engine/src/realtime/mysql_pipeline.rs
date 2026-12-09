@@ -159,13 +159,76 @@ pub(super) async fn run_mysql_realtime_pipeline(
                             FATAL_POLICY_PREFIX
                         )
                     })?;
+                    let locator_server_id = adv.resolved_server_id(task_id);
+                    let located = locate_binlog_file_for_timestamp(
+                        source_ds,
+                        locator_server_id,
+                        &logs,
+                        ts_ms,
+                    )
+                    .await;
+                    let anchor_file = match located {
+                        Ok(loc) => {
+                            let skipped_bytes: u64 = logs
+                                .iter()
+                                .take(loc.file_index)
+                                .map(|f| f.file_size)
+                                .sum();
+                            info!(
+                                "StartupMode::Timestamp task={} located binlog {} (index={}/{}, skipped_files={}, skipped_bytes={}, probes={}, earliest_after_target={}) for event_ts_ms >= {}",
+                                task_id,
+                                loc.file,
+                                loc.file_index,
+                                loc.total_files,
+                                loc.file_index,
+                                skipped_bytes,
+                                loc.probes_executed,
+                                loc.earliest_file_after_target,
+                                ts_ms
+                            );
+                            if let Some(api) = control_plane {
+                                if loc.earliest_file_after_target {
+                                    api.report_log_line(
+                                        task_id,
+                                        run_id,
+                                        fencing_token,
+                                        "WARN",
+                                        format!(
+                                            "源库最早保留的 Binlog ({}) 创建时间已晚于指定起始时间，将从该最早文件开始同步（更早历史 Binlog 已被源库清理）",
+                                            loc.file
+                                        ),
+                                    )
+                                    .await;
+                                } else {
+                                    api.report_log_line(
+                                        task_id,
+                                        run_id,
+                                        fencing_token,
+                                        "INFO",
+                                        format!(
+                                            "按指定时间定位到起始 Binlog {}（跳过前面 {} 个早期文件 / {:.1} MB，二分探测 {} 次）",
+                                            loc.file,
+                                            loc.file_index,
+                                            (skipped_bytes as f64) / (1024.0 * 1024.0),
+                                            loc.probes_executed
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
+                            loc.file
+                        }
+                        Err(err) => {
+                            warn!(
+                                "StartupMode::Timestamp task={} binary-search locator failed ({}); falling back to earliest binlog {}",
+                                task_id, err, first_log.name
+                            );
+                            first_log.name.clone()
+                        }
+                    };
                     timestamp_filter_ms = Some(ts_ms);
-                    info!(
-                        "StartupMode::Timestamp task={} anchoring at earliest binlog {} pos=4 with event_ts_ms >= {}",
-                        task_id, first_log.name, ts_ms
-                    );
                     let start_pos = BinlogPosition {
-                        file: first_log.name.clone(),
+                        file: anchor_file,
                         pos: 4,
                         gtid_set: None,
                     };

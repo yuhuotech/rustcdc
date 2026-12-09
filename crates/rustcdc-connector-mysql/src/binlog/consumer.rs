@@ -1,18 +1,22 @@
 use super::gtid::parse_gtid_set_to_sids;
 use super::raw_row::decode_rows_event_pairs;
-use super::row_convert::binlog_rows_to_events_with_tz;
-use super::tx::BinlogTxAccumulator;
+use super::row_convert::binlog_rows_to_events_with_tz_opts;
+use super::tx::{
+    BinlogTxAccumulator, BinlogTxAction, DEFAULT_TX_SPILL_THRESHOLD_BYTES, MAX_TX_BUFFER_BYTES,
+    TX_SPILL_CHUNK_MAX_BYTES, TX_SPILL_CHUNK_MAX_ROWS,
+};
 use super::BinlogMessage;
 use anyhow::{anyhow, Context, Result};
 use futures::StreamExt;
 use mysql_async::binlog::events::{EventData, RowsEventData, TableMapEvent};
 use mysql_async::{BinlogStreamRequest, Conn, OptsBuilder, SslOpts};
+use rustcdc_protocol::{BinlogPosition, ChangeEvent, DataSourceSpec, DmlOp};
+use rustcdc_schema::TableSchema;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info};
-use rustcdc_protocol::{BinlogPosition, ChangeEvent, DataSourceSpec, DmlOp};
-use rustcdc_schema::TableSchema;
 
 /// Computes standard IEEE 802.3 CRC32 (matching MySQL's `binlog_checksum=CRC32`).
 pub(super) fn ieee_crc32(parts: &[&[u8]]) -> u32 {
@@ -142,6 +146,71 @@ where
     Ok(())
 }
 
+/// Delivers either an ordinary `BinlogTxAction::message` or a large spilled transaction in
+/// deterministic fixed-size chunks before advancing `position` to `next_pos`. Any error on any
+/// chunk rolls `position` back to `rollback_pos` and unlinks the temporary spill file on drop.
+pub(crate) async fn deliver_tx_action_with_position_guard<F, Fut>(
+    position: &mut BinlogPosition,
+    rollback_pos: BinlogPosition,
+    next_pos: BinlogPosition,
+    action: BinlogTxAction,
+    on_message: &mut F,
+) -> Result<()>
+where
+    F: FnMut(BinlogMessage) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    if let Some(spilled) = action.spilled_commit {
+        let mut reader = match spilled.into_chunk_reader() {
+            Ok(r) => r,
+            Err(err) => {
+                *position = rollback_pos;
+                return Err(err);
+            }
+        };
+        let mut current = match reader.next_chunk(TX_SPILL_CHUNK_MAX_ROWS, TX_SPILL_CHUNK_MAX_BYTES)
+        {
+            Ok(c) => c,
+            Err(err) => {
+                *position = rollback_pos;
+                return Err(err);
+            }
+        };
+        let mut seq: u32 = 0;
+        let mut first_bytes_read = reader.bytes_read;
+        while let Some(events) = current {
+            let next_chunk =
+                match reader.next_chunk(TX_SPILL_CHUNK_MAX_ROWS, TX_SPILL_CHUNK_MAX_BYTES) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        *position = rollback_pos;
+                        return Err(err);
+                    }
+                };
+            let is_tx_end = next_chunk.is_none();
+            let msg = BinlogMessage::Transaction {
+                events,
+                position: reader.position.clone(),
+                label_pos: None,
+                tx_gtid: reader.tx_gtid.clone(),
+                event_ts_ms: reader.event_ts_ms,
+                bytes_read: std::mem::take(&mut first_bytes_read),
+                chunk_seq: Some(seq),
+                is_tx_end,
+            };
+            if let Err(err) = on_message(msg).await {
+                *position = rollback_pos;
+                return Err(err);
+            }
+            seq = seq.saturating_add(1);
+            current = next_chunk;
+        }
+        *position = next_pos;
+        return Ok(());
+    }
+    deliver_with_position_guard(position, rollback_pos, next_pos, action.message, on_message).await
+}
+
 /// Pure-Rust streaming MySQL Binlog CDC consumer supporting both GTID and File+Position resumption.
 pub struct MysqlBinlogConsumer {
     ds: DataSourceSpec,
@@ -151,8 +220,13 @@ pub struct MysqlBinlogConsumer {
     heartbeat_interval_ms: u64,
     timezone: String,
     table_filter: Option<TableFilterFn>,
+    before_row_predicate: Option<TableFilterFn>,
     min_event_ts_ms: Option<i64>,
     pub(super) row_skip_predicate: Option<RowSkipPredicateFn>,
+    max_tx_buffer_bytes: usize,
+    tx_spill_dir: Option<PathBuf>,
+    tx_spill_threshold_bytes: usize,
+    streaming_large_tx: bool,
     table_maps: HashMap<u64, TableMapEvent<'static>>,
 }
 
@@ -171,8 +245,13 @@ impl MysqlBinlogConsumer {
             heartbeat_interval_ms: 30_000,
             timezone: "Asia/Shanghai".to_string(),
             table_filter: None,
+            before_row_predicate: None,
             min_event_ts_ms: None,
             row_skip_predicate: None,
+            max_tx_buffer_bytes: MAX_TX_BUFFER_BYTES,
+            tx_spill_dir: None,
+            tx_spill_threshold_bytes: DEFAULT_TX_SPILL_THRESHOLD_BYTES,
+            streaming_large_tx: false,
             table_maps: HashMap::new(),
         }
     }
@@ -197,6 +276,42 @@ impl MysqlBinlogConsumer {
         F: Fn(&str, &str) -> bool + Send + Sync + 'static,
     {
         self.table_filter = Some(Arc::new(filter));
+        self
+    }
+
+    /// Controls whether full UPDATE pre-images (`before_row`) are decoded and retained per table.
+    /// Returning `false` for tables without row-level `where_filter` cuts UPDATE memory & CPU ~50%.
+    pub fn with_before_row_predicate<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&str, &str) -> bool + Send + Sync + 'static,
+    {
+        self.before_row_predicate = Some(Arc::new(predicate));
+        self
+    }
+
+    pub fn with_max_tx_buffer_bytes(mut self, max_bytes: usize) -> Self {
+        if max_bytes > 0 {
+            self.max_tx_buffer_bytes = max_bytes;
+        }
+        self
+    }
+
+    pub fn with_tx_spill_dir(mut self, dir: PathBuf) -> Self {
+        self.tx_spill_dir = Some(dir);
+        self
+    }
+
+    pub fn with_tx_spill_threshold_bytes(mut self, threshold_bytes: usize) -> Self {
+        if threshold_bytes > 0 {
+            self.tx_spill_threshold_bytes = threshold_bytes;
+        }
+        self
+    }
+
+    /// Enables WeData/Flink-CDC-style unbounded streaming emit for ordinary `BEGIN` transactions
+    /// exceeding `tx_spill_threshold_bytes` (no single-tx size cap, bounded memory, zero spill I/O).
+    pub fn with_streaming_large_tx(mut self, enabled: bool) -> Self {
+        self.streaming_large_tx = enabled;
         self
     }
 
@@ -321,7 +436,10 @@ impl MysqlBinlogConsumer {
             .context("Failed to open MySQL binlog dump stream")?;
 
         let read_timeout = Duration::from_millis(self.heartbeat_interval_ms.saturating_mul(3).max(30_000));
-        let mut tx_acc = BinlogTxAccumulator::new_with_gtid(self.use_gtid);
+        let mut tx_acc = BinlogTxAccumulator::new_with_gtid(self.use_gtid)
+            .with_max_tx_buffer_bytes(self.max_tx_buffer_bytes)
+            .with_spill_config(self.tx_spill_dir.clone(), self.tx_spill_threshold_bytes)
+            .with_streaming_large_tx(self.streaming_large_tx);
         let mut seen_fde = false;
 
         loop {
@@ -633,9 +751,18 @@ impl MysqlBinlogConsumer {
                         }
                     };
 
+                    let retain_before_row = self
+                        .before_row_predicate
+                        .as_ref()
+                        .map(|pred| pred(&db_name, &tbl_name))
+                        .unwrap_or(true);
+                    let mut event_pos = self.position.clone();
+                    if next_log_pos > 0 {
+                        event_pos.pos = next_log_pos;
+                    }
                     for (before_opt, after_opt) in decoded_pairs {
                         if before_opt.is_some() || after_opt.is_some() {
-                            let records = match binlog_rows_to_events_with_tz(
+                            let records = match binlog_rows_to_events_with_tz_opts(
                                 before_opt.as_ref(),
                                 before_ordinals.as_deref(),
                                 after_opt.as_ref(),
@@ -644,6 +771,7 @@ impl MysqlBinlogConsumer {
                                 op,
                                 schema.as_ref(),
                                 &self.timezone,
+                                retain_before_row,
                             ) {
                                 Ok(r) => r,
                                 Err(err) => {
@@ -653,7 +781,7 @@ impl MysqlBinlogConsumer {
                             };
                             for (emit_op, record, before_row) in records {
                                 if !record.columns.is_empty() {
-                                    if let Err(err) = tx_acc.push_change(
+                                    let ready_chunks = match tx_acc.push_change_streaming(
                                         ChangeEvent {
                                             source_db: db_name.clone(),
                                             source_table: tbl_name.clone(),
@@ -664,10 +792,22 @@ impl MysqlBinlogConsumer {
                                             read_ts_ms,
                                         },
                                         &self.position,
+                                        &event_pos,
+                                        opt_event_ts_ms,
                                     ) {
-                                        self.position =
-                                            tx_acc.safe_checkpoint_position(&self.position);
-                                        return Err(err);
+                                        Ok(chunks) => chunks,
+                                        Err(err) => {
+                                            self.position =
+                                                tx_acc.safe_checkpoint_position(&self.position);
+                                            return Err(err);
+                                        }
+                                    };
+                                    for chunk_msg in ready_chunks {
+                                        if let Err(err) = on_message(chunk_msg).await {
+                                            self.position =
+                                                tx_acc.safe_checkpoint_position(&self.position);
+                                            return Err(err);
+                                        }
                                     }
                                 }
                             }
@@ -697,11 +837,11 @@ impl MysqlBinlogConsumer {
                     if action.clear_table_maps {
                         self.table_maps.clear();
                     }
-                    deliver_with_position_guard(
+                    deliver_tx_action_with_position_guard(
                         &mut self.position,
                         rollback_pos,
                         next_position,
-                        action.message,
+                        action,
                         &mut on_message,
                     )
                     .await?;
@@ -725,11 +865,11 @@ impl MysqlBinlogConsumer {
                     if action.clear_table_maps {
                         self.table_maps.clear();
                     }
-                    deliver_with_position_guard(
+                    deliver_tx_action_with_position_guard(
                         &mut self.position,
                         rollback_pos,
                         next_position,
-                        action.message,
+                        action,
                         &mut on_message,
                     )
                     .await?;
@@ -743,11 +883,11 @@ impl MysqlBinlogConsumer {
                     if action.clear_table_maps {
                         self.table_maps.clear();
                     }
-                    deliver_with_position_guard(
+                    deliver_tx_action_with_position_guard(
                         &mut self.position,
                         rollback_pos,
                         next_position,
-                        action.message,
+                        action,
                         &mut on_message,
                     )
                     .await?;

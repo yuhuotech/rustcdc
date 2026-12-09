@@ -4,6 +4,7 @@ use super::*;
 /// Deterministic 128-bit FNV-1a hex digest used for crash-stable Doris Exactly-Once Stream Load labels.
 /// Includes `(source_ds_id, source_db, source_table)` alongside target & position so sharded/multi-table
 /// merges to the same Doris target table NEVER collide on the same 2PC label (CORE-P0-6).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn deterministic_eo_label(
     task_id: i64,
@@ -14,6 +15,34 @@ pub(super) fn deterministic_eo_label(
     target_table: &str,
     pos: Option<&BinlogPosition>,
     slice_idx: usize,
+) -> String {
+    deterministic_eo_label_with_chunk(
+        task_id,
+        source_ds_id,
+        source_db,
+        source_table,
+        target_db,
+        target_table,
+        pos,
+        slice_idx,
+        None,
+    )
+}
+
+/// Extended variant of `deterministic_eo_label` that mixes in deterministic `tx_chunk_seq` for
+/// large streamed/spilled transactions delivered in multiple chunks while remaining byte-identical
+/// to `deterministic_eo_label` whenever `tx_chunk_seq` is `None`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn deterministic_eo_label_with_chunk(
+    task_id: i64,
+    source_ds_id: i64,
+    source_db: &str,
+    source_table: &str,
+    target_db: &str,
+    target_table: &str,
+    pos: Option<&BinlogPosition>,
+    slice_idx: usize,
+    tx_chunk_seq: Option<u32>,
 ) -> String {
     let mut hash: u128 = 0x6c62272e07bb0142_62b821756295c58d;
     const PRIME: u128 = 0x0000000001000000_000000000000013b;
@@ -39,6 +68,10 @@ pub(super) fn deterministic_eo_label(
         }
     }
     feed(&mut hash, &(slice_idx as u64).to_le_bytes());
+    if let Some(seq) = tx_chunk_seq {
+        feed(&mut hash, b"tx_chunk");
+        feed(&mut hash, &seq.to_le_bytes());
+    }
     format!("xsync_eo_{}_{:032x}", task_id, hash)
 }
 

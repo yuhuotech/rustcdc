@@ -1,15 +1,19 @@
 use crate::binlog::consumer::{
-    classify_raw_binlog_event_type, deliver_with_position_guard, ieee_crc32,
-    sanitize_rotate_event_filename, MysqlBinlogConsumer, RawBinlogEventAction,
+    classify_raw_binlog_event_type, deliver_tx_action_with_position_guard,
+    deliver_with_position_guard, ieee_crc32, sanitize_rotate_event_filename, MysqlBinlogConsumer,
+    RawBinlogEventAction,
 };
 use crate::binlog::gtid::{merge_single_gtid, parse_gtid_set_to_sids};
+use crate::binlog::locator::binary_search_binlog_for_timestamp;
 use crate::binlog::tx::{
-    is_temporary_table_ddl, parse_xa_prepare_payload, parse_xa_query_xid, BinlogTxAccumulator,
+    cleanup_stale_tx_spill_files, is_temporary_table_ddl, parse_xa_prepare_payload,
+    parse_xa_query_xid, BinlogTxAccumulator,
 };
 use crate::binlog::BinlogMessage;
+use crate::client::BinaryLogFile;
 use anyhow::anyhow;
-use std::sync::Arc;
 use rustcdc_protocol::{BinlogPosition, CellValue, ChangeEvent, DataSourceSpec, DmlOp, RowRecord};
+use std::sync::Arc;
 
 #[test]
 fn parses_gtid_set_and_merges_intervals() {
@@ -501,4 +505,542 @@ fn pure_xa_xid_temp_ddl_and_gtid_merge_helpers() {
     assert_eq!(merge_single_gtid(Some("u1:1-3:5-7"), "u1", 4), "u1:1-7");
     assert_eq!(merge_single_gtid(Some("u1:1-7"), "u1", 3), "u1:1-7");
     assert_eq!(merge_single_gtid(Some("u1:1-7"), "u2", 1), "u1:1-7,u2:1");
+}
+
+#[tokio::test]
+async fn binary_search_binlog_locator_skips_old_files_applies_margin_and_handles_edge_cases() {
+    let base_ms: i64 = 1_765_000_000_000;
+    let hour_ms: i64 = 3_600_000;
+    let logs: Vec<BinaryLogFile> = (0..100)
+        .map(|i| BinaryLogFile {
+            name: format!("mysql-bin.{:06}", i + 1),
+            file_size: 1_000_000_000,
+        })
+        .collect();
+    let ts_for = |idx: usize| base_ms + (idx as i64) * hour_ms;
+
+    let target_mid = ts_for(96) + 25 * 60_000;
+    let loc = binary_search_binlog_for_timestamp(&logs, target_mid, |idx, _| async move {
+        Some(ts_for(idx))
+    })
+    .await
+    .unwrap();
+    assert_eq!(loc.file, "mysql-bin.000097");
+    assert_eq!(loc.file_index, 96);
+    assert!(loc.probes_executed <= 8, "expected O(log N) probes, got {}", loc.probes_executed);
+    assert!(!loc.earliest_file_after_target);
+
+    let target_close = ts_for(96) + 2 * 60_000;
+    let loc_close = binary_search_binlog_for_timestamp(&logs, target_close, |idx, _| async move {
+        Some(ts_for(idx))
+    })
+    .await
+    .unwrap();
+    assert_eq!(loc_close.file_index, 95);
+    assert_eq!(loc_close.file, "mysql-bin.000096");
+
+    let loc_exact = binary_search_binlog_for_timestamp(&logs, ts_for(96), |idx, _| async move {
+        Some(ts_for(idx))
+    })
+    .await
+    .unwrap();
+    assert_eq!(loc_exact.file_index, 95);
+
+    let loc_old = binary_search_binlog_for_timestamp(&logs, base_ms - 86_400_000, |idx, _| async move {
+        Some(ts_for(idx))
+    })
+    .await
+    .unwrap();
+    assert_eq!(loc_old.file_index, 0);
+    assert!(loc_old.earliest_file_after_target);
+
+    let loc_future = binary_search_binlog_for_timestamp(&logs, ts_for(99) + 10 * 60_000, |idx, _| async move {
+        Some(ts_for(idx))
+    })
+    .await
+    .unwrap();
+    assert_eq!(loc_future.file_index, 99);
+
+    let loc_err = binary_search_binlog_for_timestamp(&logs, target_mid, |idx, _| async move {
+        if idx == 96 {
+            None
+        } else {
+            Some(ts_for(idx))
+        }
+    })
+    .await
+    .unwrap();
+    assert!(loc_err.file_index <= 95);
+
+    let loc_single = binary_search_binlog_for_timestamp(&logs[..1], target_mid, |_, _| async {
+        panic!("should not probe single-file log list");
+    })
+    .await
+    .unwrap();
+    assert_eq!(loc_single.file_index, 0);
+    assert_eq!(loc_single.probes_executed, 0);
+}
+
+#[tokio::test]
+async fn tx_accumulator_spills_large_tx_supports_savepoint_rollback_xa_chunked_delivery_and_diagnostics() {
+    let spill_root = std::env::temp_dir().join(format!(
+        "rustcdc_tx_spill_unit_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&spill_root).unwrap();
+
+    let stale_spill = spill_root.join("tx_spill_999_1.ndjson");
+    let unrelated = spill_root.join("keep.txt");
+    std::fs::write(&stale_spill, "stale\n").unwrap();
+    std::fs::write(&unrelated, "keep").unwrap();
+    cleanup_stale_tx_spill_files(&spill_root);
+    assert!(!stale_spill.exists());
+    assert!(unrelated.exists());
+
+    let make_big_ev = |id: i64, table: &str, payload_len: usize| ChangeEvent {
+        source_db: "shop".into(),
+        source_table: table.into(),
+        op: DmlOp::Update,
+        row: RowRecord {
+            columns: vec!["id".into(), "payload".into()],
+            values: vec![
+                CellValue::Int(id),
+                CellValue::String("x".repeat(payload_len)),
+            ],
+        },
+        before_row: None,
+        event_ts_ms: 1_700_000_000_000,
+        read_ts_ms: 1_700_000_000_010,
+    };
+
+    let mut pos = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 100,
+        gtid_set: Some("uuid-1:1-10".into()),
+    };
+    let mut acc = BinlogTxAccumulator::new_with_gtid(true)
+        .with_max_tx_buffer_bytes(64 * 1024)
+        .with_spill_config(Some(spill_root.clone()), 1_200);
+
+    acc.on_gtid("uuid-1".into(), 11, &pos);
+    acc.bytes_since_advance = 4096;
+    acc.on_query("shop".into(), "BEGIN".into(), &mut pos, 120, 1000, Some(1000))
+        .unwrap();
+    for i in 1..=5 {
+        acc.push_change(make_big_ev(i, "orders", 400), &pos).unwrap();
+    }
+    acc.on_query("shop".into(), "SAVEPOINT sp_disk".into(), &mut pos, 150, 1000, Some(1000))
+        .unwrap();
+    for i in 6..=10 {
+        acc.push_change(make_big_ev(i, "orders", 400), &pos).unwrap();
+    }
+    acc.on_query(
+        "shop".into(),
+        "ROLLBACK TO SAVEPOINT sp_disk".into(),
+        &mut pos,
+        180,
+        1000,
+        Some(1000),
+    )
+    .unwrap();
+    acc.push_change(make_big_ev(99, "orders", 400), &pos).unwrap();
+
+    let rollback_pos = pos.clone();
+    let mut next_pos = pos.clone();
+    let action = acc.on_xid(&mut next_pos, 500, Some(1000));
+    assert!(action.spilled_commit.is_some(), "expected spilled commit");
+
+    let delivered_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let chunk_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let total_bytes_read = Arc::new(std::sync::Mutex::new(0u64));
+    let mut live_pos = rollback_pos.clone();
+    deliver_tx_action_with_position_guard(
+        &mut live_pos,
+        rollback_pos,
+        next_pos.clone(),
+        action,
+        &mut |msg| {
+            let ids_ref = delivered_ids.clone();
+            let flags_ref = chunk_flags.clone();
+            let bytes_ref = total_bytes_read.clone();
+            async move {
+                match msg {
+                    BinlogMessage::Transaction {
+                        events,
+                        chunk_seq,
+                        is_tx_end,
+                        bytes_read,
+                        ..
+                    } => {
+                        *bytes_ref.lock().unwrap() += bytes_read;
+                        flags_ref.lock().unwrap().push((chunk_seq, is_tx_end));
+                        let mut ids_g = ids_ref.lock().unwrap();
+                        for ev in events {
+                            if let CellValue::Int(id) = ev.row.values[0] {
+                                ids_g.push(id);
+                            }
+                        }
+                    }
+                    other => panic!("unexpected {:?}", other),
+                }
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(*delivered_ids.lock().unwrap(), vec![1, 2, 3, 4, 5, 99]);
+    assert_eq!(*total_bytes_read.lock().unwrap(), 4096);
+    {
+        let flags = chunk_flags.lock().unwrap();
+        assert_eq!(flags.first().unwrap().0, Some(0));
+        assert!(flags.last().unwrap().1, "final chunk must set is_tx_end=true");
+    }
+    assert_eq!(live_pos, next_pos);
+    let remaining_spills: Vec<_> = std::fs::read_dir(&spill_root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tx_spill_"))
+        .collect();
+    assert!(remaining_spills.is_empty(), "spill file leaked: {:?}", remaining_spills);
+
+    pos = next_pos;
+    acc.on_gtid("uuid-1".into(), 12, &pos);
+    acc.on_query("shop".into(), "BEGIN".into(), &mut pos, 520, 2000, Some(2000))
+        .unwrap();
+    for i in 1..=5 {
+        acc.push_change(make_big_ev(i, "orders", 400), &pos).unwrap();
+    }
+    let rb2 = pos.clone();
+    let mut next2 = pos.clone();
+    let act2 = acc.on_xid(&mut next2, 700, Some(2000));
+    let mut live2 = rb2.clone();
+    let fail = deliver_tx_action_with_position_guard(
+        &mut live2,
+        rb2.clone(),
+        next2,
+        act2,
+        &mut |_m| async { Err(anyhow!("doris 503")) },
+    )
+    .await
+    .unwrap_err();
+    assert!(fail.to_string().contains("doris 503"));
+    assert_eq!(live2, rb2);
+
+    acc.on_gtid("uuid-1".into(), 13, &pos);
+    acc.on_query("shop".into(), "BEGIN".into(), &mut pos, 720, 3000, Some(3000))
+        .unwrap();
+    for i in 1..=5 {
+        acc.push_change(make_big_ev(i, "orders", 400), &pos).unwrap();
+    }
+    let rb_act = acc
+        .on_query("shop".into(), "ROLLBACK".into(), &mut pos, 760, 3000, Some(3000))
+        .unwrap();
+    assert!(rb_act.spilled_commit.is_none());
+    assert!(matches!(rb_act.message, Some(BinlogMessage::PositionAdvanced { .. })));
+
+    acc.on_gtid("uuid-1".into(), 14, &pos);
+    acc.on_query("shop".into(), "XA START 'big-xa'".into(), &mut pos, 800, 4000, Some(4000))
+        .unwrap();
+    for i in 101..=105 {
+        acc.push_change(make_big_ev(i, "xa_tbl", 400), &pos).unwrap();
+    }
+    acc.on_query("shop".into(), "XA END 'big-xa'".into(), &mut pos, 820, 4000, Some(4000))
+        .unwrap();
+    let _ = acc
+        .on_query("shop".into(), "XA PREPARE 'big-xa'".into(), &mut pos, 840, 4000, Some(4000))
+        .unwrap();
+    acc.on_gtid("uuid-1".into(), 15, &pos);
+    let xa_commit = acc
+        .on_query("shop".into(), "XA COMMIT 'big-xa'".into(), &mut pos, 900, 4000, Some(4000))
+        .unwrap();
+    assert!(xa_commit.spilled_commit.is_some());
+    let xa_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut xa_live = pos.clone();
+    deliver_tx_action_with_position_guard(
+        &mut xa_live,
+        pos.clone(),
+        pos.clone(),
+        xa_commit,
+        &mut |m| {
+            let ids = xa_ids.clone();
+            async move {
+                if let BinlogMessage::Transaction { events, .. } = m {
+                    let mut g = ids.lock().unwrap();
+                    for e in events {
+                        if let CellValue::Int(id) = e.row.values[0] {
+                            g.push(id);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(*xa_ids.lock().unwrap(), vec![101, 102, 103, 104, 105]);
+
+    let mut tiny_cap = BinlogTxAccumulator::new_with_gtid(true)
+        .with_max_tx_buffer_bytes(1_000)
+        .with_spill_config(Some(spill_root.clone()), 500);
+    tiny_cap.push_change(make_big_ev(1, "huge_audit_log", 400), &pos).unwrap();
+    let cap_err = tiny_cap
+        .push_change(make_big_ev(2, "huge_audit_log", 400), &pos)
+        .unwrap_err()
+        .to_string();
+    assert!(cap_err.contains("FATAL_POLICY_ERROR"), "err={}", cap_err);
+    assert!(cap_err.contains("shop.huge_audit_log"), "err={}", cap_err);
+    assert!(cap_err.contains("mysql-bin.000010"), "err={}", cap_err);
+    assert!(cap_err.contains("binlog.tx-buffer.max-mb"), "err={}", cap_err);
+
+    let _ = std::fs::remove_dir_all(&spill_root);
+}
+
+#[test]
+fn streaming_large_tx_bypasses_cap_preserves_deterministic_chunks_and_fails_fast_on_rollback() {
+    let spill_root = std::env::temp_dir().join(format!(
+        "rustcdc_tx_stream_unit_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&spill_root).unwrap();
+
+    let make_ev = |id: i64| ChangeEvent {
+        source_db: "app_db".into(),
+        source_table: "big_updates".into(),
+        op: DmlOp::Update,
+        row: RowRecord {
+            columns: vec!["id".into(), "body".into()],
+            values: vec![CellValue::Int(id), CellValue::String("v".repeat(400))],
+        },
+        before_row: None,
+        event_ts_ms: 1_765_000_000_000,
+        read_ts_ms: 1_765_000_000_010,
+    };
+
+    let run_big_tx = |spill_threshold: usize| {
+        let mut pos = BinlogPosition {
+            file: "mysql-bin.000050".into(),
+            pos: 1_000,
+            gtid_set: Some("uuid-1:1-50".into()),
+        };
+        let mut acc = BinlogTxAccumulator::new_with_gtid(true)
+            .with_max_tx_buffer_bytes(2_000)
+            .with_spill_config(Some(spill_root.clone()), spill_threshold)
+            .with_streaming_large_tx(true)
+            .with_stream_chunk_limits(3, 1_500);
+
+        acc.on_gtid("uuid-1".into(), 51, &pos);
+        acc.on_query("app_db".into(), "BEGIN".into(), &mut pos, 1_040, 1000, Some(1000))
+            .unwrap();
+
+        let mut chunks: Vec<(Option<u32>, bool, Option<BinlogPosition>, u64, Vec<i64>)> = Vec::new();
+        for i in 1..=11i64 {
+            let mut ev_pos = pos.clone();
+            ev_pos.pos = 1_040 + (i as u64) * 500;
+            acc.bytes_since_advance += 500;
+            let emitted = acc
+                .push_change_streaming(make_ev(i), &pos, &ev_pos, Some(1_765_000_000_000))
+                .unwrap();
+            for msg in emitted {
+                match msg {
+                    BinlogMessage::Transaction {
+                        events,
+                        position,
+                        label_pos,
+                        chunk_seq,
+                        is_tx_end,
+                        ..
+                    } => {
+                        let ids = events
+                            .into_iter()
+                            .map(|e| match e.row.values[0] {
+                                CellValue::Int(v) => v,
+                                _ => panic!("expected int"),
+                            })
+                            .collect();
+                        chunks.push((chunk_seq, is_tx_end, label_pos, position.pos, ids));
+                    }
+                    other => panic!("unexpected {:?}", other),
+                }
+            }
+        }
+        let xid_act = acc.on_xid(&mut pos, 9_999, Some(1_765_000_000_000));
+        assert!(xid_act.spilled_commit.is_none());
+        match xid_act.message.unwrap() {
+            BinlogMessage::Transaction {
+                events,
+                position,
+                label_pos,
+                chunk_seq,
+                is_tx_end,
+                ..
+            } => {
+                let ids = events
+                    .into_iter()
+                    .map(|e| match e.row.values[0] {
+                        CellValue::Int(v) => v,
+                        _ => panic!("expected int"),
+                    })
+                    .collect();
+                chunks.push((chunk_seq, is_tx_end, label_pos, position.pos, ids));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        chunks
+    };
+
+    let run_a = run_big_tx(1_500);
+    let run_b = run_big_tx(1_800);
+    assert!(run_a.len() >= 4, "expected multiple streamed chunks, got {:?}", run_a);
+    assert_eq!(run_a.len(), run_b.len());
+    let expected_anchor = Some(BinlogPosition {
+        file: String::new(),
+        pos: 0,
+        gtid_set: Some("uuid-1:51".into()),
+    });
+    let mut all_ids = Vec::new();
+    for (idx, (a, b)) in run_a.iter().zip(run_b.iter()).enumerate() {
+        assert_eq!(a.0, Some(idx as u32));
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, idx + 1 == run_a.len());
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, expected_anchor);
+        assert_eq!(a.2, b.2);
+        assert_eq!(a.4, b.4, "chunk {} rows must match across replay", idx);
+        assert!(a.3 > 1_000, "chunk position must advance strictly past previous tx end");
+        all_ids.extend_from_slice(&a.4);
+    }
+    assert_eq!(all_ids, (1..=11).collect::<Vec<_>>());
+    assert_eq!(run_a.last().unwrap().3, 9_999);
+    assert_eq!(std::fs::read_dir(&spill_root).unwrap().count(), 0);
+
+    let mut pos_exact = BinlogPosition {
+        file: "mysql-bin.000051".into(),
+        pos: 200,
+        gtid_set: None,
+    };
+    let mut acc_exact = BinlogTxAccumulator::new_with_gtid(false)
+        .with_max_tx_buffer_bytes(2_000)
+        .with_spill_config(Some(spill_root.clone()), 1_500)
+        .with_streaming_large_tx(true)
+        .with_stream_chunk_limits(3, 10_000);
+    acc_exact
+        .on_query("app_db".into(), "BEGIN".into(), &mut pos_exact, 240, 1000, Some(1000))
+        .unwrap();
+    let mut streamed_count = 0usize;
+    for i in 1..=9i64 {
+        let mut ev_pos = pos_exact.clone();
+        ev_pos.pos = 240 + (i as u64) * 500;
+        let out = acc_exact
+            .push_change_streaming(make_ev(i), &pos_exact, &ev_pos, Some(1000))
+            .unwrap();
+        streamed_count += out.len();
+    }
+    assert_eq!(streamed_count, 3);
+    let end_act = acc_exact.on_xid(&mut pos_exact, 8_888, Some(1000));
+    match end_act.message.unwrap() {
+        BinlogMessage::Transaction {
+            events,
+            position,
+            label_pos,
+            chunk_seq,
+            is_tx_end,
+            ..
+        } => {
+            assert!(events.is_empty());
+            assert_eq!(chunk_seq, Some(3));
+            assert!(is_tx_end);
+            assert_eq!(position.pos, 8_888);
+            assert_eq!(label_pos.unwrap().pos, 200);
+        }
+        other => panic!("expected empty final Transaction, got {:?}", other),
+    }
+
+    let mut pos_rb = BinlogPosition {
+        file: "mysql-bin.000052".into(),
+        pos: 100,
+        gtid_set: None,
+    };
+    let mut acc_rb = BinlogTxAccumulator::new_with_gtid(false)
+        .with_max_tx_buffer_bytes(2_000)
+        .with_spill_config(Some(spill_root.clone()), 1_200)
+        .with_streaming_large_tx(true)
+        .with_stream_chunk_limits(2, 1_200);
+    acc_rb
+        .on_query("app_db".into(), "BEGIN".into(), &mut pos_rb, 120, 1000, Some(1000))
+        .unwrap();
+    for i in 1..=4i64 {
+        let mut ev_pos = pos_rb.clone();
+        ev_pos.pos = 120 + (i as u64) * 500;
+        let _ = acc_rb
+            .push_change_streaming(make_ev(i), &pos_rb, &ev_pos, Some(1000))
+            .unwrap();
+    }
+    let rb_err = acc_rb
+        .on_query("app_db".into(), "ROLLBACK".into(), &mut pos_rb, 3_000, 1000, Some(1000))
+        .unwrap_err()
+        .to_string();
+    assert!(rb_err.contains("FATAL_POLICY_ERROR"), "err={}", rb_err);
+    assert!(rb_err.contains("ROLLBACK"), "err={}", rb_err);
+
+    let mut pos_xa = BinlogPosition {
+        file: "mysql-bin.000053".into(),
+        pos: 100,
+        gtid_set: None,
+    };
+    let mut acc_xa = BinlogTxAccumulator::new_with_gtid(false)
+        .with_max_tx_buffer_bytes(64 * 1024)
+        .with_spill_config(Some(spill_root.clone()), 1_200)
+        .with_streaming_large_tx(true)
+        .with_stream_chunk_limits(2, 1_200);
+    acc_xa
+        .on_query("app_db".into(), "XA START 'no-stream'".into(), &mut pos_xa, 120, 1000, Some(1000))
+        .unwrap();
+    for i in 1..=5i64 {
+        let mut ev_pos = pos_xa.clone();
+        ev_pos.pos = 120 + (i as u64) * 500;
+        let emitted = acc_xa
+            .push_change_streaming(make_ev(i), &pos_xa, &ev_pos, Some(1000))
+            .unwrap();
+        assert!(emitted.is_empty(), "XA transaction MUST NOT stream before XA COMMIT");
+    }
+    let _ = acc_xa
+        .on_query("app_db".into(), "XA ROLLBACK 'no-stream'".into(), &mut pos_xa, 3_000, 1000, Some(1000))
+        .unwrap();
+
+    let mut pos_sp = BinlogPosition {
+        file: "mysql-bin.000054".into(),
+        pos: 100,
+        gtid_set: None,
+    };
+    let mut acc_sp = BinlogTxAccumulator::new_with_gtid(false)
+        .with_max_tx_buffer_bytes(64 * 1024)
+        .with_spill_config(Some(spill_root.clone()), 1_200)
+        .with_streaming_large_tx(true)
+        .with_stream_chunk_limits(2, 1_200);
+    acc_sp
+        .on_query("app_db".into(), "BEGIN".into(), &mut pos_sp, 120, 1000, Some(1000))
+        .unwrap();
+    acc_sp
+        .on_query("app_db".into(), "SAVEPOINT sp0".into(), &mut pos_sp, 140, 1000, Some(1000))
+        .unwrap();
+    for i in 1..=5i64 {
+        let mut ev_pos = pos_sp.clone();
+        ev_pos.pos = 140 + (i as u64) * 500;
+        let emitted = acc_sp
+            .push_change_streaming(make_ev(i), &pos_sp, &ev_pos, Some(1000))
+            .unwrap();
+        assert!(emitted.is_empty(), "Tx with active SAVEPOINT MUST spill rather than stream early");
+    }
+    acc_sp
+        .on_query("app_db".into(), "ROLLBACK TO SAVEPOINT sp0".into(), &mut pos_sp, 3_000, 1000, Some(1000))
+        .unwrap();
+    let act_sp = acc_sp.on_xid(&mut pos_sp, 3_200, Some(1000));
+    assert!(act_sp.spilled_commit.is_none());
+    assert!(matches!(act_sp.message, Some(BinlogMessage::PositionAdvanced { .. })));
+
+    let _ = std::fs::remove_dir_all(&spill_root);
 }

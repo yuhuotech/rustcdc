@@ -891,3 +891,209 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn failed_realtime_task_pause_stop_and_fatal_privilege_bootstrap_rejection() {
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        database_url: "sqlite::memory:".into(),
+        master_key: "failed-ctrl-test-key-2026".into(),
+        public_api_url: "http://127.0.0.1:8080".into(),
+        wal_dir: "/tmp/rustcdc-failed-ctrl-wal".into(),
+        bootstrap_admin_user: None,
+        bootstrap_admin_pass: None,
+        metrics_token: None,
+    };
+    let state = init_app_state(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = setup["access_token"].as_str().unwrap().to_string();
+
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&token), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+    let (_, rgs) = send_json(&app, Method::GET, "/api/v1/resource-groups", Some(&token), None).await;
+    let rg_id = rgs["items"][0]["id"].as_i64().unwrap();
+
+    let (st, reg_node) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&token),
+        Some(json!({ "resource_group_id": rg_id, "name": "fc-node-1", "max_slots": 8 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let nk = reg_node["node_key"].as_str().unwrap().to_string();
+    let ns = reg_node["node_secret"].as_str().unwrap().to_string();
+
+    let hb_body = serde_json::to_vec(&json!({
+        "hostname": "fc-host",
+        "host_ip": "10.9.0.1",
+        "version": "0.1.0",
+        "max_slots": 8,
+        "used_slots": 0,
+        "cpu_usage": 5.0,
+        "mem_usage_mb": 128,
+        "mem_total_mb": 4096,
+        "boot_id": "boot-fc",
+        "workers": []
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/heartbeat", &nk, &ns, hb_body.clone(), false).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, src_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&token),
+        Some(json!({ "name": "src-mysql", "engine_type": "mysql", "host": "127.0.0.1", "port": 3306, "database_name": "app", "username": "u", "password": "p" })),
+    )
+    .await;
+    let (_, tgt_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&token),
+        Some(json!({ "name": "tgt-doris", "engine_type": "doris", "host": "127.0.0.1", "port": 9030, "http_port": 8030, "database_name": "dw", "username": "u", "password": "p" })),
+    )
+    .await;
+    let src_id = src_ds["id"].as_i64().unwrap();
+    let tgt_id = tgt_ds["id"].as_i64().unwrap();
+
+    let create_and_start = |name: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let (st, t) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/projects/{}/tasks", pid),
+                Some(&token),
+                Some(json!({
+                    "name": name,
+                    "sync_mode": "realtime",
+                    "task_type": "whole_db",
+                    "source_ds_id": src_id,
+                    "target_ds_id": tgt_id,
+                    "resource_group_id": rg_id,
+                    "config": {
+                        "task_type": "whole_db",
+                        "source": { "engine_type": "mysql", "data_source_id": src_id, "scope_mode": "all_databases" },
+                        "target": { "engine_type": "doris", "data_source_id": tgt_id, "write_mode": "upsert" }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let tid = t["id"].as_i64().unwrap();
+            let (st, _) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/projects/{}/tasks/{}/submit", pid, tid),
+                Some(&token),
+                Some(json!({ "commit_message": "init" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let (st, s) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/projects/{}/tasks/{}/start", pid, tid),
+                Some(&token),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let rid = s["run_id"].as_i64().unwrap();
+            let (_, detail) = send_json(&app, Method::GET, &format!("/api/v1/projects/{}/tasks/{}", pid, tid), Some(&token), None).await;
+            let ft = detail["fencing_token"].as_i64().unwrap();
+            (tid, rid, ft)
+        }
+    };
+
+    // 1. Transient crash -> failed + auto_restarting=true -> pause sends pause cmd, bumps fencing, blocks /bootstrap 409
+    let (tid1, rid1, ft1) = create_and_start("fc-pause-task").await;
+    let crash1 = json!({
+        "task_id": tid1, "run_id": rid1, "fencing_token": ft1, "worker_pid": 2001,
+        "status": "restart_burst",
+        "rows_read": 0, "rows_written": 0, "bytes_written": 0, "dirty_rows": 0,
+        "business_lag_ms": 0, "transport_lag_ms": 0, "backpressure_pct": 0.0, "rss_mb": 0.0,
+        "error_summary": "Worker pid=2001 exited unexpectedly (code=1), 10min crashes=2",
+        "table_statuses": []
+    });
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/status", &nk, &ns, crash1.to_string().into_bytes(), false).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, d1) = send_json(&app, Method::GET, &format!("/api/v1/projects/{}/tasks/{}", pid, tid1), Some(&token), None).await;
+    assert_eq!(d1["status"], "failed");
+    assert_eq!(d1["auto_restarting"], true);
+
+    let bp1 = format!("/api/v1/agent/tasks/{}/bootstrap?run_id={}", tid1, rid1);
+    let (st, _) = send_signed_agent(&app, Method::GET, &bp1, &nk, &ns, Vec::new(), false).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, p_res) = send_json(&app, Method::POST, &format!("/api/v1/projects/{}/tasks/{}/pause", pid, tid1), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_res["status"], "paused");
+    assert!(p_res["command_id"].as_i64().is_some());
+    let (_, d1_after) = send_json(&app, Method::GET, &format!("/api/v1/projects/{}/tasks/{}", pid, tid1), Some(&token), None).await;
+    assert_eq!(d1_after["status"], "paused");
+    assert_eq!(d1_after["auto_restarting"], false);
+    assert_eq!(d1_after["fencing_token"], ft1 + 1);
+    let (st, _) = send_signed_agent(&app, Method::GET, &bp1, &nk, &ns, Vec::new(), false).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 2. Transient crash -> stop bumps fencing, sets stopped & auto_restarting=false, blocks /bootstrap 409
+    let (tid2, rid2, ft2) = create_and_start("fc-stop-task").await;
+    let crash2 = json!({
+        "task_id": tid2, "run_id": rid2, "fencing_token": ft2, "worker_pid": 2002,
+        "status": "worker_crash",
+        "rows_read": 0, "rows_written": 0, "bytes_written": 0, "dirty_rows": 0,
+        "business_lag_ms": 0, "transport_lag_ms": 0, "backpressure_pct": 0.0, "rss_mb": 0.0,
+        "error_summary": "Worker pid=2002 exited unexpectedly (code=1), 10min crashes=1",
+        "table_statuses": []
+    });
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/status", &nk, &ns, crash2.to_string().into_bytes(), false).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, d2) = send_json(&app, Method::GET, &format!("/api/v1/projects/{}/tasks/{}", pid, tid2), Some(&token), None).await;
+    assert_eq!(d2["auto_restarting"], true);
+
+    let (st, s_res) = send_json(&app, Method::POST, &format!("/api/v1/projects/{}/tasks/{}/stop", pid, tid2), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_res["status"], "stopped");
+    assert!(s_res["command_id"].as_i64().is_some());
+    let (_, d2_after) = send_json(&app, Method::GET, &format!("/api/v1/projects/{}/tasks/{}", pid, tid2), Some(&token), None).await;
+    assert_eq!(d2_after["status"], "stopped");
+    assert_eq!(d2_after["auto_restarting"], false);
+    let bp2 = format!("/api/v1/agent/tasks/{}/bootstrap?run_id={}", tid2, rid2);
+    let (st, _) = send_signed_agent(&app, Method::GET, &bp2, &nk, &ns, Vec::new(), false).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 3. Deterministic MySQL privilege error (ERROR 42000 (1227)) -> auto_restarting=false & /bootstrap returns 409 immediately
+    let (tid3, rid3, ft3) = create_and_start("fc-priv-task").await;
+    let priv_err = json!({
+        "task_id": tid3, "run_id": rid3, "fencing_token": ft3, "worker_pid": 2003,
+        "status": "failed",
+        "rows_read": 0, "rows_written": 0, "bytes_written": 0, "dirty_rows": 0,
+        "business_lag_ms": 0, "transport_lag_ms": 0, "backpressure_pct": 0.0, "rss_mb": 0.0,
+        "error_summary": "StartupMode::Timestamp requires SHOW BINARY LOGS privilege: Server error: `ERROR 42000 (1227): Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation'",
+        "table_statuses": []
+    });
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/status", &nk, &ns, priv_err.to_string().into_bytes(), false).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, d3) = send_json(&app, Method::GET, &format!("/api/v1/projects/{}/tasks/{}", pid, tid3), Some(&token), None).await;
+    assert_eq!(d3["status"], "failed");
+    assert_eq!(d3["auto_restarting"], false);
+    let bp3 = format!("/api/v1/agent/tasks/{}/bootstrap?run_id={}", tid3, rid3);
+    let (st, _) = send_signed_agent(&app, Method::GET, &bp3, &nk, &ns, Vec::new(), false).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
