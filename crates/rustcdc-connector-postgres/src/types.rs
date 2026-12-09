@@ -51,6 +51,8 @@ fn pg_scalar_cast_type(name: &str) -> Option<&'static str> {
         "path" => Some("path"),
         "polygon" => Some("polygon"),
         "circle" => Some("circle"),
+        "geography" => Some("geography"),
+        "geometry" => Some("geometry"),
         "tsvector" => Some("tsvector"),
         "tsquery" => Some("tsquery"),
         "text" | "character varying" | "varchar" | "character" | "char" | "bpchar" | "citext"
@@ -326,8 +328,37 @@ pub(crate) fn pg_param_placeholder(idx: usize, cast: Option<&str>) -> String {
     match cast {
         Some("text") | None => format!("${}", idx),
         Some("bytea") => format!("decode(${}::text, 'hex')", idx),
+        Some("geography") => format!("ST_GeomFromEWKT(${}::text)::geography", idx),
+        Some("geometry") => format!("ST_GeomFromEWKT(${}::text)", idx),
         Some(ty) => format!("${}::text::{}", idx, ty),
     }
+}
+
+/// Returns true if `cast` is a PostgreSQL built-in range type (`int4range`, `tsrange`, etc.).
+pub fn is_pg_range_cast(cast: Option<&str>) -> bool {
+    matches!(
+        cast,
+        Some("int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange" | "daterange")
+    )
+}
+
+/// Validates a non-null PostgreSQL range literal (must be `"empty"` or start with `[`/`(` and end with `]`/`)`).
+pub fn validate_pg_range_literal(cast: &str, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("empty") {
+        return Ok(());
+    }
+    if trimmed.len() >= 3
+        && (trimmed.starts_with('[') || trimmed.starts_with('('))
+        && (trimmed.ends_with(']') || trimmed.ends_with(')'))
+        && trimmed.contains(',')
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "UNSUPPORTED_PG_RANGE_LITERAL: 列类型 '{}' 收到非法 range 字面量 '{}'（需形如 '[1,10)' 或 'empty'）",
+        cast, trimmed
+    ))
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -412,6 +443,15 @@ pub fn cell_to_pg_param(val: &CellValue, cast: Option<&str>) -> Option<String> {
             CellValue::Array(items) => return Some(format_pg_array_literal(items)),
             CellValue::Json(JsonValue::Array(items)) => {
                 return Some(format_pg_json_array_literal(items));
+            }
+            CellValue::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    if let Ok(JsonValue::Array(items)) = serde_json::from_str::<JsonValue>(trimmed)
+                    {
+                        return Some(format_pg_json_array_literal(&items));
+                    }
+                }
             }
             _ => {}
         }

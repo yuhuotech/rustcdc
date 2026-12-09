@@ -58,16 +58,20 @@ pub fn validate_offline_safety(
             mode
         ));
     }
-    let src_key = normalize_offline_resource_key(source_ds, &config.source.database, &config.source.table);
     let tgt_key = normalize_offline_resource_key(target_ds, &config.target.database, &config.target.table);
-    if is_same_physical_instance(source_ds, target_ds) && src_key == tgt_key {
-        return Err(anyhow!(
-            "FATAL_POLICY_ERROR: 离线源表与目标表指向同一物理表 ({}:{}/{}.{}), 拒绝执行以防清表或覆盖破坏源数据",
-            source_ds.host,
-            source_ds.port,
-            config.source.database,
-            config.source.table
-        ));
+    let expanded_sources = expand_db_table_patterns(&config.source.database, &config.source.table)
+        .unwrap_or_else(|_| vec![(config.source.database.clone(), config.source.table.clone())]);
+    for (src_db, src_tbl) in expanded_sources {
+        let src_key = normalize_offline_resource_key(source_ds, &src_db, &src_tbl);
+        if is_same_physical_instance(source_ds, target_ds) && src_key == tgt_key {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 离线源表与目标表指向同一物理表 ({}:{}/{}.{}), 拒绝执行以防清表或覆盖破坏源数据",
+                source_ds.host,
+                source_ds.port,
+                src_db,
+                src_tbl
+            ));
+        }
     }
     Ok(())
 }
@@ -87,11 +91,15 @@ pub(super) async fn verify_distinct_physical_tables(
     if source_ds.engine_type != target_ds.engine_type {
         return Ok(());
     }
-    let src_key = normalize_offline_resource_key(source_ds, &config.source.database, &config.source.table);
     let tgt_key = normalize_offline_resource_key(target_ds, &config.target.database, &config.target.table);
-    if src_key != tgt_key {
+    let expanded_sources = expand_db_table_patterns(&config.source.database, &config.source.table)
+        .unwrap_or_else(|_| vec![(config.source.database.clone(), config.source.table.clone())]);
+    let colliding = expanded_sources
+        .iter()
+        .find(|(db, tbl)| normalize_offline_resource_key(source_ds, db, tbl) == tgt_key);
+    let Some((collide_db, collide_tbl)) = colliding else {
         return Ok(());
-    }
+    };
     let same_physical = match source_ds.engine_type {
         EngineType::Mysql => {
             let sc = MysqlClient::connect(source_ds, adv_src, timezone)?;
@@ -123,14 +131,24 @@ pub(super) async fn verify_distinct_physical_tables(
     if same_physical {
         return Err(anyhow!(
             "FATAL_POLICY_ERROR: 实测源端与目标端指向同一物理数据库实例（即使连接地址/别名不同）且为同一库表 ({}.{}), 拒绝执行以防清表或覆盖破坏源数据",
-            config.source.database,
-            config.source.table
+            collide_db,
+            collide_tbl
         ));
     }
     Ok(())
 }
+
+/// Prepared transformed batch queued between reader and writer tasks inside one split worker.
+pub(crate) struct PreparedOfflineBatch {
+    pub(crate) rows: Vec<RowRecord>,
+    pub(crate) approx_bytes: usize,
+}
+
+/// Transforms a raw source batch (`mandatory_encoding` -> `field_mappings` -> `RowFilterExpr` ->
+/// `empty_as_null`), tracks `rows_read`/`rows_filtered`/`dirty_rows`/`transform_ms`, and splits
+/// into flush-ready sub-batches honoring BOTH `batch_size` (rows) AND `max_batch_bytes` (bytes).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn process_and_write_batch(
+pub(crate) async fn transform_and_chunk_offline_batch(
     task_id: i64,
     run_id: i64,
     fencing_token: i64,
@@ -139,32 +157,100 @@ pub(super) async fn process_and_write_batch(
     biz_date: &str,
     scheduled_for: Option<&str>,
     timezone: &str,
-    sink: &TargetSinkClient,
-    target_schema: &TableSchema,
-    target_is_unique: bool,
-    isolate_dirty: bool,
+    row_filter: Option<&RowFilterExpr>,
+    mandatory_encoding: Option<&str>,
+    batch_size: usize,
+    max_batch_bytes: usize,
     counters: &SharedCounters,
-    limiter: &TokenBucketLimiter,
     control_plane: Option<&ControlPlaneClient>,
     fencing_triggered: &AtomicBool,
-    stop_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<Vec<PreparedOfflineBatch>> {
     check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
     let raw_count = batch.len();
     counters.rows_read.fetch_add(raw_count as u64, Ordering::Relaxed);
 
-    let mut mapped_rows: Vec<RowRecord> = Vec::with_capacity(raw_count);
+    let t_tf = std::time::Instant::now();
+    let mut out_batches: Vec<PreparedOfflineBatch> = Vec::new();
+    let mut cur_rows: Vec<RowRecord> = Vec::with_capacity(batch_size.min(raw_count));
+    let mut cur_bytes: usize = 0;
     let mut reported_dirty_in_batch = 0usize;
-    for row in batch {
-        match apply_field_mappings_at_tz(
-            &row,
+    let mut filtered_in_batch: u64 = 0;
+
+    for mut raw_row in batch {
+        if mandatory_encoding.is_some() {
+            if let Err(e) = apply_mandatory_encoding(&mut raw_row, mandatory_encoding) {
+                let dirty = counters.dirty_rows.fetch_add(1, Ordering::Relaxed) + 1;
+                if reported_dirty_in_batch < 5 {
+                    reported_dirty_in_batch += 1;
+                    if let Some(cp) = control_plane {
+                        let _ = cp
+                            .report_dirty_record(&DirtyRecordReport {
+                                task_id,
+                                run_id,
+                                fencing_token,
+                                source_db: config.source.database.clone(),
+                                source_table: config.source.table.clone(),
+                                reason: e.to_string(),
+                                raw_sample: serde_json::to_value(&raw_row).ok(),
+                                doris_error_url: None,
+                            })
+                            .await;
+                    }
+                }
+                if config.channel.dirty_threshold_unit == DirtyThresholdUnit::Rows
+                    || config.channel.dirty_threshold <= 0.0
+                {
+                    check_dirty_threshold(
+                        dirty,
+                        counters.rows_read.load(Ordering::Relaxed),
+                        config.channel.dirty_threshold,
+                        config.channel.dirty_threshold_unit,
+                    )?;
+                }
+                continue;
+            }
+        }
+
+        let mapped_res = apply_field_mappings_at_tz(
+            &raw_row,
             &config.field_mappings,
             biz_date,
             scheduled_for,
             &config.schedule_params,
             timezone,
-        ) {
-            Ok(m) => mapped_rows.push(m),
+        );
+        match mapped_res {
+            Ok(mut mapped) => {
+                if let Some(rf) = row_filter {
+                    if !eval_offline_row_filter(rf, &raw_row, &mapped) {
+                        filtered_in_batch += 1;
+                        continue;
+                    }
+                }
+                apply_empty_as_null(&mut mapped, config.target.empty_as_null);
+                let row_bytes = estimate_row_bytes(&mapped);
+                if !cur_rows.is_empty()
+                    && (cur_rows.len() >= batch_size
+                        || (max_batch_bytes > 0 && cur_bytes.saturating_add(row_bytes) > max_batch_bytes))
+                {
+                    out_batches.push(PreparedOfflineBatch {
+                        rows: std::mem::take(&mut cur_rows),
+                        approx_bytes: cur_bytes,
+                    });
+                    cur_bytes = 0;
+                }
+                cur_bytes = cur_bytes.saturating_add(row_bytes);
+                cur_rows.push(mapped);
+                if cur_rows.len() >= batch_size
+                    || (max_batch_bytes > 0 && cur_bytes >= max_batch_bytes)
+                {
+                    out_batches.push(PreparedOfflineBatch {
+                        rows: std::mem::take(&mut cur_rows),
+                        approx_bytes: cur_bytes,
+                    });
+                    cur_bytes = 0;
+                }
+            }
             Err(e) => {
                 let dirty = counters.dirty_rows.fetch_add(1, Ordering::Relaxed) + 1;
                 if reported_dirty_in_batch < 5 {
@@ -178,14 +264,12 @@ pub(super) async fn process_and_write_batch(
                                 source_db: config.source.database.clone(),
                                 source_table: config.source.table.clone(),
                                 reason: e.to_string(),
-                                raw_sample: serde_json::to_value(&row).ok(),
+                                raw_sample: serde_json::to_value(&raw_row).ok(),
                                 doris_error_url: None,
                             })
                             .await;
                     }
                 }
-                // Check Rows threshold immediately; Percent threshold checked at end of job (or once
-                // read_rows reaches known total) to prevent localized early-batch false aborts.
                 if config.channel.dirty_threshold_unit == DirtyThresholdUnit::Rows
                     || config.channel.dirty_threshold <= 0.0
                 {
@@ -200,12 +284,45 @@ pub(super) async fn process_and_write_batch(
         }
     }
 
+    if !cur_rows.is_empty() {
+        out_batches.push(PreparedOfflineBatch {
+            rows: cur_rows,
+            approx_bytes: cur_bytes,
+        });
+    }
+    if filtered_in_batch > 0 {
+        counters
+            .rows_filtered
+            .fetch_add(filtered_in_batch, Ordering::Relaxed);
+    }
+    counters
+        .transform_ms
+        .fetch_add(t_tf.elapsed().as_millis() as u64, Ordering::Relaxed);
+    Ok(out_batches)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_fast_path_prepared_batch(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    prepared: PreparedOfflineBatch,
+    config: &OfflineTaskConfig,
+    sink: &TargetSinkClient,
+    target_schema: &TableSchema,
+    target_is_unique: bool,
+    isolate_dirty: bool,
+    counters: &SharedCounters,
+    limiter: &TokenBucketLimiter,
+    control_plane: Option<&ControlPlaneClient>,
+    fencing_triggered: &AtomicBool,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let mapped_rows = prepared.rows;
+    let approx_bytes = prepared.approx_bytes;
     if mapped_rows.is_empty() {
         return Ok(());
     }
-
-    // Measure actual row bytes for accurate MB/s rate limiting (interruptible by stop_rx)
-    let approx_bytes: usize = mapped_rows.iter().map(estimate_row_bytes).sum();
     if !limiter
         .acquire_cancellable(mapped_rows.len(), approx_bytes, stop_rx)
         .await
@@ -215,6 +332,7 @@ pub(super) async fn process_and_write_batch(
 
     check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
     let write_deadline = control_plane.map(|cp| cp.lease_remaining_secs().max(1));
+    let t_write = std::time::Instant::now();
 
     match sink {
         TargetSinkClient::Doris(loader) => {
@@ -247,6 +365,9 @@ pub(super) async fn process_and_write_batch(
                     write_deadline,
                 )
                 .await?;
+            counters
+                .write_ms
+                .fetch_add(t_write.elapsed().as_millis() as u64, Ordering::Relaxed);
             counters
                 .rows_written
                 .fetch_add(outcome.response.number_loaded_rows, Ordering::Relaxed);
@@ -304,6 +425,9 @@ pub(super) async fn process_and_write_batch(
                 write_deadline,
             )
             .await?;
+            counters
+                .write_ms
+                .fetch_add(t_write.elapsed().as_millis() as u64, Ordering::Relaxed);
             counters
                 .rows_written
                 .fetch_add(rep.written_rows, Ordering::Relaxed);

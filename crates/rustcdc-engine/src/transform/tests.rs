@@ -730,3 +730,105 @@ fn apply_field_mappings_supports_uuid_clear_prepend_append_epoch_bytes_and_templ
         Some(&CellValue::String("ADA_LOVELACE".into()))
     );
 }
+
+#[test]
+fn datax_pad_replace_range_overflow_empty_as_null_and_mandatory_encoding_work() {
+    // pad_left / pad_right / dx_pad (padding + truncation + UTF-8)
+    assert_eq!(
+        apply_single_transform(CellValue::String("42".into()), "pad_left:5:0"),
+        CellValue::String("00042".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("abc".into()), "pad_right:6:*"),
+        CellValue::String("abc***".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("abcdef".into()), "pad_left:4:0"),
+        CellValue::String("abcd".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("9".into()), "dx_pad:l:4:0"),
+        CellValue::String("0009".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("ab".into()), "pad_right:4: "),
+        CellValue::String("ab  ".into())
+    );
+
+    // replace_range / dx_replace (positional masking + overflow-safe length)
+    assert_eq!(
+        apply_single_transform(CellValue::String("13812345678".into()), "replace_range:3:4:****"),
+        CellValue::String("138****5678".into())
+    );
+    assert_eq!(
+        apply_single_transform(CellValue::String("你好世界".into()), "dx_replace:1:2:**"),
+        CellValue::String("你**界".into())
+    );
+    assert_eq!(
+        apply_single_transform(
+            CellValue::String("abcdef".into()),
+            &format!("replace_range:2:{}:X", usize::MAX)
+        ),
+        CellValue::String("abX".into())
+    );
+
+    // Strict numeric overflow protection on cast_int / cast_float
+    let overflow_row = RowRecord {
+        columns: vec!["big".into(), "huge_f".into()],
+        values: vec![
+            CellValue::String("999999999999999999999999999".into()),
+            CellValue::String("1e500".into()),
+        ],
+    };
+    let int_map = vec![FieldMappingItem {
+        source_column: Some("big".into()),
+        source_type: None,
+        constant_expr: None,
+        target_column: "big".into(),
+        target_type: None,
+        transform: Some("cast_int".into()),
+    }];
+    let err_int = apply_field_mappings(&overflow_row, &int_map, "20261209", &BTreeMap::new())
+        .unwrap_err()
+        .to_string();
+    assert!(err_int.contains("NUMERIC_OVERFLOW"), "err={}", err_int);
+
+    let float_map = vec![FieldMappingItem {
+        source_column: Some("huge_f".into()),
+        source_type: None,
+        constant_expr: None,
+        target_column: "huge_f".into(),
+        target_type: None,
+        transform: Some("cast_float".into()),
+    }];
+    let err_flt = apply_field_mappings(&overflow_row, &float_map, "20261209", &BTreeMap::new())
+        .unwrap_err()
+        .to_string();
+    assert!(err_flt.contains("NUMERIC_OVERFLOW"), "err={}", err_flt);
+
+    // empty_as_null & mandatory_encoding
+    let gbk_bytes = rustcdc_connector_api::split_util::encode_str_with_encoding("上海", "GBK").unwrap();
+    let latin1_garbled: String = gbk_bytes.iter().map(|&b| b as char).collect();
+    let mut row = RowRecord {
+        columns: vec!["city".into(), "note".into()],
+        values: vec![CellValue::String(latin1_garbled), CellValue::String(String::new())],
+    };
+    apply_mandatory_encoding(&mut row, Some("GBK")).unwrap();
+    apply_empty_as_null(&mut row, true);
+    assert_eq!(row.get("city"), Some(&CellValue::String("上海".into())));
+    assert_eq!(row.get("note"), Some(&CellValue::Null));
+
+    // eval_offline_row_filter supports both mapped and unmapped source columns
+    let raw = RowRecord {
+        columns: vec!["id".into(), "is_deleted".into(), "status".into()],
+        values: vec![CellValue::Int(1), CellValue::Int(0), CellValue::String("paid".into())],
+    };
+    let mapped = RowRecord {
+        columns: vec!["id".into(), "status".into()],
+        values: vec![CellValue::Int(1), CellValue::String("PAID".into())],
+    };
+    let rf_unmapped = RowFilterExpr::parse("is_deleted = 0 AND status = 'PAID'").unwrap();
+    assert!(eval_offline_row_filter(&rf_unmapped, &raw, &mapped));
+    let rf_reject = RowFilterExpr::parse("is_deleted = 1").unwrap();
+    assert!(!eval_offline_row_filter(&rf_reject, &raw, &mapped));
+}

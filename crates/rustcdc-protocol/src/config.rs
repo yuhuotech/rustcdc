@@ -33,6 +33,8 @@ pub enum EngineType {
     Kingbase,
     Oceanbase,
     Sqlserver,
+    Stream,
+    File,
 }
 
 impl EngineType {
@@ -52,6 +54,8 @@ impl EngineType {
             EngineType::Kingbase => "kingbase",
             EngineType::Oceanbase => "oceanbase",
             EngineType::Sqlserver => "sqlserver",
+            EngineType::Stream => "stream",
+            EngineType::File => "file",
         }
     }
 
@@ -734,11 +738,20 @@ pub struct OfflineSourceConfig {
     pub table: String,
     #[serde(default)]
     pub split_pk: Option<String>,
+    /// Optional oversplit factor (DataX `splitFactor`, default 5 when concurrency > 1; set 1 to disable).
+    #[serde(default)]
+    pub split_factor: Option<u32>,
     #[serde(default)]
     pub where_clause: Option<String>,
+    /// Optional in-engine SQL-like row filter expression (`RowFilterExpr`) applied in offline pipelines.
+    #[serde(default)]
+    pub row_filter: Option<String>,
     /// Optional read-only custom SQL query source wrapped safely as `SELECT * FROM (<custom_sql>) _rcdc_q`.
     #[serde(default)]
     pub custom_sql: Option<String>,
+    /// Optional forced decoding charset (e.g. `GBK`, `GB18030`) for rescuing legacy mis-encoded string columns.
+    #[serde(default)]
+    pub mandatory_encoding: Option<String>,
     #[serde(default)]
     pub advanced_params: BTreeMap<String, String>,
 }
@@ -763,6 +776,9 @@ pub struct OfflineTargetConfig {
     pub post_sql: Option<String>,
     #[serde(default)]
     pub auto_create_table: bool,
+    /// When true, empty strings `""` are converted to `NULL` before writing to target columns.
+    #[serde(default)]
+    pub empty_as_null: bool,
     #[serde(default)]
     pub advanced_params: BTreeMap<String, String>,
 }
@@ -785,11 +801,29 @@ pub struct OfflineChannelConfig {
     pub dirty_threshold_unit: DirtyThresholdUnit,
     #[serde(default = "default_one")]
     pub concurrency: u32,
-    /// -1 means unlimited
+    /// Legacy single-unit rate limit (-1 means unlimited). Still honored alongside dual limits below.
     #[serde(default = "default_unlimited_rate")]
     pub rate_limit: i64,
     #[serde(default = "default_rate_unit")]
     pub rate_limit_unit: RateLimitUnit,
+    /// Optional explicit rows/s limit (can be enabled simultaneously with `rate_limit_mb_per_sec`).
+    #[serde(default)]
+    pub rate_limit_rows_per_sec: Option<i64>,
+    /// Optional explicit MB/s limit (can be enabled simultaneously with `rate_limit_rows_per_sec`).
+    #[serde(default)]
+    pub rate_limit_mb_per_sec: Option<f64>,
+    /// Maximum buffered bytes (in MiB) per batch flush before forcing a flush alongside `batch_size` (default 32 MiB; 0 disables).
+    #[serde(default = "default_batch_byte_size_mb")]
+    pub batch_byte_size_mb: u32,
+    /// Bounded async queue depth (in batches) decoupling reader & writer inside each split worker (default 4).
+    #[serde(default = "default_channel_queue_capacity")]
+    pub channel_queue_capacity: usize,
+    /// Per-split failover retry count on transient network/timeout errors (default 3; 0 disables).
+    #[serde(default = "default_split_max_retries")]
+    pub split_max_retries: u32,
+    /// Initial backoff delay in milliseconds for per-split exponential retry (default 1000ms).
+    #[serde(default = "default_split_retry_backoff_ms")]
+    pub split_retry_backoff_ms: u64,
 }
 
 fn default_dirty_unit() -> DirtyThresholdUnit {
@@ -804,6 +838,18 @@ fn default_unlimited_rate() -> i64 {
 fn default_rate_unit() -> RateLimitUnit {
     RateLimitUnit::RowsPerSec
 }
+fn default_batch_byte_size_mb() -> u32 {
+    32
+}
+fn default_channel_queue_capacity() -> usize {
+    4
+}
+fn default_split_max_retries() -> u32 {
+    3
+}
+fn default_split_retry_backoff_ms() -> u64 {
+    1000
+}
 
 impl Default for OfflineChannelConfig {
     fn default() -> Self {
@@ -813,6 +859,12 @@ impl Default for OfflineChannelConfig {
             concurrency: 1,
             rate_limit: -1,
             rate_limit_unit: RateLimitUnit::RowsPerSec,
+            rate_limit_rows_per_sec: None,
+            rate_limit_mb_per_sec: None,
+            batch_byte_size_mb: default_batch_byte_size_mb(),
+            channel_queue_capacity: default_channel_queue_capacity(),
+            split_max_retries: default_split_max_retries(),
+            split_retry_backoff_ms: default_split_retry_backoff_ms(),
         }
     }
 }
@@ -923,6 +975,12 @@ pub struct EffectiveAdvancedParams {
     pub rate_limit_mb_per_sec: Option<i64>,
     pub atomic_swap: bool,
     pub allow_legacy_schema_fallback: bool,
+    /// Optional oversplit factor for offline `plan_splits` (`scan.split-factor` / `split_factor`).
+    pub split_factor: Option<u32>,
+    /// Optional forced charset decoding for legacy mis-encoded columns (`mandatory_encoding`).
+    pub mandatory_encoding: Option<String>,
+    /// Doris write protocol: `"stream_load"` (default) or `"copy_into"` (SelectDB / cloud Doris 2-step HTTP copy).
+    pub doris_load_method: String,
 }
 
 impl Default for EffectiveAdvancedParams {
@@ -957,6 +1015,9 @@ impl Default for EffectiveAdvancedParams {
             rate_limit_mb_per_sec: None,
             atomic_swap: false,
             allow_legacy_schema_fallback: false,
+            split_factor: None,
+            mandatory_encoding: None,
+            doris_load_method: "stream_load".to_string(),
         }
     }
 }
@@ -1209,6 +1270,26 @@ impl EffectiveAdvancedParams {
                     "allow-legacy-schema-fallback" | "allow_legacy_schema_fallback" => {
                         eff.allow_legacy_schema_fallback =
                             v.eq_ignore_ascii_case("true") || v == "1";
+                    }
+                    "scan.split-factor" | "split_factor" | "splitFactor" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            if n > 0 {
+                                eff.split_factor = Some(n.min(64));
+                            }
+                        }
+                    }
+                    "mandatory_encoding" | "mandatoryEncoding" => {
+                        if !v.is_empty() {
+                            eff.mandatory_encoding = Some(v.to_string());
+                        }
+                    }
+                    "doris.load_method" | "doris.load-method" => {
+                        let lv = v.to_ascii_lowercase();
+                        if matches!(lv.as_str(), "copy_into" | "copy-into" | "copy") {
+                            eff.doris_load_method = "copy_into".to_string();
+                        } else if matches!(lv.as_str(), "stream_load" | "stream-load" | "stream") {
+                            eff.doris_load_method = "stream_load".to_string();
+                        }
                     }
                     _ => {}
                 }

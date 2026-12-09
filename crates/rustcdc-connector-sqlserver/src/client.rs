@@ -478,7 +478,7 @@ impl BatchSource for SqlServerConnector {
         resource: &ResourceId,
         split_key: Option<&str>,
         filter: Option<&str>,
-        _concurrency: u32,
+        concurrency: u32,
     ) -> Result<Vec<SplitPlan>> {
         let custom_sql = self
             .ds
@@ -488,7 +488,13 @@ impl BatchSource for SqlServerConnector {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let base_where = filter.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
 
+        let schema = if custom_sql.is_none() {
+            self.introspect_schema(resource).await.ok()
+        } else {
+            None
+        };
         let pks = if custom_sql.is_some() {
             split_key
                 .map(str::trim)
@@ -496,8 +502,8 @@ impl BatchSource for SqlServerConnector {
                 .map(|s| vec![s.to_string()])
                 .unwrap_or_default()
         } else {
-            match self.introspect_schema(resource).await {
-                Ok(ts) if !ts.primary_keys.is_empty() => ts.primary_keys,
+            match &schema {
+                Some(ts) if !ts.primary_keys.is_empty() => ts.primary_keys.clone(),
                 _ => split_key
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -506,8 +512,187 @@ impl BatchSource for SqlServerConnector {
             }
         };
 
+        // Parallel range splitting on integer, ASCII string/uniqueidentifier, or temporal split_key
+        if custom_sql.is_none() && concurrency > 1 {
+            let eff_pk = split_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| pks.first().cloned());
+            if let (Some(pk_col), Some(ts)) = (eff_pk, &schema) {
+                if let Some(col_meta) = ts.column(&pk_col) {
+                    let dt = col_meta.data_type.to_ascii_lowercase();
+                    let kind = match dt.as_str() {
+                        "tinyint" | "smallint" | "int" | "bigint" => "numeric",
+                        "varchar" | "char" | "nvarchar" | "nchar" | "uniqueidentifier" => "string",
+                        "date" | "datetime" | "datetime2" | "smalldatetime" | "datetimeoffset" => {
+                            "temporal"
+                        }
+                        _ => "other",
+                    };
+                    if kind != "other" {
+                        let fq = format!(
+                            "{}.{}",
+                            escape_mssql_ident(&self.resolve_schema(resource)),
+                            escape_mssql_ident(&resource.name)
+                        );
+                        let pk_id = escape_mssql_ident(&pk_col);
+                        let mm_sql = if kind == "numeric" {
+                            match &base_where {
+                                Some(w) => format!(
+                                    "SELECT CAST(MIN({0}) AS NVARCHAR(64)), CAST(MAX({0}) AS NVARCHAR(64)) FROM {1} WHERE ({2})",
+                                    pk_id, fq, w
+                                ),
+                                None => format!(
+                                    "SELECT CAST(MIN({0}) AS NVARCHAR(64)), CAST(MAX({0}) AS NVARCHAR(64)) FROM {1}",
+                                    pk_id, fq
+                                ),
+                            }
+                        } else if kind == "temporal" {
+                            match &base_where {
+                                Some(w) => format!(
+                                    "SELECT CONVERT(NVARCHAR(64), MIN({0}), 121), CONVERT(NVARCHAR(64), MAX({0}), 121) FROM {1} WHERE ({2})",
+                                    pk_id, fq, w
+                                ),
+                                None => format!(
+                                    "SELECT CONVERT(NVARCHAR(64), MIN({0}), 121), CONVERT(NVARCHAR(64), MAX({0}), 121) FROM {1}",
+                                    pk_id, fq
+                                ),
+                            }
+                        } else {
+                            match &base_where {
+                                Some(w) => format!(
+                                    "SELECT CAST(MIN(CAST({0} AS NVARCHAR(256))) AS NVARCHAR(256)), CAST(MAX(CAST({0} AS NVARCHAR(256))) AS NVARCHAR(256)) FROM {1} WHERE ({2})",
+                                    pk_id, fq, w
+                                ),
+                                None => format!(
+                                    "SELECT CAST(MIN(CAST({0} AS NVARCHAR(256))) AS NVARCHAR(256)), CAST(MAX(CAST({0} AS NVARCHAR(256))) AS NVARCHAR(256)) FROM {1}",
+                                    pk_id, fq
+                                ),
+                            }
+                        };
+                        if let Ok(rows) = self.query_records(&mm_sql, &[], None).await {
+                            if let Some(first) = rows.first() {
+                                let lo_s = first.values.first().and_then(|v| v.to_display_string());
+                                let hi_s = first.values.get(1).and_then(|v| v.to_display_string());
+                                if let (Some(lo), Some(hi)) = (lo_s, hi_s) {
+                                    let parts = concurrency.clamp(1, 256) as usize;
+                                    let mut splits: Vec<SplitPlan> = Vec::new();
+                                    if kind == "numeric" {
+                                        if let (Ok(n_lo), Ok(n_hi)) =
+                                            (lo.trim().parse::<i128>(), hi.trim().parse::<i128>())
+                                        {
+                                            let ranges =
+                                                rustcdc_connector_api::split_util::split_i128_range(
+                                                    n_lo, n_hi, parts,
+                                                );
+                                            for (idx, (r_lo, r_hi, is_last)) in
+                                                ranges.into_iter().enumerate()
+                                            {
+                                                let op = if is_last { "<=" } else { "<" };
+                                                let pred = format!(
+                                                    "({0} >= {1} AND {0} {2} {3})",
+                                                    pk_id, r_lo, op, r_hi
+                                                );
+                                                let combined = match &base_where {
+                                                    Some(w) => format!("({}) AND {}", w, pred),
+                                                    None => pred,
+                                                };
+                                                splits.push(SplitPlan {
+                                                    split_id: idx as u64,
+                                                    description: format!(
+                                                        "SQL Server numeric split {}",
+                                                        idx
+                                                    ),
+                                                    spec: serde_json::to_value(MssqlSplitSpec {
+                                                        custom_where: Some(combined),
+                                                        custom_sql: None,
+                                                        primary_keys: pks.clone(),
+                                                    })?,
+                                                    estimated_rows: None,
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        let ranges_res = if kind == "temporal" {
+                                            rustcdc_connector_api::split_util::split_timestamp_range(
+                                                &lo, &hi, parts,
+                                            )
+                                        } else {
+                                            rustcdc_connector_api::split_util::split_ascii_string_range(
+                                                &lo, &hi, parts,
+                                            )
+                                        };
+                                        if let Ok(ranges) = ranges_res {
+                                            let lhs = if dt == "uniqueidentifier" {
+                                                format!("CAST({} AS NVARCHAR(64))", pk_id)
+                                            } else {
+                                                pk_id.clone()
+                                            };
+                                            for (idx, (r_lo, r_hi, is_last)) in
+                                                ranges.into_iter().enumerate()
+                                            {
+                                                let op = if is_last { "<=" } else { "<" };
+                                                let pred = format!(
+                                                    "({0} >= '{1}' AND {0} {2} '{3}')",
+                                                    lhs,
+                                                    r_lo.replace('\'', "''"),
+                                                    op,
+                                                    r_hi.replace('\'', "''"),
+                                                );
+                                                let combined = match &base_where {
+                                                    Some(w) => format!("({}) AND {}", w, pred),
+                                                    None => pred,
+                                                };
+                                                splits.push(SplitPlan {
+                                                    split_id: idx as u64,
+                                                    description: format!(
+                                                        "SQL Server {} split {}",
+                                                        kind, idx
+                                                    ),
+                                                    spec: serde_json::to_value(MssqlSplitSpec {
+                                                        custom_where: Some(combined),
+                                                        custom_sql: None,
+                                                        primary_keys: pks.clone(),
+                                                    })?,
+                                                    estimated_rows: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if splits.len() > 1 {
+                                        if col_meta.nullable {
+                                            let np = format!("{} IS NULL", pk_id);
+                                            let combined = match &base_where {
+                                                Some(w) => format!("({}) AND ({})", w, np),
+                                                None => np,
+                                            };
+                                            splits.push(SplitPlan {
+                                                split_id: splits.len() as u64,
+                                                description: format!(
+                                                    "SQL Server {} IS NULL",
+                                                    pk_col
+                                                ),
+                                                spec: serde_json::to_value(MssqlSplitSpec {
+                                                    custom_where: Some(combined),
+                                                    custom_sql: None,
+                                                    primary_keys: pks.clone(),
+                                                })?,
+                                                estimated_rows: None,
+                                            });
+                                        }
+                                        return Ok(splits);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let spec = MssqlSplitSpec {
-            custom_where: filter.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+            custom_where: base_where,
             custom_sql,
             primary_keys: pks,
         };

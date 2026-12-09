@@ -732,6 +732,45 @@ pub async fn preflight_check_data_source(spec: &DataSourceSpec) -> Vec<Preflight
                 },
             });
         }
+        EngineType::Stream => {
+            let rows = spec
+                .extra_config
+                .get("row_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1000);
+            checks.push(PreflightCheckItem {
+                code: "stream_benchmark_ready".into(),
+                name: "Stream 内存压测/黑洞连接器就绪".into(),
+                status: "pass".into(),
+                detail: format!("默认合成行数={}，零外部依赖可直接用于链路压测与字段映射调试", rows),
+                fix_hint: None,
+            });
+        }
+        EngineType::File => {
+            let proto = spec
+                .protocol
+                .as_deref()
+                .or_else(|| spec.extra_config.get("protocol").and_then(|v| v.as_str()))
+                .unwrap_or("local");
+            let base = spec
+                .extra_config
+                .get("base_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("/");
+            let enc = spec
+                .extra_config
+                .get("encoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UTF-8");
+            checks.push(PreflightCheckItem {
+                code: "file_transport_ready".into(),
+                name: "文件 / FTP / SFTP 通道检查".into(),
+                status: "pass".into(),
+                detail: format!("协议={}，根路径={}，字符集={}", proto, base, enc),
+                fix_hint: None,
+            });
+        }
         _ => {}
     }
 

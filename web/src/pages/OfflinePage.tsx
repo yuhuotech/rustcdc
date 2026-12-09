@@ -63,6 +63,8 @@ const ENGINE_SHORT_LABELS: Record<string, string> = {
   cos: "COS / S3",
   s3: "S3",
   snowflake: "Snowflake",
+  stream: "Stream",
+  file: "File / FTP / SFTP",
 };
 
 const CYCLE_LABELS: Record<string, string> = {
@@ -263,8 +265,11 @@ export const OfflinePage: React.FC = () => {
           database: v.source_db,
           table: v.source_table,
           split_pk: v.split_pk || null,
+          split_factor: v.split_factor ? Number(v.split_factor) : null,
           where_clause: v.where_clause || null,
+          row_filter: v.row_filter?.trim() || null,
           custom_sql: v.custom_sql?.trim() || null,
+          mandatory_encoding: v.mandatory_encoding?.trim() || null,
           advanced_params: {},
         },
         target: {
@@ -275,6 +280,7 @@ export const OfflinePage: React.FC = () => {
           write_mode: v.write_mode,
           truncate_before_write: Boolean(v.truncate_before_write),
           auto_create_table: Boolean(v.auto_create_table),
+          empty_as_null: Boolean(v.empty_as_null),
           pre_sql: v.pre_sql || null,
           post_sql: v.post_sql || null,
           advanced_params: targetAdv,
@@ -284,6 +290,13 @@ export const OfflinePage: React.FC = () => {
           concurrency: v.concurrency || 2,
           dirty_threshold: v.dirty_threshold || 0,
           rate_limit: v.rate_limit ?? -1,
+          rate_limit_rows_per_sec:
+            v.rate_limit_rows_per_sec > 0 ? Number(v.rate_limit_rows_per_sec) : null,
+          rate_limit_mb_per_sec:
+            v.rate_limit_mb_per_sec > 0 ? Number(v.rate_limit_mb_per_sec) : null,
+          batch_byte_size_mb: v.batch_byte_size_mb ?? 32,
+          channel_queue_capacity: v.channel_queue_capacity ?? 4,
+          split_max_retries: v.split_max_retries ?? 3,
         },
       },
       schedule: {
@@ -323,19 +336,28 @@ export const OfflinePage: React.FC = () => {
         source_db: c.source?.database,
         source_table: c.source?.table,
         split_pk: c.source?.split_pk,
+        split_factor: c.source?.split_factor ?? undefined,
         where_clause: c.source?.where_clause,
+        row_filter: c.source?.row_filter || "",
         custom_sql: c.source?.custom_sql || "",
+        mandatory_encoding: c.source?.mandatory_encoding || "",
         target_db: c.target?.database,
         target_table: c.target?.table,
         write_mode: c.target?.write_mode || "upsert",
         truncate_before_write: Boolean(c.target?.truncate_before_write),
         auto_create_table: c.target?.auto_create_table ?? true,
+        empty_as_null: Boolean(c.target?.empty_as_null),
         atomic_swap: atomicSwap,
         pre_sql: c.target?.pre_sql,
         post_sql: c.target?.post_sql,
         concurrency: c.channel?.concurrency || 2,
         dirty_threshold: c.channel?.dirty_threshold || 0,
         rate_limit: c.channel?.rate_limit ?? -1,
+        rate_limit_rows_per_sec: c.channel?.rate_limit_rows_per_sec ?? undefined,
+        rate_limit_mb_per_sec: c.channel?.rate_limit_mb_per_sec ?? undefined,
+        batch_byte_size_mb: c.channel?.batch_byte_size_mb ?? 32,
+        channel_queue_capacity: c.channel?.channel_queue_capacity ?? 4,
+        split_max_retries: c.channel?.split_max_retries ?? 3,
         schedule_type: s.schedule_type || "periodic",
         cycle: s.cycle || "day",
         execution_time: s.execution_time || "01:00",
@@ -360,10 +382,14 @@ export const OfflinePage: React.FC = () => {
         write_mode: "upsert",
         truncate_before_write: false,
         auto_create_table: true,
+        empty_as_null: false,
         atomic_swap: false,
         concurrency: 2,
         dirty_threshold: 0,
         rate_limit: -1,
+        batch_byte_size_mb: 32,
+        channel_queue_capacity: 4,
+        split_max_retries: 3,
         schedule_type: "periodic",
         cycle: "day",
         execution_time: "01:00",
@@ -401,19 +427,28 @@ export const OfflinePage: React.FC = () => {
           source_db: c.source?.database,
           source_table: c.source?.table,
           split_pk: c.source?.split_pk,
+          split_factor: c.source?.split_factor ?? undefined,
           where_clause: c.source?.where_clause,
+          row_filter: c.source?.row_filter || "",
           custom_sql: c.source?.custom_sql || "",
+          mandatory_encoding: c.source?.mandatory_encoding || "",
           target_db: c.target?.database,
           target_table: c.target?.table,
           write_mode: c.target?.write_mode || "upsert",
           truncate_before_write: Boolean(c.target?.truncate_before_write),
           auto_create_table: c.target?.auto_create_table ?? true,
+          empty_as_null: Boolean(c.target?.empty_as_null),
           atomic_swap: c.target?.advanced_params?.["sink.atomic-swap"] === "true",
           pre_sql: c.target?.pre_sql,
           post_sql: c.target?.post_sql,
           concurrency: c.channel?.concurrency || 2,
           dirty_threshold: c.channel?.dirty_threshold || 0,
           rate_limit: c.channel?.rate_limit ?? -1,
+          rate_limit_rows_per_sec: c.channel?.rate_limit_rows_per_sec ?? undefined,
+          rate_limit_mb_per_sec: c.channel?.rate_limit_mb_per_sec ?? undefined,
+          batch_byte_size_mb: c.channel?.batch_byte_size_mb ?? 32,
+          channel_queue_capacity: c.channel?.channel_queue_capacity ?? 4,
+          split_max_retries: c.channel?.split_max_retries ?? 3,
           schedule_type: s.schedule_type || "periodic",
           cycle: s.cycle || "day",
           execution_time: s.execution_time || "01:00",
@@ -897,9 +932,20 @@ export const OfflinePage: React.FC = () => {
                 const meta = RUN_STATUS_META[lr.status] || { label: lr.status, tone: "blue" };
                 const written = Number(lr.rows_written || 0);
                 const dirty = Number(lr.dirty_rows || 0);
+                const telem = lr.telemetry || {};
+                const filtered = Number(telem.rows_filtered || 0);
+                const splitRetries = Number(telem.split_retries || 0);
+                const hasTiming =
+                  Number(telem.read_ms || 0) +
+                    Number(telem.transform_ms || 0) +
+                    Number(telem.write_ms || 0) >
+                  0;
+                const timingTip = hasTiming
+                  ? ` · 耗时(读${telem.read_ms || 0}ms / 转${telem.transform_ms || 0}ms / 写${telem.write_ms || 0}ms / 等读${telem.wait_reader_ms || 0}ms / 等写${telem.wait_writer_ms || 0}ms)`
+                  : "";
                 return (
                   <Tooltip
-                    title={`Run #${lr.id} · 写入 ${written.toLocaleString()} 行 · 脏数据 ${dirty.toLocaleString()} 行${lr.started_at ? ` · 开始 ${formatTimeShort(lr.started_at)}` : ""}`}
+                    title={`Run #${lr.id} · 写入 ${written.toLocaleString()} 行${filtered > 0 ? ` · 过滤 ${filtered.toLocaleString()} 行` : ""} · 脏数据 ${dirty.toLocaleString()} 行${splitRetries > 0 ? ` · 分片重试 ${splitRetries} 次` : ""}${timingTip}${lr.started_at ? ` · 开始 ${formatTimeShort(lr.started_at)}` : ""}`}
                   >
                     <div className="rt-metrics-cell">
                       <div className="rt-status-top">
@@ -1285,21 +1331,29 @@ export const OfflinePage: React.FC = () => {
                         >
                           <AutoComplete
                             options={srcTables.map((tb) => ({ value: tb }))}
-                            placeholder="源表 / 集合 / 路径"
+                            placeholder="源表 / 路径（支持分表展开 orders_[00-63]）"
                           />
                         </Form.Item>
                       </div>
                     </div>
 
                     <div className="ddp-row">
-                      <label className="ddp-label">分片切分键</label>
-                      <Form.Item name="split_pk" style={{ marginBottom: 0 }}>
-                        <Input placeholder="例如：id（留空时自动探测主键）" style={{ maxWidth: 320 }} />
-                      </Form.Item>
+                      <label className="ddp-label">分片切分 / 超切</label>
+                      <Space size={8} wrap>
+                        <Form.Item name="split_pk" style={{ marginBottom: 0 }}>
+                          <Input placeholder="切分键（整型 / UUID 字符串 / 时间戳）" style={{ width: 250 }} />
+                        </Form.Item>
+                        <Form.Item name="split_factor" style={{ marginBottom: 0 }}>
+                          <InputNumber min={1} max={64} placeholder="5" style={{ width: 108 }} addonBefore="超切" />
+                        </Form.Item>
+                        <Form.Item name="mandatory_encoding" style={{ marginBottom: 0 }}>
+                          <Input placeholder="脏编码抢救如 GBK" style={{ width: 138 }} />
+                        </Form.Item>
+                      </Space>
                     </div>
 
                     <div className="ddp-row">
-                      <label className="ddp-label">过滤条件</label>
+                      <label className="ddp-label">源端 WHERE</label>
                       <div>
                         <Form.Item name="where_clause" style={{ marginBottom: 0 }}>
                           <Input.TextArea
@@ -1308,7 +1362,20 @@ export const OfflinePage: React.FC = () => {
                             placeholder="updated_at >= '${yyyy-MM-dd-1d} 00:00:00'"
                           />
                         </Form.Item>
-                        <div className="ddp-hint">支持 ${"{yyyyMMdd-1d}"}、${"{yyyy-MM-dd-1d}"} 等业务日期宏变量</div>
+                        <div className="ddp-hint">下推至源库 SQL；支持 ${"{yyyyMMdd-1d}"}、${"{yyyy-MM-dd-1d}"} 等业务日期宏变量</div>
+                      </div>
+                    </div>
+
+                    <div className="ddp-row">
+                      <label className="ddp-label">引擎行过滤</label>
+                      <div>
+                        <Form.Item name="row_filter" style={{ marginBottom: 0 }}>
+                          <Input
+                            style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }}
+                            placeholder="可选：status = 'PAID' AND amount > 0（适用于 COS/HDFS/File/Kafka 或映射后过滤）"
+                          />
+                        </Form.Item>
+                        <div className="ddp-hint">独立计入过滤行数（不计入脏数据），同时支持过滤源列与转换后的目标列</div>
                       </div>
                     </div>
 
@@ -1426,6 +1493,12 @@ export const OfflinePage: React.FC = () => {
                               <Switch size="small" />
                             </Form.Item>
                           </label>
+                          <label className="off-switch-item">
+                            <span>空串转NULL</span>
+                            <Form.Item name="empty_as_null" valuePropName="checked" noStyle>
+                              <Switch size="small" />
+                            </Form.Item>
+                          </label>
                         </div>
                       </div>
                     </div>
@@ -1433,14 +1506,14 @@ export const OfflinePage: React.FC = () => {
                     <div className="ddp-row">
                       <label className="ddp-label">前置 SQL</label>
                       <Form.Item name="pre_sql" style={{ marginBottom: 0 }}>
-                        <Input placeholder="可选，写入前在目标端执行" style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }} />
+                        <Input placeholder="可选，支持 @table 自动绑定目标表与 ${yyyyMMdd} 宏（启动前 AST 校验）" style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }} />
                       </Form.Item>
                     </div>
 
                     <div className="ddp-row">
                       <label className="ddp-label">后置 SQL</label>
                       <Form.Item name="post_sql" style={{ marginBottom: 0 }}>
-                        <Input placeholder="可选，写入完成后在目标端执行" style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }} />
+                        <Input placeholder="可选，支持 @table 占位符，写入完成并原子换表后执行" style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }} />
                       </Form.Item>
                     </div>
                   </div>
@@ -1526,27 +1599,47 @@ export const OfflinePage: React.FC = () => {
                     <h4 className="ddp-section-heading">通道与容错</h4>
 
                     <div className="ddp-row">
-                      <label className="ddp-label">并发分片</label>
-                      <Space size={12} wrap>
+                      <label className="ddp-label">并发 / 容错</label>
+                      <Space size={10} wrap>
                         <Form.Item name="concurrency" style={{ marginBottom: 0 }}>
-                          <InputNumber min={1} max={32} style={{ width: 96 }} addonAfter="线程" />
+                          <InputNumber min={1} max={32} style={{ width: 92 }} addonAfter="线程" />
                         </Form.Item>
-                        <span className="ddp-ops-item-meta">最大重试</span>
+                        <span className="ddp-ops-item-meta">分片局部重试</span>
+                        <Form.Item name="split_max_retries" style={{ marginBottom: 0 }}>
+                          <InputNumber min={0} max={10} style={{ width: 84 }} addonAfter="次" />
+                        </Form.Item>
+                        <span className="ddp-ops-item-meta">任务重试</span>
                         <Form.Item name="max_retries" style={{ marginBottom: 0 }}>
-                          <InputNumber min={0} max={10} style={{ width: 88 }} addonAfter="次" />
+                          <InputNumber min={0} max={10} style={{ width: 84 }} addonAfter="次" />
                         </Form.Item>
                       </Space>
                     </div>
 
                     <div className="ddp-row">
-                      <label className="ddp-label">限流 / 脏数</label>
-                      <Space size={12} wrap>
-                        <Form.Item name="rate_limit" style={{ marginBottom: 0 }}>
-                          <InputNumber min={-1} style={{ width: 132 }} addonAfter="行/s" />
+                      <label className="ddp-label">批控 / 缓冲</label>
+                      <Space size={10} wrap>
+                        <Form.Item name="batch_byte_size_mb" style={{ marginBottom: 0 }}>
+                          <InputNumber min={0} max={512} style={{ width: 122 }} addonAfter="MiB/批" />
+                        </Form.Item>
+                        <span className="ddp-ops-item-meta">异步通道深度</span>
+                        <Form.Item name="channel_queue_capacity" style={{ marginBottom: 0 }}>
+                          <InputNumber min={1} max={64} style={{ width: 92 }} addonAfter="批" />
+                        </Form.Item>
+                      </Space>
+                    </div>
+
+                    <div className="ddp-row">
+                      <label className="ddp-label">双限流 / 脏数</label>
+                      <Space size={10} wrap>
+                        <Form.Item name="rate_limit_rows_per_sec" style={{ marginBottom: 0 }}>
+                          <InputNumber min={0} placeholder="不限" style={{ width: 122 }} addonAfter="行/s" />
+                        </Form.Item>
+                        <Form.Item name="rate_limit_mb_per_sec" style={{ marginBottom: 0 }}>
+                          <InputNumber min={0} step={0.5} placeholder="不限" style={{ width: 124 }} addonAfter="MB/s" />
                         </Form.Item>
                         <span className="ddp-ops-item-meta">脏数据容忍</span>
                         <Form.Item name="dirty_threshold" style={{ marginBottom: 0 }}>
-                          <InputNumber min={0} style={{ width: 112 }} addonAfter="行" />
+                          <InputNumber min={0} style={{ width: 108 }} addonAfter="行" />
                         </Form.Item>
                       </Space>
                     </div>

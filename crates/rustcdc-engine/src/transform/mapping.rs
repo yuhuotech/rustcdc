@@ -303,7 +303,7 @@ pub fn apply_field_mappings_with_options_at_tz(
                     if let Some(tpl) = step.strip_prefix("template:") {
                         cell = CellValue::String(render_row_template(tpl, row));
                     } else {
-                        cell = apply_single_transform_tz(cell, &step, timezone);
+                        cell = apply_single_transform_tz(cell, &step, timezone)?;
                     }
                 }
             }
@@ -493,7 +493,15 @@ fn finalize_transform_stage(raw: &str) -> Option<String> {
         return None;
     }
     let lower = lead_trimmed.to_ascii_lowercase();
-    if lower.starts_with("prepend:") || lower.starts_with("append:") || lower.starts_with("template:") {
+    if lower.starts_with("prepend:")
+        || lower.starts_with("append:")
+        || lower.starts_with("template:")
+        || lower.starts_with("pad_left:")
+        || lower.starts_with("pad_right:")
+        || lower.starts_with("dx_pad:")
+        || lower.starts_with("replace_range:")
+        || lower.starts_with("dx_replace:")
+    {
         Some(lead_trimmed.to_string())
     } else {
         Some(lead_trimmed.trim_end().to_string())
@@ -593,36 +601,130 @@ fn parse_any_timestamp_ms(raw: &str, tz: chrono_tz::Tz) -> Option<i64> {
 
 #[cfg(test)]
 pub(super) fn apply_single_transform(val: CellValue, transform: &str) -> CellValue {
-    apply_single_transform_tz(val, transform, "Asia/Shanghai")
+    apply_single_transform_tz(val, transform, "Asia/Shanghai").unwrap()
+}
+
+/// Pads or truncates a string on the left (`left=true`) or right (`left=false`) to exact `target_len`
+/// Unicode scalar values using `pad_str`, matching DataX `PadTransformer` semantics.
+fn apply_pad_str(raw: &str, left: bool, target_len: usize, pad_str: &str) -> String {
+    let cur_len = raw.chars().count();
+    if target_len == 0 {
+        return String::new();
+    }
+    if cur_len >= target_len {
+        return raw.chars().take(target_len).collect();
+    }
+    let fill_unit: Vec<char> = if pad_str.is_empty() {
+        vec![' ']
+    } else {
+        pad_str.chars().collect()
+    };
+    let needed = target_len - cur_len;
+    let mut pad_chars = String::with_capacity(needed * 2);
+    for i in 0..needed {
+        pad_chars.push(fill_unit[i % fill_unit.len()]);
+    }
+    if left {
+        format!("{}{}", pad_chars, raw)
+    } else {
+        format!("{}{}", raw, pad_chars)
+    }
+}
+
+/// Replaces a character range `[start, start + len)` with `replacement` using overflow-safe
+/// `saturating_add` arithmetic, matching DataX `ReplaceTransformer` (`dx_replace`) semantics.
+fn apply_replace_range_str(raw: &str, start: usize, len: usize, replacement: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if start >= chars.len() {
+        return raw.to_string();
+    }
+    let end = start.saturating_add(len).min(chars.len());
+    let prefix: String = chars[..start].iter().collect();
+    let suffix: String = chars[end..].iter().collect();
+    format!("{}{}{}", prefix, replacement, suffix)
 }
 
 pub(super) fn apply_single_transform_tz(
     val: CellValue,
     transform: &str,
     timezone: &str,
-) -> CellValue {
+) -> Result<CellValue> {
     let raw_lead = transform.trim_start();
     if let Some(prefix) = raw_lead.strip_prefix("prepend:") {
         let base = val.to_display_string().unwrap_or_default();
-        return CellValue::String(format!("{}{}", prefix, base));
+        return Ok(CellValue::String(format!("{}{}", prefix, base)));
     }
     if let Some(suffix) = raw_lead.strip_prefix("append:") {
         let base = val.to_display_string().unwrap_or_default();
-        return CellValue::String(format!("{}{}", base, suffix));
+        return Ok(CellValue::String(format!("{}{}", base, suffix)));
+    }
+    // DataX-compatible padding: `pad_left:<len>:<pad>`, `pad_right:<len>:<pad>`, `dx_pad:<l|r>:<len>:<pad>`
+    if let Some(spec) = raw_lead
+        .strip_prefix("pad_left:")
+        .or_else(|| raw_lead.strip_prefix("pad_right:"))
+    {
+        let left = raw_lead.starts_with("pad_left:");
+        if let Some((len_s, pad_s)) = spec.split_once(':') {
+            if let Ok(target_len) = len_s.trim().parse::<usize>() {
+                let base = val.to_display_string().unwrap_or_default();
+                return Ok(CellValue::String(apply_pad_str(&base, left, target_len, pad_s)));
+            }
+        }
+        return Ok(val);
+    }
+    if let Some(spec) = raw_lead.strip_prefix("dx_pad:") {
+        let parts: Vec<&str> = spec.splitn(3, ':').collect();
+        if parts.len() == 3 {
+            let dir = parts[0].trim().to_ascii_lowercase();
+            let left = matches!(dir.as_str(), "l" | "left");
+            if let Ok(target_len) = parts[1].trim().parse::<usize>() {
+                let base = val.to_display_string().unwrap_or_default();
+                return Ok(CellValue::String(apply_pad_str(
+                    &base,
+                    left,
+                    target_len,
+                    parts[2],
+                )));
+            }
+        }
+        return Ok(val);
+    }
+    // DataX-compatible positional range replace: `replace_range:<start>:<len>:<repl>` / `dx_replace:<start>:<len>:<repl>`
+    if let Some(spec) = raw_lead
+        .strip_prefix("replace_range:")
+        .or_else(|| raw_lead.strip_prefix("dx_replace:"))
+    {
+        let parts: Vec<&str> = spec.splitn(3, ':').collect();
+        if parts.len() == 3 {
+            if let (Ok(start), Ok(len)) = (
+                parts[0].trim().parse::<usize>(),
+                parts[1].trim().parse::<usize>(),
+            ) {
+                if let Some(base) = val.to_display_string() {
+                    return Ok(CellValue::String(apply_replace_range_str(
+                        &base,
+                        start,
+                        len,
+                        parts[2],
+                    )));
+                }
+            }
+        }
+        return Ok(val);
     }
     let t = raw_lead.trim_end();
     if t.eq_ignore_ascii_case("clear") {
-        return CellValue::Null;
+        return Ok(CellValue::Null);
     }
     if t.eq_ignore_ascii_case("uuid") {
-        return CellValue::String(uuid::Uuid::new_v4().to_string());
+        return Ok(CellValue::String(uuid::Uuid::new_v4().to_string()));
     }
     if t.eq_ignore_ascii_case("bytes_to_string") || t.starts_with("bytes_to_string:") {
         let mode = t
             .split_once(':')
             .map(|(_, m)| m.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "utf8".to_string());
-        return match val {
+        return Ok(match val {
             CellValue::Null => CellValue::Null,
             CellValue::Bytes(b) => match mode.as_str() {
                 "hex" => CellValue::String(hex::encode(b)),
@@ -636,7 +738,7 @@ pub(super) fn apply_single_transform_tz(
                 .to_display_string()
                 .map(CellValue::String)
                 .unwrap_or(CellValue::Null),
-        };
+        });
     }
     if t.eq_ignore_ascii_case("timestamp_to_epoch")
         || t.eq_ignore_ascii_case("timestamp_to_epoch:ms")
@@ -646,10 +748,10 @@ pub(super) fn apply_single_transform_tz(
         if let Some(s) = val.to_display_string() {
             let tz = parse_tz(timezone);
             if let Some(ms) = parse_any_timestamp_ms(&s, tz) {
-                return CellValue::Int(if as_sec { ms / 1000 } else { ms });
+                return Ok(CellValue::Int(if as_sec { ms / 1000 } else { ms }));
             }
         }
-        return val;
+        return Ok(val);
     }
     if t.eq_ignore_ascii_case("epoch_to_timestamp")
         || t.eq_ignore_ascii_case("epoch_to_timestamp:ms")
@@ -673,22 +775,22 @@ pub(super) fn apply_single_transform_tz(
             };
             if let Some(dt) = dt_utc {
                 let local = dt.with_timezone(&parse_tz(timezone));
-                return CellValue::String(local.format("%Y-%m-%d %H:%M:%S").to_string());
+                return Ok(CellValue::String(local.format("%Y-%m-%d %H:%M:%S").to_string()));
             }
         }
-        return val;
+        return Ok(val);
     }
     if let Some(def_val) = t.strip_prefix("default:").or_else(|| t.strip_prefix("coalesce:")) {
         if val.is_null() {
-            return CellValue::String(def_val.to_string());
+            return Ok(CellValue::String(def_val.to_string()));
         }
-        return val;
+        return Ok(val);
     }
     if let Some(len_str) = t.strip_prefix("truncate:") {
         if let (CellValue::String(s), Ok(max_len)) = (&val, len_str.parse::<usize>()) {
-            return CellValue::String(s.chars().take(max_len).collect());
+            return Ok(CellValue::String(s.chars().take(max_len).collect()));
         }
-        return val;
+        return Ok(val);
     }
     if let Some(sub_spec) = t.strip_prefix("substring:") {
         if let Some(s) = val.to_display_string() {
@@ -700,26 +802,26 @@ pub(super) fn apply_single_transform_tz(
                 } else {
                     chars.collect()
                 };
-                return CellValue::String(out);
+                return Ok(CellValue::String(out));
             }
         }
-        return val;
+        return Ok(val);
     }
     if let Some(rx_spec) = t.strip_prefix("regex_replace:") {
         if let Some(s) = val.to_display_string() {
             if let Some((pat, repl)) = rx_spec.split_once("=>").or_else(|| rx_spec.split_once(':')) {
                 if let Some(re) = cached_regex(pat) {
-                    return CellValue::String(re.replace_all(&s, repl).into_owned());
+                    return Ok(CellValue::String(re.replace_all(&s, repl).into_owned()));
                 }
             }
         }
-        return val;
+        return Ok(val);
     }
     if let Some(jpath) = t.strip_prefix("json_extract:") {
         if let Some(s) = val.to_display_string() {
-            return json_extract_path(&s, jpath);
+            return Ok(json_extract_path(&s, jpath));
         }
-        return CellValue::Null;
+        return Ok(CellValue::Null);
     }
     if let Some(fmt) = t.strip_prefix("date_format:") {
         if let CellValue::String(s) = &val {
@@ -731,27 +833,27 @@ pub(super) fn apply_single_transform_tz(
             {
                 let mut out = String::new();
                 if write!(&mut out, "{}", dt.format(fmt)).is_ok() {
-                    return CellValue::String(out);
+                    return Ok(CellValue::String(out));
                 }
             }
             if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
                 if let Some(dt) = d.and_hms_opt(0, 0, 0) {
                     let mut out = String::new();
                     if write!(&mut out, "{}", dt.format(fmt)).is_ok() {
-                        return CellValue::String(out);
+                        return Ok(CellValue::String(out));
                     }
                 }
             }
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
                 let mut out = String::new();
                 if write!(&mut out, "{}", dt.format(fmt)).is_ok() {
-                    return CellValue::String(out);
+                    return Ok(CellValue::String(out));
                 }
             }
         }
-        return val;
+        return Ok(val);
     }
-    match (t.to_ascii_lowercase().as_str(), val) {
+    Ok(match (t.to_ascii_lowercase().as_str(), val) {
         ("trim", CellValue::String(s)) => CellValue::String(s.trim().to_string()),
         ("upper", CellValue::String(s)) => CellValue::String(s.to_uppercase()),
         ("lower", CellValue::String(s)) => CellValue::String(s.to_lowercase()),
@@ -771,22 +873,107 @@ pub(super) fn apply_single_transform_tz(
             .to_display_string()
             .map(|s| CellValue::String(mask_idcard_str(&s)))
             .unwrap_or(CellValue::Null),
-        ("cast_int", v) => v
-            .to_display_string()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .map(CellValue::Int)
-            .unwrap_or(CellValue::Null),
-        ("cast_float", v) => v
-            .to_display_string()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .map(CellValue::Float)
-            .unwrap_or(CellValue::Null),
+        ("cast_int", CellValue::Null) => CellValue::Null,
+        ("cast_int", CellValue::Int(i)) => CellValue::Int(i),
+        ("cast_int", CellValue::UInt(u)) => {
+            let i = i64::try_from(u).map_err(|_| {
+                anyhow!("NUMERIC_OVERFLOW: 无符号整数 {} 超出 i64 范围", u)
+            })?;
+            CellValue::Int(i)
+        }
+        ("cast_int", CellValue::Float(f)) => {
+            if !f.is_finite() || f < i64::MIN as f64 || f >= (i64::MAX as f64) {
+                return Err(anyhow!("NUMERIC_OVERFLOW: 浮点数 {} 超出 i64 范围", f));
+            }
+            CellValue::Int(f as i64)
+        }
+        ("cast_int", v) => {
+            let s = v.to_display_string().unwrap_or_default();
+            CellValue::Int(rustcdc_connector_api::split_util::checked_i64_from_str(&s)?)
+        }
+        ("cast_float", CellValue::Null) => CellValue::Null,
+        ("cast_float", CellValue::Float(f)) => {
+            if !f.is_finite() {
+                return Err(anyhow!("NUMERIC_OVERFLOW: 非有限浮点数 {}", f));
+            }
+            CellValue::Float(f)
+        }
+        ("cast_float", CellValue::Int(i)) => CellValue::Float(i as f64),
+        ("cast_float", CellValue::UInt(u)) => CellValue::Float(u as f64),
+        ("cast_float", v) => {
+            let s = v.to_display_string().unwrap_or_default();
+            CellValue::Float(rustcdc_connector_api::split_util::checked_f64_from_str(&s)?)
+        }
         ("cast_string", v) => v
             .to_display_string()
             .map(CellValue::String)
             .unwrap_or(CellValue::Null),
         (_, other) => other,
+    })
+}
+
+/// Converts empty string cells `""` into `CellValue::Null` when `empty_as_null` is enabled.
+pub fn apply_empty_as_null(row: &mut RowRecord, empty_as_null: bool) {
+    if !empty_as_null {
+        return;
     }
+    for val in &mut row.values {
+        if let CellValue::String(s) = val {
+            if s.is_empty() {
+                *val = CellValue::Null;
+            }
+        }
+    }
+}
+
+/// Re-decodes legacy mis-encoded string/bytes columns using `mandatory_encoding` (e.g. `GBK`, `GB18030`).
+pub fn apply_mandatory_encoding(row: &mut RowRecord, encoding: Option<&str>) -> Result<()> {
+    let Some(enc) = encoding.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    for val in &mut row.values {
+        match val {
+            CellValue::String(s) if !s.is_empty() => {
+                *s = rustcdc_connector_api::split_util::rescue_latin1_string_with_encoding(s, enc)?;
+            }
+            CellValue::Bytes(b) if !b.is_empty() => {
+                let decoded =
+                    rustcdc_connector_api::split_util::decode_bytes_with_encoding(b, enc)?;
+                *val = CellValue::String(decoded);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates an offline `RowFilterExpr` against the mapped row (so post-transform filtering works)
+/// while seamlessly falling back to raw source columns if the filter references an unmapped source field.
+pub fn eval_offline_row_filter(
+    filter: &RowFilterExpr,
+    raw_row: &RowRecord,
+    mapped_row: &RowRecord,
+) -> bool {
+    if let Some(res) = filter.eval(mapped_row) {
+        return res;
+    }
+    if std::ptr::eq(raw_row, mapped_row) || raw_row.columns == mapped_row.columns {
+        return false;
+    }
+    // Build a merged lookup view: mapped columns take precedence, raw source columns fill any absent fields.
+    let mut cols = mapped_row.columns.clone();
+    let mut vals = mapped_row.values.clone();
+    for (c, v) in raw_row.columns.iter().zip(raw_row.values.iter()) {
+        if !cols.iter().any(|existing| existing.eq_ignore_ascii_case(c)) {
+            cols.push(c.clone());
+            vals.push(v.clone());
+        }
+    }
+    let merged = RowRecord {
+        columns: cols,
+        values: vals,
+    };
+    filter.eval(&merged).unwrap_or(false)
 }
 
 /// Estimates serialized byte size of a `RowRecord` for accurate MB/s rate limiting & flush byte caps.
@@ -993,11 +1180,12 @@ pub(super) fn default_zero_value_for_type(dt: &str) -> CellValue {
     }
 }
 
-/// Async token-bucket rate limiter enforcing WeData `rows/s` or `MB/s` channel limits.
+/// Async dual token-bucket rate limiter enforcing simultaneous `rows/s` AND `MB/s` limits
+/// (DataX `Channel.java` semantics: whichever constraint is tighter paces the batch).
 #[derive(Clone)]
 pub struct TokenBucketLimiter {
-    inner: Option<Arc<Mutex<BucketState>>>,
-    unit: RateLimitUnit,
+    rows_bucket: Option<Arc<Mutex<BucketState>>>,
+    bytes_bucket: Option<Arc<Mutex<BucketState>>>,
 }
 
 struct BucketState {
@@ -1007,24 +1195,68 @@ struct BucketState {
     last_refill: Instant,
 }
 
+impl BucketState {
+    fn new(rate_per_sec: f64) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            rate_per_sec,
+            capacity: rate_per_sec.max(1.0),
+            tokens: rate_per_sec.max(1.0),
+            last_refill: Instant::now(),
+        }))
+    }
+}
+
 impl TokenBucketLimiter {
     pub fn new(limit: i64, unit: RateLimitUnit) -> Self {
         if limit <= 0 {
-            return Self { inner: None, unit };
+            return Self {
+                rows_bucket: None,
+                bytes_bucket: None,
+            };
         }
-        let rate_per_sec = match unit {
-            RateLimitUnit::RowsPerSec => limit as f64,
-            RateLimitUnit::MbPerSec => (limit as f64) * 1024.0 * 1024.0,
-        };
+        match unit {
+            RateLimitUnit::RowsPerSec => Self {
+                rows_bucket: Some(BucketState::new(limit as f64)),
+                bytes_bucket: None,
+            },
+            RateLimitUnit::MbPerSec => Self {
+                rows_bucket: None,
+                bytes_bucket: Some(BucketState::new((limit as f64) * 1024.0 * 1024.0)),
+            },
+        }
+    }
+
+    /// Creates a dual limiter where BOTH `rows_per_sec` and `mb_per_sec` can be active simultaneously.
+    pub fn new_dual(rows_per_sec: Option<i64>, mb_per_sec: Option<f64>) -> Self {
+        let rows_bucket = rows_per_sec
+            .filter(|&r| r > 0)
+            .map(|r| BucketState::new(r as f64));
+        let bytes_bucket = mb_per_sec
+            .filter(|&mb| mb.is_finite() && mb > 0.0)
+            .map(|mb| BucketState::new(mb * 1024.0 * 1024.0));
         Self {
-            inner: Some(Arc::new(Mutex::new(BucketState {
-                rate_per_sec,
-                capacity: rate_per_sec.max(1.0),
-                tokens: rate_per_sec.max(1.0),
-                last_refill: Instant::now(),
-            }))),
-            unit,
+            rows_bucket,
+            bytes_bucket,
         }
+    }
+
+    /// Builds a dual limiter from `OfflineChannelConfig`, combining legacy `(rate_limit, rate_limit_unit)`
+    /// with optional explicit `rate_limit_rows_per_sec` and `rate_limit_mb_per_sec`.
+    pub fn from_offline_channel(ch: &rustcdc_protocol::OfflineChannelConfig) -> Self {
+        let mut rows_lim = ch.rate_limit_rows_per_sec.filter(|&r| r > 0);
+        let mut mb_lim = ch.rate_limit_mb_per_sec.filter(|&m| m.is_finite() && m > 0.0);
+        if ch.rate_limit > 0 {
+            match ch.rate_limit_unit {
+                RateLimitUnit::RowsPerSec => {
+                    rows_lim = Some(rows_lim.map(|r| r.min(ch.rate_limit)).unwrap_or(ch.rate_limit));
+                }
+                RateLimitUnit::MbPerSec => {
+                    let legacy_mb = ch.rate_limit as f64;
+                    mb_lim = Some(mb_lim.map(|m| m.min(legacy_mb)).unwrap_or(legacy_mb));
+                }
+            }
+        }
+        Self::new_dual(rows_lim, mb_lim)
     }
 
     pub async fn acquire(&self, rows: usize, approx_bytes: usize) {
@@ -1032,21 +1264,11 @@ impl TokenBucketLimiter {
         let _ = self.acquire_cancellable(rows, approx_bytes, &mut rx).await;
     }
 
-    /// Acquires rate-limit tokens while remaining interruptible by `stop_rx` so low rate limits
-    /// never stall graceful shutdown past Manager's timeout. Returns `false` if cancelled.
-    pub async fn acquire_cancellable(
-        &self,
-        rows: usize,
-        approx_bytes: usize,
+    async fn acquire_bucket(
+        bucket: &Arc<Mutex<BucketState>>,
+        cost: f64,
         stop_rx: &mut watch::Receiver<bool>,
     ) -> bool {
-        let Some(inner) = &self.inner else {
-            return !*stop_rx.borrow();
-        };
-        let cost = match self.unit {
-            RateLimitUnit::RowsPerSec => rows as f64,
-            RateLimitUnit::MbPerSec => approx_bytes as f64,
-        };
         if cost <= 0.0 {
             return !*stop_rx.borrow();
         }
@@ -1056,7 +1278,7 @@ impl TokenBucketLimiter {
                 return false;
             }
             let wait_dur = {
-                let mut st = inner.lock().await;
+                let mut st = bucket.lock().await;
                 let now = Instant::now();
                 let elapsed = now.duration_since(st.last_refill).as_secs_f64();
                 st.tokens = (st.tokens + elapsed * st.rate_per_sec).min(st.capacity);
@@ -1083,5 +1305,29 @@ impl TokenBucketLimiter {
             }
         }
         true
+    }
+
+    /// Acquires rate-limit tokens across both row and byte buckets (when configured) while remaining
+    /// interruptible by `stop_rx`. Returns `false` if cancelled.
+    pub async fn acquire_cancellable(
+        &self,
+        rows: usize,
+        approx_bytes: usize,
+        stop_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        if *stop_rx.borrow() {
+            return false;
+        }
+        if let Some(rb) = &self.rows_bucket {
+            if !Self::acquire_bucket(rb, rows as f64, stop_rx).await {
+                return false;
+            }
+        }
+        if let Some(bb) = &self.bytes_bucket {
+            if !Self::acquire_bucket(bb, approx_bytes as f64, stop_rx).await {
+                return false;
+            }
+        }
+        !*stop_rx.borrow()
     }
 }

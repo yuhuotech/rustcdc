@@ -20,11 +20,12 @@ mod row_filter;
 mod tests;
 
 pub use mapping::{
-    apply_field_mappings, apply_field_mappings_at, apply_field_mappings_at_tz,
+    apply_empty_as_null, apply_field_mappings, apply_field_mappings_at, apply_field_mappings_at_tz,
     apply_field_mappings_with_options, apply_field_mappings_with_options_at,
-    apply_field_mappings_with_options_at_tz, estimate_row_bytes, prepare_realtime_target_row,
-    prepare_realtime_target_row_with_ds, render_schedule_macros, render_schedule_macros_at,
-    render_schedule_macros_at_tz, TokenBucketLimiter,
+    apply_field_mappings_with_options_at_tz, apply_mandatory_encoding, estimate_row_bytes,
+    eval_offline_row_filter, prepare_realtime_target_row, prepare_realtime_target_row_with_ds,
+    render_schedule_macros, render_schedule_macros_at, render_schedule_macros_at_tz,
+    TokenBucketLimiter,
 };
 pub use row_filter::RowFilterExpr;
 

@@ -208,8 +208,11 @@ async fn opt1_offline_mysql_to_doris_mappings_transforms_macros_ratelimit_reconc
             database: src_db.into(),
             table: "orders_raw".into(),
             split_pk: Some("id".into()),
+            split_factor: None,
             where_clause: Some("biz_dt = '${yyyy-MM-dd}'".into()),
+            row_filter: None,
             custom_sql: None,
+            mandatory_encoding: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -230,6 +233,7 @@ async fn opt1_offline_mysql_to_doris_mappings_transforms_macros_ratelimit_reconc
                 tgt_db
             )),
             auto_create_table: true,
+            empty_as_null: false,
             advanced_params: tgt_adv,
         },
         field_mappings: vec![
@@ -297,6 +301,7 @@ async fn opt1_offline_mysql_to_doris_mappings_transforms_macros_ratelimit_reconc
             concurrency: 2,
             rate_limit: 10, // batch_size(50) > rate_limit(10)
             rate_limit_unit: RateLimitUnit::RowsPerSec,
+            ..Default::default()
         },
         reconcile: ReconcileConfig {
             enabled: true,
@@ -430,8 +435,11 @@ async fn opt2_offline_mysql_to_mysql_write_modes_dirty_threshold_and_session_par
             database: src_db.into(),
             table: "items".into(),
             split_pk: Some("id".into()),
+            split_factor: None,
             where_clause: None,
+            row_filter: None,
             custom_sql: None,
+            mandatory_encoding: None,
             advanced_params: src_adv,
         },
         target: OfflineTargetConfig {
@@ -446,6 +454,7 @@ async fn opt2_offline_mysql_to_mysql_write_modes_dirty_threshold_and_session_par
             pre_sql: None,
             post_sql: None,
             auto_create_table: false,
+            empty_as_null: false,
             advanced_params: tgt_adv,
         },
         field_mappings: vec![],
@@ -456,6 +465,7 @@ async fn opt2_offline_mysql_to_mysql_write_modes_dirty_threshold_and_session_par
             concurrency: 1,
             rate_limit: -1,
             rate_limit_unit: RateLimitUnit::RowsPerSec,
+            ..Default::default()
         },
         reconcile: ReconcileConfig::default(),
         schedule: OfflineScheduleConfig::default(),
@@ -562,8 +572,11 @@ async fn opt3_offline_doris_to_mysql_and_doris_to_doris_plus_real_reconcile_diff
             database: d_db.into(),
             table: "d_src".into(),
             split_pk: Some("id".into()),
+            split_factor: None,
             where_clause: None,
+            row_filter: None,
             custom_sql: None,
+            mandatory_encoding: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -578,6 +591,7 @@ async fn opt3_offline_doris_to_mysql_and_doris_to_doris_plus_real_reconcile_diff
             pre_sql: None,
             post_sql: None,
             auto_create_table: true,
+            empty_as_null: false,
             advanced_params: tgt_adv,
         },
         field_mappings: vec![],
@@ -588,6 +602,7 @@ async fn opt3_offline_doris_to_mysql_and_doris_to_doris_plus_real_reconcile_diff
             concurrency: 2,
             rate_limit: 5,
             rate_limit_unit: RateLimitUnit::MbPerSec,
+            ..Default::default()
         },
         reconcile: ReconcileConfig::default(),
         schedule: OfflineScheduleConfig::default(),

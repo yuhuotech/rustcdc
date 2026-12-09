@@ -81,6 +81,61 @@ fn is_mysql_integer_type(dt: &str) -> bool {
     )
 }
 
+async fn fetch_mysql_min_max(
+    conn: &mut mysql_async::Conn,
+    is_ob: bool,
+    db: &str,
+    tbl: &str,
+    col: &str,
+    prefix_sql: Option<&str>,
+    where_str: Option<&str>,
+) -> Result<(Option<i128>, Option<i128>)> {
+    let mut conds: Vec<String> = Vec::new();
+    if let Some(w) = where_str {
+        conds.push(format!("({})", w));
+    }
+    if let Some(p) = prefix_sql {
+        conds.push(p.to_string());
+    }
+    let col_esc = col.replace('`', "``");
+    let db_esc = db.replace('`', "``");
+    let tbl_esc = tbl.replace('`', "``");
+    if is_ob {
+        // OceanBase does not push down `SELECT MIN(pk), MAX(pk)` to two index range scans,
+        // often triggering a full table scan. Use two O(log N) ORDER BY ... LIMIT 1 probes
+        // (mirroring DataX SingleTableSplitUtil.java:305-319).
+        conds.push(format!("`{}` IS NOT NULL", col_esc));
+        let where_clause = format!(" WHERE {}", conds.join(" AND "));
+        let min_sql = format!(
+            "SELECT `{}` FROM `{}`.`{}`{} ORDER BY `{}` ASC LIMIT 1",
+            col_esc, db_esc, tbl_esc, where_clause, col_esc
+        );
+        let max_sql = format!(
+            "SELECT `{}` FROM `{}`.`{}`{} ORDER BY `{}` DESC LIMIT 1",
+            col_esc, db_esc, tbl_esc, where_clause, col_esc
+        );
+        let min_row: Option<Row> = conn.query_first(&min_sql).await?;
+        let max_row: Option<Row> = conn.query_first(&max_sql).await?;
+        return Ok((
+            min_row.and_then(|r| val_to_i128(r.as_ref(0))),
+            max_row.and_then(|r| val_to_i128(r.as_ref(0))),
+        ));
+    }
+    let mut s = format!(
+        "SELECT MIN(`{}`), MAX(`{}`) FROM `{}`.`{}`",
+        col_esc, col_esc, db_esc, tbl_esc
+    );
+    if !conds.is_empty() {
+        s.push_str(" WHERE ");
+        s.push_str(&conds.join(" AND "));
+    }
+    let row: Option<Row> = conn.query_first(&s).await?;
+    Ok(match row {
+        Some(r) => (val_to_i128(r.as_ref(0)), val_to_i128(r.as_ref(1))),
+        None => (None, None),
+    })
+}
+
 /// Deterministically rebuilds snapshot chunk plans from frozen `SnapshotPlanBounds` so
 /// restarts and cross-node failovers always map every `chunk_id` to the exact same PK slice.
 /// Supports:
@@ -662,46 +717,16 @@ pub async fn plan_mysql_chunks_with_bounds(
         ));
     }
 
-    let query_min_max = |db: &str,
-                         tbl: &str,
-                         col: &str,
-                         prefix_sql: Option<&str>,
-                         where_str: Option<&str>|
-     -> String {
-        let mut conds: Vec<String> = Vec::new();
-        if let Some(w) = where_str {
-            conds.push(format!("({})", w));
-        }
-        if let Some(p) = prefix_sql {
-            conds.push(p.to_string());
-        }
-        let col_esc = col.replace('`', "``");
-        let mut s = format!(
-            "SELECT MIN(`{}`), MAX(`{}`) FROM `{}`.`{}`",
-            col_esc,
-            col_esc,
-            db.replace('`', "``"),
-            tbl.replace('`', "``")
-        );
-        if !conds.is_empty() {
-            s.push_str(" WHERE ");
-            s.push_str(&conds.join(" AND "));
-        }
-        s
-    };
-
-    let sql = query_min_max(
+    let (lo, hi) = fetch_mysql_min_max(
+        &mut conn,
+        client.is_oceanbase(),
         &schema.database,
         &schema.table,
         &pk_name,
         None,
         base_where.as_deref(),
-    );
-    let row: Option<Row> = conn.query_first(&sql).await?;
-    let (lo, hi) = match row {
-        Some(r) => (val_to_i128(r.as_ref(0)), val_to_i128(r.as_ref(1))),
-        None => (None, None),
-    };
+    )
+    .await?;
 
     let (Some(mut min_id), Some(mut max_id)) = (lo, hi) else {
         // Table may contain only rows with `split_pk IS NULL` when split_pk is nullable
@@ -748,18 +773,16 @@ pub async fn plan_mysql_chunks_with_bounds(
             let Ok(prefix_sql) = format_integer_prefix_eq_sql(&next_prefix) else {
                 break;
             };
-            let drill_sql = query_min_max(
+            let (dlo, dhi) = fetch_mysql_min_max(
+                &mut conn,
+                client.is_oceanbase(),
                 &schema.database,
                 &schema.table,
                 next_pk,
                 prefix_sql.as_deref(),
                 base_where.as_deref(),
-            );
-            let drill_row: Option<Row> = conn.query_first(&drill_sql).await?;
-            let (dlo, dhi) = match drill_row {
-                Some(r) => (val_to_i128(r.as_ref(0)), val_to_i128(r.as_ref(1))),
-                None => (None, None),
-            };
+            )
+            .await?;
             let (Some(next_min), Some(next_max)) = (dlo, dhi) else {
                 break;
             };

@@ -336,6 +336,20 @@ pub struct RuntimeTelemetry {
     pub offline_total_bytes: Option<u64>,
     #[serde(default)]
     pub offline_eta_secs: Option<u64>,
+    #[serde(default)]
+    pub rows_filtered: u64,
+    #[serde(default)]
+    pub read_ms: u64,
+    #[serde(default)]
+    pub transform_ms: u64,
+    #[serde(default)]
+    pub write_ms: u64,
+    #[serde(default)]
+    pub wait_reader_ms: u64,
+    #[serde(default)]
+    pub wait_writer_ms: u64,
+    #[serde(default)]
+    pub split_retries: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

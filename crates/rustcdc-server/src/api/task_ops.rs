@@ -993,6 +993,53 @@ async fn precheck_task(
                 off_cfg.target.table
             )
         };
+        // P0-5: Pre-flight AST syntax validation for pre_sql and post_sql (rendering date macros safely)
+        if tgt_spec.engine_type.is_relational_sql() {
+            for (label, raw_hook) in [
+                ("pre_sql", off_cfg.target.pre_sql.as_deref()),
+                ("post_sql", off_cfg.target.post_sql.as_deref()),
+            ] {
+                if let Some(sql) = raw_hook.map(str::trim).filter(|s| !s.is_empty()) {
+                    let rendered = rustcdc_engine::render_schedule_macros(
+                        sql,
+                        "20260101",
+                        &off_cfg.schedule_params,
+                    );
+                    if let Err(err) = rustcdc_connector_api::split_util::validate_hook_sql_ast(
+                        &rendered,
+                        tgt_spec.engine_type,
+                        label,
+                    ) {
+                        extra_items.push(rustcdc_protocol::TaskPrecheckItem {
+                            code: "PC106".into(),
+                            severity: rustcdc_protocol::TaskPrecheckSeverity::Error,
+                            table: table_label.clone(),
+                            column: None,
+                            message: format!("目标端 {} 语法预检未通过: {}", label, err),
+                            suggestion: Some("请检查 SQL 语法；支持使用 @table 自动绑定目标表名与 ${yyyyMMdd} 业务日期宏".into()),
+                        });
+                    }
+                }
+            }
+        }
+        // P0-3: Validate offline RowFilterExpr syntax before start
+        if let Some(rf) = off_cfg.source.row_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let rendered_rf = rustcdc_engine::render_schedule_macros(
+                rf,
+                "20260101",
+                &off_cfg.schedule_params,
+            );
+            if let Err(err) = rustcdc_engine::RowFilterExpr::parse(&rendered_rf) {
+                extra_items.push(rustcdc_protocol::TaskPrecheckItem {
+                    code: "PC107".into(),
+                    severity: rustcdc_protocol::TaskPrecheckSeverity::Error,
+                    table: table_label.clone(),
+                    column: None,
+                    message: format!("离线行过滤条件 row_filter 语法错误: {}", err),
+                    suggestion: Some("示例：status = 'PAID' AND amount > 0 AND deleted_at IS NULL".into()),
+                });
+            }
+        }
         if let Some(csql) = off_cfg.source.custom_sql.as_deref().filter(|s| !s.trim().is_empty()) {
             match rustcdc_engine::validate_readonly_custom_sql(csql, src_spec.engine_type) {
                 Ok(_) => {
@@ -1017,10 +1064,43 @@ async fn precheck_task(
                 }
             }
         } else {
+            // P1-2: Expand sharded source patterns (`orders_[00-63]`) and introspect the first concrete shard
+            let (probe_db, probe_tbl) = match rustcdc_connector_api::split_util::expand_db_table_patterns(
+                &off_cfg.source.database,
+                &off_cfg.source.table,
+            ) {
+                Ok(pairs) if pairs.len() > 1 => {
+                    extra_items.push(rustcdc_protocol::TaskPrecheckItem {
+                        code: "PC108".into(),
+                        severity: rustcdc_protocol::TaskPrecheckSeverity::Info,
+                        table: table_label.clone(),
+                        column: None,
+                        message: format!(
+                            "分库分表模式已展开为 {} 张源表（将按源库轮询打散并发抽取并归并写入目标表）",
+                            pairs.len()
+                        ),
+                        suggestion: None,
+                    });
+                    pairs[0].clone()
+                }
+                Ok(pairs) if !pairs.is_empty() => pairs[0].clone(),
+                Ok(_) => (off_cfg.source.database.clone(), off_cfg.source.table.clone()),
+                Err(err) => {
+                    extra_items.push(rustcdc_protocol::TaskPrecheckItem {
+                        code: "PC108".into(),
+                        severity: rustcdc_protocol::TaskPrecheckSeverity::Error,
+                        table: table_label.clone(),
+                        column: None,
+                        message: format!("分库分表模式语法错误: {}", err),
+                        suggestion: Some("请检查区间格式，例如 orders_[00-63] 或 db_[0-3]".into()),
+                    });
+                    (off_cfg.source.database.clone(), off_cfg.source.table.clone())
+                }
+            };
             let src_schema = src_cat
                 .introspect_schema(&rustcdc_protocol::ResourceId::new(
-                    &off_cfg.source.database,
-                    &off_cfg.source.table,
+                    &probe_db,
+                    &probe_tbl,
                 ))
                 .await
                 .map_err(|e| ApiError::bad_request(format!("探测源表结构失败: {}", e)))?;

@@ -2,11 +2,14 @@ pub mod formats;
 pub mod sigv4;
 
 use crate::formats::{
-    encode_delimited, encode_jsonl, encode_parquet_with_schema, maybe_gunzip_bounded, maybe_gzip,
-    parse_delimited, parse_jsonl, parse_parquet, truncate_delimited_head_sample, ObjectFileFormat,
+    compress_bytes, decompress_bounded, encode_delimited_with_options, encode_jsonl_with_encoding,
+    encode_parquet_with_schema, parse_delimited_with_options, parse_delimiter_escapes,
+    parse_jsonl_with_encoding, parse_parquet, truncate_delimited_head_sample, FileCompression,
+    ObjectFileFormat, TextFormatOptions,
 };
 use crate::sigv4::{
-    parse_list_objects_v2_xml, sha256_hex, sign_s3_request_with_token, uri_encode,
+    parse_list_objects_v2_xml, sha256_hex, sign_s3_request_with_extra_headers,
+    sign_s3_request_with_token, uri_encode,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -91,7 +94,17 @@ struct ObjectStoreSplitSpec {
     keys: Vec<String>,
 }
 
-/// Pure-Rust Tencent Cloud COS / AWS S3 / MinIO connector supporting CSV, TSV, JSONL, GZIP, and Parquet.
+#[derive(Debug, Default)]
+struct ObjectWriteBuffer {
+    rows: Vec<RowRecord>,
+    approx_bytes: usize,
+    target_schema: Option<TableSchema>,
+    staged_moves: Vec<(String, String, String)>, // (bucket, src_staging_key, dst_final_key)
+}
+
+/// Pure-Rust Tencent Cloud COS / AWS S3 / MinIO connector supporting CSV, TSV, JSONL,
+/// GZIP/ZSTD/Snappy, multi-charset encoding (UTF-8/GBK/GB18030), custom delimiters,
+/// `null_format`, rolling `max_file_size_mb`, `non_conflict` guard, and staging-prefix commit.
 #[derive(Clone)]
 pub struct ObjectStoreConnector {
     http: Client,
@@ -100,7 +113,15 @@ pub struct ObjectStoreConnector {
     path_style: bool,
     configured_format: Option<String>,
     has_header: bool,
-    compress_gzip: bool,
+    compression: FileCompression,
+    encoding: String,
+    field_delimiter: Option<String>,
+    line_delimiter: String,
+    null_format: Option<String>,
+    max_file_size_bytes: usize,
+    write_conflict_mode: String,
+    staging_commit: bool,
+    write_buf: Arc<tokio::sync::Mutex<ObjectWriteBuffer>>,
 }
 
 impl ObjectStoreConnector {
@@ -147,9 +168,57 @@ impl ObjectStoreConnector {
             .get("csv_header")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let compress_gzip = ds
+        let legacy_gzip = ds
             .extra_config
             .get("gzip")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let compression = FileCompression::parse(
+            ds.extra_config.get("compression").and_then(|v| v.as_str()),
+            legacy_gzip,
+        );
+        let encoding = ds
+            .extra_config
+            .get("encoding")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UTF-8")
+            .to_string();
+        let field_delimiter = ds
+            .extra_config
+            .get("field_delimiter")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(parse_delimiter_escapes);
+        let line_delimiter = ds
+            .extra_config
+            .get("line_delimiter")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(parse_delimiter_escapes)
+            .unwrap_or_else(|| "\n".to_string());
+        let null_format = ds
+            .extra_config
+            .get("null_format")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let max_file_size_bytes = ds
+            .extra_config
+            .get("max_file_size_mb")
+            .and_then(|v| v.as_u64())
+            .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
+            .unwrap_or(0);
+        let write_conflict_mode = ds
+            .extra_config
+            .get("write_conflict_mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "append".to_string());
+        let staging_commit = ds
+            .extra_config
+            .get("staging_commit")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
@@ -160,8 +229,29 @@ impl ObjectStoreConnector {
             path_style,
             configured_format,
             has_header,
-            compress_gzip,
+            compression,
+            encoding,
+            field_delimiter,
+            line_delimiter,
+            null_format,
+            max_file_size_bytes,
+            write_conflict_mode,
+            staging_commit,
+            write_buf: Arc::new(tokio::sync::Mutex::new(ObjectWriteBuffer::default())),
         })
+    }
+
+    fn text_format_options(&self, default_delim: &str) -> TextFormatOptions {
+        TextFormatOptions {
+            encoding: self.encoding.clone(),
+            field_delimiter: self
+                .field_delimiter
+                .clone()
+                .unwrap_or_else(|| default_delim.to_string()),
+            line_delimiter: self.line_delimiter.clone(),
+            null_format: self.null_format.clone(),
+            has_header: self.has_header,
+        }
     }
 
     fn scheme(&self) -> &'static str {
@@ -709,6 +799,72 @@ impl ObjectStoreConnector {
         }
     }
 
+    async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
+        let (url, host_hdr, path) = self.build_endpoint(bucket, key);
+        let (ak, sk, token) = self.credentials();
+        let empty_hash = sha256_hex(&[]);
+        let (headers, _) = sign_s3_request_with_token(
+            "DELETE",
+            &host_hdr,
+            &path,
+            &[],
+            &empty_hash,
+            ak,
+            sk,
+            token,
+            &self.region,
+            Utc::now(),
+        );
+        let resp = self.http.delete(&url).headers(headers).send().await?;
+        let st = resp.status();
+        if st.is_success() || st.as_u16() == 404 {
+            return Ok(());
+        }
+        let txt = resp.text().await.unwrap_or_default();
+        Err(anyhow!(
+            "COS/S3 DELETE '{}/{}' failed (HTTP {}): {}",
+            bucket,
+            key,
+            st,
+            truncate_chars(&txt, 250)
+        ))
+    }
+
+    async fn copy_object(&self, bucket: &str, src_key: &str, dst_key: &str) -> Result<()> {
+        let (url, host_hdr, path) = self.build_endpoint(bucket, dst_key);
+        let (ak, sk, token) = self.credentials();
+        let empty_hash = sha256_hex(&[]);
+        let copy_src = format!("/{}/{}", uri_encode(bucket, true), uri_encode(src_key, false));
+        let (headers, _) = sign_s3_request_with_extra_headers(
+            "PUT",
+            &host_hdr,
+            &path,
+            &[],
+            &empty_hash,
+            ak,
+            sk,
+            token,
+            &[("x-amz-copy-source", &copy_src)],
+            &self.region,
+            Utc::now(),
+        );
+        let resp = self.http.put(&url).headers(headers).send().await?;
+        let st = resp.status();
+        if st.is_success() {
+            return Ok(());
+        }
+        let txt = resp.text().await.unwrap_or_default();
+        Err(anyhow!(
+            "COS/S3 COPY '{}/{}' -> '{}/{}' failed (HTTP {}): {}",
+            bucket,
+            src_key,
+            bucket,
+            dst_key,
+            st,
+            truncate_chars(&txt, 250)
+        ))
+    }
+
     fn parse_object_bytes(&self, key: &str, raw: Vec<u8>) -> Result<Vec<RowRecord>> {
         if raw.is_empty() {
             return Ok(Vec::new());
@@ -718,17 +874,104 @@ impl ObjectStoreConnector {
         match fmt {
             ObjectFileFormat::Parquet => parse_parquet(raw),
             ObjectFileFormat::Jsonl => {
-                let bytes = maybe_gunzip_bounded(key, raw, max_uncompressed)?;
-                parse_jsonl(&bytes)
+                let bytes = decompress_bounded(key, raw, max_uncompressed)?;
+                parse_jsonl_with_encoding(&bytes, &self.encoding)
             }
             ObjectFileFormat::Csv => {
-                let bytes = maybe_gunzip_bounded(key, raw, max_uncompressed)?;
-                parse_delimited(&bytes, b',', self.has_header)
+                let bytes = decompress_bounded(key, raw, max_uncompressed)?;
+                let opts = self.text_format_options(",");
+                parse_delimited_with_options(&bytes, &opts)
             }
             ObjectFileFormat::Tsv => {
-                let bytes = maybe_gunzip_bounded(key, raw, max_uncompressed)?;
-                parse_delimited(&bytes, b'\t', self.has_header)
+                let bytes = decompress_bounded(key, raw, max_uncompressed)?;
+                let opts = self.text_format_options("\t");
+                parse_delimited_with_options(&bytes, &opts)
             }
+        }
+    }
+
+    fn encode_rows_to_object(
+        &self,
+        prefix: &str,
+        rows: &[RowRecord],
+        target_schema: Option<&TableSchema>,
+    ) -> Result<(Vec<u8>, String)> {
+        let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), prefix);
+        let comp_suf = self.compression.ext_suffix();
+        match fmt {
+            ObjectFileFormat::Parquet => Ok((
+                encode_parquet_with_schema(rows, target_schema)?,
+                "parquet".to_string(),
+            )),
+            ObjectFileFormat::Csv => {
+                let opts = self.text_format_options(",");
+                let raw = encode_delimited_with_options(rows, &opts)?;
+                Ok((
+                    compress_bytes(self.compression, raw)?,
+                    format!("csv{}", comp_suf),
+                ))
+            }
+            ObjectFileFormat::Tsv => {
+                let opts = self.text_format_options("\t");
+                let raw = encode_delimited_with_options(rows, &opts)?;
+                Ok((
+                    compress_bytes(self.compression, raw)?,
+                    format!("tsv{}", comp_suf),
+                ))
+            }
+            ObjectFileFormat::Jsonl => {
+                let raw = encode_jsonl_with_encoding(rows, &self.encoding)?;
+                Ok((
+                    compress_bytes(self.compression, raw)?,
+                    format!("jsonl{}", comp_suf),
+                ))
+            }
+        }
+    }
+
+    async fn flush_rows_as_object(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        rows: &[RowRecord],
+        target_schema: Option<&TableSchema>,
+    ) -> Result<(u64, Option<(String, String, String)>)> {
+        if rows.is_empty() {
+            return Ok((0, None));
+        }
+        let seq = OBJ_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+        let pid = std::process::id();
+        let nonce = process_nonce();
+        let (raw_bytes, ext) = self.encode_rows_to_object(prefix, rows, target_schema)?;
+        let bytes_written = raw_bytes.len() as u64;
+        let file_name = build_part_filename(&ts, pid, nonce, seq, &ext);
+        let final_key = if prefix.is_empty() {
+            file_name.clone()
+        } else if prefix.ends_with('/') {
+            format!("{}{}", prefix, file_name)
+        } else {
+            format!("{}/{}", prefix, file_name)
+        };
+        if self.staging_commit {
+            let staging_key = if prefix.is_empty() {
+                format!("_rcdc_tmp_{:08x}/{}", nonce, file_name)
+            } else {
+                format!(
+                    "{}/_rcdc_tmp_{:08x}/{}",
+                    prefix.trim_end_matches('/'),
+                    nonce,
+                    file_name
+                )
+            };
+            self.put_object(bucket, &staging_key, raw_bytes).await?;
+            Ok((
+                bytes_written,
+                Some((bucket.to_string(), staging_key, final_key)),
+            ))
+        } else {
+            self.put_object(bucket, &final_key, raw_bytes).await?;
+            Ok((bytes_written, None))
         }
     }
 }
@@ -954,6 +1197,46 @@ impl BatchSource for ObjectStoreConnector {
 
 #[async_trait]
 impl BatchSink for ObjectStoreConnector {
+    async fn prepare_target(
+        &self,
+        resource: &ResourceId,
+        truncate_before_write: bool,
+        pre_sql: Option<&str>,
+    ) -> Result<()> {
+        if pre_sql.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 对象存储连接器不支持前置 SQL (pre_sql)"
+            ));
+        }
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let list_prefix = if prefix.is_empty() || prefix.ends_with('/') {
+            prefix.clone()
+        } else {
+            format!("{}/", prefix)
+        };
+        if self.write_conflict_mode == "non_conflict" || self.write_conflict_mode == "nonconflict" {
+            let existing = self.list_objects(&bucket, &list_prefix, 100).await?;
+            let has_data = existing
+                .iter()
+                .any(|(k, sz)| *sz > 0 && !is_objectstore_marker_key(k));
+            if has_data {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: 对象存储目标路径 '{}/{}' 已存在数据文件，write_conflict_mode=non_conflict 拒绝覆盖写入",
+                    bucket,
+                    list_prefix
+                ));
+            }
+        } else if truncate_before_write || self.write_conflict_mode == "truncate" {
+            let existing = self.list_objects(&bucket, &list_prefix, 10_000).await?;
+            for (k, _) in existing {
+                if !k.ends_with('/') {
+                    self.delete_object(&bucket, &k).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn write_batch(
         &self,
         resource: &ResourceId,
@@ -974,46 +1257,95 @@ impl BatchSink for ObjectStoreConnector {
         if rows.is_empty() {
             return Ok(SinkWriteOutcome::default());
         }
-        let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), &prefix);
-        let seq = OBJ_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
-        let pid = std::process::id();
-        let nonce = process_nonce();
+        let row_count = rows.len() as u64;
 
-        let (raw_bytes, ext) = match fmt {
-            ObjectFileFormat::Parquet => {
-                (encode_parquet_with_schema(&rows, target_schema)?, "parquet")
+        // When `max_file_size_mb > 0`, accumulate rows into rolling buffer to avoid small-file explosion.
+        if self.max_file_size_bytes > 0 {
+            let mut flush_rows: Option<(Vec<RowRecord>, Option<TableSchema>)> = None;
+            {
+                let mut guard = self.write_buf.lock().await;
+                if guard.target_schema.is_none() {
+                    guard.target_schema = target_schema.cloned();
+                }
+                for r in rows {
+                    guard.approx_bytes = guard
+                        .approx_bytes
+                        .saturating_add(r.values.len().saturating_mul(24).max(32));
+                    guard.rows.push(r);
+                }
+                if guard.approx_bytes >= self.max_file_size_bytes {
+                    let drained = std::mem::take(&mut guard.rows);
+                    guard.approx_bytes = 0;
+                    flush_rows = Some((drained, guard.target_schema.clone()));
+                }
             }
-            ObjectFileFormat::Csv => (
-                maybe_gzip(self.compress_gzip, encode_delimited(&rows, ',', self.has_header))?,
-                if self.compress_gzip { "csv.gz" } else { "csv" },
-            ),
-            ObjectFileFormat::Tsv => (
-                maybe_gzip(self.compress_gzip, encode_delimited(&rows, '\t', self.has_header))?,
-                if self.compress_gzip { "tsv.gz" } else { "tsv" },
-            ),
-            ObjectFileFormat::Jsonl => (
-                maybe_gzip(self.compress_gzip, encode_jsonl(&rows)?)?,
-                if self.compress_gzip { "jsonl.gz" } else { "jsonl" },
-            ),
-        };
-        let bytes_written = raw_bytes.len() as u64;
-        let file_name = build_part_filename(&ts, pid, nonce, seq, ext);
-        let key = if prefix.is_empty() {
-            file_name
-        } else if prefix.ends_with('/') {
-            format!("{}{}", prefix, file_name)
-        } else {
-            format!("{}/{}", prefix, file_name)
-        };
-        self.put_object(&bucket, &key, raw_bytes).await?;
+            let mut bytes_written = 0u64;
+            if let Some((to_flush, schema_opt)) = flush_rows {
+                let (b, staged) = self
+                    .flush_rows_as_object(&bucket, &prefix, &to_flush, schema_opt.as_ref())
+                    .await?;
+                bytes_written = b;
+                if let Some(mv) = staged {
+                    self.write_buf.lock().await.staged_moves.push(mv);
+                }
+            }
+            return Ok(SinkWriteOutcome {
+                written_rows: row_count,
+                bytes_written,
+                filtered_rows: 0,
+                dirty_rows: Vec::new(),
+                extra_error_url: None,
+            });
+        }
+
+        let (bytes_written, staged) = self
+            .flush_rows_as_object(&bucket, &prefix, &rows, target_schema)
+            .await?;
+        if let Some(mv) = staged {
+            self.write_buf.lock().await.staged_moves.push(mv);
+        }
         Ok(SinkWriteOutcome {
-            written_rows: rows.len() as u64,
+            written_rows: row_count,
             bytes_written,
             filtered_rows: 0,
             dirty_rows: Vec::new(),
             extra_error_url: None,
         })
+    }
+
+    async fn finalize_target(
+        &self,
+        resource: &ResourceId,
+        post_sql: Option<&str>,
+    ) -> Result<()> {
+        if post_sql.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 对象存储连接器不支持后置 SQL (post_sql)"
+            ));
+        }
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let (rem_rows, schema_opt) = {
+            let mut guard = self.write_buf.lock().await;
+            guard.approx_bytes = 0;
+            (std::mem::take(&mut guard.rows), guard.target_schema.clone())
+        };
+        if !rem_rows.is_empty() {
+            let (_, staged) = self
+                .flush_rows_as_object(&bucket, &prefix, &rem_rows, schema_opt.as_ref())
+                .await?;
+            if let Some(mv) = staged {
+                self.write_buf.lock().await.staged_moves.push(mv);
+            }
+        }
+        let moves = {
+            let mut guard = self.write_buf.lock().await;
+            std::mem::take(&mut guard.staged_moves)
+        };
+        for (bkt, src_key, dst_key) in moves {
+            self.copy_object(&bkt, &src_key, &dst_key).await?;
+            let _ = self.delete_object(&bkt, &src_key).await;
+        }
+        Ok(())
     }
 }
 
@@ -1064,7 +1396,10 @@ impl ConnectorFactory for ObjectStoreConnectorFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::{encode_parquet, maybe_gunzip};
+    use crate::formats::{
+        encode_delimited, encode_jsonl, encode_parquet, maybe_gunzip, maybe_gzip, parse_delimited,
+        parse_jsonl,
+    };
     use crate::sigv4::{sign_s3_request, unescape_xml};
     use std::collections::BTreeMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1676,5 +2011,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(put_attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn formats_support_gbk_custom_delimiter_null_format_zstd_and_snappy() {
+        let rows = vec![
+            RowRecord {
+                columns: vec!["id".into(), "name".into(), "note".into()],
+                values: vec![
+                    CellValue::Int(1),
+                    CellValue::String("中文测试".into()),
+                    CellValue::Null,
+                ],
+            },
+            RowRecord {
+                columns: vec!["id".into(), "name".into(), "note".into()],
+                values: vec![
+                    CellValue::Int(2),
+                    CellValue::String(String::new()),
+                    CellValue::String("正常".into()),
+                ],
+            },
+        ];
+        let opts = TextFormatOptions {
+            encoding: "GBK".to_string(),
+            field_delimiter: parse_delimiter_escapes("\\x01"),
+            line_delimiter: "\n".to_string(),
+            null_format: Some("\\N".to_string()),
+            has_header: true,
+        };
+        assert_eq!(opts.field_delimiter, "\u{0001}");
+        let encoded = encode_delimited_with_options(&rows, &opts).unwrap();
+        // Verify GBK encoding is NOT valid UTF-8 for Chinese characters
+        assert!(std::str::from_utf8(&encoded).is_err());
+
+        // Roundtrip through ZSTD and Snappy compression + bounded decompression
+        let zst = compress_bytes(FileCompression::Zstd, encoded.clone()).unwrap();
+        let unzst = decompress_bounded("part.csv.zst", zst, 1024 * 1024).unwrap();
+        let parsed_zst = parse_delimited_with_options(&unzst, &opts).unwrap();
+        assert_eq!(parsed_zst.len(), 2);
+        assert_eq!(parsed_zst[0].get("name"), Some(&CellValue::String("中文测试".into())));
+        assert_eq!(parsed_zst[0].get("note"), Some(&CellValue::Null));
+        // Empty string stays "" when null_format is explicitly `\N`!
+        assert_eq!(parsed_zst[1].get("name"), Some(&CellValue::String(String::new())));
+        assert_eq!(parsed_zst[1].get("note"), Some(&CellValue::String("正常".into())));
+
+        let sz = compress_bytes(FileCompression::Snappy, encoded).unwrap();
+        let unsz = decompress_bounded("part.csv.snappy", sz, 1024 * 1024).unwrap();
+        let parsed_sz = parse_delimited_with_options(&unsz, &opts).unwrap();
+        assert_eq!(parsed_sz.len(), 2);
+        assert_eq!(parsed_sz[0].get("name"), Some(&CellValue::String("中文测试".into())));
     }
 }

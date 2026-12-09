@@ -38,10 +38,16 @@ impl ObjectFileFormat {
             }
         }
         let low = key.to_ascii_lowercase();
-        let bare = low.strip_suffix(".gz").unwrap_or(&low);
+        let bare = low
+            .strip_suffix(".gz")
+            .or_else(|| low.strip_suffix(".zst"))
+            .or_else(|| low.strip_suffix(".zstd"))
+            .or_else(|| low.strip_suffix(".snappy"))
+            .or_else(|| low.strip_suffix(".sz"))
+            .unwrap_or(&low);
         if bare.ends_with(".parquet") || bare.ends_with(".pq") {
             Self::Parquet
-        } else if bare.ends_with(".csv") {
+        } else if bare.ends_with(".csv") || bare.ends_with(".txt") || bare.ends_with(".dat") {
             Self::Csv
         } else if bare.ends_with(".tsv") {
             Self::Tsv
@@ -51,43 +57,260 @@ impl ObjectFileFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileCompression {
+    #[default]
+    None,
+    Gzip,
+    Zstd,
+    Snappy,
+}
+
+impl FileCompression {
+    pub fn parse(configured: Option<&str>, legacy_gzip: bool) -> Self {
+        if let Some(c) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+            match c.to_ascii_lowercase().as_str() {
+                "gz" | "gzip" => return Self::Gzip,
+                "zst" | "zstd" => return Self::Zstd,
+                "snappy" | "sz" => return Self::Snappy,
+                "none" | "raw" | "uncompressed" | "false" => return Self::None,
+                _ => {}
+            }
+        }
+        if legacy_gzip {
+            Self::Gzip
+        } else {
+            Self::None
+        }
+    }
+
+    pub fn detect_from_key_and_magic(key: &str, raw: &[u8]) -> Self {
+        let low = key.to_ascii_lowercase();
+        if low.ends_with(".gz") || (raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b) {
+            return Self::Gzip;
+        }
+        if low.ends_with(".zst")
+            || low.ends_with(".zstd")
+            || (raw.len() >= 4 && raw[0..4] == [0x28, 0xb5, 0x2f, 0xfd])
+        {
+            return Self::Zstd;
+        }
+        if low.ends_with(".snappy")
+            || low.ends_with(".sz")
+            || (raw.len() >= 10 && raw[0..10] == [0xff, 0x06, 0x00, 0x00, 0x73, 0x4e, 0x61, 0x50, 0x70, 0x59])
+        {
+            return Self::Snappy;
+        }
+        Self::None
+    }
+
+    pub fn ext_suffix(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Gzip => ".gz",
+            Self::Zstd => ".zst",
+            Self::Snappy => ".snappy",
+        }
+    }
+}
+
+/// Parses common DataX/Hive delimiter escape sequences such as `\t`, `\n`, `\r`, `\x01`, `\u0001`.
+pub fn parse_delimiter_escapes(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some('x') => {
+                let h1 = chars.next();
+                let h2 = chars.next();
+                if let (Some(a), Some(b)) = (h1, h2) {
+                    let hex_s: String = [a, b].into_iter().collect();
+                    if let Ok(byte) = u8::from_str_radix(&hex_s, 16) {
+                        out.push(byte as char);
+                        continue;
+                    }
+                }
+                out.push_str("\\x");
+            }
+            Some('u') => {
+                let mut hex_s = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(h) = chars.next() {
+                        hex_s.push(h);
+                    }
+                }
+                if hex_s.len() == 4 {
+                    if let Ok(cp) = u32::from_str_radix(&hex_s, 16) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            continue;
+                        }
+                    }
+                }
+                out.push_str("\\u");
+                out.push_str(&hex_s);
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Text/delimited format options shared across ObjectStore, HDFS, and File/FTP/SFTP connectors.
+#[derive(Debug, Clone)]
+pub struct TextFormatOptions {
+    pub encoding: String,
+    pub field_delimiter: String,
+    pub line_delimiter: String,
+    pub null_format: Option<String>,
+    pub has_header: bool,
+}
+
+impl Default for TextFormatOptions {
+    fn default() -> Self {
+        Self {
+            encoding: "UTF-8".to_string(),
+            field_delimiter: ",".to_string(),
+            line_delimiter: "\n".to_string(),
+            null_format: None,
+            has_header: true,
+        }
+    }
+}
+
 const DEFAULT_MAX_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
 pub fn maybe_gunzip(key: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
-    maybe_gunzip_bounded(key, raw, DEFAULT_MAX_UNCOMPRESSED_BYTES)
+    decompress_bounded(key, raw, DEFAULT_MAX_UNCOMPRESSED_BYTES)
 }
 
-/// Decompresses a GZIP object with a strict output byte cap (`Read::take(max + 1)`) to prevent gzip-bomb OOM.
-pub fn maybe_gunzip_bounded(key: &str, raw: Vec<u8>, max_uncompressed: u64) -> Result<Vec<u8>> {
-    if key.to_ascii_lowercase().ends_with(".gz")
-        || (raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b)
-    {
-        let dec = GzDecoder::new(raw.as_slice());
-        let mut limited = dec.take(max_uncompressed.saturating_add(1));
-        let mut out = Vec::new();
-        limited
-            .read_to_end(&mut out)
-            .with_context(|| format!("failed to decompress gzip object '{}'", key))?;
-        if out.len() as u64 > max_uncompressed {
-            return Err(anyhow!(
-                "ObjectStore gzip object '{}' decompressed size exceeds limit ({} bytes)",
-                key,
-                max_uncompressed
-            ));
+/// Decompresses GZIP, ZSTD, or Snappy (framed or raw) objects with a strict output byte cap
+/// (`Read::take(max + 1)`) to prevent decompression-bomb OOM across all formats.
+pub fn decompress_bounded(key: &str, raw: Vec<u8>, max_uncompressed: u64) -> Result<Vec<u8>> {
+    match FileCompression::detect_from_key_and_magic(key, &raw) {
+        FileCompression::None => Ok(raw),
+        FileCompression::Gzip => {
+            let dec = GzDecoder::new(raw.as_slice());
+            let mut limited = dec.take(max_uncompressed.saturating_add(1));
+            let mut out = Vec::new();
+            limited
+                .read_to_end(&mut out)
+                .with_context(|| format!("failed to decompress gzip object '{}'", key))?;
+            if out.len() as u64 > max_uncompressed {
+                return Err(anyhow!(
+                    "gzip object '{}' decompressed size exceeds limit ({} bytes)",
+                    key,
+                    max_uncompressed
+                ));
+            }
+            Ok(out)
         }
-        Ok(out)
-    } else {
-        Ok(raw)
+        FileCompression::Zstd => {
+            let dec = zstd::stream::read::Decoder::new(raw.as_slice())
+                .with_context(|| format!("failed to init zstd decoder for '{}'", key))?;
+            let mut limited = dec.take(max_uncompressed.saturating_add(1));
+            let mut out = Vec::new();
+            limited
+                .read_to_end(&mut out)
+                .with_context(|| format!("failed to decompress zstd object '{}'", key))?;
+            if out.len() as u64 > max_uncompressed {
+                return Err(anyhow!(
+                    "zstd object '{}' decompressed size exceeds limit ({} bytes)",
+                    key,
+                    max_uncompressed
+                ));
+            }
+            Ok(out)
+        }
+        FileCompression::Snappy => {
+            // Try framed snappy stream first (standard `.sz`/`.snappy` stream), fall back to raw snappy block
+            let is_framed = raw.len() >= 10
+                && raw[0..10] == [0xff, 0x06, 0x00, 0x00, 0x73, 0x4e, 0x61, 0x50, 0x70, 0x59];
+            if is_framed {
+                let dec = snap::read::FrameDecoder::new(raw.as_slice());
+                let mut limited = dec.take(max_uncompressed.saturating_add(1));
+                let mut out = Vec::new();
+                limited
+                    .read_to_end(&mut out)
+                    .with_context(|| format!("failed to decompress snappy frame '{}'", key))?;
+                if out.len() as u64 > max_uncompressed {
+                    return Err(anyhow!(
+                        "snappy object '{}' decompressed size exceeds limit ({} bytes)",
+                        key,
+                        max_uncompressed
+                    ));
+                }
+                Ok(out)
+            } else {
+                let expected_len = snap::raw::decompress_len(&raw)
+                    .with_context(|| format!("invalid raw snappy header in '{}'", key))?;
+                if expected_len as u64 > max_uncompressed {
+                    return Err(anyhow!(
+                        "snappy object '{}' decompressed size ({}) exceeds limit ({} bytes)",
+                        key,
+                        expected_len,
+                        max_uncompressed
+                    ));
+                }
+                let mut dec = snap::raw::Decoder::new();
+                dec.decompress_vec(&raw)
+                    .with_context(|| format!("failed to decompress raw snappy '{}'", key))
+            }
+        }
+    }
+}
+
+/// Backward-compatible alias for bounded decompression (supports gzip/zstd/snappy).
+pub fn maybe_gunzip_bounded(key: &str, raw: Vec<u8>, max_uncompressed: u64) -> Result<Vec<u8>> {
+    decompress_bounded(key, raw, max_uncompressed)
+}
+
+pub fn compress_bytes(comp: FileCompression, raw: Vec<u8>) -> Result<Vec<u8>> {
+    match comp {
+        FileCompression::None => Ok(raw),
+        FileCompression::Gzip => {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&raw)?;
+            Ok(enc.finish()?)
+        }
+        FileCompression::Zstd => {
+            let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+            enc.write_all(&raw)?;
+            Ok(enc.finish()?)
+        }
+        FileCompression::Snappy => {
+            let mut enc = snap::write::FrameEncoder::new(Vec::new());
+            enc.write_all(&raw)?;
+            enc.into_inner()
+                .map_err(|e| anyhow!("snappy frame finish failed: {}", e))
+        }
     }
 }
 
 pub fn maybe_gzip(compress: bool, raw: Vec<u8>) -> Result<Vec<u8>> {
-    if !compress {
-        return Ok(raw);
-    }
-    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(&raw)?;
-    Ok(enc.finish()?)
+    compress_bytes(
+        if compress {
+            FileCompression::Gzip
+        } else {
+            FileCompression::None
+        },
+        raw,
+    )
 }
 
 /// Truncates a byte slice from a CSV/TSV head sample to the end of the last complete RFC 4180
@@ -149,12 +372,38 @@ pub fn parse_delimited(
     delimiter: u8,
     has_header: bool,
 ) -> Result<Vec<RowRecord>> {
-    let text_raw = std::str::from_utf8(data).context("CSV/TSV object is not valid UTF-8")?;
-    // Strip leading UTF-8 BOM BEFORE lexing so Excel-exported `\u{feff}"id","name"` quoted headers parse cleanly.
-    let text = text_raw.strip_prefix('\u{feff}').unwrap_or(text_raw);
-    let mut raw_rows: Vec<Vec<String>> = Vec::new();
-    let mut cur_row: Vec<String> = Vec::new();
+    let opts = TextFormatOptions {
+        encoding: "UTF-8".to_string(),
+        field_delimiter: (delimiter as char).to_string(),
+        line_delimiter: "\n".to_string(),
+        null_format: None,
+        has_header,
+    };
+    parse_delimited_with_options(data, &opts)
+}
+
+/// Full-featured delimited parser supporting custom charsets (UTF-8/GBK/GB18030/...), single or
+/// multi-character delimiters (`\x01`, `|`, `||`, `,`, `\t`), RFC 4180 quoting, and `null_format` (`\N`).
+pub fn parse_delimited_with_options(
+    data: &[u8],
+    opts: &TextFormatOptions,
+) -> Result<Vec<RowRecord>> {
+    let decoded = rustcdc_connector_api::split_util::decode_bytes_with_encoding(
+        data,
+        &opts.encoding,
+    )
+    .context("CSV/TSV object charset decoding failed")?;
+    let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+    let delim = if opts.field_delimiter.is_empty() {
+        ","
+    } else {
+        opts.field_delimiter.as_str()
+    };
+    let delim_bytes = delim.as_bytes();
+    let mut raw_rows: Vec<Vec<(String, bool)>> = Vec::new();
+    let mut cur_row: Vec<(String, bool)> = Vec::new();
     let mut cur_field = String::new();
+    let mut cur_was_quoted = false;
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut in_quotes = false;
@@ -175,15 +424,18 @@ pub fn parse_delimited(
                 cur_field.push(ch);
                 i += ch.len_utf8();
             }
-        } else if b == b'"' && cur_field.is_empty() {
+        } else if b == b'"' && cur_field.is_empty() && !cur_was_quoted {
             in_quotes = true;
+            cur_was_quoted = true;
             i += 1;
-        } else if b == delimiter {
-            cur_row.push(std::mem::take(&mut cur_field));
-            i += 1;
+        } else if bytes[i..].starts_with(delim_bytes) {
+            cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
+            cur_was_quoted = false;
+            i += delim_bytes.len();
         } else if b == b'\r' {
-            cur_row.push(std::mem::take(&mut cur_field));
-            if !cur_row.is_empty() && !(cur_row.len() == 1 && cur_row[0].is_empty()) {
+            cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
+            cur_was_quoted = false;
+            if !cur_row.is_empty() && !(cur_row.len() == 1 && cur_row[0].0.is_empty() && !cur_row[0].1) {
                 raw_rows.push(std::mem::take(&mut cur_row));
             } else {
                 cur_row.clear();
@@ -194,8 +446,9 @@ pub fn parse_delimited(
                 i += 1;
             }
         } else if b == b'\n' {
-            cur_row.push(std::mem::take(&mut cur_field));
-            if !cur_row.is_empty() && !(cur_row.len() == 1 && cur_row[0].is_empty()) {
+            cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
+            cur_was_quoted = false;
+            if !cur_row.is_empty() && !(cur_row.len() == 1 && cur_row[0].0.is_empty() && !cur_row[0].1) {
                 raw_rows.push(std::mem::take(&mut cur_row));
             } else {
                 cur_row.clear();
@@ -213,16 +466,19 @@ pub fn parse_delimited(
             raw_rows.len()
         ));
     }
-    if !cur_field.is_empty() || !cur_row.is_empty() {
-        cur_row.push(cur_field);
+    if !cur_field.is_empty() || cur_was_quoted || !cur_row.is_empty() {
+        cur_row.push((cur_field, cur_was_quoted));
         raw_rows.push(cur_row);
     }
     if raw_rows.is_empty() {
         return Ok(Vec::new());
     }
 
-    let (headers, data_start) = if has_header {
-        (raw_rows[0].clone(), 1usize)
+    let (headers, data_start) = if opts.has_header {
+        (
+            raw_rows[0].iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(),
+            1usize,
+        )
     } else {
         let cols = (0..raw_rows[0].len())
             .map(|idx| format!("col_{}", idx + 1))
@@ -230,13 +486,24 @@ pub fn parse_delimited(
         (cols, 0usize)
     };
 
+    let null_marker = opts.null_format.as_deref();
     let mut out = Vec::with_capacity(raw_rows.len().saturating_sub(data_start));
     for r in &raw_rows[data_start..] {
         let mut vals = Vec::with_capacity(headers.len());
         for idx in 0..headers.len() {
             match r.get(idx) {
-                Some(s) if !s.is_empty() => vals.push(CellValue::String(s.clone())),
-                _ => vals.push(CellValue::Null),
+                None => vals.push(CellValue::Null),
+                Some((s, was_quoted)) => {
+                    let is_null = match null_marker {
+                        Some(nf) => !was_quoted && s == nf,
+                        None => s.is_empty(),
+                    };
+                    if is_null {
+                        vals.push(CellValue::Null);
+                    } else {
+                        vals.push(CellValue::String(s.clone()));
+                    }
+                }
             }
         }
         out.push(RowRecord {
@@ -248,11 +515,34 @@ pub fn parse_delimited(
 }
 
 pub fn encode_delimited(rows: &[RowRecord], delimiter: char, include_header: bool) -> Vec<u8> {
+    let opts = TextFormatOptions {
+        encoding: "UTF-8".to_string(),
+        field_delimiter: delimiter.to_string(),
+        line_delimiter: "\n".to_string(),
+        null_format: None,
+        has_header: include_header,
+    };
+    encode_delimited_with_options(rows, &opts).unwrap_or_default()
+}
+
+pub fn encode_delimited_with_options(
+    rows: &[RowRecord],
+    opts: &TextFormatOptions,
+) -> Result<Vec<u8>> {
     if rows.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    // Build deterministic union of columns starting from first row and look up every row BY NAME
-    // so heterogeneous or reordered rows never shift values into the wrong column.
+    let delim = if opts.field_delimiter.is_empty() {
+        ","
+    } else {
+        opts.field_delimiter.as_str()
+    };
+    let line_delim = if opts.line_delimiter.is_empty() {
+        "\n"
+    } else {
+        opts.line_delimiter.as_str()
+    };
+    let null_str = opts.null_format.as_deref().unwrap_or("");
     let mut cols: Vec<String> = Vec::new();
     for r in rows {
         for c in &r.columns {
@@ -262,11 +552,11 @@ pub fn encode_delimited(rows: &[RowRecord], delimiter: char, include_header: boo
         }
     }
     if cols.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = String::with_capacity(rows.len() * 64);
     let write_cell = |buf: &mut String, s: &str| {
-        if s.contains(delimiter) || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
             buf.push('"');
             buf.push_str(&s.replace('"', "\"\""));
             buf.push('"');
@@ -274,32 +564,46 @@ pub fn encode_delimited(rows: &[RowRecord], delimiter: char, include_header: boo
             buf.push_str(s);
         }
     };
-    if include_header {
+    if opts.has_header {
         for (i, c) in cols.iter().enumerate() {
             if i > 0 {
-                out.push(delimiter);
+                out.push_str(delim);
             }
             write_cell(&mut out, c);
         }
-        out.push('\n');
+        out.push_str(line_delim);
     }
     for r in rows {
         for (i, col_name) in cols.iter().enumerate() {
             if i > 0 {
-                out.push(delimiter);
+                out.push_str(delim);
             }
-            if let Some(s) = r.get(col_name).and_then(|v| v.to_display_string()) {
-                write_cell(&mut out, &s);
+            match r.get(col_name) {
+                None | Some(CellValue::Null) => {
+                    out.push_str(null_str);
+                }
+                Some(v) => {
+                    if let Some(s) = v.to_display_string() {
+                        write_cell(&mut out, &s);
+                    } else {
+                        out.push_str(null_str);
+                    }
+                }
             }
         }
-        out.push('\n');
+        out.push_str(line_delim);
     }
-    out.into_bytes()
+    rustcdc_connector_api::split_util::encode_str_with_encoding(&out, &opts.encoding)
 }
 
 pub fn parse_jsonl(data: &[u8]) -> Result<Vec<RowRecord>> {
-    let text_raw = std::str::from_utf8(data).context("JSONL object is not valid UTF-8")?;
-    let text = text_raw.strip_prefix('\u{feff}').unwrap_or(text_raw);
+    parse_jsonl_with_encoding(data, "UTF-8")
+}
+
+pub fn parse_jsonl_with_encoding(data: &[u8], encoding: &str) -> Result<Vec<RowRecord>> {
+    let decoded = rustcdc_connector_api::split_util::decode_bytes_with_encoding(data, encoding)
+        .context("JSONL object charset decoding failed")?;
+    let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -328,6 +632,10 @@ pub fn parse_jsonl(data: &[u8]) -> Result<Vec<RowRecord>> {
 }
 
 pub fn encode_jsonl(rows: &[RowRecord]) -> Result<Vec<u8>> {
+    encode_jsonl_with_encoding(rows, "UTF-8")
+}
+
+pub fn encode_jsonl_with_encoding(rows: &[RowRecord], encoding: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(rows.len() * 128);
     for r in rows {
         let mut obj = Map::with_capacity(r.columns.len());
@@ -337,7 +645,15 @@ pub fn encode_jsonl(rows: &[RowRecord]) -> Result<Vec<u8>> {
         serde_json::to_writer(&mut out, &JsonValue::Object(obj))?;
         out.push(b'\n');
     }
-    Ok(out)
+    if encoding.trim().is_empty()
+        || encoding.eq_ignore_ascii_case("utf-8")
+        || encoding.eq_ignore_ascii_case("utf8")
+    {
+        Ok(out)
+    } else {
+        let text = String::from_utf8(out)?;
+        rustcdc_connector_api::split_util::encode_str_with_encoding(&text, encoding)
+    }
 }
 
 /// Converts big-endian unsigned integer bytes into base-10 decimal digits (for >16 byte Parquet decimals).

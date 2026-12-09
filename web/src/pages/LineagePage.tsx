@@ -70,6 +70,8 @@ const ENGINE_COLORS: Record<string, string> = {
   hdfs: "#0d9488",
   cos: "#0891b2",
   snowflake: "#0ea5e9",
+  stream: "#64748b",
+  file: "#ea580c",
 };
 
 function computeLayeredPositions(nodes: LineageNode[], edges: LineageEdge[]) {

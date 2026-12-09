@@ -10,8 +10,9 @@ use rustcdc_schema::TableSchema;
 
 use crate::client::PostgresConnector;
 use crate::types::{
-    canonicalize_pg_decimal_str, cell_to_pg_param, escape_pg_ident, parse_pg_timestamp_comparable,
-    pg_param_placeholder, pg_safe_cast_type, PgTimestampOrder,
+    canonicalize_pg_decimal_str, cell_to_pg_param, escape_pg_ident, is_pg_range_cast,
+    parse_pg_timestamp_comparable, pg_param_placeholder, pg_safe_cast_type,
+    validate_pg_range_literal, PgTimestampOrder,
 };
 
 const PG_MAX_PARAMS_PER_BATCH: usize = 30_000;
@@ -542,7 +543,14 @@ impl BatchSink for PostgresConnector {
                 for (_, row) in chunk {
                     for (v, cast) in row.values.iter().zip(col_casts.iter()) {
                         let encoded = cell_to_pg_param(v, cast.as_deref());
-                        if let Some(ref s) = encoded {
+                        if let (Some(c), Some(ref s)) = (cast.as_deref(), &encoded) {
+                            if is_pg_range_cast(Some(c)) {
+                                if let Err(msg) = validate_pg_range_literal(c, s) {
+                                    if !isolate_dirty {
+                                        return Err(anyhow!(msg));
+                                    }
+                                }
+                            }
                             bytes_written += s.len() as u64;
                         }
                         str_vals.push(encoded);

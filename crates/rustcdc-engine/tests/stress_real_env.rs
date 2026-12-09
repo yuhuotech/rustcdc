@@ -252,8 +252,11 @@ async fn stress_large_million_row_tables_performance() {
                 database: src_db.into(),
                 table: src_tbl.into(),
                 split_pk: split_pk.map(String::from),
+                split_factor: None,
                 where_clause: None,
+                row_filter: None,
                 custom_sql: None,
+                mandatory_encoding: None,
                 advanced_params: src_adv,
             },
             target: OfflineTargetConfig {
@@ -268,6 +271,7 @@ async fn stress_large_million_row_tables_performance() {
                 pre_sql: None,
                 post_sql: None,
                 batch_size,
+                empty_as_null: false,
                 advanced_params: tgt_adv,
             },
             field_mappings: vec![],
@@ -277,6 +281,7 @@ async fn stress_large_million_row_tables_performance() {
                 rate_limit_unit: RateLimitUnit::RowsPerSec,
                 dirty_threshold: 0.0,
                 dirty_threshold_unit: DirtyThresholdUnit::Rows,
+                ..Default::default()
             },
             reconcile: ReconcileConfig {
                 enabled: false,

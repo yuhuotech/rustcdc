@@ -38,6 +38,7 @@ pub struct DorisStreamLoader {
     redirect_host_override: Option<String>,
     extra_props: BTreeMap<String, String>,
     omit_null_fields: bool,
+    use_copy_into: bool,
     timeout_secs: u64,
     /// Automatically flips true if the configured endpoint does not issue 307 redirects (e.g.
     /// direct BE or proxy forwarding 307s), so future batches upload directly without an empty probe.
@@ -51,6 +52,17 @@ impl DorisStreamLoader {
             .get("timeout")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(600);
+        let use_copy_into = adv.doris_load_method.eq_ignore_ascii_case("copy_into")
+            || ds
+                .extra_config
+                .get("load_method")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "copy_into" | "copy-into" | "copy"
+                    )
+                });
         let http = Client::builder()
             .redirect(Policy::none())
             .pool_max_idle_per_host(6)
@@ -66,6 +78,7 @@ impl DorisStreamLoader {
             redirect_host_override: adv.doris_redirect_host_override.clone(),
             extra_props: adv.doris_stream_load_props.clone(),
             omit_null_fields: adv.doris_omit_null_fields,
+            use_copy_into,
             timeout_secs,
             direct_mode: Arc::new(AtomicBool::new(false)),
         })
@@ -85,6 +98,24 @@ impl DorisStreamLoader {
         } else {
             "http"
         }
+    }
+
+    fn build_root_url(&self, segments: &[&str]) -> Result<String> {
+        let mut url = Url::parse(&format!(
+            "{}://{}:{}/",
+            self.scheme(),
+            format_host_for_url(&self.ds.host),
+            self.http_port()
+        ))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| anyhow!("invalid Doris FE base URL"))?;
+            for s in segments {
+                segs.push(s);
+            }
+        }
+        Ok(url.to_string())
     }
 
     fn build_api_url(&self, segments: &[&str]) -> Result<String> {

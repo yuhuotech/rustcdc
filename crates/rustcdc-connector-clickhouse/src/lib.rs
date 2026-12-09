@@ -598,6 +598,16 @@ impl BatchSource for ClickhouseConnector {
         if concurrency > 1 {
             if let Some(ref key_col) = eff_split_key {
                 let k_ident = escape_ch_ident(key_col);
+                let col_raw_ty = schema
+                    .as_ref()
+                    .and_then(|s| s.column(key_col))
+                    .map(|c| c.raw_column_type.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_nullable = schema
+                    .as_ref()
+                    .and_then(|s| s.column(key_col))
+                    .map(|c| c.nullable)
+                    .unwrap_or(false);
                 let where_sql = base_filter
                     .map(|f| format!(" WHERE {}", f))
                     .unwrap_or_default();
@@ -617,7 +627,7 @@ impl BatchSource for ClickhouseConnector {
                                 let parts = (concurrency as i128).min((hi as i128 - lo as i128) + 1);
                                 let span = (hi as i128 - lo as i128) + 1;
                                 let step = (span + parts - 1) / parts;
-                                let mut splits = Vec::with_capacity(parts as usize);
+                                let mut splits = Vec::with_capacity(parts as usize + usize::from(is_nullable));
                                 let mut cur = lo as i128;
                                 for idx in 0..parts {
                                     let end = if idx == parts - 1 {
@@ -625,11 +635,7 @@ impl BatchSource for ClickhouseConnector {
                                     } else {
                                         (cur + step - 1).min(hi as i128)
                                     };
-                                    let range_pred = if idx == parts - 1 {
-                                        format!("{k} >= {cur} AND {k} <= {end}", k = k_ident)
-                                    } else {
-                                        format!("{k} >= {cur} AND {k} <= {end}", k = k_ident)
-                                    };
+                                    let range_pred = format!("{k} >= {cur} AND {k} <= {end}", k = k_ident);
                                     let combined = match base_filter {
                                         Some(f) => format!("({}) AND ({})", f, range_pred),
                                         None => range_pred,
@@ -650,8 +656,90 @@ impl BatchSource for ClickhouseConnector {
                                         break;
                                     }
                                 }
+                                if is_nullable {
+                                    let np = format!("{} IS NULL", k_ident);
+                                    let combined = match base_filter {
+                                        Some(f) => format!("({}) AND ({})", f, np),
+                                        None => np,
+                                    };
+                                    splits.push(SplitPlan {
+                                        split_id: splits.len() as u64,
+                                        description: format!("ClickHouse {} IS NULL", key_col),
+                                        spec: serde_json::to_value(ChSplitSpec {
+                                            where_clause: Some(combined),
+                                        })?,
+                                        estimated_rows: None,
+                                    });
+                                }
                                 if !splits.is_empty() {
                                     return Ok(splits);
+                                }
+                            }
+                        } else if cnt > 0 {
+                            // Support ClickHouse String/UUID and Date/DateTime non-integer split keys
+                            let min_s = r.get("min_v").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                            let max_s = r.get("max_v").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                            if let (Some(lo_s), Some(hi_s)) = (min_s, max_s) {
+                                let is_temporal = col_raw_ty.contains("date");
+                                let ranges_res = if is_temporal {
+                                    rustcdc_connector_api::split_util::split_timestamp_range(
+                                        lo_s,
+                                        hi_s,
+                                        concurrency.clamp(1, 256) as usize,
+                                    )
+                                } else {
+                                    rustcdc_connector_api::split_util::split_ascii_string_range(
+                                        lo_s,
+                                        hi_s,
+                                        concurrency.clamp(1, 256) as usize,
+                                    )
+                                };
+                                if let Ok(ranges) = ranges_res {
+                                    if ranges.len() > 1 {
+                                        let n_parts = ranges.len() as u64;
+                                        let mut splits = Vec::with_capacity(ranges.len() + usize::from(is_nullable));
+                                        for (idx, (r_lo, r_hi, is_last)) in ranges.into_iter().enumerate() {
+                                            let op = if is_last { "<=" } else { "<" };
+                                            let range_pred = format!(
+                                                "{k} >= '{lo}' AND {k} {op} '{hi}'",
+                                                k = k_ident,
+                                                lo = r_lo.replace('\'', "\\'"),
+                                                op = op,
+                                                hi = r_hi.replace('\'', "\\'"),
+                                            );
+                                            let combined = match base_filter {
+                                                Some(f) => format!("({}) AND ({})", f, range_pred),
+                                                None => range_pred,
+                                            };
+                                            splits.push(SplitPlan {
+                                                split_id: idx as u64,
+                                                description: format!(
+                                                    "ClickHouse {} split {}",
+                                                    key_col, idx
+                                                ),
+                                                spec: serde_json::to_value(ChSplitSpec {
+                                                    where_clause: Some(combined),
+                                                })?,
+                                                estimated_rows: Some((cnt / n_parts).max(1)),
+                                            });
+                                        }
+                                        if is_nullable {
+                                            let np = format!("{} IS NULL", k_ident);
+                                            let combined = match base_filter {
+                                                Some(f) => format!("({}) AND ({})", f, np),
+                                                None => np,
+                                            };
+                                            splits.push(SplitPlan {
+                                                split_id: splits.len() as u64,
+                                                description: format!("ClickHouse {} IS NULL", key_col),
+                                                spec: serde_json::to_value(ChSplitSpec {
+                                                    where_clause: Some(combined),
+                                                })?,
+                                                estimated_rows: None,
+                                            });
+                                        }
+                                        return Ok(splits);
+                                    }
                                 }
                             }
                         }

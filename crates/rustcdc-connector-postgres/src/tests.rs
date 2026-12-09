@@ -925,3 +925,88 @@ fn pg_emits_overriding_system_value_for_identity_always_and_kingbase_defaults_sy
     assert_eq!(kb_conn.resolve_replication_plugin(), "syslogical_output");
     assert_eq!(KingbaseConnectorFactory.engine_type(), EngineType::Kingbase);
 }
+
+#[test]
+fn pg_geography_ewkt_multidim_json_array_range_validation_and_non_int_splits_work() {
+    use crate::source::build_pg_string_or_temporal_splits;
+    use crate::types::{is_pg_range_cast, validate_pg_range_literal};
+
+    let mut geom_col = ColumnSchema::from_raw_type("loc", "geography");
+    geom_col.data_type = "geography".into();
+    let ts = TableSchema {
+        database: "public".into(),
+        table: "places".into(),
+        columns: vec![ColumnSchema::from_raw_type("id", "int4"), geom_col],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("POSTGRES".into()),
+    };
+    let sql = build_pg_upsert_sql_with_schema(
+        "public",
+        "places",
+        &["id".into(), "loc".into()],
+        &["id".into()],
+        1,
+        WriteMode::Upsert,
+        Some(&ts),
+    );
+    assert!(
+        sql.contains("ST_GeomFromEWKT($2::text)::geography"),
+        "expected ST_GeomFromEWKT placeholder in {}",
+        sql
+    );
+
+    // Multi-dimensional JSON array string -> PostgreSQL nested array literal
+    let arr_param = cell_to_pg_param(
+        &CellValue::String("[[1,2],[3,4]]".into()),
+        Some("int4[]"),
+    );
+    assert_eq!(arr_param.as_deref(), Some("{{1,2},{3,4}}"));
+
+    // Range literal validation
+    assert!(is_pg_range_cast(Some("int4range")));
+    assert!(validate_pg_range_literal("int4range", "[1,10)").is_ok());
+    assert!(validate_pg_range_literal("tsrange", "empty").is_ok());
+    assert!(validate_pg_range_literal("int4range", "not_a_range").is_err());
+
+    // Non-integer string & timestamp splits (preserving full precision + IS NULL tail)
+    let res = ResourceId::new("public", "orders");
+    let str_splits = build_pg_string_or_temporal_splits(
+        &res,
+        "order_no",
+        None,
+        "varchar",
+        true,
+        Some(("ORD0000".into(), "ORD9999".into())),
+        4,
+    )
+    .unwrap();
+    assert_eq!(str_splits.len(), 5); // 4 ranges + 1 IS NULL
+    assert!(str_splits.last().unwrap().spec["where_clause"]
+        .as_str()
+        .unwrap()
+        .contains("IS NULL"));
+
+    let ts_splits = build_pg_string_or_temporal_splits(
+        &res,
+        "created_at",
+        None,
+        "timestamp",
+        false,
+        Some((
+            "2025-01-01 00:00:00.000000".into(),
+            "2025-01-01 04:00:00.123456".into(),
+        )),
+        4,
+    )
+    .unwrap();
+    assert_eq!(ts_splits.len(), 4);
+    assert!(ts_splits
+        .last()
+        .unwrap()
+        .spec["where_clause"]
+        .as_str()
+        .unwrap()
+        .contains("2025-01-01 04:00:00.123456"));
+}

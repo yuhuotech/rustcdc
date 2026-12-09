@@ -715,3 +715,68 @@ fn mongodb_nested_schema_flattening_and_dot_path_row_doc_roundtrip() {
         "Shenzhen"
     );
 }
+
+#[test]
+fn mongodb_parallel_splits_build_gapless_half_open_ranges_and_merge_user_filter() {
+    use crate::source::{
+        build_mongo_range_splits, build_mongo_split_filter, pick_evenly_spaced_points,
+        MongoSplitSpec,
+    };
+    use mongodb::bson::{oid::ObjectId, Bson};
+
+    let sample: Vec<Bson> = (1..=100).map(Bson::Int64).collect();
+    let pts = pick_evenly_spaced_points(&sample, 3);
+    assert_eq!(pts.len(), 3);
+
+    let res = ResourceId::new("app", "orders");
+    let splits = build_mongo_range_splits(
+        &res,
+        Some(r#"{"status":"paid"}"#),
+        "_id",
+        vec![
+            Bson::ObjectId(ObjectId::parse_str("650000000000000000000001").unwrap()),
+            Bson::ObjectId(ObjectId::parse_str("650000000000000000000002").unwrap()),
+        ],
+        Some(3000),
+    )
+    .unwrap();
+    assert_eq!(splits.len(), 3);
+
+    // Split 0: (-inf, p0) combined with user filter via $and
+    let s0: MongoSplitSpec = serde_json::from_value(splits[0].spec.clone()).unwrap();
+    let f0 = build_mongo_split_filter(&s0).unwrap();
+    let and0 = f0.get_array("$and").unwrap();
+    assert_eq!(and0.len(), 2);
+    assert!(and0[1]
+        .as_document()
+        .unwrap()
+        .get_document("_id")
+        .unwrap()
+        .contains_key("$lt"));
+    assert!(!and0[1]
+        .as_document()
+        .unwrap()
+        .get_document("_id")
+        .unwrap()
+        .contains_key("$gte"));
+
+    // Split 1: [p0, p1)
+    let s1: MongoSplitSpec = serde_json::from_value(splits[1].spec.clone()).unwrap();
+    let f1 = build_mongo_split_filter(&s1).unwrap();
+    let id1 = f1.get_array("$and").unwrap()[1]
+        .as_document()
+        .unwrap()
+        .get_document("_id")
+        .unwrap();
+    assert!(id1.contains_key("$gte") && id1.contains_key("$lt"));
+
+    // Split 2: [p1, +inf)
+    let s2: MongoSplitSpec = serde_json::from_value(splits[2].spec.clone()).unwrap();
+    let f2 = build_mongo_split_filter(&s2).unwrap();
+    let id2 = f2.get_array("$and").unwrap()[1]
+        .as_document()
+        .unwrap()
+        .get_document("_id")
+        .unwrap();
+    assert!(id2.contains_key("$gte") && !id2.contains_key("$lt"));
+}

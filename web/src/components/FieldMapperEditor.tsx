@@ -84,6 +84,8 @@ const NON_RELATIONAL_ENGINES = new Set([
   "cos",
   "hdfs",
   "redis",
+  "stream",
+  "file",
 ]);
 
 const TRANSFORM_OPTIONS = [
@@ -99,6 +101,9 @@ const TRANSFORM_OPTIONS = [
   { value: "md5", label: "md5 — MD5 摘要哈希" },
   { value: "sha256", label: "sha256 — SHA-256 哈希" },
   { value: "substring:0:10", label: "substring:start:len — 截取子串" },
+  { value: "pad_left:8:0", label: "pad_left:len:char — 左侧定长补齐/截断 (DataX dx_pad)" },
+  { value: "pad_right:8: ", label: "pad_right:len:char — 右侧定长补齐/截断" },
+  { value: "replace_range:3:4:****", label: "replace_range:start:len:rep — 区间按位替换脱敏 (DataX dx_replace)" },
   { value: "regex_replace:old=>new", label: "regex_replace:pat=>rep — 正则替换" },
   { value: "json_extract:$.key", label: "json_extract:$.path — JSON 路径取值" },
   { value: "bytes_to_string:utf8", label: "bytes_to_string:utf8 — 二进制转 UTF-8 文本" },

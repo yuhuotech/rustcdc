@@ -12,6 +12,8 @@ use rustcdc_protocol::{
 };
 use rustcdc_schema::{CreateTableOptions, TableIndexMeta, TableSchema};
 
+pub mod split_util;
+
 /// Describes what sync directions and capabilities a connector supports.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConnectorCapabilities {

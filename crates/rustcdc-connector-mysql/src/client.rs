@@ -887,6 +887,10 @@ impl MysqlClient {
         })
     }
 
+    pub fn is_oceanbase(&self) -> bool {
+        self.ds.engine_type == rustcdc_protocol::EngineType::Oceanbase
+    }
+
     pub async fn list_table_indexes(
         &self,
         database: &str,

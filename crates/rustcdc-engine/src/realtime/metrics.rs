@@ -519,6 +519,7 @@ impl SharedMetrics {
             offline_total_rows: None,
             offline_total_bytes: None,
             offline_eta_secs: None,
+            ..Default::default()
         };
         (telemetry, snap.per_table_eta_secs, snap.per_table_done_bytes)
     }

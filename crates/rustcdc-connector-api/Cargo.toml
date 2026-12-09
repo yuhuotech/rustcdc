@@ -7,8 +7,11 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
+encoding_rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlparser.workspace = true
 tokio.workspace = true
 rustcdc-protocol = { path = "../rustcdc-protocol" }
 rustcdc-schema = { path = "../rustcdc-schema" }

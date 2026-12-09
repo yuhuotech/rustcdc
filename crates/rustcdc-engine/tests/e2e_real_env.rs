@@ -114,8 +114,11 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             database: "center".into(),
             table: "after_sale_return_cost".into(),
             split_pk: Some("Id".into()),
+            split_factor: None,
             where_clause: None,
+            row_filter: None,
             custom_sql: None,
+            mandatory_encoding: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -130,6 +133,7 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             pre_sql: None,
             post_sql: None,
             auto_create_table: true,
+            empty_as_null: false,
             advanced_params: off_tgt_adv.clone(),
         },
         field_mappings: vec![],
@@ -140,6 +144,7 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             concurrency: 2,
             rate_limit: -1,
             rate_limit_unit: RateLimitUnit::RowsPerSec,
+            ..Default::default()
         },
         reconcile: ReconcileConfig {
             enabled: true,
@@ -216,8 +221,11 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             database: test_db.into(),
             table: "off_after_sale_return_cost".into(),
             split_pk: Some("Id".into()),
+            split_factor: None,
             where_clause: None,
+            row_filter: None,
             custom_sql: None,
+            mandatory_encoding: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -232,6 +240,7 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             pre_sql: None,
             post_sql: None,
             auto_create_table: false,
+            empty_as_null: false,
             advanced_params: off_tgt_adv.clone(),
         },
         field_mappings: vec![
@@ -259,6 +268,7 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             concurrency: 2,
             rate_limit: 5000,
             rate_limit_unit: RateLimitUnit::RowsPerSec,
+            ..Default::default()
         },
         reconcile: ReconcileConfig::default(),
         schedule: OfflineScheduleConfig::default(),
@@ -589,8 +599,11 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             database: src_db.into(),
             table: "rt_orders".into(),
             split_pk: Some("id".into()),
+            split_factor: None,
             where_clause: None,
+            row_filter: None,
             custom_sql: None,
+            mandatory_encoding: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -605,6 +618,7 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             pre_sql: Some("SELECT 1".into()),
             post_sql: Some("SELECT 1".into()),
             auto_create_table: true,
+            empty_as_null: false,
             advanced_params: BTreeMap::new(),
         },
         field_mappings: vec![],
@@ -615,6 +629,7 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             concurrency: 2,
             rate_limit: -1,
             rate_limit_unit: RateLimitUnit::RowsPerSec,
+            ..Default::default()
         },
         reconcile: ReconcileConfig {
             enabled: true,
@@ -676,8 +691,11 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             database: dst_db.into(),
             table: "ads_backflow_src".into(),
             split_pk: Some("customer_id".into()),
+            split_factor: None,
             where_clause: Some("biz_date = '${yyyy-MM-dd}'".into()),
+            row_filter: None,
             custom_sql: None,
+            mandatory_encoding: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -692,6 +710,7 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             pre_sql: None,
             post_sql: None,
             auto_create_table: true,
+            empty_as_null: false,
             advanced_params: BTreeMap::new(),
         },
         field_mappings: vec![],
@@ -702,6 +721,7 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             concurrency: 2,
             rate_limit: -1,
             rate_limit_unit: RateLimitUnit::RowsPerSec,
+            ..Default::default()
         },
         reconcile: ReconcileConfig::default(),
         schedule: OfflineScheduleConfig::default(),

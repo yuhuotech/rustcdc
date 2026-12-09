@@ -1087,18 +1087,20 @@ impl DorisSqlClient {
             .await
             .ok()
             .flatten();
-        let (is_numeric_col, pk_nullable) = if let Some(r) = col_meta {
+        let (split_kind, pk_nullable) = if let Some(r) = col_meta {
             let dt = row_str(&r, 0).to_ascii_lowercase();
             let nullable = row_str(&r, 1).eq_ignore_ascii_case("YES");
-            let numeric = matches!(
-                dt.as_str(),
-                "tinyint" | "smallint" | "int" | "integer" | "bigint" | "largeint"
-            );
-            (numeric, nullable)
+            let kind = match dt.as_str() {
+                "tinyint" | "smallint" | "int" | "integer" | "bigint" | "largeint" => "numeric",
+                "varchar" | "char" | "string" => "string",
+                "date" | "datev2" | "datetime" | "datetimev2" => "temporal",
+                _ => "other",
+            };
+            (kind, nullable)
         } else {
-            (false, true)
+            ("other", true)
         };
-        if !is_numeric_col {
+        if split_kind == "other" {
             return Ok(vec![ChunkRange {
                 chunk_id: 0,
                 where_clause: base_where,
@@ -1106,12 +1108,21 @@ impl DorisSqlClient {
         }
 
         let pk_esc = pk.replace('`', "``");
-        let mut mm_sql = format!(
-            "SELECT MIN(`{pk}`), MAX(`{pk}`) FROM `{db}`.`{tbl}`",
-            pk = pk_esc,
-            db = database.replace('`', "``"),
-            tbl = table.replace('`', "``"),
-        );
+        let mut mm_sql = if split_kind == "numeric" {
+            format!(
+                "SELECT MIN(`{pk}`), MAX(`{pk}`) FROM `{db}`.`{tbl}`",
+                pk = pk_esc,
+                db = database.replace('`', "``"),
+                tbl = table.replace('`', "``"),
+            )
+        } else {
+            format!(
+                "SELECT CAST(MIN(`{pk}`) AS STRING), CAST(MAX(`{pk}`) AS STRING) FROM `{db}`.`{tbl}`",
+                pk = pk_esc,
+                db = database.replace('`', "``"),
+                tbl = table.replace('`', "``"),
+            )
+        };
         if let Some(w) = &base_where {
             mm_sql.push_str(" WHERE ");
             mm_sql.push_str(w);
@@ -1125,6 +1136,79 @@ impl DorisSqlClient {
         let Some(row) = row else {
             return Ok(vec![]);
         };
+
+        if split_kind != "numeric" {
+            let min_s = row_opt_str(&row, 0).filter(|s| !s.is_empty());
+            let max_s = row_opt_str(&row, 1).filter(|s| !s.is_empty());
+            if let (Some(lo), Some(hi)) = (min_s, max_s) {
+                let ranges_res = if split_kind == "temporal" {
+                    rustcdc_connector_api::split_util::split_timestamp_range(
+                        &lo,
+                        &hi,
+                        concurrency.clamp(1, 256) as usize,
+                    )
+                } else {
+                    rustcdc_connector_api::split_util::split_ascii_string_range(
+                        &lo,
+                        &hi,
+                        concurrency.clamp(1, 256) as usize,
+                    )
+                };
+                if let Ok(ranges) = ranges_res {
+                    if ranges.len() > 1 {
+                        let mut chunks: Vec<ChunkRange> = ranges
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (r_lo, r_hi, is_last))| {
+                                let op = if is_last { "<=" } else { "<" };
+                                let pred = format!(
+                                    "`{pk}` >= {lo} AND `{pk}` {op} {hi}",
+                                    pk = pk_esc,
+                                    lo = quote_doris_sql_string(&r_lo),
+                                    op = op,
+                                    hi = quote_doris_sql_string(&r_hi),
+                                );
+                                let combined = match &base_where {
+                                    Some(w) => format!("({}) AND ({})", w, pred),
+                                    None => pred,
+                                };
+                                ChunkRange {
+                                    chunk_id: idx as u64,
+                                    where_clause: Some(combined),
+                                }
+                            })
+                            .collect();
+                        if pk_nullable {
+                            let null_expr = format!("`{}` IS NULL", pk_esc);
+                            let combined = match &base_where {
+                                Some(w) => format!("({}) AND {}", w, null_expr),
+                                None => null_expr,
+                            };
+                            chunks.push(ChunkRange {
+                                chunk_id: chunks.len() as u64,
+                                where_clause: Some(combined),
+                            });
+                        }
+                        info!(
+                            "Planned {} {} split chunks on Doris {}.{} split_pk={} ['{}'..='{}']",
+                            chunks.len(),
+                            split_kind,
+                            database,
+                            table,
+                            pk,
+                            lo,
+                            hi
+                        );
+                        return Ok(chunks);
+                    }
+                }
+            }
+            return Ok(vec![ChunkRange {
+                chunk_id: 0,
+                where_clause: base_where,
+            }]);
+        }
+
         let min_v = value_to_i128(row.as_ref(0));
         let max_v = value_to_i128(row.as_ref(1));
 

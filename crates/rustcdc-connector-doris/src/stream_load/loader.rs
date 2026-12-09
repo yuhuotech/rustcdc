@@ -396,6 +396,21 @@ impl DorisStreamLoader {
         )?;
 
         let base_label = sanitize_doris_label(label);
+        if self.use_copy_into && !two_phase_commit {
+            return self
+                .execute_copy_into(
+                    database,
+                    table,
+                    &base_label,
+                    rows.len() as u64,
+                    &columns,
+                    body,
+                    bytes_sent,
+                    use_gzip,
+                    deadline_at,
+                )
+                .await;
+        }
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, self.auth_header_value());
         headers.insert(EXPECT, HeaderValue::from_static("100-continue"));
@@ -870,5 +885,207 @@ impl DorisStreamLoader {
             table,
             label
         ))
+    }
+
+    /// Alternative Doris / SelectDB Cloud 2-step HTTP `COPY INTO` write path (matching DataX
+    /// `SelectdbCopyIntoObserver`):
+    /// 1. `PUT /copy/upload` (empty body, `fileName` header) -> HTTP 307 redirect to object stage URL
+    /// 2. `PUT <stage_url>` with NDJSON (optional `.gz`) payload
+    /// 3. `POST /copy/query` executing synchronous `COPY INTO db.tbl FROM @~('<file_name>')`
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_copy_into(
+        &self,
+        database: &str,
+        table: &str,
+        label: &str,
+        row_count: u64,
+        columns: &[String],
+        body: Bytes,
+        bytes_sent: u64,
+        use_gzip: bool,
+        _deadline_at: Option<tokio::time::Instant>,
+    ) -> Result<StreamLoadOutcome> {
+        let upload_url = self.build_root_url(&["copy", "upload"])?;
+        let commit_url = self.build_root_url(&["copy", "query"])?;
+        let file_name = if use_gzip {
+            format!("{}.json.gz", label)
+        } else {
+            format!("{}.json", label)
+        };
+
+        // Step 1: Request 307 pre-signed stage upload redirect from FE
+        let mut stage_headers = HeaderMap::new();
+        stage_headers.insert(AUTHORIZATION, self.auth_header_value());
+        stage_headers.insert("fileName", HeaderValue::from_str(&file_name)?);
+        let stage_resp = self
+            .http
+            .put(&upload_url)
+            .headers(stage_headers)
+            .send()
+            .await
+            .with_context(|| format!("Doris COPY INTO /copy/upload failed ({})", upload_url))?;
+        let st = stage_resp.status();
+        let target_put_url = if st.as_u16() == 307 || st.is_redirection() {
+            let loc = stage_resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow!("Doris COPY INTO 307 redirect missing Location header"))?;
+            if self.redirect_host_override.is_some() {
+                rewrite_be_url_with_base(
+                    loc,
+                    Some(&upload_url),
+                    &self.ds.host,
+                    self.redirect_host_override.as_deref(),
+                )?
+            } else {
+                loc.to_string()
+            }
+        } else {
+            let txt = stage_resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Doris COPY INTO /copy/upload expected 307 redirect, got HTTP {}: {}",
+                st,
+                truncate_chars(&txt, 300)
+            ));
+        };
+
+        // Step 2: Upload serialized batch payload directly to the redirected stage URL
+        let put_resp = self
+            .http
+            .put(&target_put_url)
+            .body(body)
+            .send()
+            .await
+            .with_context(|| {
+                format!(
+                    "Doris COPY INTO stage PUT failed ({})",
+                    redact_url_credentials(&target_put_url)
+                )
+            })?;
+        if !put_resp.status().is_success() {
+            let pst = put_resp.status();
+            let ptxt = put_resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Doris COPY INTO stage PUT failed (HTTP {}): {}",
+                pst,
+                truncate_chars(&ptxt, 300)
+            ));
+        }
+
+        // Step 3: Commit uploaded file via `POST /copy/query`
+        let db_esc = database.replace('`', "``");
+        let tbl_esc = table.replace('`', "``");
+        let cols_clause = if columns.is_empty() {
+            String::new()
+        } else {
+            let joined = columns
+                .iter()
+                .map(|c| format!("`{}`", c.replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" ({})", joined)
+        };
+        let mut props = vec![
+            "'file.type' = 'json'".to_string(),
+            "'file.read_json_by_line' = 'true'".to_string(),
+            "'file.strip_outer_array' = 'false'".to_string(),
+            "'copy.async' = 'false'".to_string(),
+        ];
+        if use_gzip {
+            props.push("'file.compression' = 'gz'".to_string());
+        }
+        let copy_sql = format!(
+            "COPY INTO `{}`.`{}`{} FROM @~('{}') PROPERTIES ({})",
+            db_esc,
+            tbl_esc,
+            cols_clause,
+            file_name.replace('\'', "''"),
+            props.join(", ")
+        );
+        let commit_payload = serde_json::json!({ "sql": copy_sql });
+        let commit_resp = self
+            .http
+            .post(&commit_url)
+            .header(AUTHORIZATION, self.auth_header_value())
+            .json(&commit_payload)
+            .send()
+            .await
+            .with_context(|| format!("Doris COPY INTO /copy/query failed ({})", commit_url))?;
+        let cst = commit_resp.status();
+        let ctxt = commit_resp.text().await.unwrap_or_default();
+        if !cst.is_success() {
+            return Err(anyhow!(
+                "Doris COPY INTO /copy/query failed (HTTP {}): {}",
+                cst,
+                truncate_chars(&ctxt, 300)
+            ));
+        }
+        let parsed_json: serde_json::Value = serde_json::from_str(&ctxt).unwrap_or_default();
+        let code = parsed_json.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let result_obj = parsed_json
+            .pointer("/data/result")
+            .or_else(|| parsed_json.get("data"));
+        let state = result_obj
+            .and_then(|o| o.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let msg = parsed_json
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .or_else(|| result_obj.and_then(|o| o.get("msg")).and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let already_committed = msg.contains("No files can be copied")
+            && msg.contains("files may be loading or loaded");
+        if code != 0
+            || (!state.is_empty()
+                && !state.eq_ignore_ascii_case("FINISHED")
+                && !already_committed)
+        {
+            return Err(anyhow!(
+                "Doris COPY INTO commit rejected on {}.{} (code={}, state={}, msg={})",
+                database,
+                table,
+                code,
+                state,
+                truncate_chars(msg, 300)
+            ));
+        }
+        let parse_u64 = |key: &str| -> Option<u64> {
+            result_obj.and_then(|o| o.get(key)).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+        };
+        let loaded = parse_u64("loadedRows").unwrap_or(row_count);
+        let filtered = parse_u64("filterRows").unwrap_or(0);
+        let error_url = result_obj
+            .and_then(|o| o.get("errorUrl"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        Ok(StreamLoadOutcome {
+            response: StreamLoadResponse {
+                txn_id: 0,
+                label: label.to_string(),
+                status: "Success".to_string(),
+                existing_job_status: None,
+                message: if msg.is_empty() {
+                    "COPY INTO FINISHED".to_string()
+                } else {
+                    msg.to_string()
+                },
+                number_total_rows: row_count,
+                number_loaded_rows: loaded,
+                number_filtered_rows: filtered,
+                number_unselected_rows: 0,
+                load_bytes: bytes_sent,
+                load_time_ms: 0,
+                error_url,
+            },
+            bytes_sent,
+            error_detail: None,
+        })
     }
 }

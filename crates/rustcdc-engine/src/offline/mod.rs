@@ -3,11 +3,15 @@ use crate::reconcile::{run_reconciliation_full_with_tz, ReconcileTablePair};
 use crate::registry::build_default_registry;
 use crate::telemetry::{compute_offline_eta, ThroughputWindow};
 use crate::transform::{
-    apply_field_mappings_at_tz, estimate_row_bytes, render_schedule_macros_at_tz,
-    TokenBucketLimiter,
+    apply_empty_as_null, apply_field_mappings_at_tz, apply_mandatory_encoding, estimate_row_bytes,
+    eval_offline_row_filter, render_schedule_macros_at_tz, RowFilterExpr, TokenBucketLimiter,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
+use rustcdc_connector_api::split_util::{
+    effective_split_count, expand_db_table_patterns, expand_table_placeholder,
+    format_qualified_table, validate_hook_sql_ast,
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,11 +42,14 @@ pub use lifecycle::{
     build_atomic_swap_temp_table_name, run_offline_task, run_offline_task_at,
     run_offline_task_with_wal, OfflineRunSummary,
 };
-pub(crate) use lifecycle::{check_dirty_threshold, check_offline_lease_and_fencing, SharedCounters};
+pub(crate) use lifecycle::{
+    can_retry_split, check_dirty_threshold, check_offline_lease_and_fencing,
+    is_transient_split_error, SharedCounters,
+};
 pub use sink_helpers::{is_same_physical_instance, normalize_endpoint_host, validate_offline_safety};
 pub(crate) use sink_helpers::{
     build_doris_special_column_exprs, project_schema_for_field_mappings,
-    project_schema_for_mappings,
+    project_schema_for_mappings, transform_and_chunk_offline_batch, PreparedOfflineBatch,
 };
 
 use lifecycle::*;

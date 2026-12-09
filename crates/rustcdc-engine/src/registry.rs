@@ -4,6 +4,7 @@ use rustcdc_connector_api::ConnectorRegistry;
 use rustcdc_connector_clickhouse::ClickhouseConnectorFactory;
 use rustcdc_connector_doris::DorisConnectorFactory;
 use rustcdc_connector_elasticsearch::ElasticsearchConnectorFactory;
+use rustcdc_connector_file::FileConnectorFactory;
 use rustcdc_connector_hdfs::HdfsConnectorFactory;
 use rustcdc_connector_kafka::KafkaConnectorFactory;
 use rustcdc_connector_mongodb::MongoDbConnectorFactory;
@@ -13,9 +14,10 @@ use rustcdc_connector_postgres::{KingbaseConnectorFactory, PostgresConnectorFact
 use rustcdc_connector_redis::RedisConnectorFactory;
 use rustcdc_connector_snowflake::SnowflakeConnectorFactory;
 use rustcdc_connector_sqlserver::SqlServerConnectorFactory;
+use rustcdc_connector_stream::StreamConnectorFactory;
 use rustcdc_protocol::{DataSourceSpec, EffectiveAdvancedParams};
 
-/// Builds the default `ConnectorRegistry` containing all 14 compiled-in pure-Rust connectors.
+/// Builds the default `ConnectorRegistry` containing all 16 compiled-in pure-Rust connectors.
 pub fn build_default_registry() -> ConnectorRegistry {
     let mut reg = ConnectorRegistry::new();
     reg.register(Arc::new(MysqlConnectorFactory));
@@ -32,6 +34,8 @@ pub fn build_default_registry() -> ConnectorRegistry {
     reg.register(Arc::new(HdfsConnectorFactory));
     reg.register(Arc::new(SnowflakeConnectorFactory));
     reg.register(Arc::new(SqlServerConnectorFactory));
+    reg.register(Arc::new(StreamConnectorFactory));
+    reg.register(Arc::new(FileConnectorFactory));
     reg
 }
 
@@ -50,9 +54,9 @@ mod tests {
     use rustcdc_protocol::EngineType;
 
     #[test]
-    fn default_registry_registers_all_fourteen_engines() {
+    fn default_registry_registers_all_sixteen_engines() {
         let reg = build_default_registry();
-        assert_eq!(reg.registered_engines().len(), 14);
+        assert_eq!(reg.registered_engines().len(), 16);
         assert!(reg.get(EngineType::Mysql).unwrap().capabilities().streaming_source);
         assert!(reg.get(EngineType::Oceanbase).unwrap().capabilities().streaming_source);
         assert!(reg.get(EngineType::Doris).unwrap().capabilities().batch_sink);
@@ -72,5 +76,9 @@ mod tests {
         assert!(sf_cap.batch_source && sf_cap.batch_sink && sf_cap.supports_ddl && sf_cap.supports_upsert);
         let mssql_cap = reg.get(EngineType::Sqlserver).unwrap().capabilities();
         assert!(mssql_cap.batch_source && mssql_cap.batch_sink && mssql_cap.streaming_source && mssql_cap.supports_ddl);
+        let stream_cap = reg.get(EngineType::Stream).unwrap().capabilities();
+        assert!(stream_cap.batch_source && stream_cap.batch_sink);
+        let file_cap = reg.get(EngineType::File).unwrap().capabilities();
+        assert!(file_cap.batch_source && file_cap.batch_sink);
     }
 }

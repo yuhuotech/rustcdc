@@ -55,7 +55,12 @@ pub fn to_canonical(src_engine: EngineType, col: &ColumnSchema) -> CanonicalLogi
         EngineType::Mysql | EngineType::Oceanbase | EngineType::Doris => {
             sql_to_canonical(&dt, is_unsigned, col, &parsed)
         }
-        EngineType::Kafka | EngineType::Cos | EngineType::Hdfs | EngineType::Redis => {
+        EngineType::Kafka
+        | EngineType::Cos
+        | EngineType::Hdfs
+        | EngineType::Redis
+        | EngineType::Stream
+        | EngineType::File => {
             generic_to_canonical(&dt, col, &parsed)
         }
     }
@@ -658,7 +663,9 @@ pub fn from_canonical(
         | EngineType::Cos
         | EngineType::Hdfs
         | EngineType::Mongodb
-        | EngineType::Redis => canonical_to_logical(canonical),
+        | EngineType::Redis
+        | EngineType::Stream
+        | EngineType::File => canonical_to_logical(canonical),
     }
 }
 

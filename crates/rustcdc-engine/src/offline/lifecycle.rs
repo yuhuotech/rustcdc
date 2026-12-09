@@ -32,8 +32,91 @@ pub(crate) fn check_offline_lease_and_fencing(
 pub struct OfflineRunSummary {
     pub rows_read: u64,
     pub rows_written: u64,
+    pub rows_filtered: u64,
     pub bytes_written: u64,
     pub dirty_rows: u64,
+    pub read_ms: u64,
+    pub transform_ms: u64,
+    pub write_ms: u64,
+    pub wait_reader_ms: u64,
+    pub wait_writer_ms: u64,
+    pub split_retries: u64,
+}
+
+/// Classifies whether a split-level error is a retryable transient infrastructure fault
+/// (network glitch, timeout, deadlock, 502/503/504) vs a fatal policy/config/data error.
+pub(crate) fn is_transient_split_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{:#}", err).to_ascii_lowercase();
+    for fatal in [
+        "fatal_policy_error",
+        "fencing_conflict",
+        "cancelled",
+        "canceled",
+        "sibling chunk",
+        "dirty rows",
+        "dirty ratio",
+        "numeric_overflow",
+        "syntax",
+        "access denied",
+        "permission denied",
+        "authentication failed",
+        "doesn't exist",
+        "does not exist",
+        "unknown column",
+        "unknown table",
+        "duplicate entry",
+        "constraint",
+        "not null violation",
+        "unsupported",
+    ] {
+        if msg.contains(fatal) {
+            return false;
+        }
+    }
+    for transient in [
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "broken pipe",
+        "unexpected eof",
+        "deadlock",
+        "lock wait",
+        "try again",
+        "temporarily unavailable",
+        "502",
+        "503",
+        "504",
+        "too many connections",
+        "gone away",
+        "lost connection",
+        "transport error",
+        "network",
+        "i/o error",
+        "io error",
+        "reset by peer",
+        "connection aborted",
+        "hyper::error",
+    ] {
+        if msg.contains(transient) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Determines whether retrying a failed split is safe without introducing duplicate rows.
+/// Always safe if no batches were committed yet, or if the target write mode is idempotent (`Upsert`/`Replace`).
+pub(crate) fn can_retry_split(
+    batches_written_in_attempt: u64,
+    write_mode: rustcdc_protocol::WriteMode,
+) -> bool {
+    batches_written_in_attempt == 0
+        || matches!(
+            write_mode,
+            rustcdc_protocol::WriteMode::Upsert | rustcdc_protocol::WriteMode::Replace
+        )
 }
 
 #[derive(Clone)]
@@ -63,10 +146,17 @@ impl TargetSinkClient {
 pub(crate) struct SharedCounters {
     pub(crate) rows_read: Arc<AtomicU64>,
     pub(crate) rows_written: Arc<AtomicU64>,
+    pub(crate) rows_filtered: Arc<AtomicU64>,
     pub(crate) bytes_written: Arc<AtomicU64>,
     pub(crate) dirty_rows: Arc<AtomicU64>,
     pub(crate) total_rows: Arc<AtomicU64>,
     pub(crate) total_bytes: Arc<AtomicU64>,
+    pub(crate) read_ms: Arc<AtomicU64>,
+    pub(crate) transform_ms: Arc<AtomicU64>,
+    pub(crate) write_ms: Arc<AtomicU64>,
+    pub(crate) wait_reader_ms: Arc<AtomicU64>,
+    pub(crate) wait_writer_ms: Arc<AtomicU64>,
+    pub(crate) split_retries: Arc<AtomicU64>,
     pub(super) seq: Arc<AtomicU64>,
     last_logged_rows: Arc<AtomicU64>,
     throughput: Arc<std::sync::Mutex<ThroughputWindow>>,
@@ -78,10 +168,17 @@ impl SharedCounters {
         Self {
             rows_read: Arc::new(AtomicU64::new(0)),
             rows_written: Arc::new(AtomicU64::new(0)),
+            rows_filtered: Arc::new(AtomicU64::new(0)),
             bytes_written: Arc::new(AtomicU64::new(0)),
             dirty_rows: Arc::new(AtomicU64::new(0)),
             total_rows: Arc::new(AtomicU64::new(0)),
             total_bytes: Arc::new(AtomicU64::new(0)),
+            read_ms: Arc::new(AtomicU64::new(0)),
+            transform_ms: Arc::new(AtomicU64::new(0)),
+            write_ms: Arc::new(AtomicU64::new(0)),
+            wait_reader_ms: Arc::new(AtomicU64::new(0)),
+            wait_writer_ms: Arc::new(AtomicU64::new(0)),
+            split_retries: Arc::new(AtomicU64::new(0)),
             seq: Arc::new(AtomicU64::new(0)),
             last_logged_rows: Arc::new(AtomicU64::new(0)),
             throughput: Arc::new(std::sync::Mutex::new(ThroughputWindow::new(60))),
@@ -137,6 +234,13 @@ impl SharedCounters {
             offline_total_rows: if total_rows > 0 { Some(total_rows) } else { None },
             offline_total_bytes: if total_bytes > 0 { Some(total_bytes) } else { None },
             offline_eta_secs: eta_secs,
+            rows_filtered: self.rows_filtered.load(Ordering::Relaxed),
+            read_ms: self.read_ms.load(Ordering::Relaxed),
+            transform_ms: self.transform_ms.load(Ordering::Relaxed),
+            write_ms: self.write_ms.load(Ordering::Relaxed),
+            wait_reader_ms: self.wait_reader_ms.load(Ordering::Relaxed),
+            wait_writer_ms: self.wait_writer_ms.load(Ordering::Relaxed),
+            split_retries: self.split_retries.load(Ordering::Relaxed),
             ..Default::default()
         }
     }
@@ -169,8 +273,15 @@ impl SharedCounters {
         OfflineRunSummary {
             rows_read: self.rows_read.load(Ordering::Relaxed),
             rows_written: self.rows_written.load(Ordering::Relaxed),
+            rows_filtered: self.rows_filtered.load(Ordering::Relaxed),
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
             dirty_rows: self.dirty_rows.load(Ordering::Relaxed),
+            read_ms: self.read_ms.load(Ordering::Relaxed),
+            transform_ms: self.transform_ms.load(Ordering::Relaxed),
+            write_ms: self.write_ms.load(Ordering::Relaxed),
+            wait_reader_ms: self.wait_reader_ms.load(Ordering::Relaxed),
+            wait_writer_ms: self.wait_writer_ms.load(Ordering::Relaxed),
+            split_retries: self.split_retries.load(Ordering::Relaxed),
         }
     }
 }
@@ -356,7 +467,32 @@ pub async fn run_offline_task_with_wal(
     for v in rendered_config.target.advanced_params.values_mut() {
         *v = render_schedule_macros_at_tz(v, biz_date, scheduled_for, &config.schedule_params, &timezone);
     }
+    if let Some(ref rf) = rendered_config.source.row_filter {
+        let rendered_rf = render_schedule_macros_at_tz(
+            rf,
+            biz_date,
+            scheduled_for,
+            &config.schedule_params,
+            &timezone,
+        );
+        rendered_config.source.row_filter = if rendered_rf.trim().is_empty() {
+            None
+        } else {
+            Some(rendered_rf)
+        };
+    }
     let config = &rendered_config;
+
+    // Validate optional offline RowFilterExpr fail-fast BEFORE touching target tables
+    if let Some(rf) = config.source.row_filter.as_deref().filter(|s| !s.trim().is_empty()) {
+        RowFilterExpr::parse(rf).map_err(|e| {
+            anyhow!(
+                "FATAL_POLICY_ERROR: 离线行过滤条件 row_filter 语法错误 ({}): {}",
+                rf,
+                e
+            )
+        })?;
+    }
 
     let adv_src = EffectiveAdvancedParams::from_maps(&[&config.source.advanced_params]);
     let mut adv_tgt = EffectiveAdvancedParams::from_maps(&[&config.target.advanced_params]);
@@ -394,6 +530,18 @@ pub async fn run_offline_task_with_wal(
         .post_sql
         .as_deref()
         .map(|s| render_schedule_macros_at_tz(s, biz_date, scheduled_for, &config.schedule_params, &timezone));
+
+    // P0-5: Pre-flight AST syntax validation for pre_sql and post_sql BEFORE syncing any rows
+    if target_ds.engine_type.is_relational_sql() {
+        if let Some(pre) = rendered_pre_sql.as_deref().filter(|s| !s.trim().is_empty()) {
+            validate_hook_sql_ast(pre, target_ds.engine_type, "pre_sql")
+                .map_err(|e| anyhow!("FATAL_POLICY_ERROR: {}", e))?;
+        }
+        if let Some(post) = rendered_post_sql.as_deref().filter(|s| !s.trim().is_empty()) {
+            validate_hook_sql_ast(post, target_ds.engine_type, "post_sql")
+                .map_err(|e| anyhow!("FATAL_POLICY_ERROR: {}", e))?;
+        }
+    }
 
     info!(
         "Starting offline sync task={} run={} biz_date={} {:?}({}.{}) -> {:?}({}.{})",
@@ -661,8 +809,17 @@ pub async fn run_offline_task_with_wal(
             fencing_token,
             "INFO",
             format!(
-                "离线同步成功: read={}, written={}, dirty={}",
-                summary.rows_read, summary.rows_written, summary.dirty_rows
+                "离线同步成功: read={}, written={}, filtered={}, dirty={}, retries={}, timing(read={}ms, transform={}ms, write={}ms, wait_r={}ms, wait_w={}ms)",
+                summary.rows_read,
+                summary.rows_written,
+                summary.rows_filtered,
+                summary.dirty_rows,
+                summary.split_retries,
+                summary.read_ms,
+                summary.transform_ms,
+                summary.write_ms,
+                summary.wait_reader_ms,
+                summary.wait_writer_ms,
             ),
         )
         .await;

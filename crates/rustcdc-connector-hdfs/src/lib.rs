@@ -14,8 +14,9 @@ use rustcdc_connector_api::{
     SinkWriteOutcome, SplitPlan,
 };
 use rustcdc_connector_objectstore::formats::{
-    encode_delimited, encode_jsonl, encode_parquet_with_schema, maybe_gunzip, maybe_gzip,
-    parse_delimited, parse_jsonl, parse_parquet, ObjectFileFormat,
+    compress_bytes, decompress_bounded, encode_delimited_with_options, encode_jsonl_with_encoding,
+    encode_parquet_with_schema, parse_delimited_with_options, parse_delimiter_escapes,
+    parse_jsonl_with_encoding, parse_parquet, FileCompression, ObjectFileFormat, TextFormatOptions,
 };
 use rustcdc_protocol::{
     CellValue, DataSourceSpec, DmlOp, EffectiveAdvancedParams, EngineType, ResourceId, RowRecord,
@@ -166,6 +167,15 @@ fn parse_namenode_endpoints(ds: &DataSourceSpec) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Default)]
+struct HdfsWriteBuffer {
+    rows: Vec<RowRecord>,
+    approx_bytes: usize,
+    target_schema: Option<TableSchema>,
+    staged_renames: Vec<(String, String)>, // (staging_file_path, final_file_path)
+    staging_dirs: Vec<String>,
+}
+
 /// Pure-Rust Apache HDFS / Hive storage connector over WebHDFS / HttpFS REST API v1.
 #[derive(Clone)]
 pub struct HdfsConnector {
@@ -176,11 +186,19 @@ pub struct HdfsConnector {
     base_path: String,
     user_name: String,
     file_format: ObjectFileFormat,
-    compress: bool,
+    compression: FileCompression,
+    encoding: String,
+    field_delimiter: Option<String>,
+    line_delimiter: String,
+    null_format: Option<String>,
+    max_file_size_bytes: usize,
+    write_conflict_mode: String,
+    staging_commit: bool,
     hive_style: bool,
     parse_hive_partitions: bool,
     has_header: bool,
     datanode_host_override: Option<String>,
+    write_buf: Arc<tokio::sync::Mutex<HdfsWriteBuffer>>,
 }
 
 impl HdfsConnector {
@@ -224,9 +242,57 @@ impl HdfsConnector {
             .filter(|s| !s.is_empty())
             .unwrap_or("parquet");
         let file_format = ObjectFileFormat::detect(Some(configured_fmt), "");
-        let compress = ds
+        let legacy_compress = ds
             .extra_config
             .get("compress")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let compression = FileCompression::parse(
+            ds.extra_config.get("compression").and_then(|v| v.as_str()),
+            legacy_compress,
+        );
+        let encoding = ds
+            .extra_config
+            .get("encoding")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UTF-8")
+            .to_string();
+        let field_delimiter = ds
+            .extra_config
+            .get("field_delimiter")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(parse_delimiter_escapes);
+        let line_delimiter = ds
+            .extra_config
+            .get("line_delimiter")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(parse_delimiter_escapes)
+            .unwrap_or_else(|| "\n".to_string());
+        let null_format = ds
+            .extra_config
+            .get("null_format")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let max_file_size_bytes = ds
+            .extra_config
+            .get("max_file_size_mb")
+            .and_then(|v| v.as_u64())
+            .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
+            .unwrap_or(0);
+        let write_conflict_mode = ds
+            .extra_config
+            .get("write_conflict_mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "append".to_string());
+        let staging_commit = ds
+            .extra_config
+            .get("staging_commit")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let hive_style = ds
@@ -260,12 +326,33 @@ impl HdfsConnector {
             base_path,
             user_name,
             file_format,
-            compress,
+            compression,
+            encoding,
+            field_delimiter,
+            line_delimiter,
+            null_format,
+            max_file_size_bytes,
+            write_conflict_mode,
+            staging_commit,
             hive_style,
             parse_hive_partitions,
             has_header,
             datanode_host_override,
+            write_buf: Arc::new(tokio::sync::Mutex::new(HdfsWriteBuffer::default())),
         })
+    }
+
+    fn text_format_options(&self, default_delim: &str) -> TextFormatOptions {
+        TextFormatOptions {
+            encoding: self.encoding.clone(),
+            field_delimiter: self
+                .field_delimiter
+                .clone()
+                .unwrap_or_else(|| default_delim.to_string()),
+            line_delimiter: self.line_delimiter.clone(),
+            null_format: self.null_format.clone(),
+            has_header: self.has_header,
+        }
     }
 
     fn bearer_token(&self) -> Option<String> {
@@ -593,6 +680,38 @@ impl HdfsConnector {
         Ok(files)
     }
 
+    async fn rename_path(&self, src_path: &str, dst_path: &str) -> Result<()> {
+        let resp = self
+            .send_namenode_request(
+                Method::PUT,
+                src_path,
+                "RENAME",
+                &[("destination", dst_path)],
+            )
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "WebHDFS RENAME {} -> {} failed (status={}): {}",
+                src_path,
+                dst_path,
+                status.as_u16(),
+                body
+            ));
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if v.get("boolean").and_then(|b| b.as_bool()) == Some(false) {
+                return Err(anyhow!(
+                    "WebHDFS RENAME {} -> {} returned boolean=false",
+                    src_path,
+                    dst_path
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn decode_file_rows(&self, file_path: &str, raw_bytes: Vec<u8>) -> Result<Vec<RowRecord>> {
         let fmt = ObjectFileFormat::detect(
             self.ds.extra_config.get("file_format").and_then(|v| v.as_str()),
@@ -601,17 +720,96 @@ impl HdfsConnector {
         match fmt {
             ObjectFileFormat::Parquet => parse_parquet(raw_bytes),
             ObjectFileFormat::Jsonl => {
-                let data = maybe_gunzip(file_path, raw_bytes)?;
-                parse_jsonl(&data)
+                let data = decompress_bounded(file_path, raw_bytes, 512 * 1024 * 1024)?;
+                parse_jsonl_with_encoding(&data, &self.encoding)
             }
             ObjectFileFormat::Csv => {
-                let data = maybe_gunzip(file_path, raw_bytes)?;
-                parse_delimited(&data, b',', self.has_header)
+                let data = decompress_bounded(file_path, raw_bytes, 512 * 1024 * 1024)?;
+                let opts = self.text_format_options(",");
+                parse_delimited_with_options(&data, &opts)
             }
             ObjectFileFormat::Tsv => {
-                let data = maybe_gunzip(file_path, raw_bytes)?;
-                parse_delimited(&data, b'\t', self.has_header)
+                let data = decompress_bounded(file_path, raw_bytes, 512 * 1024 * 1024)?;
+                let opts = self.text_format_options("\t");
+                parse_delimited_with_options(&data, &opts)
             }
+        }
+    }
+
+    fn encode_rows_payload(
+        &self,
+        rows: &[RowRecord],
+        target_schema: Option<&TableSchema>,
+    ) -> Result<(Vec<u8>, String)> {
+        let comp_suf = self.compression.ext_suffix();
+        match self.file_format {
+            ObjectFileFormat::Parquet => Ok((
+                encode_parquet_with_schema(rows, target_schema)?,
+                "parquet".to_string(),
+            )),
+            ObjectFileFormat::Jsonl => {
+                let raw = encode_jsonl_with_encoding(rows, &self.encoding)?;
+                let out = compress_bytes(self.compression, raw)?;
+                Ok((out, format!("jsonl{}", comp_suf)))
+            }
+            ObjectFileFormat::Csv => {
+                let opts = self.text_format_options(",");
+                let raw = encode_delimited_with_options(rows, &opts)?;
+                let out = compress_bytes(self.compression, raw)?;
+                Ok((out, format!("csv{}", comp_suf)))
+            }
+            ObjectFileFormat::Tsv => {
+                let opts = self.text_format_options("\t");
+                let raw = encode_delimited_with_options(rows, &opts)?;
+                let out = compress_bytes(self.compression, raw)?;
+                Ok((out, format!("tsv{}", comp_suf)))
+            }
+        }
+    }
+
+    async fn resolve_write_target_dir(&self, resource: &ResourceId) -> Result<String> {
+        let mut target_dir = self.resolve_table_dir(resource).await;
+        if let Some(part_tpl) = self
+            .ds
+            .extra_config
+            .get("partition_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let today = Utc::now().format("%Y-%m-%d").to_string();
+            let rendered = part_tpl.replace("{{date}}", &today);
+            target_dir = join_hdfs_path(&target_dir, &rendered);
+            self.mkdirs(&target_dir).await?;
+        }
+        Ok(target_dir)
+    }
+
+    async fn flush_hdfs_rows_part(
+        &self,
+        resource: &ResourceId,
+        rows: &[RowRecord],
+        target_schema: Option<&TableSchema>,
+    ) -> Result<(u64, Option<(String, String, String)>)> {
+        if rows.is_empty() {
+            return Ok((0, None));
+        }
+        let (payload, ext) = self.encode_rows_payload(rows, target_schema)?;
+        let target_dir = self.resolve_write_target_dir(resource).await?;
+        let seq = HDFS_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = Utc::now().format("%Y%m%dT%H%M%S%3f");
+        let file_name = format!("part_{}_p{}_{:06}.{}", ts, std::process::id(), seq, ext);
+        let final_path = join_hdfs_path(&target_dir, &file_name);
+        let bytes_written = payload.len() as u64;
+        if self.staging_commit {
+            let stg_dir = join_hdfs_path(&target_dir, &format!("_rcdc_tmp_p{}", std::process::id()));
+            self.mkdirs(&stg_dir).await?;
+            let stg_path = join_hdfs_path(&stg_dir, &file_name);
+            self.write_file_bytes(&stg_path, payload).await?;
+            Ok((bytes_written, Some((stg_dir, stg_path, final_path))))
+        } else {
+            self.write_file_bytes(&final_path, payload).await?;
+            Ok((bytes_written, None))
         }
     }
 }
@@ -884,7 +1082,17 @@ impl BatchSink for HdfsConnector {
             ));
         }
         let dir = self.resolve_table_dir(resource).await;
-        if truncate_before_write {
+        if self.write_conflict_mode == "non_conflict" || self.write_conflict_mode == "nonconflict" {
+            if let Ok(files) = self.collect_data_files_recursive(&dir).await {
+                if !files.is_empty() {
+                    return Err(anyhow!(
+                        "FATAL_POLICY_ERROR: HDFS 目标目录 '{}' 已存在 {} 个数据文件，write_conflict_mode=non_conflict 拒绝覆盖写入",
+                        dir,
+                        files.len()
+                    ));
+                }
+            }
+        } else if truncate_before_write || self.write_conflict_mode == "truncate" {
             self.delete_recursive(&dir).await?;
         }
         self.mkdirs(&dir).await
@@ -906,61 +1114,62 @@ impl BatchSink for HdfsConnector {
         if rows.is_empty() {
             return Ok(SinkWriteOutcome::default());
         }
+        let row_count = rows.len() as u64;
 
-        let (payload, ext) = match self.file_format {
-            ObjectFileFormat::Parquet => (
-                encode_parquet_with_schema(&rows, target_schema)?,
-                "parquet".to_string(),
-            ),
-            ObjectFileFormat::Jsonl => {
-                let raw = encode_jsonl(&rows)?;
-                let out = maybe_gzip(self.compress, raw)?;
-                (
-                    out,
-                    if self.compress { "jsonl.gz" } else { "jsonl" }.to_string(),
-                )
+        if self.max_file_size_bytes > 0 {
+            let mut flush_rows: Option<(Vec<RowRecord>, Option<TableSchema>)> = None;
+            {
+                let mut guard = self.write_buf.lock().await;
+                if guard.target_schema.is_none() {
+                    guard.target_schema = target_schema.cloned();
+                }
+                for r in rows {
+                    guard.approx_bytes = guard
+                        .approx_bytes
+                        .saturating_add(r.values.len().saturating_mul(24).max(32));
+                    guard.rows.push(r);
+                }
+                if guard.approx_bytes >= self.max_file_size_bytes {
+                    let drained = std::mem::take(&mut guard.rows);
+                    guard.approx_bytes = 0;
+                    flush_rows = Some((drained, guard.target_schema.clone()));
+                }
             }
-            ObjectFileFormat::Csv => {
-                let raw = encode_delimited(&rows, ',', self.has_header);
-                let out = maybe_gzip(self.compress, raw)?;
-                (
-                    out,
-                    if self.compress { "csv.gz" } else { "csv" }.to_string(),
-                )
+            let mut bytes_written = 0u64;
+            if let Some((to_flush, schema_opt)) = flush_rows {
+                let (b, staged) = self
+                    .flush_hdfs_rows_part(resource, &to_flush, schema_opt.as_ref())
+                    .await?;
+                bytes_written = b;
+                if let Some((stg_dir, stg_path, final_path)) = staged {
+                    let mut guard = self.write_buf.lock().await;
+                    guard.staged_renames.push((stg_path, final_path));
+                    if !guard.staging_dirs.contains(&stg_dir) {
+                        guard.staging_dirs.push(stg_dir);
+                    }
+                }
             }
-            ObjectFileFormat::Tsv => {
-                let raw = encode_delimited(&rows, '\t', self.has_header);
-                let out = maybe_gzip(self.compress, raw)?;
-                (
-                    out,
-                    if self.compress { "tsv.gz" } else { "tsv" }.to_string(),
-                )
-            }
-        };
-
-        let mut target_dir = self.resolve_table_dir(resource).await;
-        if let Some(part_tpl) = self
-            .ds
-            .extra_config
-            .get("partition_path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let today = Utc::now().format("%Y-%m-%d").to_string();
-            let rendered = part_tpl.replace("{{date}}", &today);
-            target_dir = join_hdfs_path(&target_dir, &rendered);
-            self.mkdirs(&target_dir).await?;
+            return Ok(SinkWriteOutcome {
+                written_rows: row_count,
+                bytes_written,
+                filtered_rows: 0,
+                dirty_rows: Vec::new(),
+                extra_error_url: None,
+            });
         }
-        let seq = HDFS_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = Utc::now().format("%Y%m%dT%H%M%S%3f");
-        let file_name = format!("part_{}_p{}_{:06}.{}", ts, std::process::id(), seq, ext);
-        let full_path = join_hdfs_path(&target_dir, &file_name);
-        let bytes_written = payload.len() as u64;
-        self.write_file_bytes(&full_path, payload).await?;
 
+        let (bytes_written, staged) = self
+            .flush_hdfs_rows_part(resource, &rows, target_schema)
+            .await?;
+        if let Some((stg_dir, stg_path, final_path)) = staged {
+            let mut guard = self.write_buf.lock().await;
+            guard.staged_renames.push((stg_path, final_path));
+            if !guard.staging_dirs.contains(&stg_dir) {
+                guard.staging_dirs.push(stg_dir);
+            }
+        }
         Ok(SinkWriteOutcome {
-            written_rows: rows.len() as u64,
+            written_rows: row_count,
             bytes_written,
             filtered_rows: 0,
             dirty_rows: Vec::new(),
@@ -970,13 +1179,43 @@ impl BatchSink for HdfsConnector {
 
     async fn finalize_target(
         &self,
-        _resource: &ResourceId,
+        resource: &ResourceId,
         post_sql: Option<&str>,
     ) -> Result<()> {
         if post_sql.map(str::trim).is_some_and(|s| !s.is_empty()) {
             return Err(anyhow!(
                 "FATAL_POLICY_ERROR: HDFS 连接器不支持后置 SQL (post_sql)"
             ));
+        }
+        let (rem_rows, schema_opt) = {
+            let mut guard = self.write_buf.lock().await;
+            guard.approx_bytes = 0;
+            (std::mem::take(&mut guard.rows), guard.target_schema.clone())
+        };
+        if !rem_rows.is_empty() {
+            let (_, staged) = self
+                .flush_hdfs_rows_part(resource, &rem_rows, schema_opt.as_ref())
+                .await?;
+            if let Some((stg_dir, stg_path, final_path)) = staged {
+                let mut guard = self.write_buf.lock().await;
+                guard.staged_renames.push((stg_path, final_path));
+                if !guard.staging_dirs.contains(&stg_dir) {
+                    guard.staging_dirs.push(stg_dir);
+                }
+            }
+        }
+        let (renames, stg_dirs) = {
+            let mut guard = self.write_buf.lock().await;
+            (
+                std::mem::take(&mut guard.staged_renames),
+                std::mem::take(&mut guard.staging_dirs),
+            )
+        };
+        for (src_path, dst_path) in renames {
+            self.rename_path(&src_path, &dst_path).await?;
+        }
+        for dir in stg_dirs {
+            let _ = self.delete_recursive(&dir).await;
         }
         Ok(())
     }

@@ -709,3 +709,91 @@ async fn stream_load_respects_omit_null_fields_default_true_and_false_override()
     assert!(v1.as_object().unwrap().contains_key("status"));
     assert!(v1["status"].is_null());
 }
+
+#[tokio::test]
+async fn doris_copy_into_executes_upload_307_stage_put_and_copy_query_commit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut seen_requests: Vec<(String, String)> = Vec::new();
+        for step in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or_default().to_string();
+            let body = req
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default();
+            seen_requests.push((first_line.clone(), body));
+            let resp = match step {
+                0 => format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{}/stage/lbl_copy_1.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    port
+                ),
+                1 => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                _ => {
+                    let json = r#"{"code":0,"msg":"Success","data":{"result":{"state":"FINISHED","loadedRows":"2","filterRows":"0"}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    )
+                }
+            };
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        seen_requests
+    });
+
+    let ds = DataSourceSpec {
+        id: 1,
+        name: "doris_cloud".into(),
+        engine_type: rustcdc_protocol::EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "pwd".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let adv = EffectiveAdvancedParams::from_maps(&[&BTreeMap::from([(
+        "doris.load_method".to_string(),
+        "copy_into".to_string(),
+    )])]);
+    let loader = DorisStreamLoader::new(ds, &adv).unwrap();
+    let rows = vec![
+        DorisBatchRow {
+            columns: vec!["id".into(), "name".into()],
+            values: vec![CellValue::Int(1), CellValue::String("alice".into())],
+            op: DmlOp::Insert,
+        },
+        DorisBatchRow {
+            columns: vec!["id".into(), "name".into()],
+            values: vec![CellValue::Int(2), CellValue::String("bob".into())],
+            op: DmlOp::Insert,
+        },
+    ];
+    let outcome = loader
+        .load_batch("ods", "users", "lbl_copy_1", &rows, WriteMode::Append, false, false)
+        .await
+        .unwrap();
+    assert_eq!(outcome.response.number_loaded_rows, 2);
+    assert_eq!(outcome.response.number_filtered_rows, 0);
+
+    let reqs = server.await.unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].0.starts_with("PUT /copy/upload"));
+    assert!(reqs[1].0.starts_with("PUT /stage/lbl_copy_1.json"));
+    assert!(reqs[1].1.contains("\"alice\""));
+    assert!(reqs[2].0.starts_with("POST /copy/query"));
+    assert!(reqs[2].1.contains("COPY INTO `ods`.`users`"));
+}

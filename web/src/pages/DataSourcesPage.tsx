@@ -57,6 +57,8 @@ const ENGINE_OPTIONS = [
   { value: "kafka", label: "Apache Kafka / Redpanda / CKafka", defaultPort: 9092 },
   { value: "mongodb", label: "MongoDB", defaultPort: 27017 },
   { value: "cos", label: "S3 / 腾讯云 COS / MinIO", defaultPort: 443 },
+  { value: "file", label: "本地文件 / FTP / FTPS / SFTP (纯 Rust)", defaultPort: 22 },
+  { value: "stream", label: "Stream 压测造数 / 黑洞调试 (零依赖)", defaultPort: 0 },
   { value: "redis", label: "Redis", defaultPort: 6379 },
 ];
 
@@ -68,7 +70,7 @@ const ROLE_OPTIONS = [
 
 const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
   mysql: ["charset", "server_id"],
-  doris: ["dialect", "stream_load_format", "be_http_hosts"],
+  doris: ["dialect", "stream_load_format", "load_method", "be_http_hosts"],
   postgres: ["cdc_mode", "replication_slot", "publication_name", "watermark_column"],
   kingbase: [
     "cdc_mode",
@@ -84,6 +86,13 @@ const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
     "base_path",
     "namenode_ha_hosts",
     "file_format",
+    "encoding",
+    "field_delimiter",
+    "null_format",
+    "compression",
+    "max_file_size_mb",
+    "write_conflict_mode",
+    "staging_commit",
     "hive_style",
     "parse_hive_partitions",
     "partition_path",
@@ -94,7 +103,34 @@ const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
   elasticsearch: ["index_prefix", "api_key", "partial_update"],
   kafka: ["brokers", "sasl_mechanism", "sasl_username", "sasl_password", "codec"],
   mongodb: ["mongo_uri", "replica_set", "auth_source"],
-  cos: ["region", "bucket", "format", "path_style"],
+  cos: [
+    "region",
+    "bucket",
+    "format",
+    "encoding",
+    "field_delimiter",
+    "null_format",
+    "compression",
+    "max_file_size_mb",
+    "write_conflict_mode",
+    "staging_commit",
+    "path_style",
+  ],
+  file: [
+    "base_path",
+    "file_format",
+    "encoding",
+    "field_delimiter",
+    "null_format",
+    "compression",
+    "max_file_size_mb",
+    "write_conflict_mode",
+    "staging_commit",
+    "private_key",
+    "private_key_path",
+    "passphrase",
+  ],
+  stream: ["row_count", "seed", "print_sample_rows", "columns"],
   redis: ["db", "data_structure", "key_template", "ttl_secs"],
 };
 
@@ -567,7 +603,19 @@ export const DataSourcesPage: React.FC = () => {
                   />
                 </Form.Item>
               </Col>
-              <Col span={10}>
+              <Col span={6}>
+                <Form.Item name="ex_load_method" label="HTTP 写入通道" tooltip="云上 SelectDB/无直连 BE 场景可选 copy_into">
+                  <Select
+                    allowClear
+                    placeholder="stream_load"
+                    options={[
+                      { value: "stream_load", label: "Stream Load (默认)" },
+                      { value: "copy_into", label: "COPY INTO (云上推荐)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
                 <Form.Item name="ex_be_http_hosts" label="BE HTTP 直连地址" tooltip="多个节点逗号分隔，可选">
                   <Input placeholder="例如：10.0.0.11:8040,10.0.0.12:8040" />
                 </Form.Item>
@@ -861,20 +909,92 @@ export const DataSourcesPage: React.FC = () => {
                       { value: "parquet", label: "Apache Parquet" },
                       { value: "jsonl", label: "JSON Lines" },
                       { value: "csv", label: "CSV" },
+                      { value: "tsv", label: "TSV" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_encoding" label="文本编码">
+                  <Select
+                    allowClear
+                    placeholder="UTF-8"
+                    options={[
+                      { value: "UTF-8", label: "UTF-8" },
+                      { value: "GBK", label: "GBK" },
+                      { value: "GB18030", label: "GB18030" },
+                      { value: "ISO-8859-1", label: "ISO-8859-1" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_compression" label="压缩算法">
+                  <Select
+                    allowClear
+                    placeholder="none"
+                    options={[
+                      { value: "none", label: "不压缩" },
+                      { value: "gzip", label: "GZIP (.gz)" },
+                      { value: "zstd", label: "ZSTD (.zst)" },
+                      { value: "snappy", label: "Snappy (.snappy)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_field_delimiter" label="列分隔符" tooltip="支持 \t、\x01、| 等">
+                  <Input placeholder="默认 , 或 \t" />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_null_format" label="NULL 标记" tooltip="例如 \N，留空按空串处理">
+                  <Input placeholder="例如：\N" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_max_file_size_mb" label="单文件滚动上限 (MiB)" tooltip=">0 时自动合并批次防小文件爆炸">
+                  <InputNumber min={0} max={2048} style={{ width: "100%" }} placeholder="0（每批落盘）" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_write_conflict_mode" label="冲突写策略">
+                  <Select
+                    allowClear
+                    placeholder="append"
+                    options={[
+                      { value: "append", label: "Append 追加" },
+                      { value: "truncate", label: "Truncate 清空后写" },
+                      { value: "non_conflict", label: "NonConflict 存在即报错" },
                     ]}
                   />
                 </Form.Item>
               </Col>
             </Row>
-            <div className="rustcdc-switch-row">
-              <div>
-                <Typography.Text strong style={{ fontSize: 12.5 }}>强制 Path-Style 访问</Typography.Text>
-                <div style={{ fontSize: 12, color: "#64748b" }}>对接私有 MinIO 或无泛域名解析的对象存储时建议开启</div>
-              </div>
-              <Form.Item name="ex_path_style" valuePropName="checked" noStyle>
-                <Switch size="small" />
-              </Form.Item>
-            </div>
+            <Row gutter={12}>
+              <Col span={12}>
+                <div className="rustcdc-switch-row">
+                  <div>
+                    <Typography.Text strong style={{ fontSize: 12.5 }}>强制 Path-Style 访问</Typography.Text>
+                    <div style={{ fontSize: 12, color: "#64748b" }}>对接私有 MinIO 或无泛域名解析时开启</div>
+                  </div>
+                  <Form.Item name="ex_path_style" valuePropName="checked" noStyle>
+                    <Switch size="small" />
+                  </Form.Item>
+                </div>
+              </Col>
+              <Col span={12}>
+                <div className="rustcdc-switch-row">
+                  <div>
+                    <Typography.Text strong style={{ fontSize: 12.5 }}>临时前缀原子提交 (staging_commit)</Typography.Text>
+                    <div style={{ fontSize: 12, color: "#64748b" }}>先写临时前缀，收尾统一提交防半成品可见</div>
+                  </div>
+                  <Form.Item name="ex_staging_commit" valuePropName="checked" noStyle>
+                    <Switch size="small" />
+                  </Form.Item>
+                </div>
+              </Col>
+            </Row>
           </div>
         );
       case "redis":
@@ -1030,6 +1150,69 @@ export const DataSourcesPage: React.FC = () => {
                   <Input placeholder="例如：10.0.0.20:9864" />
                 </Form.Item>
               </Col>
+              <Col span={6}>
+                <Form.Item name="ex_encoding" label="文本编码">
+                  <Select
+                    allowClear
+                    placeholder="UTF-8"
+                    options={[
+                      { value: "UTF-8", label: "UTF-8" },
+                      { value: "GBK", label: "GBK" },
+                      { value: "GB18030", label: "GB18030" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_compression" label="压缩算法">
+                  <Select
+                    allowClear
+                    placeholder="none"
+                    options={[
+                      { value: "none", label: "不压缩" },
+                      { value: "gzip", label: "GZIP" },
+                      { value: "zstd", label: "ZSTD" },
+                      { value: "snappy", label: "Snappy" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_field_delimiter" label="列分隔符">
+                  <Input placeholder="例如：\x01 或 |" />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_null_format" label="NULL 标记">
+                  <Input placeholder="例如：\N" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_max_file_size_mb" label="单文件滚动上限 (MiB)">
+                  <InputNumber min={0} max={2048} style={{ width: "100%" }} placeholder="0（每批落盘）" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_write_conflict_mode" label="冲突写策略">
+                  <Select
+                    allowClear
+                    placeholder="append"
+                    options={[
+                      { value: "append", label: "Append 追加" },
+                      { value: "truncate", label: "Truncate 清空后写" },
+                      { value: "non_conflict", label: "NonConflict 存在即报错" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <div className="rustcdc-switch-row" style={{ marginTop: 26 }}>
+                  <Typography.Text style={{ fontSize: 12.5, fontWeight: 500 }}>临时目录 RENAME 原子提交</Typography.Text>
+                  <Form.Item name="ex_staging_commit" valuePropName="checked" noStyle>
+                    <Switch size="small" />
+                  </Form.Item>
+                </div>
+              </Col>
             </Row>
             <Row gutter={12}>
               <Col span={12}>
@@ -1086,6 +1269,161 @@ export const DataSourcesPage: React.FC = () => {
                       { value: "OAUTH", label: "OAuth Bearer" },
                       { value: "KEYPAIR_JWT", label: "Key-Pair JWT" },
                     ]}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
+        );
+      case "file":
+        return (
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">本地文件 / FTP / FTPS / SFTP 纯 Rust 参数</span>
+            </div>
+            <Row gutter={12}>
+              <Col span={8}>
+                <Form.Item name="protocol" label="传输协议">
+                  <Select
+                    allowClear
+                    placeholder="local"
+                    options={[
+                      { value: "local", label: "Local 本地目录" },
+                      { value: "sftp", label: "SFTP (纯 Rust russh)" },
+                      { value: "ftp", label: "FTP (被动模式)" },
+                      { value: "ftps", label: "FTPS (显式 TLS)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_base_path" label="根目录 (base_path)">
+                  <Input placeholder="/data/exports" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_file_format" label="文件格式">
+                  <Select
+                    allowClear
+                    placeholder="csv"
+                    options={[
+                      { value: "csv", label: "CSV" },
+                      { value: "tsv", label: "TSV" },
+                      { value: "jsonl", label: "JSON Lines" },
+                      { value: "parquet", label: "Apache Parquet" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_encoding" label="字符编码">
+                  <Select
+                    allowClear
+                    placeholder="UTF-8"
+                    options={[
+                      { value: "UTF-8", label: "UTF-8" },
+                      { value: "GBK", label: "GBK" },
+                      { value: "GB18030", label: "GB18030" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_compression" label="压缩格式">
+                  <Select
+                    allowClear
+                    placeholder="none"
+                    options={[
+                      { value: "none", label: "不压缩" },
+                      { value: "gzip", label: "GZIP" },
+                      { value: "zstd", label: "ZSTD" },
+                      { value: "snappy", label: "Snappy" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_field_delimiter" label="列分隔符">
+                  <Input placeholder="默认 ,（支持 \x01 / |）" />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="ex_null_format" label="NULL 标记">
+                  <Input placeholder="例如：\N" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_max_file_size_mb" label="滚动文件上限 (MiB)">
+                  <InputNumber min={0} max={2048} style={{ width: "100%" }} placeholder="0（每批落盘）" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_write_conflict_mode" label="冲突策略">
+                  <Select
+                    allowClear
+                    placeholder="append"
+                    options={[
+                      { value: "append", label: "Append 追加" },
+                      { value: "truncate", label: "Truncate 清空" },
+                      { value: "non_conflict", label: "NonConflict 存在即报错" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <div className="rustcdc-switch-row" style={{ marginTop: 26 }}>
+                  <Typography.Text style={{ fontSize: 12.5, fontWeight: 500 }}>临时目录原子提交</Typography.Text>
+                  <Form.Item name="ex_staging_commit" valuePropName="checked" noStyle>
+                    <Switch size="small" />
+                  </Form.Item>
+                </div>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_private_key_path" label="SFTP 私钥路径 (可选)">
+                  <Input placeholder="例如：/etc/rustcdc/id_ed25519" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_passphrase" label="SFTP 私钥口令 (可选)">
+                  <Input.Password placeholder="无口令留空" />
+                </Form.Item>
+              </Col>
+              <Col span={24}>
+                <Form.Item name="ex_private_key" label="SFTP PEM 私钥内容 (可选，加密存储)">
+                  <Input.TextArea rows={2} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }} />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
+        );
+      case "stream":
+        return (
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">Stream 压测造数源 / 调试黑洞目标参数</span>
+            </div>
+            <Row gutter={12}>
+              <Col span={8}>
+                <Form.Item name="ex_row_count" label="合成行数 (作为源端)">
+                  <InputNumber min={1} max={100000000} style={{ width: "100%" }} placeholder="1000" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_seed" label="随机种子 (seed)">
+                  <InputNumber min={0} style={{ width: "100%" }} placeholder="42" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_print_sample_rows" label="目标采样日志行数" tooltip="0 表示纯高速黑洞模式">
+                  <InputNumber min={0} max={1000} style={{ width: "100%" }} placeholder="10" />
+                </Form.Item>
+              </Col>
+              <Col span={24}>
+                <Form.Item name="ex_columns" label="自定义列模板 JSON (可选)" tooltip='留空自动生成 id/name/amount/active/category/created_at 6 列'>
+                  <Input.TextArea
+                    rows={2}
+                    placeholder='[{"name":"id","type":"seq","min":1},{"name":"amount","type":"decimal","min":1,"max":999,"scale":2}]'
+                    style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }}
                   />
                 </Form.Item>
               </Col>

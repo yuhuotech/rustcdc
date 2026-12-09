@@ -1,4 +1,13 @@
 use super::*;
+use crate::offline::{
+    can_retry_split, is_transient_split_error, transform_and_chunk_offline_batch,
+    PreparedOfflineBatch,
+};
+use rustcdc_connector_api::split_util::{
+    effective_split_count, expand_db_table_patterns, expand_table_placeholder,
+    format_qualified_table, round_robin_interleave_by_key,
+};
+use std::sync::atomic::AtomicU64;
 
 /// Generic Trait-based offline pipeline supporting ANY registered source/target connector pair
 /// (Elasticsearch, Kafka, COS/S3, PostgreSQL, MongoDB, Redis, MySQL, Doris).
@@ -66,8 +75,34 @@ pub(crate) async fn run_generic_offline_pipeline(
         ));
     }
 
-    let src_res = ResourceId::new(&config.source.database, &config.source.table);
+    // P1-2: Expand sharded source patterns (`orders_[00-63]` / `db_[0-3], tbl_[00-15]`)
+    let expanded_source_pairs: Vec<(String, String)> = if effective_source_ds
+        .extra_config
+        .contains_key("__custom_sql__")
+    {
+        vec![(config.source.database.clone(), config.source.table.clone())]
+    } else {
+        let pairs = expand_db_table_patterns(&config.source.database, &config.source.table)?;
+        if pairs.is_empty() {
+            vec![(config.source.database.clone(), config.source.table.clone())]
+        } else {
+            pairs
+        }
+    };
+    let source_resources: Vec<ResourceId> = expanded_source_pairs
+        .into_iter()
+        .map(|(db, tbl)| ResourceId::new(db, tbl))
+        .collect();
+    let src_res = source_resources[0].clone();
     let tgt_res = ResourceId::new(&config.target.database, &config.target.table);
+
+    let qual_tgt = format_qualified_table(
+        target_ds.engine_type,
+        &config.target.database,
+        &config.target.table,
+    );
+    let expanded_pre_sql = rendered_pre_sql.map(|s| expand_table_placeholder(s, &qual_tgt));
+    let expanded_post_sql = rendered_post_sql.map(|s| expand_table_placeholder(s, &qual_tgt));
 
     let src_schema = match src_catalog.introspect_schema(&src_res).await {
         Ok(s) => s,
@@ -119,7 +154,7 @@ pub(crate) async fn run_generic_offline_pipeline(
 
     let (write_res, staging_res) = if use_atomic_swap {
         let stg = tgt_sink
-            .begin_atomic_swap(&tgt_res, run_id, rendered_pre_sql)
+            .begin_atomic_swap(&tgt_res, run_id, expanded_pre_sql.as_deref())
             .await?;
         if let Some(cp) = control_plane {
             cp.report_log_line(
@@ -137,12 +172,33 @@ pub(crate) async fn run_generic_offline_pipeline(
         (stg.clone(), Some(stg))
     } else {
         tgt_sink
-            .prepare_target(&tgt_res, config.target.truncate_before_write, rendered_pre_sql)
+            .prepare_target(
+                &tgt_res,
+                config.target.truncate_before_write,
+                expanded_pre_sql.as_deref(),
+            )
             .await?;
         (tgt_res.clone(), None)
     };
 
-    let read_cols: Vec<String> = if config.field_mappings.is_empty() {
+    let row_filter_opt: Option<Arc<RowFilterExpr>> = config
+        .source
+        .row_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|rf| RowFilterExpr::parse(rf).map(Arc::new))
+        .transpose()?;
+    let mandatory_encoding: Option<Arc<str>> = config
+        .source
+        .mandatory_encoding
+        .as_deref()
+        .or(adv_src.mandatory_encoding.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Arc::from);
+
+    let read_cols: Vec<String> = if config.field_mappings.is_empty() || row_filter_opt.is_some() {
         src_schema.columns.iter().map(|c| c.name.clone()).collect()
     } else {
         let mut set = Vec::new();
@@ -171,19 +227,49 @@ pub(crate) async fn run_generic_offline_pipeline(
     };
 
     let concurrency = config.channel.concurrency.max(1);
-    let splits = src_batch
-        .plan_splits(
-            &src_res,
-            config.source.split_pk.as_deref(),
-            rendered_where,
-            concurrency,
-        )
-        .await?;
+    let target_splits_per_table = if source_resources.len() > 1 {
+        // When merging many sharded tables, keep per-table splits proportional so total split count stays bounded
+        let explicit_factor = config.source.split_factor.or(adv_src.split_factor);
+        match explicit_factor {
+            Some(f) => f.clamp(1, 32),
+            None => (concurrency / (source_resources.len() as u32)).max(1),
+        }
+    } else {
+        effective_split_count(concurrency, config.source.split_factor.or(adv_src.split_factor))
+    };
 
-    let est_total: u64 = splits.iter().filter_map(|s| s.estimated_rows).sum();
+    let mut tagged_splits: Vec<(ResourceId, SplitPlan)> = Vec::new();
+    let mut all_raw_splits: Vec<SplitPlan> = Vec::new();
+    for res_item in &source_resources {
+        let part_splits = src_batch
+            .plan_splits(
+                res_item,
+                config.source.split_pk.as_deref(),
+                rendered_where,
+                target_splits_per_table,
+            )
+            .await?;
+        for sp in part_splits {
+            all_raw_splits.push(sp.clone());
+            tagged_splits.push((res_item.clone(), sp));
+        }
+    }
+    // Round-robin interleave across source databases/tables to balance load across shards (P1-2)
+    let tagged_splits =
+        round_robin_interleave_by_key(tagged_splits, |(r, _)| (r.namespace.clone(), r.name.clone()));
+
+    let est_total: u64 = tagged_splits
+        .iter()
+        .filter_map(|(_, s)| s.estimated_rows)
+        .sum();
     if est_total > 0 {
         counters.total_rows.store(est_total, Ordering::Relaxed);
     }
+
+    let queue_cap = config.channel.channel_queue_capacity.max(1);
+    let max_batch_bytes = (config.channel.batch_byte_size_mb as usize).saturating_mul(1024 * 1024);
+    let split_max_retries = config.channel.split_max_retries;
+    let split_retry_backoff_ms = config.channel.split_retry_backoff_ms.max(100);
 
     if let Some(cp) = control_plane {
         cp.report_log_line(
@@ -192,29 +278,30 @@ pub(crate) async fn run_generic_offline_pipeline(
             fencing_token,
             "INFO",
             format!(
-                "通用连接器离线流水线就绪: {:?}({}) -> {:?}({}), 分片数={}, 并发={}",
+                "通用连接器离线流水线就绪: {:?}({} 张源表) -> {:?}({}), 总分片数={}, 并发={}, 队列深度={}, 批上限={}行/{}MiB, 分片重试={}次",
                 source_ds.engine_type,
-                src_res,
+                source_resources.len(),
                 target_ds.engine_type,
                 tgt_res,
-                splits.len(),
-                concurrency
+                tagged_splits.len(),
+                concurrency,
+                queue_cap,
+                config.target.batch_size.max(1),
+                config.channel.batch_byte_size_mb,
+                split_max_retries,
             ),
         )
         .await;
     }
 
-    let limiter = Arc::new(TokenBucketLimiter::new(
-        config.channel.rate_limit,
-        config.channel.rate_limit_unit,
-    ));
+    let limiter = Arc::new(TokenBucketLimiter::from_offline_channel(&config.channel));
     let sem = Arc::new(Semaphore::new(concurrency as usize));
     let failed_flag = Arc::new(AtomicBool::new(false));
     let batch_size = config.target.batch_size.max(1);
     let isolate_dirty = config.channel.dirty_threshold > 0.0;
     let mut join_set: JoinSet<Result<()>> = JoinSet::new();
 
-    for split_ref in &splits {
+    for (split_idx, (split_res_ref, split_ref)) in tagged_splits.iter().enumerate() {
         if *stop_rx.borrow()
             || failed_flag.load(Ordering::Relaxed)
             || fencing_triggered.load(Ordering::Acquire)
@@ -236,125 +323,118 @@ pub(crate) async fn run_generic_offline_pipeline(
         let split = split_ref.clone();
         let src_batch_c = src_batch.clone();
         let tgt_sink_c = tgt_sink.clone();
-        let src_res_c = src_res.clone();
+        let src_res_c = split_res_ref.clone();
         let tgt_res_c = write_res.clone();
         let read_cols_c = read_cols.clone();
-        let cfg_c = config.clone();
+        let mut cfg_c = config.clone();
+        cfg_c.source.database = src_res_c.namespace.clone();
+        cfg_c.source.table = src_res_c.name.clone();
         let biz_date_c = biz_date.to_string();
         let sched_c = scheduled_for.map(str::to_string);
         let tz_c = timezone.to_string();
+        let rf_c = row_filter_opt.clone();
+        let enc_c = mandatory_encoding.clone();
         let tgt_schema_c = target_schema.clone();
         let counters_c = counters.clone();
         let limiter_c = limiter.clone();
-        let stop_rx_c = stop_rx.clone();
+        let mut stop_rx_c = stop_rx.clone();
         let failed_c = failed_flag.clone();
         let fencing_c = fencing_triggered.clone();
         let cp_c = control_plane.cloned();
 
         join_set.spawn(async move {
             let _permit = permit;
-            if *stop_rx_c.borrow()
-                || failed_c.load(Ordering::Relaxed)
-                || fencing_c.load(Ordering::Acquire)
-            {
-                return Ok::<(), anyhow::Error>(());
-            }
-            let mut cb: BatchCallback<'_> = Box::new(move |batch: Vec<RowRecord>| {
-                let tgt_sink_b = tgt_sink_c.clone();
-                let tgt_res_b = tgt_res_c.clone();
-                let cfg_b = cfg_c.clone();
-                let biz_b = biz_date_c.clone();
-                let sched_b = sched_c.clone();
-                let tz_b = tz_c.clone();
-                let tgt_schema_b = tgt_schema_c.clone();
-                let counters_b = counters_c.clone();
-                let limiter_b = limiter_c.clone();
-                let mut stop_b = stop_rx_c.clone();
-                let failed_b = failed_c.clone();
-                let fencing_b = fencing_c.clone();
-                let cp_b = cp_c.clone();
-                Box::pin(async move {
-                    check_offline_lease_and_fencing(cp_b.as_ref(), &fencing_b)?;
-                    if *stop_b.borrow() || failed_b.load(Ordering::Relaxed) {
-                        return Err(anyhow!("Offline run cancelled"));
-                    }
-                    let raw_len = batch.len() as u64;
-                    counters_b.rows_read.fetch_add(raw_len, Ordering::Relaxed);
+            let mut attempt: u32 = 0;
+            loop {
+                if *stop_rx_c.borrow()
+                    || failed_c.load(Ordering::Relaxed)
+                    || fencing_c.load(Ordering::Acquire)
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
 
-                    let mut mapped_events = Vec::with_capacity(batch.len());
-                    let mut batch_bytes = 0usize;
-                    for row in batch {
-                        match apply_field_mappings_at_tz(
-                            &row,
-                            &cfg_b.field_mappings,
-                            &biz_b,
-                            sched_b.as_deref(),
-                            &cfg_b.schedule_params,
-                            &tz_b,
-                        ) {
-                            Ok(mapped) => {
-                                batch_bytes += estimate_row_bytes(&mapped);
-                                mapped_events.push((DmlOp::Insert, mapped));
-                            }
-                            Err(e) => {
-                                counters_b.dirty_rows.fetch_add(1, Ordering::Relaxed);
-                                if !isolate_dirty {
-                                    return Err(e);
-                                }
-                                if let Some(ref api) = cp_b {
-                                    let _ = api
-                                        .report_dirty_record(&DirtyRecordReport {
-                                            task_id,
-                                            run_id,
-                                            fencing_token,
-                                            source_db: cfg_b.source.database.clone(),
-                                            source_table: cfg_b.source.table.clone(),
-                                            reason: e.to_string(),
-                                            raw_sample: serde_json::to_value(&row).ok(),
-                                            doris_error_url: None,
-                                        })
-                                        .await;
-                                }
-                            }
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<PreparedOfflineBatch>(queue_cap);
+                let batches_written = Arc::new(AtomicU64::new(0));
+
+                // Writer task consumes prepared batches concurrently with source reading
+                let bw_w = batches_written.clone();
+                let tgt_sink_w = tgt_sink_c.clone();
+                let tgt_res_w = tgt_res_c.clone();
+                let cfg_w = cfg_c.clone();
+                let tgt_schema_w = tgt_schema_c.clone();
+                let counters_w = counters_c.clone();
+                let limiter_w = limiter_c.clone();
+                let mut stop_w = stop_rx_c.clone();
+                let failed_w = failed_c.clone();
+                let fencing_w = fencing_c.clone();
+                let cp_w = cp_c.clone();
+                let writer_handle = tokio::spawn(async move {
+                    loop {
+                        let t_wait_r = std::time::Instant::now();
+                        let next_batch = rx.recv().await;
+                        counters_w
+                            .wait_reader_ms
+                            .fetch_add(t_wait_r.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        let Some(prepared) = next_batch else {
+                            break;
+                        };
+                        check_offline_lease_and_fencing(cp_w.as_ref(), &fencing_w)?;
+                        if *stop_w.borrow() || failed_w.load(Ordering::Relaxed) {
+                            return Err(anyhow!("Offline run cancelled"));
                         }
-                    }
-
-                    if !mapped_events.is_empty() {
-                        if !limiter_b
-                            .acquire_cancellable(mapped_events.len(), batch_bytes, &mut stop_b)
+                        if prepared.rows.is_empty() {
+                            continue;
+                        }
+                        if !limiter_w
+                            .acquire_cancellable(
+                                prepared.rows.len(),
+                                prepared.approx_bytes,
+                                &mut stop_w,
+                            )
                             .await
                         {
                             return Err(anyhow!("Offline run cancelled"));
                         }
-                        if *stop_b.borrow() {
+                        if *stop_w.borrow() {
                             return Err(anyhow!("Offline run cancelled"));
                         }
-                        let outcome = tgt_sink_b
+                        let mapped_events: Vec<(DmlOp, RowRecord)> = prepared
+                            .rows
+                            .into_iter()
+                            .map(|r| (DmlOp::Insert, r))
+                            .collect();
+                        let t_write = std::time::Instant::now();
+                        let outcome = tgt_sink_w
                             .write_batch(
-                                &tgt_res_b,
+                                &tgt_res_w,
                                 &mapped_events,
-                                cfg_b.target.write_mode,
-                                Some(&tgt_schema_b),
+                                cfg_w.target.write_mode,
+                                Some(&tgt_schema_w),
                                 isolate_dirty,
                             )
                             .await?;
-                        counters_b
+                        counters_w
+                            .write_ms
+                            .fetch_add(t_write.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        counters_w
                             .rows_written
                             .fetch_add(outcome.written_rows, Ordering::Relaxed);
                         let eff_bytes = if outcome.bytes_written > 0 {
                             outcome.bytes_written
                         } else {
-                            batch_bytes as u64
+                            prepared.approx_bytes as u64
                         };
-                        counters_b
+                        counters_w
                             .bytes_written
                             .fetch_add(eff_bytes, Ordering::Relaxed);
-                        let batch_dirty = (outcome.dirty_rows.len() as u64).max(outcome.filtered_rows);
+                        bw_w.fetch_add(1, Ordering::Relaxed);
+                        let batch_dirty =
+                            (outcome.dirty_rows.len() as u64).max(outcome.filtered_rows);
                         if batch_dirty > 0 {
-                            counters_b
+                            counters_w
                                 .dirty_rows
                                 .fetch_add(batch_dirty, Ordering::Relaxed);
-                            if let Some(ref api) = cp_b {
+                            if let Some(ref api) = cp_w {
                                 if !outcome.dirty_rows.is_empty() {
                                     for (row, err) in outcome.dirty_rows.iter().take(5) {
                                         let _ = api
@@ -362,8 +442,8 @@ pub(crate) async fn run_generic_offline_pipeline(
                                                 task_id,
                                                 run_id,
                                                 fencing_token,
-                                                source_db: cfg_b.source.database.clone(),
-                                                source_table: cfg_b.source.table.clone(),
+                                                source_db: cfg_w.source.database.clone(),
+                                                source_table: cfg_w.source.table.clone(),
                                                 reason: err.clone(),
                                                 raw_sample: serde_json::to_value(row).ok(),
                                                 doris_error_url: outcome.extra_error_url.clone(),
@@ -376,8 +456,8 @@ pub(crate) async fn run_generic_offline_pipeline(
                                             task_id,
                                             run_id,
                                             fencing_token,
-                                            source_db: cfg_b.source.database.clone(),
-                                            source_table: cfg_b.source.table.clone(),
+                                            source_db: cfg_w.source.database.clone(),
+                                            source_table: cfg_w.source.table.clone(),
                                             reason: format!(
                                                 "目标端过滤 {} 条脏数据 (filtered_rows)",
                                                 outcome.filtered_rows
@@ -389,26 +469,159 @@ pub(crate) async fn run_generic_offline_pipeline(
                                 }
                             }
                         }
-                        if cfg_b.channel.dirty_threshold_unit
+                        if cfg_w.channel.dirty_threshold_unit
                             == rustcdc_protocol::DirtyThresholdUnit::Rows
-                            || cfg_b.channel.dirty_threshold <= 0.0
+                            || cfg_w.channel.dirty_threshold <= 0.0
                         {
                             check_dirty_threshold(
-                                counters_b.dirty_rows.load(Ordering::Relaxed),
-                                counters_b.rows_read.load(Ordering::Relaxed),
-                                cfg_b.channel.dirty_threshold,
-                                cfg_b.channel.dirty_threshold_unit,
+                                counters_w.dirty_rows.load(Ordering::Relaxed),
+                                counters_w.rows_read.load(Ordering::Relaxed),
+                                cfg_w.channel.dirty_threshold,
+                                cfg_w.channel.dirty_threshold_unit,
                             )?;
                         }
                     }
-                    Ok(())
-                })
-            });
+                    Ok::<(), anyhow::Error>(())
+                });
 
-            src_batch_c
-                .read_split(&src_res_c, &read_cols_c, &split, batch_size, &mut cb)
-                .await?;
-            Ok(())
+                let last_cb_end = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+                let mut cb: BatchCallback<'_> = Box::new({
+                    let tx_r = tx.clone();
+                    let cfg_r = cfg_c.clone();
+                    let biz_r = biz_date_c.clone();
+                    let sched_r = sched_c.clone();
+                    let tz_r = tz_c.clone();
+                    let rf_r = rf_c.clone();
+                    let enc_r = enc_c.clone();
+                    let counters_r = counters_c.clone();
+                    let stop_r = stop_rx_c.clone();
+                    let failed_r = failed_c.clone();
+                    let fencing_r = fencing_c.clone();
+                    let cp_r = cp_c.clone();
+                    let last_end_r = last_cb_end.clone();
+                    move |batch: Vec<RowRecord>| {
+                        let tx_b = tx_r.clone();
+                        let cfg_b = cfg_r.clone();
+                        let biz_b = biz_r.clone();
+                        let sched_b = sched_r.clone();
+                        let tz_b = tz_r.clone();
+                        let rf_b = rf_r.clone();
+                        let enc_b = enc_r.clone();
+                        let counters_b = counters_r.clone();
+                        let stop_b = stop_r.clone();
+                        let failed_b = failed_r.clone();
+                        let fencing_b = fencing_r.clone();
+                        let cp_b = cp_r.clone();
+                        let last_end_b = last_end_r.clone();
+                        Box::pin(async move {
+                            if let Ok(guard) = last_end_b.lock() {
+                                counters_b.read_ms.fetch_add(
+                                    guard.elapsed().as_millis() as u64,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            check_offline_lease_and_fencing(cp_b.as_ref(), &fencing_b)?;
+                            if *stop_b.borrow() || failed_b.load(Ordering::Relaxed) {
+                                return Err(anyhow!("Offline run cancelled"));
+                            }
+                            let prepared_batches = transform_and_chunk_offline_batch(
+                                task_id,
+                                run_id,
+                                fencing_token,
+                                batch,
+                                &cfg_b,
+                                &biz_b,
+                                sched_b.as_deref(),
+                                &tz_b,
+                                rf_b.as_deref(),
+                                enc_b.as_deref(),
+                                batch_size,
+                                max_batch_bytes,
+                                &counters_b,
+                                cp_b.as_ref(),
+                                &fencing_b,
+                            )
+                            .await?;
+                            for prep in prepared_batches {
+                                let t_wait_w = std::time::Instant::now();
+                                let send_res = tx_b.send(prep).await;
+                                counters_b.wait_writer_ms.fetch_add(
+                                    t_wait_w.elapsed().as_millis() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                if send_res.is_err() {
+                                    return Err(anyhow!("offline writer task terminated early"));
+                                }
+                            }
+                            if let Ok(mut guard) = last_end_b.lock() {
+                                *guard = std::time::Instant::now();
+                            }
+                            Ok(())
+                        })
+                    }
+                });
+
+                let read_res = src_batch_c
+                    .read_split(&src_res_c, &read_cols_c, &split, batch_size, &mut cb)
+                    .await;
+                drop(cb);
+                drop(tx);
+                let writer_res = match writer_handle.await {
+                    Ok(r) => r,
+                    Err(je) => Err(anyhow!("generic offline writer task panicked: {}", je)),
+                };
+                let attempt_res = match (writer_res, read_res) {
+                    (Err(we), _) => Err(we),
+                    (Ok(()), Err(re)) => Err(re),
+                    (Ok(()), Ok(_)) => Ok(()),
+                };
+                match attempt_res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        let bw = batches_written.load(Ordering::Relaxed);
+                        let retryable = attempt < split_max_retries
+                            && !*stop_rx_c.borrow()
+                            && !failed_c.load(Ordering::Relaxed)
+                            && !fencing_c.load(Ordering::Acquire)
+                            && is_transient_split_error(&e)
+                            && can_retry_split(bw, cfg_c.target.write_mode);
+                        if retryable {
+                            attempt += 1;
+                            counters_c.split_retries.fetch_add(1, Ordering::Relaxed);
+                            let delay_ms = split_retry_backoff_ms
+                                .saturating_mul(1u64 << (attempt - 1).min(5))
+                                .min(30_000);
+                            warn!(
+                                "Generic offline split #{} ({}) failed transiently ({}), retrying {}/{} after {}ms",
+                                split_idx, src_res_c, e, attempt, split_max_retries, delay_ms
+                            );
+                            if let Some(ref cp) = cp_c {
+                                cp.report_log_line(
+                                    task_id,
+                                    run_id,
+                                    fencing_token,
+                                    "WARN",
+                                    format!(
+                                        "分片 #{} ({}) 遇瞬态异常，{}ms 后执行局部重试 ({}/{}): {}",
+                                        split_idx, src_res_c, delay_ms, attempt, split_max_retries, e
+                                    ),
+                                )
+                                .await;
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                                _ = stop_rx_c.changed() => {
+                                    failed_c.store(true, Ordering::Relaxed);
+                                    return Err(anyhow!("Offline run cancelled"));
+                                }
+                            }
+                            continue;
+                        }
+                        failed_c.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
+            }
         });
     }
 
@@ -461,7 +674,7 @@ pub(crate) async fn run_generic_offline_pipeline(
         }
     }
     // Always release shared server-side split resources (e.g. ES shared PIT) regardless of outcome
-    if let Err(e) = src_batch.finish_splits(&splits).await {
+    if let Err(e) = src_batch.finish_splits(&all_raw_splits).await {
         warn!("finish_splits cleanup failed (non-fatal): {}", e);
     }
     if let Some(e) = first_err {
@@ -503,7 +716,7 @@ pub(crate) async fn run_generic_offline_pipeline(
     }
     if let Some(ref stg) = staging_res {
         if let Err(e) = tgt_sink
-            .commit_atomic_swap(&tgt_res, stg, rendered_post_sql)
+            .commit_atomic_swap(&tgt_res, stg, expanded_post_sql.as_deref())
             .await
         {
             let _ = tgt_sink.abort_atomic_swap(&tgt_res, stg).await;
@@ -520,7 +733,9 @@ pub(crate) async fn run_generic_offline_pipeline(
             .await;
         }
     } else {
-        tgt_sink.finalize_target(&tgt_res, rendered_post_sql).await?;
+        tgt_sink
+            .finalize_target(&tgt_res, expanded_post_sql.as_deref())
+            .await?;
     }
     Ok(target_schema)
 }

@@ -709,11 +709,11 @@ async fn full_control_plane_and_agent_protocol_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(graf["uid"], "rustcdc-overview-v1");
 
-    // 19. 14-engine capability matrix & new pure-Rust engines (Kingbase / OceanBase / SQL Server) CRUD
+    // 19. 16-engine capability matrix & pure-Rust engines (incl. Stream / File) CRUD
     let (st, eng_res) = send_json(&app, Method::GET, "/api/v1/engines", Some(&admin_token), None).await;
     assert_eq!(st, StatusCode::OK);
     let engines = eng_res["items"].as_array().unwrap();
-    assert_eq!(engines.len(), 14);
+    assert_eq!(engines.len(), 16);
     for expected in [
         "clickhouse",
         "hdfs",
@@ -721,6 +721,8 @@ async fn full_control_plane_and_agent_protocol_e2e() {
         "kingbase",
         "oceanbase",
         "sqlserver",
+        "stream",
+        "file",
     ] {
         assert!(
             engines.iter().any(|e| e["engine"] == expected),
@@ -736,6 +738,8 @@ async fn full_control_plane_and_agent_protocol_e2e() {
         ("prod-kingbase-v9", "kingbase", "10.0.1.30", 54321, "finance"),
         ("prod-oceanbase-mysql", "oceanbase", "10.0.1.31", 2881, "orders"),
         ("prod-sqlserver-2022", "sqlserver", "10.0.1.32", 1433, "erp"),
+        ("bench-stream-gen", "stream", "127.0.0.1", 0, "default"),
+        ("prod-sftp-drop", "file", "10.0.1.40", 22, "/data/exports"),
     ] {
         let (st, created) = send_json(
             &app,

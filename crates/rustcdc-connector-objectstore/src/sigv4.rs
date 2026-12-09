@@ -87,6 +87,35 @@ pub fn sign_s3_request_with_token(
     region: &str,
     now: DateTime<Utc>,
 ) -> (HeaderMap, String) {
+    sign_s3_request_with_extra_headers(
+        method,
+        host_header,
+        path,
+        query_params,
+        payload_hash_hex,
+        access_key,
+        secret_key,
+        session_token,
+        &[],
+        region,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_request_with_extra_headers(
+    method: &str,
+    host_header: &str,
+    path: &str,
+    query_params: &[(&str, &str)],
+    payload_hash_hex: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    region: &str,
+    now: DateTime<Utc>,
+) -> (HeaderMap, String) {
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = now.format("%Y%m%d").to_string();
     let host_norm = host_header.trim().to_ascii_lowercase();
@@ -102,22 +131,32 @@ pub fn sign_s3_request_with_token(
 
     let canonical_query = build_canonical_query(query_params);
 
-    let (canonical_headers, signed_headers) = match sec_tok {
-        Some(tok) => (
-            format!(
-                "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\nx-amz-security-token:{}\n",
-                host_norm, payload_hash_hex, amz_date, tok
-            ),
-            "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
-        ),
-        None => (
-            format!(
-                "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-                host_norm, payload_hash_hex, amz_date
-            ),
-            "host;x-amz-content-sha256;x-amz-date",
-        ),
-    };
+    let mut hdr_pairs: Vec<(String, String)> = vec![
+        ("host".to_string(), host_norm.clone()),
+        ("x-amz-content-sha256".to_string(), payload_hash_hex.to_string()),
+        ("x-amz-date".to_string(), amz_date.clone()),
+    ];
+    if let Some(tok) = sec_tok {
+        hdr_pairs.push(("x-amz-security-token".to_string(), tok.to_string()));
+    }
+    for (k, v) in extra_headers {
+        let lk = k.trim().to_ascii_lowercase();
+        if !lk.is_empty() {
+            hdr_pairs.push((lk, v.trim().to_string()));
+        }
+    }
+    hdr_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut canonical_headers = String::new();
+    let mut signed_names = Vec::with_capacity(hdr_pairs.len());
+    for (k, v) in &hdr_pairs {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+        signed_names.push(k.as_str());
+    }
+    let signed_headers = signed_names.join(";");
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         method.to_ascii_uppercase(),
@@ -160,6 +199,14 @@ pub fn sign_s3_request_with_token(
     if let Some(tok) = sec_tok {
         if let Ok(hv) = HeaderValue::from_str(tok) {
             headers.insert(HeaderName::from_static("x-amz-security-token"), hv);
+        }
+    }
+    for (k, v) in extra_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.trim().to_ascii_lowercase().as_bytes()),
+            HeaderValue::from_str(v.trim()),
+        ) {
+            headers.insert(hn, hv);
         }
     }
     if !access_key.is_empty() && !secret_key.is_empty() {

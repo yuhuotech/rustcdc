@@ -24,6 +24,136 @@ pub fn is_pg_integer_split_udt(udt_name: &str) -> bool {
     )
 }
 
+pub fn is_pg_string_split_udt(udt_name: &str) -> bool {
+    matches!(
+        udt_name.trim().to_ascii_lowercase().as_str(),
+        "varchar" | "text" | "bpchar" | "char" | "uuid" | "name"
+    )
+}
+
+pub fn is_pg_temporal_split_udt(udt_name: &str) -> bool {
+    matches!(
+        udt_name.trim().to_ascii_lowercase().as_str(),
+        "timestamp" | "timestamptz" | "date"
+    )
+}
+
+fn quote_pg_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+pub fn build_pg_string_or_temporal_splits(
+    resource: &ResourceId,
+    pk: &str,
+    base_where: Option<&str>,
+    udt_name: &str,
+    is_nullable: bool,
+    min_max: Option<(String, String)>,
+    parts: u32,
+) -> Result<Vec<SplitPlan>> {
+    let base_where_owned = base_where
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let pk_id = escape_pg_ident(pk);
+    let make_null_split = |sid: u64| -> Result<SplitPlan> {
+        let null_pred = format!("{} IS NULL", pk_id);
+        let combined = match &base_where_owned {
+            Some(w) => format!("({}) AND ({})", w, null_pred),
+            None => null_pred,
+        };
+        Ok(SplitPlan {
+            split_id: sid,
+            description: format!("pg {} split {} (IS NULL)", resource, sid),
+            spec: serde_json::to_value(PgSplitSpec {
+                where_clause: Some(combined),
+                custom_sql: None,
+            })?,
+            estimated_rows: None,
+        })
+    };
+
+    let Some((lo, hi)) = min_max else {
+        if is_nullable {
+            return Ok(vec![make_null_split(0)?]);
+        }
+        return Ok(Vec::new());
+    };
+    if lo == hi || parts <= 1 {
+        return Ok(vec![SplitPlan {
+            split_id: 0,
+            description: format!("pg {} single range", resource),
+            spec: serde_json::to_value(PgSplitSpec {
+                where_clause: base_where_owned,
+                custom_sql: None,
+            })?,
+            estimated_rows: Some(1),
+        }]);
+    }
+
+    let is_temporal = is_pg_temporal_split_udt(udt_name);
+    let ranges = if is_temporal {
+        rustcdc_connector_api::split_util::split_timestamp_range(&lo, &hi, parts as usize)
+    } else {
+        rustcdc_connector_api::split_util::split_ascii_string_range(&lo, &hi, parts as usize)
+    };
+    let Ok(ranges) = ranges else {
+        return Ok(vec![SplitPlan {
+            split_id: 0,
+            description: format!("pg {} non-splittable {} fallback", resource, udt_name),
+            spec: serde_json::to_value(PgSplitSpec {
+                where_clause: base_where_owned,
+                custom_sql: None,
+            })?,
+            estimated_rows: None,
+        }]);
+    };
+
+    let cast_suffix = if udt_name.eq_ignore_ascii_case("uuid") {
+        "::text"
+    } else {
+        ""
+    };
+    let mut splits = Vec::with_capacity(ranges.len() + usize::from(is_nullable));
+    for (sid, (r_lo, r_hi, is_last)) in ranges.into_iter().enumerate() {
+        let range = if is_last {
+            format!(
+                "({0}{3} >= {1} AND {0}{3} <= {2})",
+                pk_id,
+                quote_pg_literal(&r_lo),
+                quote_pg_literal(&r_hi),
+                cast_suffix
+            )
+        } else {
+            format!(
+                "({0}{3} >= {1} AND {0}{3} < {2})",
+                pk_id,
+                quote_pg_literal(&r_lo),
+                quote_pg_literal(&r_hi),
+                cast_suffix
+            )
+        };
+        let combined = match &base_where_owned {
+            Some(w) => format!("({}) AND {}", w, range),
+            None => range,
+        };
+        splits.push(SplitPlan {
+            split_id: sid as u64,
+            description: format!("pg {} {} split {}", resource, udt_name, sid),
+            spec: serde_json::to_value(PgSplitSpec {
+                where_clause: Some(combined),
+                custom_sql: None,
+            })?,
+            estimated_rows: None,
+        });
+    }
+    if is_nullable {
+        let sid = splits.len() as u64;
+        splits.push(make_null_split(sid)?);
+    }
+    Ok(splits)
+}
+
 pub fn build_pg_integer_splits(
     resource: &ResourceId,
     pk: &str,
@@ -158,7 +288,7 @@ impl BatchSource for PostgresConnector {
                 estimated_rows: None,
             }]);
         }
-        let parts = concurrency.clamp(1, 32);
+        let parts = concurrency.clamp(1, 256);
         let Some(pk) = split_key.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(vec![SplitPlan {
                 split_id: 0,
@@ -208,6 +338,54 @@ impl BatchSource for PostgresConnector {
         };
         let udt_name: String = col_row.get(0);
         let is_nullable = col_row.get::<_, String>(1).eq_ignore_ascii_case("YES");
+        let fq = format!("{}.{}", escape_pg_ident(&schema), escape_pg_ident(&resource.name));
+        let pk_id = escape_pg_ident(pk);
+
+        if is_pg_string_split_udt(&udt_name) || is_pg_temporal_split_udt(&udt_name) {
+            let mm_sql = if udt_name.eq_ignore_ascii_case("uuid") {
+                match &base_where {
+                    Some(w) => format!(
+                        "SELECT MIN({0}::text), MAX({0}::text) FROM {1} WHERE {2}",
+                        pk_id, fq, w
+                    ),
+                    None => format!("SELECT MIN({0}::text), MAX({0}::text) FROM {1}", pk_id, fq),
+                }
+            } else {
+                match &base_where {
+                    Some(w) => format!(
+                        "SELECT MIN({0})::text, MAX({0})::text FROM {1} WHERE {2}",
+                        pk_id, fq, w
+                    ),
+                    None => format!("SELECT MIN({0})::text, MAX({0})::text FROM {1}", pk_id, fq),
+                }
+            };
+            let row = match client.query_one(&mm_sql, &[]).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return Ok(vec![SplitPlan {
+                        split_id: 0,
+                        description: format!("pg {} non-int query fallback", resource),
+                        spec: serde_json::to_value(PgSplitSpec {
+                            where_clause: base_where,
+                            custom_sql: None,
+                        })?,
+                        estimated_rows: None,
+                    }]);
+                }
+            };
+            let lo: Option<String> = row.try_get(0).ok().flatten();
+            let hi: Option<String> = row.try_get(1).ok().flatten();
+            return build_pg_string_or_temporal_splits(
+                resource,
+                pk,
+                base_where.as_deref(),
+                &udt_name,
+                is_nullable,
+                lo.zip(hi),
+                parts,
+            );
+        }
+
         if !is_pg_integer_split_udt(&udt_name) {
             return build_pg_integer_splits(
                 resource,
@@ -220,8 +398,6 @@ impl BatchSource for PostgresConnector {
             );
         }
 
-        let fq = format!("{}.{}", escape_pg_ident(&schema), escape_pg_ident(&resource.name));
-        let pk_id = escape_pg_ident(pk);
         let mm_sql = match &base_where {
             Some(w) => format!(
                 "SELECT MIN({0})::BIGINT, MAX({0})::BIGINT FROM {1} WHERE {2}",

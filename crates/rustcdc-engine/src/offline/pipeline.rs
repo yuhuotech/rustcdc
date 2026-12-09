@@ -28,14 +28,20 @@ pub(super) async fn execute_offline_pipeline(
     verify_distinct_physical_tables(source_ds, target_ds, config, adv_src, adv_tgt, timezone)
         .await?;
 
-    // 0.5 Dispatch non-(MySQL/Doris <-> MySQL/Doris) pairs or custom_sql sources through the unified Connector Trait pipeline
+    // 0.5 Dispatch non-(MySQL/Doris <-> MySQL/Doris) pairs, custom_sql sources, or sharded table patterns
+    // (`orders_[00-63]` / comma lists) through the unified Connector Trait pipeline.
     let has_custom_sql = config
         .source
         .custom_sql
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
+    let has_sharded_sources =
+        expand_db_table_patterns(&config.source.database, &config.source.table)
+            .map(|v| v.len() > 1)
+            .unwrap_or(false);
     if has_custom_sql
+        || has_sharded_sources
         || !matches!(source_ds.engine_type, EngineType::Mysql | EngineType::Doris)
         || !matches!(target_ds.engine_type, EngineType::Mysql | EngineType::Doris)
     {
@@ -171,11 +177,36 @@ pub(super) async fn execute_offline_pipeline(
         let write_cfg_ref = &write_config;
         if let Some(pre) = rendered_pre_sql.filter(|s| !s.trim().is_empty()) {
             check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
-            execute_target_statements(target_ds, pre, adv_tgt, timezone).await?;
+            let qual_write = format_qualified_table(
+                target_ds.engine_type,
+                &write_cfg_ref.target.database,
+                &write_cfg_ref.target.table,
+            );
+            let expanded_pre = expand_table_placeholder(pre, &qual_write);
+            execute_target_statements(target_ds, &expanded_pre, adv_tgt, timezone).await?;
         }
 
         // 4. Determine source columns to project
+        let row_filter_opt: Option<Arc<RowFilterExpr>> = config
+            .source
+            .row_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rf| RowFilterExpr::parse(rf).map(Arc::new))
+            .transpose()?;
+        let mandatory_encoding: Option<Arc<str>> = config
+            .source
+            .mandatory_encoding
+            .as_deref()
+            .or(adv_src.mandatory_encoding.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Arc::from);
         let read_cols: Vec<String> = if config.field_mappings.is_empty() {
+            src_schema.columns.iter().map(|c| c.name.clone()).collect()
+        } else if row_filter_opt.is_some() {
+            // Fetch all source columns when row_filter is configured so filters on unmapped columns still work
             src_schema.columns.iter().map(|c| c.name.clone()).collect()
         } else {
             let mut set = Vec::new();
@@ -193,14 +224,18 @@ pub(super) async fn execute_offline_pipeline(
             }
         };
 
-        let limiter = TokenBucketLimiter::new(config.channel.rate_limit, config.channel.rate_limit_unit);
+        let limiter = TokenBucketLimiter::from_offline_channel(&config.channel);
         let concurrency = config.channel.concurrency.max(1) as usize;
         let batch_size = config.target.batch_size.max(1);
+        let max_batch_bytes = (config.channel.batch_byte_size_mb as usize).saturating_mul(1024 * 1024);
+        let queue_cap = config.channel.channel_queue_capacity.max(1);
+        let split_max_retries = config.channel.split_max_retries;
+        let split_retry_backoff_ms = config.channel.split_retry_backoff_ms.max(100);
         let isolate_dirty = config.channel.dirty_threshold > 0.0;
         let sink_client = TargetSinkClient::connect(target_ds, adv_tgt, timezone)?;
 
-        // 5. Execute chunked parallel read & write via `JoinSet` so on error/stop we abort_all AND
-        // await every worker exit before dropping the staging table (CORE-P0-12).
+        // 5. Execute chunked parallel read & write via `JoinSet` with bounded per-split async
+        // reader->writer channels and per-split transient failover retries.
         match source_ds.engine_type {
             EngineType::Mysql => {
                 let mc = MysqlClient::connect(source_ds, adv_src, timezone)?;
@@ -234,9 +269,13 @@ pub(super) async fn execute_offline_pipeline(
                         fencing_token,
                         "INFO",
                         format!(
-                            "源表结构与目标表已就绪，切分 {} 个无锁分片（并发度 {}）",
+                            "源表结构与目标表已就绪，切分 {} 个无锁分片（并发度 {}，队列深度 {}，批上限 {} 行 / {} MiB，分片重试 {} 次）",
                             chunks.len(),
-                            concurrency
+                            concurrency,
+                            queue_cap,
+                            batch_size,
+                            config.channel.batch_byte_size_mb,
+                            split_max_retries,
                         ),
                     )
                     .await;
@@ -245,7 +284,7 @@ pub(super) async fn execute_offline_pipeline(
                 let sem = Arc::new(Semaphore::new(concurrency));
                 let failed_flag = Arc::new(AtomicBool::new(false));
                 let mut join_set: JoinSet<Result<()>> = JoinSet::new();
-                for chunk in chunks {
+                for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
                     if *stop_rx.borrow()
                         || failed_flag.load(Ordering::Relaxed)
                         || fencing_triggered.load(Ordering::Acquire)
@@ -273,72 +312,212 @@ pub(super) async fn execute_offline_pipeline(
                     let biz_c = biz_date.to_string();
                     let sched_c = scheduled_for.map(str::to_string);
                     let tz_c = timezone.to_string();
+                    let rf_c = row_filter_opt.clone();
+                    let enc_c = mandatory_encoding.clone();
                     let counters_c = counters.clone();
                     let limiter_c = limiter.clone();
                     let cp_c = control_plane.cloned();
-                    let stop_c = stop_rx.clone();
+                    let mut stop_c = stop_rx.clone();
                     let failed_c = failed_flag.clone();
                     let fencing_c = fencing_triggered.clone();
 
                     join_set.spawn(async move {
                         let _permit = permit;
-                        let res = read_mysql_chunk_in_batches(
-                            &mc_c,
-                            &src_schema_c,
-                            &read_cols_c,
-                            &chunk,
-                            batch_size,
-                            |batch| {
-                                let sink_b = sink_c.clone();
-                                let target_schema_b = target_schema_c.clone();
-                                let cfg_b = cfg_c.clone();
-                                let biz_b = biz_c.clone();
-                                let sched_b = sched_c.clone();
-                                let tz_b = tz_c.clone();
-                                let counters_b = counters_c.clone();
-                                let limiter_b = limiter_c.clone();
-                                let cp_b = cp_c.clone();
-                                let mut stop_b = stop_c.clone();
-                                let failed_b = failed_c.clone();
-                                let fencing_b = fencing_c.clone();
-                                async move {
-                                    check_offline_lease_and_fencing(cp_b.as_ref(), &fencing_b)?;
-                                    if *stop_b.borrow() {
+                        let mut attempt: u32 = 0;
+                        loop {
+                            let (tx, mut rx) =
+                                tokio::sync::mpsc::channel::<PreparedOfflineBatch>(queue_cap);
+                            let batches_written = Arc::new(AtomicU64::new(0));
+
+                            // Writer task consumes prepared batches concurrently with source reading
+                            let bw_w = batches_written.clone();
+                            let sink_w = sink_c.clone();
+                            let tgt_schema_w = target_schema_c.clone();
+                            let cfg_w = cfg_c.clone();
+                            let counters_w = counters_c.clone();
+                            let limiter_w = limiter_c.clone();
+                            let cp_w = cp_c.clone();
+                            let mut stop_w = stop_c.clone();
+                            let failed_w = failed_c.clone();
+                            let fencing_w = fencing_c.clone();
+                            let writer_handle = tokio::spawn(async move {
+                                loop {
+                                    let t_wait_r = std::time::Instant::now();
+                                    let next_batch = rx.recv().await;
+                                    counters_w.wait_reader_ms.fetch_add(
+                                        t_wait_r.elapsed().as_millis() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                    let Some(prepared) = next_batch else {
+                                        break;
+                                    };
+                                    if *stop_w.borrow() {
                                         return Err(anyhow!("Offline run cancelled by operator"));
                                     }
-                                    if failed_b.load(Ordering::Relaxed) {
+                                    if failed_w.load(Ordering::Relaxed) {
                                         return Err(anyhow!(
                                             "Offline run aborted due to sibling chunk error"
                                         ));
                                     }
-                                    process_and_write_batch(
+                                    write_fast_path_prepared_batch(
                                         task_id,
                                         run_id,
                                         fencing_token,
-                                        batch,
-                                        &cfg_b,
-                                        &biz_b,
-                                        sched_b.as_deref(),
-                                        &tz_b,
-                                        &sink_b,
-                                        &target_schema_b,
+                                        prepared,
+                                        &cfg_w,
+                                        &sink_w,
+                                        &tgt_schema_w,
                                         target_is_unique,
                                         isolate_dirty,
-                                        &counters_b,
-                                        &limiter_b,
-                                        cp_b.as_ref(),
-                                        &fencing_b,
-                                        &mut stop_b,
+                                        &counters_w,
+                                        &limiter_w,
+                                        cp_w.as_ref(),
+                                        &fencing_w,
+                                        &mut stop_w,
                                     )
-                                    .await
+                                    .await?;
+                                    bw_w.fetch_add(1, Ordering::Relaxed);
                                 }
-                            },
-                        )
-                        .await;
-                        if res.is_err() {
-                            failed_c.store(true, Ordering::Relaxed);
+                                Ok::<(), anyhow::Error>(())
+                            });
+
+                            // Reader + transformer pushes bounded batches into `tx`
+                            let last_cb_end =
+                                Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+                            let read_res = read_mysql_chunk_in_batches(
+                                &mc_c,
+                                &src_schema_c,
+                                &read_cols_c,
+                                &chunk,
+                                batch_size,
+                                |batch| {
+                                    let tx_b = tx.clone();
+                                    let cfg_b = cfg_c.clone();
+                                    let biz_b = biz_c.clone();
+                                    let sched_b = sched_c.clone();
+                                    let tz_b = tz_c.clone();
+                                    let rf_b = rf_c.clone();
+                                    let enc_b = enc_c.clone();
+                                    let counters_b = counters_c.clone();
+                                    let cp_b = cp_c.clone();
+                                    let stop_b = stop_c.clone();
+                                    let failed_b = failed_c.clone();
+                                    let fencing_b = fencing_c.clone();
+                                    let last_end_b = last_cb_end.clone();
+                                    async move {
+                                        if let Ok(guard) = last_end_b.lock() {
+                                            counters_b.read_ms.fetch_add(
+                                                guard.elapsed().as_millis() as u64,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        check_offline_lease_and_fencing(cp_b.as_ref(), &fencing_b)?;
+                                        if *stop_b.borrow() {
+                                            return Err(anyhow!(
+                                                "Offline run cancelled by operator"
+                                            ));
+                                        }
+                                        if failed_b.load(Ordering::Relaxed) {
+                                            return Err(anyhow!(
+                                                "Offline run aborted due to sibling chunk error"
+                                            ));
+                                        }
+                                        let prepared_batches = transform_and_chunk_offline_batch(
+                                            task_id,
+                                            run_id,
+                                            fencing_token,
+                                            batch,
+                                            &cfg_b,
+                                            &biz_b,
+                                            sched_b.as_deref(),
+                                            &tz_b,
+                                            rf_b.as_deref(),
+                                            enc_b.as_deref(),
+                                            batch_size,
+                                            max_batch_bytes,
+                                            &counters_b,
+                                            cp_b.as_ref(),
+                                            &fencing_b,
+                                        )
+                                        .await?;
+                                        for prep in prepared_batches {
+                                            let t_wait_w = std::time::Instant::now();
+                                            let send_res = tx_b.send(prep).await;
+                                            counters_b.wait_writer_ms.fetch_add(
+                                                t_wait_w.elapsed().as_millis() as u64,
+                                                Ordering::Relaxed,
+                                            );
+                                            if send_res.is_err() {
+                                                return Err(anyhow!(
+                                                    "offline chunk writer terminated early"
+                                                ));
+                                            }
+                                        }
+                                        if let Ok(mut guard) = last_end_b.lock() {
+                                            *guard = std::time::Instant::now();
+                                        }
+                                        Ok(())
+                                    }
+                                },
+                            )
+                            .await;
+                            drop(tx);
+                            let writer_res = match writer_handle.await {
+                                Ok(r) => r,
+                                Err(je) => Err(anyhow!("offline writer task panicked: {}", je)),
+                            };
+                            let attempt_res = match (writer_res, read_res) {
+                                (Err(we), _) => Err(we),
+                                (Ok(()), Err(re)) => Err(re),
+                                (Ok(()), Ok(_)) => Ok(()),
+                            };
+                            match attempt_res {
+                                Ok(()) => return Ok(()),
+                                Err(e) => {
+                                    let bw = batches_written.load(Ordering::Relaxed);
+                                    let retryable = attempt < split_max_retries
+                                        && !*stop_c.borrow()
+                                        && !failed_c.load(Ordering::Relaxed)
+                                        && !fencing_c.load(Ordering::Acquire)
+                                        && is_transient_split_error(&e)
+                                        && can_retry_split(bw, cfg_c.target.write_mode);
+                                    if retryable {
+                                        attempt += 1;
+                                        counters_c.split_retries.fetch_add(1, Ordering::Relaxed);
+                                        let delay_ms = split_retry_backoff_ms
+                                            .saturating_mul(1u64 << (attempt - 1).min(5))
+                                            .min(30_000);
+                                        warn!(
+                                            "MySQL offline split #{} failed with transient error ({}), retrying {}/{} after {}ms",
+                                            chunk_idx, e, attempt, split_max_retries, delay_ms
+                                        );
+                                        if let Some(ref cp) = cp_c {
+                                            cp.report_log_line(
+                                                task_id,
+                                                run_id,
+                                                fencing_token,
+                                                "WARN",
+                                                format!(
+                                                    "分片 #{} 遇到瞬态异常，{}ms 后执行局部重试 ({}/{}): {}",
+                                                    chunk_idx, delay_ms, attempt, split_max_retries, e
+                                                ),
+                                            )
+                                            .await;
+                                        }
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                                            _ = stop_c.changed() => {
+                                                failed_c.store(true, Ordering::Relaxed);
+                                                return Err(anyhow!("Offline run cancelled by operator"));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    failed_c.store(true, Ordering::Relaxed);
+                                    return Err(e);
+                                }
+                            }
                         }
-                        res.map(|_| ())
                     });
                 }
                 let mut first_err: Option<anyhow::Error> = None;
@@ -408,13 +587,17 @@ pub(super) async fn execute_offline_pipeline(
                         counters.total_bytes.store(est_bytes, Ordering::Relaxed);
                     }
                 }
+                let target_splits = effective_split_count(
+                    concurrency as u32,
+                    config.source.split_factor.or(adv_src.split_factor),
+                );
                 let chunks = dc
                     .plan_chunks(
                         &config.source.database,
                         &config.source.table,
                         config.source.split_pk.as_deref(),
                         rendered_where,
-                        concurrency as u32,
+                        target_splits,
                     )
                     .await?;
                 if let Some(cp) = control_plane {
@@ -424,9 +607,11 @@ pub(super) async fn execute_offline_pipeline(
                         fencing_token,
                         "INFO",
                         format!(
-                            "Doris 源表与目标表已就绪，切分 {} 个分片（并发度 {}）",
+                            "Doris 源表与目标表已就绪，切分 {} 个分片（并发度 {}，队列深度 {}，分片重试 {} 次）",
                             chunks.len(),
-                            concurrency
+                            concurrency,
+                            queue_cap,
+                            split_max_retries
                         ),
                     )
                     .await;
@@ -434,7 +619,7 @@ pub(super) async fn execute_offline_pipeline(
                 let sem = Arc::new(Semaphore::new(concurrency));
                 let failed_flag = Arc::new(AtomicBool::new(false));
                 let mut join_set: JoinSet<Result<()>> = JoinSet::new();
-                for chunk in chunks {
+                for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
                     if *stop_rx.borrow()
                         || failed_flag.load(Ordering::Relaxed)
                         || fencing_triggered.load(Ordering::Acquire)
@@ -461,73 +646,215 @@ pub(super) async fn execute_offline_pipeline(
                     let biz_c = biz_date.to_string();
                     let sched_c = scheduled_for.map(str::to_string);
                     let tz_c = timezone.to_string();
+                    let rf_c = row_filter_opt.clone();
+                    let enc_c = mandatory_encoding.clone();
                     let counters_c = counters.clone();
                     let limiter_c = limiter.clone();
                     let cp_c = control_plane.cloned();
-                    let stop_c = stop_rx.clone();
+                    let mut stop_c = stop_rx.clone();
                     let failed_c = failed_flag.clone();
                     let fencing_c = fencing_triggered.clone();
 
                     join_set.spawn(async move {
                         let _permit = permit;
-                        let res = dc_c
-                            .read_rows_in_batches(
-                                &cfg_c.source.database,
-                                &cfg_c.source.table,
-                                &read_cols_c,
-                                chunk.where_clause.as_deref(),
-                                batch_size,
-                                |batch| {
-                                    let sink_b = sink_c.clone();
-                                    let target_schema_b = target_schema_c.clone();
-                                    let cfg_b = cfg_c.clone();
-                                    let biz_b = biz_c.clone();
-                                    let sched_b = sched_c.clone();
-                                    let tz_b = tz_c.clone();
-                                    let counters_b = counters_c.clone();
-                                    let limiter_b = limiter_c.clone();
-                                    let cp_b = cp_c.clone();
-                                    let mut stop_b = stop_c.clone();
-                                    let failed_b = failed_c.clone();
-                                    let fencing_b = fencing_c.clone();
-                                    async move {
-                                        check_offline_lease_and_fencing(cp_b.as_ref(), &fencing_b)?;
-                                        if *stop_b.borrow() {
-                                            return Err(anyhow!("Offline run cancelled by operator"));
-                                        }
-                                        if failed_b.load(Ordering::Relaxed) {
-                                            return Err(anyhow!(
-                                                "Offline run aborted due to sibling chunk error"
-                                            ));
-                                        }
-                                        process_and_write_batch(
-                                            task_id,
-                                            run_id,
-                                            fencing_token,
-                                            batch,
-                                            &cfg_b,
-                                            &biz_b,
-                                            sched_b.as_deref(),
-                                            &tz_b,
-                                            &sink_b,
-                                            &target_schema_b,
-                                            target_is_unique,
-                                            isolate_dirty,
-                                            &counters_b,
-                                            &limiter_b,
-                                            cp_b.as_ref(),
-                                            &fencing_b,
-                                            &mut stop_b,
-                                        )
-                                        .await
+                        let mut attempt: u32 = 0;
+                        loop {
+                            let (tx, mut rx) =
+                                tokio::sync::mpsc::channel::<PreparedOfflineBatch>(queue_cap);
+                            let batches_written = Arc::new(AtomicU64::new(0));
+
+                            let bw_w = batches_written.clone();
+                            let sink_w = sink_c.clone();
+                            let tgt_schema_w = target_schema_c.clone();
+                            let cfg_w = cfg_c.clone();
+                            let counters_w = counters_c.clone();
+                            let limiter_w = limiter_c.clone();
+                            let cp_w = cp_c.clone();
+                            let mut stop_w = stop_c.clone();
+                            let failed_w = failed_c.clone();
+                            let fencing_w = fencing_c.clone();
+                            let writer_handle = tokio::spawn(async move {
+                                loop {
+                                    let t_wait_r = std::time::Instant::now();
+                                    let next_batch = rx.recv().await;
+                                    counters_w.wait_reader_ms.fetch_add(
+                                        t_wait_r.elapsed().as_millis() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                    let Some(prepared) = next_batch else {
+                                        break;
+                                    };
+                                    if *stop_w.borrow() {
+                                        return Err(anyhow!("Offline run cancelled by operator"));
                                     }
-                                },
-                            )
-                            .await;
-                        if res.is_err() {
-                            failed_c.store(true, Ordering::Relaxed);
+                                    if failed_w.load(Ordering::Relaxed) {
+                                        return Err(anyhow!(
+                                            "Offline run aborted due to sibling chunk error"
+                                        ));
+                                    }
+                                    write_fast_path_prepared_batch(
+                                        task_id,
+                                        run_id,
+                                        fencing_token,
+                                        prepared,
+                                        &cfg_w,
+                                        &sink_w,
+                                        &tgt_schema_w,
+                                        target_is_unique,
+                                        isolate_dirty,
+                                        &counters_w,
+                                        &limiter_w,
+                                        cp_w.as_ref(),
+                                        &fencing_w,
+                                        &mut stop_w,
+                                    )
+                                    .await?;
+                                    bw_w.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok::<(), anyhow::Error>(())
+                            });
+
+                            let last_cb_end =
+                                Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+                            let read_res = dc_c
+                                .read_rows_in_batches(
+                                    &cfg_c.source.database,
+                                    &cfg_c.source.table,
+                                    &read_cols_c,
+                                    chunk.where_clause.as_deref(),
+                                    batch_size,
+                                    |batch| {
+                                        let tx_b = tx.clone();
+                                        let cfg_b = cfg_c.clone();
+                                        let biz_b = biz_c.clone();
+                                        let sched_b = sched_c.clone();
+                                        let tz_b = tz_c.clone();
+                                        let rf_b = rf_c.clone();
+                                        let enc_b = enc_c.clone();
+                                        let counters_b = counters_c.clone();
+                                        let cp_b = cp_c.clone();
+                                        let stop_b = stop_c.clone();
+                                        let failed_b = failed_c.clone();
+                                        let fencing_b = fencing_c.clone();
+                                        let last_end_b = last_cb_end.clone();
+                                        async move {
+                                            if let Ok(guard) = last_end_b.lock() {
+                                                counters_b.read_ms.fetch_add(
+                                                    guard.elapsed().as_millis() as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                            }
+                                            check_offline_lease_and_fencing(
+                                                cp_b.as_ref(),
+                                                &fencing_b,
+                                            )?;
+                                            if *stop_b.borrow() {
+                                                return Err(anyhow!(
+                                                    "Offline run cancelled by operator"
+                                                ));
+                                            }
+                                            if failed_b.load(Ordering::Relaxed) {
+                                                return Err(anyhow!(
+                                                    "Offline run aborted due to sibling chunk error"
+                                                ));
+                                            }
+                                            let prepared_batches =
+                                                transform_and_chunk_offline_batch(
+                                                    task_id,
+                                                    run_id,
+                                                    fencing_token,
+                                                    batch,
+                                                    &cfg_b,
+                                                    &biz_b,
+                                                    sched_b.as_deref(),
+                                                    &tz_b,
+                                                    rf_b.as_deref(),
+                                                    enc_b.as_deref(),
+                                                    batch_size,
+                                                    max_batch_bytes,
+                                                    &counters_b,
+                                                    cp_b.as_ref(),
+                                                    &fencing_b,
+                                                )
+                                                .await?;
+                                            for prep in prepared_batches {
+                                                let t_wait_w = std::time::Instant::now();
+                                                let send_res = tx_b.send(prep).await;
+                                                counters_b.wait_writer_ms.fetch_add(
+                                                    t_wait_w.elapsed().as_millis() as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                                if send_res.is_err() {
+                                                    return Err(anyhow!(
+                                                        "offline chunk writer terminated early"
+                                                    ));
+                                                }
+                                            }
+                                            if let Ok(mut guard) = last_end_b.lock() {
+                                                *guard = std::time::Instant::now();
+                                            }
+                                            Ok(())
+                                        }
+                                    },
+                                )
+                                .await;
+                            drop(tx);
+                            let writer_res = match writer_handle.await {
+                                Ok(r) => r,
+                                Err(je) => Err(anyhow!("offline writer task panicked: {}", je)),
+                            };
+                            let attempt_res = match (writer_res, read_res) {
+                                (Err(we), _) => Err(we),
+                                (Ok(()), Err(re)) => Err(re),
+                                (Ok(()), Ok(_)) => Ok(()),
+                            };
+                            match attempt_res {
+                                Ok(()) => return Ok(()),
+                                Err(e) => {
+                                    let bw = batches_written.load(Ordering::Relaxed);
+                                    let retryable = attempt < split_max_retries
+                                        && !*stop_c.borrow()
+                                        && !failed_c.load(Ordering::Relaxed)
+                                        && !fencing_c.load(Ordering::Acquire)
+                                        && is_transient_split_error(&e)
+                                        && can_retry_split(bw, cfg_c.target.write_mode);
+                                    if retryable {
+                                        attempt += 1;
+                                        counters_c.split_retries.fetch_add(1, Ordering::Relaxed);
+                                        let delay_ms = split_retry_backoff_ms
+                                            .saturating_mul(1u64 << (attempt - 1).min(5))
+                                            .min(30_000);
+                                        warn!(
+                                            "Doris offline split #{} failed with transient error ({}), retrying {}/{} after {}ms",
+                                            chunk_idx, e, attempt, split_max_retries, delay_ms
+                                        );
+                                        if let Some(ref cp) = cp_c {
+                                            cp.report_log_line(
+                                                task_id,
+                                                run_id,
+                                                fencing_token,
+                                                "WARN",
+                                                format!(
+                                                    "Doris 分片 #{} 遇到瞬态异常，{}ms 后执行局部重试 ({}/{}): {}",
+                                                    chunk_idx, delay_ms, attempt, split_max_retries, e
+                                                ),
+                                            )
+                                            .await;
+                                        }
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                                            _ = stop_c.changed() => {
+                                                failed_c.store(true, Ordering::Relaxed);
+                                                return Err(anyhow!("Offline run cancelled by operator"));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    failed_c.store(true, Ordering::Relaxed);
+                                    return Err(e);
+                                }
+                            }
                         }
-                        res.map(|_| ())
                     });
                 }
                 let mut first_err: Option<anyhow::Error> = None;
@@ -685,10 +1012,17 @@ pub(super) async fn execute_offline_pipeline(
         }
     }
 
-    // 6. Execute post_sql after swap; if post_sql fails, roll back atomically and NEVER swallow rollback errors!
+    // 6. Execute post_sql after swap (binding `@table` to final target table); if post_sql fails,
+    // roll back atomically and NEVER swallow rollback errors!
     if let Some(post) = rendered_post_sql.filter(|s| !s.trim().is_empty()) {
+        let qual_real = format_qualified_table(
+            target_ds.engine_type,
+            &config.target.database,
+            &config.target.table,
+        );
+        let expanded_post = expand_table_placeholder(post, &qual_real);
         if let Err(post_err) =
-            execute_target_statements(target_ds, post, adv_tgt, timezone).await
+            execute_target_statements(target_ds, &expanded_post, adv_tgt, timezone).await
         {
             if let Some(ref old_tbl) = mysql_old_table_to_drop {
                 let db_esc = config.target.database.replace('`', "``");

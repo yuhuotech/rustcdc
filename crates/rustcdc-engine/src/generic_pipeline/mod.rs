@@ -6,7 +6,7 @@ use crate::offline::{
 use crate::registry::build_default_registry;
 use crate::telemetry::ThroughputWindow;
 use crate::transform::{
-    apply_field_mappings_at_tz, apply_field_mappings_with_options_at_tz, estimate_row_bytes,
+    apply_field_mappings_with_options_at_tz, estimate_row_bytes,
     prepare_realtime_target_row_with_ds, RowFilterExpr, TokenBucketLimiter,
 };
 use anyhow::{anyhow, Result};
@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
 use tracing::{error, info, warn};
-use rustcdc_connector_api::{BatchCallback, StreamCallback, StreamMessage};
+use rustcdc_connector_api::{BatchCallback, SplitPlan, StreamCallback, StreamMessage};
 use rustcdc_protocol::{
     CaseStrategy, CheckpointState, DataSourceSpec, DirtyRecordReport, DmlOp,
     EffectiveAdvancedParams, EngineType, LocalCheckpointStore, OfflineTaskConfig,

@@ -123,3 +123,382 @@ fn offline_pure_helpers_schema_projection_doris_exprs_host_norm_and_fencing() {
     let err = check_offline_lease_and_fencing(None, &flag).unwrap_err();
     assert!(err.to_string().contains("FENCING_CONFLICT"));
 }
+
+#[test]
+fn sharded_pattern_self_truncate_guard_and_split_retry_classifier_work() {
+    let mk_ds = |id: i64, host: &str| DataSourceSpec {
+        id,
+        name: format!("ds_{}", id),
+        engine_type: EngineType::Mysql,
+        protocol: Some("mysql".into()),
+        host: host.into(),
+        port: 3306,
+        http_port: None,
+        database: "app".into(),
+        username: "root".into(),
+        password: "pw".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let cfg: OfflineTaskConfig = serde_json::from_value(serde_json::json!({
+        "source": { "engine_type": "mysql", "data_source_id": 1, "database": "app", "table": "orders_[00-03]" },
+        "target": { "engine_type": "mysql", "data_source_id": 2, "database": "app", "table": "orders_02", "truncate_before_write": true }
+    }))
+    .unwrap();
+    assert!(validate_offline_safety(&mk_ds(1, "127.0.0.1"), &mk_ds(2, "localhost"), &cfg).is_err());
+
+    // Transient vs fatal error classification
+    assert!(is_transient_split_error(&anyhow!("TCP connection reset by peer")));
+    assert!(is_transient_split_error(&anyhow!("MySQL lock wait timeout exceeded")));
+    assert!(!is_transient_split_error(&anyhow!("FATAL_POLICY_ERROR: bad config")));
+    assert!(!is_transient_split_error(&anyhow!("Dirty rows 5 exceeded configured threshold 0")));
+    assert!(!is_transient_split_error(&anyhow!("NUMERIC_OVERFLOW: too big")));
+
+    // Idempotency guard for mid-split retries
+    assert!(can_retry_split(0, rustcdc_protocol::WriteMode::Append));
+    assert!(!can_retry_split(1, rustcdc_protocol::WriteMode::Append));
+    assert!(can_retry_split(5, rustcdc_protocol::WriteMode::Upsert));
+    assert!(can_retry_split(5, rustcdc_protocol::WriteMode::Replace));
+}
+
+#[tokio::test]
+async fn transform_and_chunk_enforces_byte_cap_row_filter_and_empty_as_null() {
+    let cfg: OfflineTaskConfig = serde_json::from_value(serde_json::json!({
+        "source": {
+            "engine_type": "mysql",
+            "data_source_id": 1,
+            "database": "app",
+            "table": "events",
+            "row_filter": "status = 'ok'"
+        },
+        "target": {
+            "engine_type": "doris",
+            "data_source_id": 2,
+            "database": "dw",
+            "table": "events",
+            "empty_as_null": true
+        }
+    }))
+    .unwrap();
+    let rf = RowFilterExpr::parse(cfg.source.row_filter.as_deref().unwrap()).unwrap();
+    let counters = SharedCounters::new();
+    let fencing = AtomicBool::new(false);
+    let batch = vec![
+        RowRecord {
+            columns: vec!["status".into(), "payload".into(), "note".into()],
+            values: vec![
+                rustcdc_protocol::CellValue::String("ok".into()),
+                rustcdc_protocol::CellValue::String("x".repeat(200)),
+                rustcdc_protocol::CellValue::String(String::new()),
+            ],
+        },
+        RowRecord {
+            columns: vec!["status".into(), "payload".into(), "note".into()],
+            values: vec![
+                rustcdc_protocol::CellValue::String("skip".into()),
+                rustcdc_protocol::CellValue::String("y".repeat(200)),
+                rustcdc_protocol::CellValue::String("ignored".into()),
+            ],
+        },
+        RowRecord {
+            columns: vec!["status".into(), "payload".into(), "note".into()],
+            values: vec![
+                rustcdc_protocol::CellValue::String("ok".into()),
+                rustcdc_protocol::CellValue::String("z".repeat(200)),
+                rustcdc_protocol::CellValue::String("kept".into()),
+            ],
+        },
+    ];
+    // Set max_batch_bytes small enough (300 bytes) that the two kept 200+ byte rows MUST split into 2 batches
+    let prepared = transform_and_chunk_offline_batch(
+        1,
+        1,
+        1,
+        batch,
+        &cfg,
+        "20261209",
+        None,
+        "Asia/Shanghai",
+        Some(&rf),
+        None,
+        100,
+        300,
+        &counters,
+        None,
+        &fencing,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[0].rows.len(), 1);
+    assert_eq!(prepared[0].rows[0].get("note"), Some(&rustcdc_protocol::CellValue::Null));
+    assert_eq!(prepared[1].rows.len(), 1);
+    assert_eq!(counters.rows_read.load(Ordering::Relaxed), 3);
+    assert_eq!(counters.rows_filtered.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.dirty_rows.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn stream_to_file_offline_pipeline_e2e_covers_filter_transforms_gbk_zstd_and_staging() {
+    use rustcdc_protocol::{
+        DataSourceSpec, DirtyThresholdUnit, EngineType, FieldMappingItem, OfflineChannelConfig,
+        OfflineScheduleConfig, OfflineSourceConfig, OfflineTargetConfig, OfflineTaskConfig,
+        RateLimitUnit, ReconcileConfig, WriteMode,
+    };
+    use std::collections::BTreeMap;
+    use tokio::sync::watch;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rustcdc_e2e_stream_file_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut stream_extra = BTreeMap::new();
+    stream_extra.insert("row_count".into(), serde_json::json!(100));
+    stream_extra.insert("seed".into(), serde_json::json!(7));
+    stream_extra.insert(
+        "columns".into(),
+        serde_json::json!([
+            { "name": "id", "type": "seq", "min": 1 },
+            { "name": "code", "type": "const", "value": "42" },
+            { "name": "tag", "type": "const", "value": "ABCDEFG" },
+            { "name": "note", "type": "const", "value": "" },
+            { "name": "cn_name", "type": "const", "value": "测试中文" }
+        ]),
+    );
+
+    let stream_ds = DataSourceSpec {
+        id: 9001,
+        name: "e2e-stream".into(),
+        engine_type: EngineType::Stream,
+        host: "127.0.0.1".into(),
+        port: 0,
+        http_port: None,
+        database: "default".into(),
+        username: String::new(),
+        password: String::new(),
+        protocol: None,
+        verify_ssl: false,
+        extra_config: stream_extra,
+    };
+
+    let mut file_extra = BTreeMap::new();
+    file_extra.insert("protocol".into(), serde_json::json!("local"));
+    file_extra.insert(
+        "base_path".into(),
+        serde_json::json!(tmp_dir.to_string_lossy().to_string()),
+    );
+    file_extra.insert("format".into(), serde_json::json!("csv"));
+    file_extra.insert("encoding".into(), serde_json::json!("GBK"));
+    file_extra.insert("field_delimiter".into(), serde_json::json!("|"));
+    file_extra.insert("null_format".into(), serde_json::json!("\\N"));
+    file_extra.insert("compression".into(), serde_json::json!("zstd"));
+    file_extra.insert("write_conflict_mode".into(), serde_json::json!("truncate"));
+    file_extra.insert("staging_commit".into(), serde_json::json!(true));
+
+    let file_ds = DataSourceSpec {
+        id: 9002,
+        name: "e2e-file".into(),
+        engine_type: EngineType::File,
+        host: "127.0.0.1".into(),
+        port: 0,
+        http_port: None,
+        database: tmp_dir.to_string_lossy().to_string(),
+        username: String::new(),
+        password: String::new(),
+        protocol: Some("local".into()),
+        verify_ssl: false,
+        extra_config: file_extra,
+    };
+
+    let write_cfg = OfflineTaskConfig {
+        source: OfflineSourceConfig {
+            engine_type: EngineType::Stream,
+            data_source_id: stream_ds.id,
+            database: "default".into(),
+            table: "synthetic_orders".into(),
+            split_pk: None,
+            split_factor: Some(2),
+            where_clause: None,
+            row_filter: Some("id > 20".into()),
+            custom_sql: None,
+            mandatory_encoding: None,
+            advanced_params: BTreeMap::new(),
+        },
+        target: OfflineTargetConfig {
+            engine_type: EngineType::File,
+            data_source_id: file_ds.id,
+            write_target_mode: "single_table".into(),
+            database: "exports".into(),
+            table: "orders_out".into(),
+            truncate_before_write: false,
+            write_mode: WriteMode::Append,
+            batch_size: 25,
+            pre_sql: None,
+            post_sql: None,
+            auto_create_table: false,
+            empty_as_null: true,
+            advanced_params: BTreeMap::new(),
+        },
+        field_mappings: vec![
+            FieldMappingItem {
+                source_column: Some("id".into()),
+                source_type: None,
+                constant_expr: None,
+                target_column: "id".into(),
+                target_type: None,
+                transform: None,
+            },
+            FieldMappingItem {
+                source_column: Some("code".into()),
+                source_type: None,
+                constant_expr: None,
+                target_column: "padded_code".into(),
+                target_type: None,
+                transform: Some("pad_left:5:0".into()),
+            },
+            FieldMappingItem {
+                source_column: Some("tag".into()),
+                source_type: None,
+                constant_expr: None,
+                target_column: "masked_tag".into(),
+                target_type: None,
+                transform: Some("replace_range:2:3:**".into()),
+            },
+            FieldMappingItem {
+                source_column: Some("note".into()),
+                source_type: None,
+                constant_expr: None,
+                target_column: "note".into(),
+                target_type: None,
+                transform: None,
+            },
+            FieldMappingItem {
+                source_column: Some("cn_name".into()),
+                source_type: None,
+                constant_expr: None,
+                target_column: "cn_name".into(),
+                target_type: None,
+                transform: None,
+            },
+        ],
+        schedule_params: BTreeMap::new(),
+        channel: OfflineChannelConfig {
+            dirty_threshold: 0.0,
+            dirty_threshold_unit: DirtyThresholdUnit::Rows,
+            concurrency: 2,
+            rate_limit: -1,
+            rate_limit_unit: RateLimitUnit::RowsPerSec,
+            rate_limit_rows_per_sec: Some(100_000),
+            rate_limit_mb_per_sec: Some(50.0),
+            batch_byte_size_mb: 8,
+            channel_queue_capacity: 2,
+            split_max_retries: 2,
+            split_retry_backoff_ms: 100,
+        },
+        reconcile: ReconcileConfig::default(),
+        schedule: OfflineScheduleConfig::default(),
+    };
+
+    let (_st1, sr1) = watch::channel(false);
+    let summary = super::run_offline_task(
+        7701,
+        8801,
+        1,
+        "20261209",
+        &stream_ds,
+        &file_ds,
+        &write_cfg,
+        None,
+        sr1,
+    )
+    .await
+    .expect("Stream -> File offline sync must succeed");
+
+    assert_eq!(summary.rows_read, 100);
+    assert_eq!(summary.rows_filtered, 20);
+    assert_eq!(summary.rows_written, 80);
+    assert_eq!(summary.dirty_rows, 0);
+
+    // Verify committed files exist and no staging directory lingers
+    let out_dir = tmp_dir.join("exports").join("orders_out");
+    let entries: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        entries.iter().any(|name| name.ends_with(".csv.zst")),
+        "expected .csv.zst output in {:?}, got {:?}",
+        out_dir,
+        entries
+    );
+    assert!(
+        !entries.iter().any(|name| name.contains("_staging_")),
+        "staging dir must be cleaned after commit: {:?}",
+        entries
+    );
+
+    // Roundtrip read back: File (GBK + ZSTD + | + \N) -> Stream sink
+    let read_cfg = OfflineTaskConfig {
+        source: OfflineSourceConfig {
+            engine_type: EngineType::File,
+            data_source_id: file_ds.id,
+            database: "exports".into(),
+            table: "orders_out".into(),
+            split_pk: None,
+            split_factor: None,
+            where_clause: None,
+            row_filter: Some(
+                "padded_code = '00042' AND masked_tag = 'AB**FG' AND cn_name = '测试中文' AND note IS NULL"
+                    .into(),
+            ),
+            custom_sql: None,
+            mandatory_encoding: None,
+            advanced_params: BTreeMap::new(),
+        },
+        target: OfflineTargetConfig {
+            engine_type: EngineType::Stream,
+            data_source_id: stream_ds.id,
+            write_target_mode: "single_table".into(),
+            database: "default".into(),
+            table: "blackhole".into(),
+            truncate_before_write: false,
+            write_mode: WriteMode::Append,
+            batch_size: 50,
+            pre_sql: None,
+            post_sql: None,
+            auto_create_table: false,
+            empty_as_null: false,
+            advanced_params: BTreeMap::new(),
+        },
+        field_mappings: vec![],
+        schedule_params: BTreeMap::new(),
+        channel: OfflineChannelConfig::default(),
+        reconcile: ReconcileConfig::default(),
+        schedule: OfflineScheduleConfig::default(),
+    };
+
+    let (_st2, sr2) = watch::channel(false);
+    let read_summary = super::run_offline_task(
+        7702,
+        8802,
+        1,
+        "20261209",
+        &file_ds,
+        &stream_ds,
+        &read_cfg,
+        None,
+        sr2,
+    )
+    .await
+    .expect("File -> Stream roundtrip offline sync must succeed");
+
+    assert_eq!(read_summary.rows_read, 80);
+    assert_eq!(read_summary.rows_filtered, 0);
+    assert_eq!(read_summary.rows_written, 80);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
