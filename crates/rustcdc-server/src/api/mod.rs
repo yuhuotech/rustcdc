@@ -9,6 +9,7 @@ pub mod lineage;
 pub mod middleware;
 pub mod runs_and_obs;
 pub mod sso;
+pub mod task_merge;
 pub mod task_ops;
 pub mod tasks;
 
@@ -43,6 +44,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(datasources::router())
         .merge(lineage::router())
         .merge(tasks::router())
+        .merge(task_merge::router())
         .merge(task_ops::router())
         .merge(runs_and_obs::router())
         .merge(cluster::router())
@@ -97,6 +99,8 @@ async fn openapi_spec() -> impl IntoResponse {
         ("/api/v1/projects/{pid}/data-sources/{id}/preflight", json!({ "post": { "summary": "Run live CDC preflight checks" } })),
         ("/api/v1/projects/{pid}/acls", json!({ "get": { "summary": "List fine-grained resource ACLs" }, "post": { "summary": "Grant or deny resource-level ACL" } })),
         ("/api/v1/projects/{pid}/tasks", json!({ "get": { "summary": "List realtime/offline sync tasks" }, "post": { "summary": "Create sync task" } })),
+        ("/api/v1/projects/{pid}/tasks/merge-preview", json!({ "post": { "summary": "Preview lossless merge plan and conflicts for 2+ same-source/same-target realtime tasks" } })),
+        ("/api/v1/projects/{pid}/tasks/merge", json!({ "post": { "summary": "Synthesize a new unsubmitted draft realtime task merged from 2+ compatible tasks" } })),
         ("/api/v1/projects/{pid}/transform/preview", json!({ "post": { "summary": "Dry-run field mapping, transform pipelines, and row filters" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/submit", json!({ "post": { "summary": "Publish task version" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/start", json!({ "post": { "summary": "Start realtime CDC task" } })),

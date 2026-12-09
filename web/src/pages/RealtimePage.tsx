@@ -6,6 +6,7 @@ import {
   DownloadOutlined,
   EllipsisOutlined,
   LockOutlined,
+  MergeCellsOutlined,
   PauseCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -36,6 +37,7 @@ import {
 import { api } from "../api/client";
 import { normalizeTimestampToSecondMs } from "../components/DateTimeSecondPicker";
 import { type FieldMappingRow } from "../components/FieldMapperEditor";
+import { RealtimeMergeModal } from "../components/RealtimeMergeModal";
 import { RealtimeOpsDrawer } from "../components/RealtimeOpsDrawer";
 import { RealtimeTaskWizard } from "../components/RealtimeTaskWizard";
 import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
@@ -233,6 +235,10 @@ export const RealtimePage: React.FC = () => {
   const [opsTaskId, setOpsTaskId] = useState<number | null>(null);
   const [precheckTarget, setPrecheckTarget] = useState<any | null>(null);
 
+  // Task Merge selection & modal
+  const [selectedMergeIds, setSelectedMergeIds] = useState<number[]>([]);
+  const [mergeModalOpen, setMergeModalOpen] = useState(false);
+
   // Version Diff Modal
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
@@ -348,6 +354,75 @@ export const RealtimePage: React.FC = () => {
   const hasActiveFilters = Boolean(
     searchKeyword.trim() || pipelineFilter || statusFilter || publishFilter !== "all",
   );
+
+  // Merge compatibility helpers: group same (source_ds_id, target_ds_id, scope_mode) realtime tasks
+  const getMergeGroupKey = useCallback((task: any): string | null => {
+    const src = task?.config?.source;
+    if (!task?.source_ds_id || !task?.target_ds_id) return null;
+    const extraIds = src?.extra_data_source_ids;
+    if (Array.isArray(extraIds) && extraIds.length > 0) return null;
+    const scopeMode = String(src?.scope_mode || "selected_databases").trim().toLowerCase();
+    if (scopeMode === "all_databases") return null;
+    return `${task.source_ds_id}::${task.target_ds_id}::${scopeMode}`;
+  }, []);
+
+  const mergeableGroups = useMemo(() => {
+    const byKey = new Map<
+      string,
+      {
+        key: string;
+        sourceDsId: number;
+        targetDsId: number;
+        sourceDsName: string;
+        targetDsName: string;
+        scopeMode: string;
+        tasks: any[];
+      }
+    >();
+    for (const item of tasks) {
+      const k = getMergeGroupKey(item);
+      if (!k) continue;
+      const scopeMode = String(item?.config?.source?.scope_mode || "selected_databases")
+        .trim()
+        .toLowerCase();
+      let g = byKey.get(k);
+      if (!g) {
+        g = {
+          key: k,
+          sourceDsId: item.source_ds_id,
+          targetDsId: item.target_ds_id,
+          sourceDsName: dsNameById.get(item.source_ds_id) || `#${item.source_ds_id}`,
+          targetDsName: dsNameById.get(item.target_ds_id) || `#${item.target_ds_id}`,
+          scopeMode,
+          tasks: [],
+        };
+        byKey.set(k, g);
+      }
+      g.tasks.push(item);
+    }
+    return Array.from(byKey.values())
+      .filter((g) => g.tasks.length >= 2)
+      .sort((a, b) => b.tasks.length - a.tasks.length);
+  }, [tasks, dsNameById, getMergeGroupKey]);
+
+  const mergeAnchorTask = useMemo(() => {
+    if (selectedMergeIds.length === 0) return null;
+    return tasks.find((x) => x.id === selectedMergeIds[0]) || null;
+  }, [tasks, selectedMergeIds]);
+
+  const mergeAnchorKey = useMemo(
+    () => (mergeAnchorTask ? getMergeGroupKey(mergeAnchorTask) : null),
+    [mergeAnchorTask, getMergeGroupKey],
+  );
+
+  // Drop stale selected IDs if tasks reload/delete
+  useEffect(() => {
+    const validIds = new Set(tasks.map((x) => x.id));
+    setSelectedMergeIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [tasks]);
 
   // Step 2: Load namespaces & resources from source DS
   const loadSourceNamespaces = async () => {
@@ -997,6 +1072,24 @@ export const RealtimePage: React.FC = () => {
             </span>
           </div>
           <div className="rt-filter-right">
+            <Tooltip
+              title={
+                selectedMergeIds.length >= 2
+                  ? `合并已选的 ${selectedMergeIds.length} 个同源同目标实时任务为 1 个草稿`
+                  : "勾选 2 个及以上「同源数据源 + 同目标数据源」实时任务即可合并（也可点击下方可合并分组一键全选）"
+              }
+            >
+              <Button
+                size="small"
+                icon={<MergeCellsOutlined />}
+                disabled={selectedMergeIds.length < 2}
+                type={selectedMergeIds.length >= 2 ? "primary" : "default"}
+                ghost={selectedMergeIds.length >= 2}
+                onClick={() => setMergeModalOpen(true)}
+              >
+                合并任务{selectedMergeIds.length > 0 ? ` (${selectedMergeIds.length})` : ""}
+              </Button>
+            </Tooltip>
             <Button size="small" icon={<ReloadOutlined />} onClick={loadAll} loading={loading}>
               {t("common.refresh")}
             </Button>
@@ -1008,13 +1101,124 @@ export const RealtimePage: React.FC = () => {
             </Button>
           </div>
         </div>
+        {(mergeableGroups.length > 0 || selectedMergeIds.length > 0) && (
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "8px 10px",
+              marginBottom: 10,
+              borderRadius: 6,
+              background: "var(--rcdc-surface-subtle, rgba(22, 119, 255, 0.04))",
+              border: "1px solid var(--rcdc-border, rgba(22, 119, 255, 0.16))",
+              fontSize: 12,
+            }}
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              <MergeCellsOutlined style={{ color: "#1677ff" }} />
+              <span style={{ fontWeight: 500 }}>
+                可合并分组（{mergeableGroups.length} 组同源同目标任务，点击一键勾选）：
+              </span>
+              {mergeableGroups.map((g) => {
+                const groupIds = g.tasks.map((x) => x.id);
+                const isGroupSelected =
+                  selectedMergeIds.length === groupIds.length &&
+                  groupIds.every((id) => selectedMergeIds.includes(id));
+                return (
+                  <Tag
+                    key={g.key}
+                    color={isGroupSelected ? "blue" : "default"}
+                    style={{ cursor: "pointer", marginRight: 0 }}
+                    onClick={() => {
+                      if (isGroupSelected) {
+                        setSelectedMergeIds([]);
+                      } else {
+                        setSelectedMergeIds(groupIds);
+                      }
+                    }}
+                  >
+                    {g.sourceDsName} → {g.targetDsName} ·{" "}
+                    {g.scopeMode === "selected_tables" ? "指定表" : "按库正则"}（{g.tasks.length}{" "}
+                    个任务）
+                  </Tag>
+                );
+              })}
+            </div>
+            {selectedMergeIds.length > 0 && (
+              <Space size={6}>
+                <span style={{ color: "var(--rcdc-text-muted)" }}>
+                  已选 {selectedMergeIds.length} 个任务
+                </span>
+                {selectedMergeIds.length >= 2 && (
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<MergeCellsOutlined />}
+                    onClick={() => setMergeModalOpen(true)}
+                  >
+                    去合并
+                  </Button>
+                )}
+                <Button size="small" type="link" onClick={() => setSelectedMergeIds([])}>
+                  清空选择
+                </Button>
+              </Space>
+            )}
+          </div>
+        )}
         <Table
           className="rt-list-table"
           rowKey="id"
           size="small"
           loading={loading}
           dataSource={filteredTasks}
-          scroll={{ x: 1120 }}
+          rowSelection={{
+            selectedRowKeys: selectedMergeIds,
+            onChange: (keys) => {
+              const ids = keys.map((k) => Number(k)).filter((n) => Number.isFinite(n));
+              if (ids.length === 0) {
+                setSelectedMergeIds([]);
+                return;
+              }
+              const first = tasks.find((x) => x.id === ids[0]);
+              const anchor = first ? getMergeGroupKey(first) : null;
+              if (!anchor) {
+                setSelectedMergeIds([]);
+                return;
+              }
+              setSelectedMergeIds(
+                ids.filter((id) => {
+                  const row = tasks.find((x) => x.id === id);
+                  return row && getMergeGroupKey(row) === anchor;
+                }),
+              );
+            },
+            getCheckboxProps: (r: any) => {
+              const rowKey = getMergeGroupKey(r);
+              if (!rowKey) {
+                const isMulti =
+                  Array.isArray(r?.config?.source?.extra_data_source_ids) &&
+                  r.config.source.extra_data_source_ids.length > 0;
+                return {
+                  disabled: true,
+                  title: isMulti
+                    ? "多源分库分表合流任务暂不支持合并"
+                    : "「全部库」同步范围任务无需合并",
+                };
+              }
+              if (mergeAnchorKey && rowKey !== mergeAnchorKey) {
+                return {
+                  disabled: true,
+                  title: "与已选任务的源/目标数据源或范围模式不一致，不可合并",
+                };
+              }
+              return { disabled: false };
+            },
+          }}
+          scroll={{ x: 1180 }}
           pagination={{
             pageSize: 12,
             showSizeChanger: true,
@@ -1066,21 +1270,36 @@ export const RealtimePage: React.FC = () => {
                 },
                 {
                   title: t("realtime.colPipeline"),
-                  width: 148,
+                  width: 178,
                   render: (_: any, r: any) => {
                     const srcDs = dsNameById.get(r.source_ds_id);
                     const tgtDs = dsNameById.get(r.target_ds_id);
-                    const tip =
+                    const dsChain =
                       srcDs || tgtDs
                         ? `${srcDs || `#${r.source_ds_id}`} → ${tgtDs || `#${r.target_ds_id}`}`
                         : undefined;
                     return (
-                      <Tooltip title={tip}>
-                        <span className="rt-pipeline-cell">
-                          <span>{formatEngineLabel(r.source_engine)}</span>
-                          <span className="rt-pipeline-arrow">→</span>
-                          <span>{formatEngineLabel(r.target_engine)}</span>
-                        </span>
+                      <Tooltip title={dsChain}>
+                        <div>
+                          <span className="rt-pipeline-cell">
+                            <span>{formatEngineLabel(r.source_engine)}</span>
+                            <span className="rt-pipeline-arrow">→</span>
+                            <span>{formatEngineLabel(r.target_engine)}</span>
+                          </span>
+                          {dsChain && (
+                            <div
+                              className="rt-sub-meta"
+                              style={{
+                                maxWidth: 164,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {dsChain}
+                            </div>
+                          )}
+                        </div>
                       </Tooltip>
                     );
                   },
@@ -1733,6 +1952,27 @@ export const RealtimePage: React.FC = () => {
               }
             : undefined
         }
+      />
+
+      <RealtimeMergeModal
+        open={mergeModalOpen}
+        projectId={currentProjectId}
+        taskIds={selectedMergeIds}
+        resourceGroups={resourceGroups}
+        onClose={() => setMergeModalOpen(false)}
+        onMerged={(createdTask, summary) => {
+          setMergeModalOpen(false);
+          setSelectedMergeIds([]);
+          message.success(
+            `已生成合并草稿「${createdTask?.name || ""}」（共 ${
+              summary?.selected_table_count || summary?.database_rule_count || 0
+            } 项），原任务未受影响`,
+          );
+          loadAll();
+          if (createdTask?.id) {
+            openEditWizard(createdTask, 5);
+          }
+        }}
       />
     </div>
   );
