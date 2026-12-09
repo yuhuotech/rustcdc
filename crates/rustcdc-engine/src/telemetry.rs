@@ -4,10 +4,15 @@ use rustcdc_protocol::{CheckpointState, TableStage};
 /// Upper cap for displayed ETA (30 days) to avoid nonsensical overflow numbers on near-zero rates.
 const MAX_ETA_SECS: u64 = 30 * 86_400;
 
-/// Hints glibc malloc on Linux GNU targets to return freed heap arena pages back to the OS so
-/// worker RSS drops promptly after memory-intensive phases (e.g. concurrent full snapshot ->
-/// low-memory incremental streaming). Safe no-op on macOS / non-glibc targets.
+/// Returns freed allocator pages back to the OS promptly after memory-intensive phases
+/// (e.g. concurrent full snapshot, binlog catch-up bursts, or periodic resnapshots).
+/// Forces an eager mimalloc segment/page purge (Rust global allocator) and also calls glibc
+/// `malloc_trim(0)` on Linux GNU targets for C-library heaps (`zstd-sys`, `aws-lc-sys`, etc.).
 pub fn release_unused_heap_to_os() {
+    // SAFETY: `mi_collect(true)` is a thread-safe mimalloc API taking a boolean flag with no pointers.
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {

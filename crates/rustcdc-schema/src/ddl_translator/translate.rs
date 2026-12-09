@@ -6,8 +6,7 @@ use super::preprocess::preprocess_mysql_alter_ddl_plan;
 use super::sql_ast::{
     apply_default_expr_to_column, escape_ident, escape_ident_for_engine, extract_column_from_def,
     extract_fallback_ddl_target, format_alter_comment, format_mysql_alter_default,
-    format_postgres_rename_table_sql, is_virtual_generated_column, is_virtual_generated_option,
-    split_object_name, unquote_ident, unwrap_xsync_bit_expr,
+    format_postgres_rename_table_sql, split_object_name, unquote_ident, unwrap_xsync_bit_expr,
 };
 use super::{DdlEventKind, TranslatedDdlOp};
 use crate::mapper::map_column_type;
@@ -301,10 +300,6 @@ fn translate_alter_op(
     );
     match op {
         AlterTableOperation::AddColumn { column_def, .. } => {
-            // Skip VIRTUAL generated columns: MySQL never includes them in binlog TableMapEvent/RowsEvent
-            if is_virtual_generated_column(&column_def) {
-                return;
-            }
             let (col, default_is_sql_null) = extract_column_from_def(&column_def);
             let mapped = map_column_type(
                 EngineType::Mysql,
@@ -334,7 +329,11 @@ fn translate_alter_op(
                         let (null_clause, def_clause) = match target_engine {
                             EngineType::Doris => ("NULL", String::new()),
                             EngineType::Mysql | EngineType::Oceanbase => {
-                                let nc = if col.nullable { "NULL" } else { "NOT NULL" };
+                                let nc = if col.nullable || col.is_generated {
+                                    "NULL"
+                                } else {
+                                    "NOT NULL"
+                                };
                                 let dc = if policy.sync_default_value == DdlAction::AutoApply {
                                     format_mysql_alter_default(&col, default_is_sql_null)
                                 } else {
@@ -432,9 +431,6 @@ fn translate_alter_op(
             options,
             ..
         } => {
-            if options.iter().any(is_virtual_generated_option) {
-                return;
-            }
             let raw_old = unquote_ident(&old_name.value);
             let raw_new = unquote_ident(&new_name.value);
             let old_c = apply_case(&raw_old, case_strategy);
@@ -596,9 +592,6 @@ fn translate_alter_op(
             options,
             ..
         } => {
-            if options.iter().any(is_virtual_generated_option) {
-                return;
-            }
             let raw_name = unquote_ident(&col_name.value);
             let tcol = apply_case(&raw_name, case_strategy);
             let mut col = ColumnSchema::from_raw_type(tcol.clone(), data_type.to_string());

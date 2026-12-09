@@ -252,11 +252,13 @@ pub(super) async fn run_mysql_realtime_pipeline(
     let matched_tables = discover_mysql_tables(&src_mysql, config, &scope_matcher).await?;
     // Batch-fetch estimated rows & data_length in 1 non-locking information_schema query so global
     // snapshot progress & ETA cover PendingSnapshot tables from second 1.
-    let unique_dbs: Vec<String> = matched_tables.iter().map(|(db, _)| db.clone()).collect();
-    let table_estimates = src_mysql
-        .fetch_table_estimates_batch(&unique_dbs)
-        .await
-        .unwrap_or_default();
+    let table_estimates = {
+        let unique_dbs: Vec<String> = matched_tables.iter().map(|(db, _)| db.clone()).collect();
+        src_mysql
+            .fetch_table_estimates_batch(&unique_dbs)
+            .await
+            .unwrap_or_default()
+    };
     // Immediately backfill row/byte estimates onto any resumed checkpoint tables in 1 pass
     // BEFORE the per-table schema init loop so total_bytes is complete from second 0.
     // Reconcile any interrupted `TableStage::Recovering` (mid-Pass-2 restart/crash):
@@ -303,21 +305,21 @@ pub(super) async fn run_mysql_realtime_pipeline(
     // Immediately transition task out of `starting` once source tables are discovered
     // (honor resumed checkpoint phase so incremental restarts never flash `running_snapshot`).
     let init_status = {
-        let cp_snap = checkpoint.lock().await.clone();
-        let st = if cp_snap.phase == TaskPhase::Incremental
+        let phase = checkpoint.lock().await.phase;
+        let st = if phase == TaskPhase::Incremental
             || config.source.read_mode == ReadMode::IncrementalOnly
         {
             "running_incremental"
         } else {
             "running_snapshot"
         };
-        report_runtime_status(
+        report_runtime_status_locked(
             task_id,
             run_id,
             fencing_token,
             st,
             &metrics,
-            &cp_snap,
+            &checkpoint,
             None,
             control_plane,
         )
@@ -449,14 +451,13 @@ pub(super) async fn run_mysql_realtime_pipeline(
             prep_set.abort_all();
             let (exit_status, exit_msg) = stop_exit_status(wal_dir, task_id);
             persist_checkpoint_locked(&checkpoint, &persist_lock, &wal, control_plane).await?;
-            let cp_snap = checkpoint.lock().await.clone();
-            report_runtime_status(
+            report_runtime_status_locked(
                 task_id,
                 run_id,
                 fencing_token,
                 exit_status,
                 &metrics,
-                &cp_snap,
+                &checkpoint,
                 None,
                 control_plane,
             )
@@ -611,7 +612,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
         let new_table_stage =
             initial_stage_for_new_table(config.source.read_mode, is_resumed_incremental);
         let mut newly_scheduled_full_on_inc = false;
-        let cp_snap = {
+        let should_report_init = {
             let mut cp = checkpoint.lock().await;
             let entry = cp.tables.entry(key).or_insert_with(|| {
                 if config.source.read_mode == ReadMode::IncrementalOnly
@@ -650,11 +651,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
                     entry.snapshot_done_bytes = est.data_bytes;
                 }
             }
-            if last_init_report.elapsed() >= Duration::from_secs(5) || ready_count == total_matched {
-                Some(cp.clone())
-            } else {
-                None
-            }
+            last_init_report.elapsed() >= Duration::from_secs(5) || ready_count == total_matched
         };
         if newly_scheduled_full_on_inc {
             info!(
@@ -662,7 +659,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
                 task_id, sdb, stbl
             );
         }
-        if let Some(cp_snap) = cp_snap {
+        if should_report_init {
             last_init_report = Instant::now();
             // Persist initialized source_columns into WAL before streaming begins so restarts
             // across DDLs always have the exact starting column layout (P0-3).
@@ -694,13 +691,13 @@ pub(super) async fn run_mysql_realtime_pipeline(
                     }
                 }
             }
-            report_runtime_status(
+            report_runtime_status_locked(
                 task_id,
                 run_id,
                 fencing_token,
                 init_status,
                 &metrics,
-                &cp_snap,
+                &checkpoint,
                 None,
                 control_plane,
             )
@@ -717,6 +714,11 @@ pub(super) async fn run_mysql_realtime_pipeline(
             }
         }
     }
+    // Release startup-only schema/estimate caches before entering long-lived Phase 1 / Phase 2 loops.
+    drop(prefetched_doris_targets);
+    drop(prep_inputs);
+    drop(table_estimates);
+    drop(auto_repaired_legacy_tables);
 
     // Anchor live Initial/LatestOffset binlog position right AFTER target table initialization so
     // slow CREATE TABLE DDLs don't create T0->T1 schema drift; if multi-table init took > 2s,
@@ -778,6 +780,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
         }
         persist_checkpoint_locked(&checkpoint, &persist_lock, &wal, control_plane).await?;
     }
+    drop(matched_tables);
 
     // 4. Phase 1: Lock-free concurrent chunked snapshot for PendingSnapshot/Snapshotting tables.
     // If the task is already in Incremental phase with live Streaming tables (e.g. restarted mid
@@ -790,15 +793,17 @@ pub(super) async fn run_mysql_realtime_pipeline(
 
     if !pending_keys.is_empty() {
         {
-            let cp_snap = checkpoint.lock().await.clone();
-            metrics.mark_snapshot_started(&cp_snap);
-            report_runtime_status(
+            {
+                let cp = checkpoint.lock().await;
+                metrics.mark_snapshot_started(&cp);
+            }
+            report_runtime_status_locked(
                 task_id,
                 run_id,
                 fencing_token,
                 "running_snapshot",
                 &metrics,
-                &cp_snap,
+                &checkpoint,
                 None,
                 control_plane,
             )
@@ -849,20 +854,20 @@ pub(super) async fn run_mysql_realtime_pipeline(
                         break;
                     }
                     tick_count += 1;
-                    let cp_snap = cp_r.lock().await.clone();
                     if tick_count.is_multiple_of(6) || tick_count == 1 {
+                        let binlog_pos = cp_r.lock().await.binlog.clone();
                         let read_bytes_before = metrics_r.binlog_read_bytes.load(Ordering::Relaxed);
                         let backlog =
-                            probe_mysql_binlog_backlog(&src_r, cp_snap.binlog.as_ref()).await;
+                            probe_mysql_binlog_backlog(&src_r, binlog_pos.as_ref()).await;
                         metrics_r.record_backlog_probe(backlog, read_bytes_before);
                     }
-                    if let Err(e) = report_runtime_status(
+                    if let Err(e) = report_runtime_status_locked(
                         task_id,
                         run_id,
                         fencing_token,
                         "running_snapshot",
                         &metrics_r,
-                        &cp_snap,
+                        &cp_r,
                         None,
                         api_r.as_ref(),
                     )
@@ -957,14 +962,13 @@ pub(super) async fn run_mysql_realtime_pipeline(
         if *stop_rx.borrow() {
             let (exit_status, exit_msg) = stop_exit_status(wal_dir, task_id);
             persist_checkpoint_locked(&checkpoint, &persist_lock, &wal, control_plane).await?;
-            let cp_snap = checkpoint.lock().await.clone();
-            report_runtime_status(
+            report_runtime_status_locked(
                 task_id,
                 run_id,
                 fencing_token,
                 exit_status,
                 &metrics,
-                &cp_snap,
+                &checkpoint,
                 None,
                 control_plane,
             )
@@ -1031,24 +1035,25 @@ pub(super) async fn run_mysql_realtime_pipeline(
         release_unused_heap_to_os();
         checkpoint.lock().await.phase = TaskPhase::Incremental;
         persist_checkpoint_locked(&checkpoint, &persist_lock, &wal, control_plane).await?;
-        let cp_snap = checkpoint.lock().await.clone();
-        report_runtime_status(
+        report_runtime_status_locked(
             task_id,
             run_id,
             fencing_token,
             "running_incremental",
             &metrics,
-            &cp_snap,
+            &checkpoint,
             None,
             control_plane,
         )
         .await?;
         if let Some(api) = control_plane {
-            let pos_desc = cp_snap
-                .binlog
-                .as_ref()
-                .map(|b| format!("{}:{}", b.file, b.pos))
-                .unwrap_or_else(|| "gtid".to_string());
+            let pos_desc = {
+                let cp = checkpoint.lock().await;
+                cp.binlog
+                    .as_ref()
+                    .map(|b| format!("{}:{}", b.file, b.pos))
+                    .unwrap_or_else(|| "gtid".to_string())
+            };
             let phase2_msg = if bg_resume_snapshot_keys.is_empty() {
                 format!("全量初始化完成，已进入实时增量同步阶段 (pos={})", pos_desc)
             } else {
@@ -1068,20 +1073,33 @@ pub(super) async fn run_mysql_realtime_pipeline(
     let buffers: SharedBuffers = Arc::new(Mutex::new(PendingBufferState::default()));
     let row_skip: SharedRowSkip = Arc::new(StdRwLock::new(RowSkipSnapshot::default()));
     {
-        let cp_init = checkpoint.lock().await.clone();
-        sync_row_skip_from_checkpoint(&row_skip, &cp_init);
-        if !bg_resume_snapshot_keys.is_empty() {
-            metrics.mark_snapshot_started(&cp_init);
+        let bg_watermarks: Vec<(String, Option<BinlogPosition>)> = {
+            let cp_init = checkpoint.lock().await;
+            sync_row_skip_from_checkpoint(&row_skip, &cp_init);
+            if !bg_resume_snapshot_keys.is_empty() {
+                metrics.mark_snapshot_started(&cp_init);
+                bg_resume_snapshot_keys
+                    .iter()
+                    .map(|key| {
+                        let wm = cp_init.tables.get(key).and_then(|t| {
+                            t.snapshot_low_watermark
+                                .clone()
+                                .or_else(|| cp_init.binlog.clone())
+                        });
+                        (key.clone(), wm)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !bg_watermarks.is_empty() {
             let mut bstate = buffers.lock().await;
-            for key in &bg_resume_snapshot_keys {
+            for (key, wm) in bg_watermarks {
                 let lkey = key.to_ascii_lowercase();
                 set_table_catching_up(&row_skip, &lkey, true);
-                if let Some(t) = cp_init.tables.get(key) {
-                    if let Some(ref wm) = t.snapshot_low_watermark {
-                        bstate.active_low_watermarks.insert(key.clone(), wm.clone());
-                    } else if let Some(ref gb) = cp_init.binlog {
-                        bstate.active_low_watermarks.insert(key.clone(), gb.clone());
-                    }
+                if let Some(pos) = wm {
+                    bstate.active_low_watermarks.insert(key, pos);
                 }
             }
             sync_row_skip_from_buffers(&row_skip, &bstate);
@@ -1463,11 +1481,10 @@ pub(super) async fn run_mysql_realtime_pipeline(
                     break;
                 }
                 tick_count += 1;
-                // Periodically (~every 5 min) return freed glibc arenas after catch-up bursts / resnapshots.
+                // Periodically (~every 5 min) return freed allocator pages after catch-up bursts / resnapshots.
                 if tick_count % 60 == 0 {
                     release_unused_heap_to_os();
                 }
-                let cp_snap = cp_t.lock().await.clone();
                 let should_probe = if tick_count == 1 {
                     true
                 } else if metrics_t.is_lagging_for_probe() {
@@ -1477,26 +1494,26 @@ pub(super) async fn run_mysql_realtime_pipeline(
                 };
                 if should_probe {
                     let read_bytes_before = metrics_t.binlog_read_bytes.load(Ordering::Relaxed);
-                    let latest_pos = metrics_t
-                        .latest_stream_position()
-                        .or_else(|| {
-                            buffers_t
-                                .try_lock()
-                                .ok()
-                                .and_then(|b| b.latest_pos.clone())
-                        })
-                        .or_else(|| cp_snap.binlog.clone());
+                    let mut latest_pos = metrics_t.latest_stream_position().or_else(|| {
+                        buffers_t
+                            .try_lock()
+                            .ok()
+                            .and_then(|b| b.latest_pos.clone())
+                    });
+                    if latest_pos.is_none() {
+                        latest_pos = cp_t.lock().await.binlog.clone();
+                    }
                     let backlog = probe_mysql_binlog_backlog(&src_t, latest_pos.as_ref()).await;
                     // Always write probe result (including None) so stale non-zero backlog never pins lag forever
                     metrics_t.record_backlog_probe(backlog, read_bytes_before);
                 }
-                if let Err(e) = report_runtime_status(
+                if let Err(e) = report_runtime_status_locked(
                     task_id,
                     run_id,
                     fencing_token,
                     "running_incremental",
                     &metrics_t,
-                    &cp_snap,
+                    &cp_t,
                     None,
                     api_t.as_ref(),
                 )

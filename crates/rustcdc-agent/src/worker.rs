@@ -341,10 +341,12 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
     std::io::stdin()
         .read_to_end(&mut raw)
         .context("failed to read WorkerBootstrapPayload from stdin")?;
-    let payload: WorkerBootstrapPayload =
+    let mut payload: WorkerBootstrapPayload =
         serde_json::from_slice(&raw).context("failed to parse WorkerBootstrapPayload")?;
-    // Zero out raw stdin bytes immediately after deserialization
+    // Zero out and immediately free raw stdin buffer (can be several MB when resuming a
+    // whole-DB checkpoint with hundreds of tables) so it never stays pinned on the async frame.
     raw.fill(0);
+    drop(raw);
 
     info!(
         "Worker started pid={} task_id={} ({}) run_id={} fencing_token={} mode={:?}",
@@ -520,12 +522,15 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
         }
     });
 
-    let res = match &payload.spec {
+    let res = match &mut payload.spec {
         TaskRuntimeSpec::Realtime {
             config,
             initial_checkpoint,
         } => {
             if payload.extra_source_ds.is_empty() {
+                // Move initial_checkpoint out of `payload.spec` instead of cloning so the startup
+                // copy (potentially several MB of saved column schemas) is freed right after init.
+                let initial_cp = initial_checkpoint.take();
                 run_realtime_task(
                     payload.task_id,
                     payload.run_id,
@@ -534,7 +539,7 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
                     &payload.source_ds,
                     &payload.target_ds,
                     config,
-                    initial_checkpoint.clone(),
+                    initial_cp,
                     Some(&api),
                     dyn_rx,
                     stop_rx,
@@ -608,13 +613,15 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
 
                 let extra_ds_ids: Vec<i64> =
                     payload.extra_source_ds.iter().map(|ds| ds.id).collect();
+                let remote_initial_cp = initial_checkpoint.take();
                 let init_agg_cp = build_multi_source_initial_checkpoint(
                     &wal_dir,
                     payload.task_id,
                     payload.fencing_token,
                     &extra_ds_ids,
-                    initial_checkpoint.as_ref(),
+                    remote_initial_cp.as_ref(),
                 );
+                drop(remote_initial_cp);
                 let shared_cp_agg =
                     std::sync::Arc::new(tokio::sync::Mutex::new(init_agg_cp.clone()));
 

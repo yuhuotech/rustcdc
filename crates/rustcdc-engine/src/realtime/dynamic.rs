@@ -135,15 +135,11 @@ pub(super) async fn catchup_single_table_binlog(
                                 } else {
                                     (ev.op, ev.row)
                                 };
-                                let eff_mappings = effective_realtime_table_mappings(
-                                    &cfg_m,
-                                    meta_m.override_cfg.as_ref(),
-                                );
-                                let mapped_base = if !eff_mappings.is_empty() {
+                                let mapped_base = if !meta_m.effective_field_mappings.is_empty() {
                                     let biz_dt = current_biz_date_in_tz(&cfg_m.source.timezone);
                                     apply_field_mappings_with_options(
                                         &filtered_row,
-                                        eff_mappings,
+                                        &meta_m.effective_field_mappings,
                                         &biz_dt,
                                         &BTreeMap::new(),
                                         eff_op == DmlOp::Update || eff_op == DmlOp::Delete,

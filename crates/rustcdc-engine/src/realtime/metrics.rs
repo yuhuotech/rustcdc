@@ -545,7 +545,7 @@ pub(super) async fn probe_mysql_binlog_backlog(
 
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn report_runtime_status(
+fn build_runtime_status_report(
     task_id: i64,
     run_id: i64,
     fencing_token: i64,
@@ -553,11 +553,7 @@ pub(super) async fn report_runtime_status(
     metrics: &SharedMetrics,
     cp: &CheckpointState,
     error_summary: Option<String>,
-    control_plane: Option<&ControlPlaneClient>,
-) -> Result<()> {
-    let Some(api) = control_plane else {
-        return Ok(());
-    };
+) -> TaskStatusReport {
     let live_lag_ms = metrics.compute_live_business_lag_ms(status);
     let (telemetry, per_table_eta, per_table_done_bytes) =
         metrics.build_telemetry(status, cp, live_lag_ms);
@@ -593,7 +589,7 @@ pub(super) async fn report_runtime_status(
         })
         .collect();
 
-    let rep = TaskStatusReport {
+    TaskStatusReport {
         task_id,
         run_id,
         fencing_token,
@@ -610,8 +606,14 @@ pub(super) async fn report_runtime_status(
         error_summary,
         table_statuses,
         telemetry: Some(telemetry),
-    };
-    match api.report_status(&rep).await {
+    }
+}
+
+async fn send_runtime_status_report(
+    rep: &TaskStatusReport,
+    api: &ControlPlaneClient,
+) -> Result<()> {
+    match api.report_status(rep).await {
         Ok(()) => Ok(()),
         Err(ControlPlaneError::FencingRejected(msg)) => Err(anyhow!("FENCING_CONFLICT: {}", msg)),
         Err(e) => {
@@ -620,6 +622,38 @@ pub(super) async fn report_runtime_status(
             Ok(())
         }
     }
+}
+
+/// Builds and sends a runtime status report directly under a brief `checkpoint` lock without
+/// deep-cloning `CheckpointState` (which holds thousands of `SavedColumnSchema` strings for
+/// whole-DB tasks and would otherwise churn megabytes of heap every 5s).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn report_runtime_status_locked(
+    task_id: i64,
+    run_id: i64,
+    fencing_token: i64,
+    status: &str,
+    metrics: &SharedMetrics,
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    error_summary: Option<String>,
+    control_plane: Option<&ControlPlaneClient>,
+) -> Result<()> {
+    let Some(api) = control_plane else {
+        return Ok(());
+    };
+    let rep = {
+        let cp = checkpoint.lock().await;
+        build_runtime_status_report(
+            task_id,
+            run_id,
+            fencing_token,
+            status,
+            metrics,
+            &cp,
+            error_summary,
+        )
+    };
+    send_runtime_status_report(&rep, api).await
 }
 
 pub(super) fn stage_to_str(s: TableStage) -> &'static str {

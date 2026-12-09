@@ -731,8 +731,10 @@ impl MysqlBinlogConsumer {
                     };
 
                     let num_table_cols = rows_ev.num_columns() as usize;
-                    if let Some(sc) = schema.as_ref() {
-                        if !sc.columns.is_empty() && sc.columns.len() != num_table_cols {
+                    let effective_schema = match resolve_binlog_event_schema(schema, num_table_cols)
+                    {
+                        Ok(sc) => sc,
+                        Err(cached_len) => {
                             let cur_file = self.position.file.clone();
                             self.position = tx_acc.safe_checkpoint_position(&self.position);
                             return Err(anyhow!(
@@ -742,10 +744,10 @@ impl MysqlBinlogConsumer {
                                 cur_file,
                                 next_log_pos,
                                 num_table_cols,
-                                sc.columns.len()
+                                cached_len
                             ));
                         }
-                    }
+                    };
                     let before_ordinals: Option<Vec<usize>> =
                         rows_ev.columns_before_image().map(|bits| {
                             (0..num_table_cols)
@@ -799,7 +801,7 @@ impl MysqlBinlogConsumer {
                                 after_ordinals.as_deref(),
                                 num_table_cols,
                                 op,
-                                schema.as_ref(),
+                                effective_schema.as_ref(),
                                 &self.timezone,
                                 retain_before_row,
                             ) {
@@ -953,4 +955,36 @@ impl MysqlBinlogConsumer {
             }
         }
     }
+}
+
+/// Validates and resolves the cached table schema against a binlog RowsEvent column count.
+///
+/// - Oracle MySQL 5.7/8.0 & TXSQL include `VIRTUAL GENERATED` columns in `TableMapEvent`/`RowsEvent`,
+///   so `sc.columns.len() == num_table_cols` hits the fast path directly.
+/// - MariaDB omits `VIRTUAL GENERATED` columns from ROW binlog events; ONLY when removing columns
+///   marked `is_virtual_generated` matches `num_table_cols` exactly do we project them out so
+///   remaining ordinals stay 1:1 aligned.
+/// - Any other mismatch returns `Err(cached_len)` to fail fast instead of misdecoding ordinals.
+pub(crate) fn resolve_binlog_event_schema(
+    schema: Option<TableSchema>,
+    num_table_cols: usize,
+) -> std::result::Result<Option<TableSchema>, usize> {
+    let Some(sc) = schema else {
+        return Ok(None);
+    };
+    if sc.columns.is_empty() || sc.columns.len() == num_table_cols {
+        return Ok(Some(sc));
+    }
+    let non_virtual_cols: Vec<_> = sc
+        .columns
+        .iter()
+        .filter(|c| !c.is_virtual_generated)
+        .cloned()
+        .collect();
+    if non_virtual_cols.len() < sc.columns.len() && non_virtual_cols.len() == num_table_cols {
+        let mut projected = sc;
+        projected.columns = non_virtual_cols;
+        return Ok(Some(projected));
+    }
+    Err(sc.columns.len())
 }

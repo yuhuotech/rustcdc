@@ -430,6 +430,7 @@ pub(super) fn project_realtime_single_table_schema(
             pk_ordinal: None,
             auto_increment: false,
             is_generated: false,
+            is_virtual_generated: false,
             is_identity: false,
             identity_always: false,
         });
@@ -1185,6 +1186,7 @@ pub(super) struct TableRuntimeMeta {
     pub(super) target_schema: TableSchema,
     pub(super) target_is_unique: bool,
     pub(super) override_cfg: Option<TableMappingOverride>,
+    pub(super) effective_field_mappings: Vec<FieldMappingItem>,
     pub(super) row_filter: Option<RowFilterExpr>,
 }
 

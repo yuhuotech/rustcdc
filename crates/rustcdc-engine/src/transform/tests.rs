@@ -113,13 +113,13 @@ fn all_six_transform_expressions_and_realtime_row_matrix_work() {
                 name: "id".into(), raw_column_type: "int".into(), data_type: "int".into(),
                 char_max_len: None, numeric_precision: None, numeric_scale: None, datetime_precision: None,
                 is_unsigned: false, nullable: false, default_value: None, default_is_expr: false,
-                comment: None, is_primary_key: true, pk_ordinal: Some(1), auto_increment: false, is_generated: false, is_identity: false, identity_always: false,
+                comment: None, is_primary_key: true, pk_ordinal: Some(1), auto_increment: false, is_generated: false, is_virtual_generated: false, is_identity: false, identity_always: false,
             },
             rustcdc_schema::ColumnSchema {
                 name: "qty".into(), raw_column_type: "int".into(), data_type: "int".into(),
                 char_max_len: None, numeric_precision: None, numeric_scale: None, datetime_precision: None,
                 is_unsigned: false, nullable: false, default_value: None, default_is_expr: false,
-                comment: None, is_primary_key: false, pk_ordinal: None, auto_increment: false, is_generated: false, is_identity: false, identity_always: false,
+                comment: None, is_primary_key: false, pk_ordinal: None, auto_increment: false, is_generated: false, is_virtual_generated: false, is_identity: false, identity_always: false,
             },
         ],
     };

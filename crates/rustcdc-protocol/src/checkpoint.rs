@@ -185,6 +185,10 @@ pub struct SavedColumnSchema {
     pub datetime_precision: Option<u8>,
     #[serde(default)]
     pub is_unsigned: bool,
+    #[serde(default)]
+    pub is_generated: bool,
+    #[serde(default)]
+    pub is_virtual_generated: bool,
 }
 
 /// Persisted precommitted Doris 2PC transaction recorded BEFORE commit so crash recovery
@@ -284,6 +288,44 @@ pub struct TableCheckpointState {
     pub last_event_ts_ms: Option<i64>,
     #[serde(default)]
     pub last_error: Option<String>,
+}
+
+impl TableCheckpointState {
+    /// Clones everything except `source_columns` and `source_primary_keys` and marks
+    /// `schema_omitted = true`, avoiding thousands of short-lived String allocations when
+    /// building compact wire checkpoints for the control plane.
+    pub fn clone_omitting_schema(&self) -> Self {
+        Self {
+            source_db: self.source_db.clone(),
+            source_table: self.source_table.clone(),
+            target_db: self.target_db.clone(),
+            target_table: self.target_table.clone(),
+            stage: self.stage,
+            completed_chunks: self.completed_chunks.clone(),
+            total_chunks: self.total_chunks,
+            snapshot_plan: self.snapshot_plan.clone(),
+            snapshot_keyset_columns: self.snapshot_keyset_columns.clone(),
+            snapshot_keyset_cursor: self.snapshot_keyset_cursor.clone(),
+            snapshot_low_watermark: self.snapshot_low_watermark.clone(),
+            snapshot_high_watermark: self.snapshot_high_watermark.clone(),
+            snapshot_total_rows: self.snapshot_total_rows,
+            snapshot_done_rows: self.snapshot_done_rows,
+            snapshot_total_bytes: self.snapshot_total_bytes,
+            snapshot_done_bytes: self.snapshot_done_bytes,
+            inc_rows: self.inc_rows,
+            schema_version: self.schema_version,
+            schema_omitted: true,
+            source_columns: Vec::new(),
+            source_primary_keys: Vec::new(),
+            committed_pos: self.committed_pos.clone(),
+            paused_at_pos: self.paused_at_pos.clone(),
+            doris_watermark_value: self.doris_watermark_value.clone(),
+            doris_initial_cutoff: self.doris_initial_cutoff.clone(),
+            source_offset: self.source_offset.clone(),
+            last_event_ts_ms: self.last_event_ts_ms,
+            last_error: self.last_error.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -638,5 +680,85 @@ mod tests {
         let rt: CheckpointState = serde_json::from_str(&raw).unwrap();
         assert!(rt.pending_2pc_committed_any);
         assert_eq!(rt.pending_2pc_txns[0].target_table, "orders");
+    }
+
+    #[test]
+    fn table_checkpoint_clone_omitting_schema_preserves_all_other_fields() {
+        let orig = TableCheckpointState {
+            source_db: "app".to_string(),
+            source_table: "orders".to_string(),
+            target_db: "ods".to_string(),
+            target_table: "orders".to_string(),
+            stage: TableStage::Streaming,
+            completed_chunks: vec![1, 2, 3],
+            total_chunks: 3,
+            snapshot_plan: Some(SnapshotPlanBounds {
+                pk_column: "id".to_string(),
+                min_id: "1".to_string(),
+                max_id: "100".to_string(),
+                step: "50".to_string(),
+                ..Default::default()
+            }),
+            snapshot_keyset_columns: vec!["id".to_string()],
+            snapshot_keyset_cursor: Some(vec!["100".to_string()]),
+            snapshot_low_watermark: Some(BinlogPosition {
+                file: "mysql-bin.000010".to_string(),
+                pos: 120,
+                gtid_set: None,
+            }),
+            snapshot_high_watermark: Some(BinlogPosition {
+                file: "mysql-bin.000010".to_string(),
+                pos: 456,
+                gtid_set: None,
+            }),
+            snapshot_total_rows: 100,
+            snapshot_done_rows: 100,
+            snapshot_total_bytes: 4096,
+            snapshot_done_bytes: 4096,
+            inc_rows: 42,
+            schema_version: 5,
+            schema_omitted: false,
+            source_columns: vec![SavedColumnSchema {
+                name: "id".to_string(),
+                data_type: "bigint".to_string(),
+                column_type: "bigint".to_string(),
+                nullable: false,
+                default_value: None,
+                is_primary_key: true,
+                pk_ordinal: 1,
+                auto_increment: true,
+                comment: Some("pk".to_string()),
+                char_max_len: None,
+                numeric_precision: Some(20),
+                numeric_scale: Some(0),
+                datetime_precision: None,
+                is_unsigned: false,
+                is_generated: false,
+                is_virtual_generated: false,
+            }],
+            source_primary_keys: vec!["id".to_string()],
+            committed_pos: Some(BinlogPosition {
+                file: "mysql-bin.000011".to_string(),
+                pos: 999,
+                gtid_set: None,
+            }),
+            paused_at_pos: None,
+            doris_watermark_value: Some("2026-12-09".to_string()),
+            doris_initial_cutoff: Some("2026-12-01".to_string()),
+            source_offset: Some(serde_json::json!({"lsn": 7})),
+            last_event_ts_ms: Some(1_796_800_000_000),
+            last_error: Some("none".to_string()),
+        };
+
+        let compact = orig.clone_omitting_schema();
+        assert!(compact.schema_omitted);
+        assert!(compact.source_columns.is_empty());
+        assert!(compact.source_primary_keys.is_empty());
+
+        let mut expected = orig.clone();
+        expected.source_columns.clear();
+        expected.source_primary_keys.clear();
+        expected.schema_omitted = true;
+        assert_eq!(compact, expected);
     }
 }

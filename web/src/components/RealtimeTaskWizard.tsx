@@ -130,7 +130,7 @@ const DDL_ITEMS = [
   { key: "drop_table", label: "删除表" },
   { key: "rename_table", label: "重命名表" },
   { key: "truncate_table", label: "清空表" },
-  { key: "add_column", label: "新增列" },
+  { key: "add_column", label: "新增列（含启动自动补齐缺失列）" },
   { key: "drop_column", label: "删除列" },
   { key: "rename_column", label: "重命名列" },
   { key: "modify_column_type", label: "修改列类型" },

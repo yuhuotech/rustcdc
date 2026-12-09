@@ -1408,6 +1408,7 @@ mod tests {
                     is_identity: false,
                     identity_always: false,
                     is_generated: false,
+                    is_virtual_generated: false,
                 },
                 ColumnSchema {
                     name: "status".into(),
@@ -1428,6 +1429,7 @@ mod tests {
                     is_identity: false,
                     identity_always: false,
                     is_generated: false,
+                    is_virtual_generated: false,
                 },
             ],
         };

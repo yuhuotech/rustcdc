@@ -39,6 +39,7 @@ fn decodes_minimal_binlog_row_images_using_sparse_column_ordinals() {
         is_identity: false,
         identity_always: false,
         is_generated: false,
+        is_virtual_generated: false,
     };
     let schema = TableSchema {
         database: "db".into(),
@@ -590,4 +591,41 @@ fn update_omits_before_row_when_not_retained_while_preserving_pk_change_detectio
     assert_eq!(evs_pk_split[0].1.values[0], CellValue::Int(42));
     assert_eq!(evs_pk_split[1].0, DmlOp::Insert);
     assert_eq!(evs_pk_split[1].1.values[0], CellValue::Int(99));
+}
+
+#[test]
+fn resolve_binlog_event_schema_handles_mysql_virtual_cols_and_mariadb_fallback() {
+    use super::super::consumer::resolve_binlog_event_schema;
+    use rustcdc_schema::{ColumnSchema, TableSchema};
+
+    let mut vcol = ColumnSchema::from_raw_type("REF1", "varchar(50)");
+    vcol.is_generated = true;
+    vcol.is_virtual_generated = true;
+
+    let schema = TableSchema {
+        database: "wms_prod".into(),
+        table: "doc_order_header".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("orderNo", "varchar(32)"),
+            vcol,
+            ColumnSchema::from_raw_type("status", "varchar(16)"),
+        ],
+        primary_keys: vec!["orderNo".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+
+    // 1. Oracle MySQL / TXSQL: binlog includes VIRTUAL GENERATED column (3 == 3)
+    let resolved_mysql = resolve_binlog_event_schema(Some(schema.clone()), 3).unwrap().unwrap();
+    assert_eq!(resolved_mysql.columns.len(), 3);
+    assert_eq!(resolved_mysql.columns[1].name, "REF1");
+
+    // 2. MariaDB: binlog omits VIRTUAL GENERATED column (2 == non-virtual count)
+    let resolved_maria = resolve_binlog_event_schema(Some(schema.clone()), 2).unwrap().unwrap();
+    let maria_names: Vec<&str> = resolved_maria.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(maria_names, vec!["orderNo", "status"]);
+
+    // 3. Genuine schema drift (4 cols in binlog vs 3 cached) still fails fast
+    assert_eq!(resolve_binlog_event_schema(Some(schema), 4), Err(3));
 }

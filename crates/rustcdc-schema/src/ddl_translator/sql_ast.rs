@@ -145,13 +145,6 @@ pub(super) fn is_virtual_generated_option(opt: &ColumnOption) -> bool {
     )
 }
 
-pub(super) fn is_virtual_generated_column(column_def: &sqlparser::ast::ColumnDef) -> bool {
-    column_def
-        .options
-        .iter()
-        .any(|opt| is_virtual_generated_option(&opt.option))
-}
-
 pub(super) fn unwrap_xsync_bit_expr(expr: &Expr) -> Option<String> {
     if let Expr::Function(func) = expr {
         if func.name.to_string().eq_ignore_ascii_case("__xsync_bit__") {
@@ -280,6 +273,7 @@ pub(super) fn extract_column_from_def(col_def: &sqlparser::ast::ColumnDef) -> (C
             }
             o if is_any_generated_option(o) => {
                 col.is_generated = true;
+                col.is_virtual_generated = is_virtual_generated_option(o);
             }
             _ => {}
         }

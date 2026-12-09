@@ -55,7 +55,7 @@ fn evolves_source_schema_point_in_time_for_add_drop_rename_modify() {
     assert_eq!(names3, vec!["id", "name", "ext_v2"]);
 }
 #[test]
-fn evolve_source_schema_skips_virtual_generated_column_and_keeps_stored() {
+fn evolve_source_schema_keeps_both_virtual_and_stored_generated_columns() {
     let mut s = TableSchema {
         database: "db1".into(),
         table: "t1".into(),
@@ -68,22 +68,29 @@ fn evolve_source_schema_skips_virtual_generated_column_and_keeps_stored() {
         comment: None,
         table_model: None,
     };
-    assert!(!evolve_source_schema_from_mysql_ddl(
+    // Oracle MySQL 5.7/8.0 & TXSQL DO include VIRTUAL generated columns in binlog row images
+    assert!(evolve_source_schema_from_mysql_ddl(
         &mut s,
         "ALTER TABLE `db1`.`t1` ADD COLUMN `v_total` INT GENERATED ALWAYS AS (price * 2) VIRTUAL",
         "db1"
     ));
     let names: Vec<&str> = s.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, vec!["id", "price"]);
+    assert_eq!(names, vec!["id", "price", "v_total"]);
+    assert!(s.column("v_total").unwrap().is_generated);
+    assert!(s.column("v_total").unwrap().is_virtual_generated);
 
-    // Stored generated column IS present in binlog and must be added
+    // Stored and second virtual generated columns are both preserved with accurate flags
     assert!(evolve_source_schema_from_mysql_ddl(
         &mut s,
         "ALTER TABLE `db1`.`t1` ADD COLUMN `s_total` INT GENERATED ALWAYS AS (price * 2) STORED, ADD COLUMN `v2` INT AS (price + 1) VIRTUAL",
         "db1"
     ));
     let names2: Vec<&str> = s.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names2, vec!["id", "price", "s_total"]);
+    assert_eq!(names2, vec!["id", "price", "v_total", "s_total", "v2"]);
+    assert!(s.column("s_total").unwrap().is_generated);
+    assert!(!s.column("s_total").unwrap().is_virtual_generated);
+    assert!(s.column("v2").unwrap().is_generated);
+    assert!(s.column("v2").unwrap().is_virtual_generated);
 }
 #[test]
 fn preprocesses_collate_charset_zerofill_benign_index_table_options_and_paren_multi_add() {

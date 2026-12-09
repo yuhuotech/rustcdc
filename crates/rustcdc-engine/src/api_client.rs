@@ -487,14 +487,14 @@ impl ControlPlaneClient {
         hash
     }
 
-    /// Strips unchanged `source_columns` from a cloned checkpoint payload for wire upload while
-    /// returning `(newly_sent_entries, active_table_cache_keys)` so cache updates and eviction of
-    /// dropped tables happen ONLY after the HTTP POST succeeds and the server confirms support.
+    /// Builds a compact checkpoint payload for wire upload without deep-cloning unchanged
+    /// `source_columns` / `source_primary_keys`, while returning `(newly_sent_entries,
+    /// active_table_cache_keys)` so cache updates and eviction of dropped tables happen ONLY
+    /// after the HTTP POST succeeds and the server confirms support.
     fn compact_checkpoint_for_wire(
         &self,
         cp: &CheckpointState,
     ) -> (CheckpointState, Vec<(String, u64, u64)>, HashSet<String>) {
-        let mut wire = cp.clone();
         let mut newly_sent: Vec<(String, u64, u64)> = Vec::new();
         let mut active_keys: HashSet<String> = HashSet::new();
         let allow_omit = self.server_supports_schema_merge.load(Ordering::Acquire);
@@ -504,33 +504,71 @@ impl ControlPlaneClient {
             .unwrap_or_else(|e| e.into_inner());
 
         let mut compact_tables = |scope: &str,
-                                  tables: &mut std::collections::BTreeMap<
+                                  src_tables: &std::collections::BTreeMap<
             String,
             rustcdc_protocol::TableCheckpointState,
-        >| {
-            for (k, t) in tables.iter_mut() {
+        >|
+         -> std::collections::BTreeMap<String, rustcdc_protocol::TableCheckpointState> {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, t) in src_tables {
                 let cache_k = format!("{}::{}", scope, k);
                 active_keys.insert(cache_k.clone());
                 if t.source_columns.is_empty() || t.schema_version == 0 {
-                    t.schema_omitted = false;
+                    let mut cloned = t.clone();
+                    cloned.schema_omitted = false;
+                    out.insert(k.clone(), cloned);
                     continue;
                 }
                 let fp = Self::schema_layout_fingerprint(t);
                 if allow_omit && guard.get(&cache_k) == Some(&(t.schema_version, fp)) {
-                    t.source_columns.clear();
-                    t.source_primary_keys.clear();
-                    t.schema_omitted = true;
+                    out.insert(k.clone(), t.clone_omitting_schema());
                 } else {
-                    t.schema_omitted = false;
+                    let mut cloned = t.clone();
+                    cloned.schema_omitted = false;
+                    out.insert(k.clone(), cloned);
                     newly_sent.push((cache_k, t.schema_version, fp));
                 }
             }
+            out
         };
 
-        compact_tables("root", &mut wire.tables);
-        for (sk, shard_cp) in wire.shards.iter_mut() {
-            compact_tables(sk, &mut shard_cp.tables);
+        let tables = compact_tables("root", &cp.tables);
+        let mut shards = std::collections::BTreeMap::new();
+        for (sk, shard_cp) in &cp.shards {
+            shards.insert(
+                sk.clone(),
+                CheckpointState {
+                    task_id: shard_cp.task_id,
+                    fencing_token: shard_cp.fencing_token,
+                    phase: shard_cp.phase,
+                    reset: shard_cp.reset,
+                    binlog: shard_cp.binlog.clone(),
+                    timestamp_filter_ms: shard_cp.timestamp_filter_ms,
+                    pending_2pc_txns: shard_cp.pending_2pc_txns.clone(),
+                    pending_2pc_target_pos: shard_cp.pending_2pc_target_pos.clone(),
+                    pending_2pc_committed_any: shard_cp.pending_2pc_committed_any,
+                    source_offset: shard_cp.source_offset.clone(),
+                    tables: compact_tables(sk, &shard_cp.tables),
+                    shards: std::collections::BTreeMap::new(),
+                    updated_at: shard_cp.updated_at,
+                },
+            );
         }
+        let wire = CheckpointState {
+            task_id: cp.task_id,
+            fencing_token: cp.fencing_token,
+            phase: cp.phase,
+            reset: cp.reset,
+            binlog: cp.binlog.clone(),
+            timestamp_filter_ms: cp.timestamp_filter_ms,
+            pending_2pc_txns: cp.pending_2pc_txns.clone(),
+            pending_2pc_target_pos: cp.pending_2pc_target_pos.clone(),
+            pending_2pc_committed_any: cp.pending_2pc_committed_any,
+            source_offset: cp.source_offset.clone(),
+            tables,
+            shards,
+            updated_at: cp.updated_at,
+        };
         (wire, newly_sent, active_keys)
     }
 
@@ -895,6 +933,8 @@ mod tests {
                     numeric_scale: None,
                     datetime_precision: None,
                     is_unsigned: false,
+                    is_generated: false,
+                    is_virtual_generated: false,
                 }],
                 source_primary_keys: vec!["id".into()],
                 ..Default::default()
@@ -955,6 +995,8 @@ mod tests {
                 numeric_scale: None,
                 datetime_precision: None,
                 is_unsigned: false,
+                is_generated: false,
+                is_virtual_generated: false,
             },
         );
         let (wire_fp, sent_fp, active_fp) = client.compact_checkpoint_for_wire(&cp);

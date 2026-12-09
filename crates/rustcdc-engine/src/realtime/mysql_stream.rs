@@ -177,15 +177,14 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                     );
                 }
             }
-            let cp_snap = checkpoint.lock().await.clone();
             let (exit_status, exit_msg) = stop_exit_status(wal_dir, task_id);
-            report_runtime_status(
+            report_runtime_status_locked(
                 task_id,
                 run_id,
                 fencing_token,
                 exit_status,
                 &metrics,
-                &cp_snap,
+                &checkpoint,
                 None,
                 control_plane,
             )
@@ -691,15 +690,11 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         filtered_row
                                     };
 
-                                    let eff_mappings = effective_realtime_table_mappings(
-                                        &cfg_m,
-                                        meta.override_cfg.as_ref(),
-                                    );
-                                    let mapped_base = if !eff_mappings.is_empty() {
+                                    let mapped_base = if !meta.effective_field_mappings.is_empty() {
                                         let biz_dt = current_biz_date_in_tz(&cfg_m.source.timezone);
                                         apply_field_mappings_with_options(
                                             &effective_row,
-                                            eff_mappings,
+                                            &meta.effective_field_mappings,
                                             &biz_dt,
                                             &BTreeMap::new(),
                                             effective_op == DmlOp::Update
@@ -1095,14 +1090,13 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         if due_cp {
                                             persist_checkpoint_locked(&cp_m, &pl_m, &wal_m, api_m.as_ref())
                                                 .await?;
-                                            let cp_snap = cp_m.lock().await.clone();
-                                            report_runtime_status(
+                                            report_runtime_status_locked(
                                                 task_id,
                                                 run_id,
                                                 fencing_token,
                                                 "running_incremental",
                                                 &metrics_m,
-                                                &cp_snap,
+                                                &cp_m,
                                                 None,
                                                 api_m.as_ref(),
                                             )
@@ -1327,14 +1321,13 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                         "Stopping realtime worker task={} due to fatal policy error: {}",
                         task_id, err_str
                     );
-                    let cp_snap = checkpoint.lock().await.clone();
-                    let _ = report_runtime_status(
+                    let _ = report_runtime_status_locked(
                         task_id,
                         run_id,
                         fencing_token,
                         "failed",
                         &metrics,
-                        &cp_snap,
+                        &checkpoint,
                         Some(err_str.clone()),
                         control_plane,
                     )

@@ -175,6 +175,8 @@ fn load_best_checkpoint_backfills_missing_source_columns_from_same_fencing_wal()
         numeric_scale: None,
         datetime_precision: None,
         is_unsigned: false,
+        is_generated: false,
+        is_virtual_generated: false,
     };
     let mut local_cp = CheckpointState::new(91, 5);
     local_cp.phase = TaskPhase::Incremental;

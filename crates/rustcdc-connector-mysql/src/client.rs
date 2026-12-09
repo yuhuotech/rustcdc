@@ -823,11 +823,12 @@ impl MysqlClient {
             let cmt = row_opt_str(&row, 11);
 
             let extra_upper = extra.to_ascii_uppercase();
-            // MySQL VIRTUAL GENERATED columns are NEVER written to binlog TableMapEvent/RowsEvent;
-            // excluding them keeps schema column ordinals 1:1 aligned with Binlog row images.
-            if extra_upper.contains("VIRTUAL GENERATED") {
-                continue;
-            }
+            // Oracle MySQL 5.7/8.0 & TXSQL DO include VIRTUAL GENERATED columns in Binlog
+            // TableMapEvent/RowsEvent (with computed values when binlog_row_image=FULL), so keep
+            // them in `columns` to preserve 1:1 ordinal alignment and sync their values just like
+            // WeData/InLong. Tag `is_virtual_generated` so MariaDB fallback in `consumer.rs` and
+            // MySQL-target writers can handle them accurately.
+            let is_virtual_gen = extra_upper.contains("VIRTUAL GENERATED");
 
             let mut col = ColumnSchema::from_raw_type(name.clone(), ct);
             if clen.is_some() {
@@ -847,6 +848,7 @@ impl MysqlClient {
             col.default_is_expr = extra_upper.contains("DEFAULT_GENERATED");
             col.auto_increment = extra.to_ascii_lowercase().contains("auto_increment");
             col.is_generated = is_mysql_generated_extra(&extra_upper);
+            col.is_virtual_generated = is_virtual_gen;
             col.comment = cmt;
 
             if let Some(pos) = pk_rows.iter().position(|pk| pk.eq_ignore_ascii_case(&name)) {

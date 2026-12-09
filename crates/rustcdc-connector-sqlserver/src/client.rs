@@ -350,6 +350,7 @@ impl CatalogClient for SqlServerConnector {
                 is_identity,
                 identity_always: false,
                 is_generated: is_computed,
+                is_virtual_generated: false,
             });
         }
 

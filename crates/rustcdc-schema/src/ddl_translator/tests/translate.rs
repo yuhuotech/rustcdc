@@ -190,7 +190,8 @@ fn detects_ghost_cutover_and_evaluates_error_policies() {
         .unwrap()
         .contains("DROP PARTITION IF EXISTS `p202601`"));
 
-    // VIRTUAL generated column ADD COLUMN must be skipped so source binlog ordinals stay intact
+    // VIRTUAL generated column ADD COLUMN must be translated to a regular target column so Doris
+    // receives computed values from MySQL ROW binlog (matching WeData/InLong)
     let virt_ops = translate_mysql_ddl(
         "ALTER TABLE `ec`.`orders` ADD COLUMN `v` INT GENERATED ALWAYS AS (id + 1) VIRTUAL",
         "ec",
@@ -201,7 +202,12 @@ fn detects_ghost_cutover_and_evaluates_error_policies() {
         &policy,
         None,
     );
-    assert!(virt_ops.is_empty());
+    assert_eq!(virt_ops.len(), 1);
+    assert_eq!(virt_ops[0].kind, DdlEventKind::AddColumn);
+    assert_eq!(
+        virt_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods_ec`.`orders` ADD COLUMN `v` INT NULL")
+    );
 
     // Truly unparsed ALTER TABLE returns UnparsedAlter instead of silent Other
     let unparsed_ops = translate_mysql_ddl(
@@ -261,7 +267,7 @@ fn translates_alter_ddl_for_postgres_with_double_quotes_and_alter_column_type() 
 fn handles_virtual_expr_with_stored_word_doris_modify_key_and_change_col_without_rename() {
     let policy = DdlPolicyConfig::default();
 
-    // 1. VIRTUAL column whose expression contains literal "STORED" must STILL be skipped (AST match)
+    // 1. VIRTUAL column whose expression contains literal "STORED" translates cleanly to Doris ADD COLUMN
     let v_ops = translate_mysql_ddl(
         "ALTER TABLE `ec`.`orders` ADD COLUMN `v_flag` VARCHAR(32) GENERATED ALWAYS AS (CONCAT(status, '_STORED')) VIRTUAL",
         "ec",
@@ -272,9 +278,14 @@ fn handles_virtual_expr_with_stored_word_doris_modify_key_and_change_col_without
         &policy,
         None,
     );
-    assert!(v_ops.is_empty(), "ops={:?}", v_ops);
+    assert_eq!(v_ops.len(), 1, "ops={:?}", v_ops);
+    assert_eq!(v_ops[0].kind, DdlEventKind::AddColumn);
+    assert_eq!(
+        v_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` ADD COLUMN `v_flag` VARCHAR(128) NULL")
+    );
 
-    // 2. ModifyColumn / ChangeColumn on VIRTUAL generated column must also be skipped
+    // 2. ModifyColumn / ChangeColumn on VIRTUAL generated column also translates cleanly for Doris
     let v_mod = translate_mysql_ddl(
         "ALTER TABLE `ec`.`orders` MODIFY COLUMN `v_flag` VARCHAR(64) AS (CONCAT(status, '_STORED')) VIRTUAL, CHANGE COLUMN `v_old` `v_new` INT AS (id + 1) VIRTUAL",
         "ec",
@@ -285,7 +296,10 @@ fn handles_virtual_expr_with_stored_word_doris_modify_key_and_change_col_without
         &policy,
         None,
     );
-    assert!(v_mod.is_empty(), "ops={:?}", v_mod);
+    assert_eq!(v_mod.len(), 3, "ops={:?}", v_mod);
+    assert_eq!(v_mod[0].kind, DdlEventKind::ModifyColumn);
+    assert_eq!(v_mod[1].kind, DdlEventKind::RenameColumn);
+    assert_eq!(v_mod[2].kind, DdlEventKind::ModifyColumn);
 
     // 3. Doris MODIFY COLUMN on a KEY column must emit `KEY` keyword
     let key_ops = translate_mysql_ddl_with_context(

@@ -10,6 +10,8 @@ Environment="RUSTCDC_NODE_KEY=replace-with-node-key"
 Environment="RUSTCDC_NODE_SECRET=replace-with-node-secret"
 Environment="RUSTCDC_MAX_SLOTS=24"
 Environment="RUSTCDC_WAL_DIR=/var/lib/rustcdc/wal"
+Environment="MIMALLOC_PURGE_DELAY=1000"
+Environment="MALLOC_ARENA_MAX=2"
 ExecStart=/usr/local/bin/rustcdc agent
 Restart=always
 RestartSec=5

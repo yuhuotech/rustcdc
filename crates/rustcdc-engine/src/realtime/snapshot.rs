@@ -185,9 +185,9 @@ pub(super) async fn prepare_table_meta_with_cache(
         }
     };
 
-    let eff_mappings = effective_realtime_table_mappings(config, override_cfg.as_ref());
+    let eff_mappings = effective_realtime_table_mappings(config, override_cfg.as_ref()).to_vec();
     let ddl_schema = if !eff_mappings.is_empty() {
-        project_realtime_single_table_schema(&source_schema, eff_mappings)
+        project_realtime_single_table_schema(&source_schema, &eff_mappings)
     } else {
         source_schema.clone()
     };
@@ -334,6 +334,24 @@ pub(super) async fn prepare_table_meta_with_cache(
         ));
     }
 
+    let target_schema = if target_existed_before_init {
+        reconcile_existing_target_columns(
+            EngineType::Mysql,
+            target_ds.engine_type,
+            sink,
+            &source_schema,
+            &ddl_schema,
+            target_schema,
+            &eff_mappings,
+            override_cfg.as_ref(),
+            config,
+            adv,
+        )
+        .await?
+    } else {
+        target_schema
+    };
+
     let target_is_unique = target_schema.is_doris_unique();
 
     Ok((
@@ -346,6 +364,7 @@ pub(super) async fn prepare_table_meta_with_cache(
             target_schema,
             target_is_unique,
             override_cfg,
+            effective_field_mappings: eff_mappings,
             row_filter,
         },
         target_existed_before_init,
@@ -596,11 +615,7 @@ pub(super) async fn snapshot_single_table(
                         metrics_b.rows_read.fetch_add(count, Ordering::Relaxed);
                         let mut events = Vec::with_capacity(batch.len());
                         let now_ms = Utc::now().timestamp_millis();
-                        let eff_mappings = effective_realtime_table_mappings(
-                            &cfg_b,
-                            meta_b.override_cfg.as_ref(),
-                        );
-                        let apply_mappings = !eff_mappings.is_empty();
+                        let apply_mappings = !meta_b.effective_field_mappings.is_empty();
                         let biz_dt = if apply_mappings {
                             current_biz_date_in_tz(&cfg_b.source.timezone)
                         } else {
@@ -611,7 +626,7 @@ pub(super) async fn snapshot_single_table(
                             let mapped_base = if apply_mappings {
                                 apply_field_mappings(
                                     &row,
-                                    eff_mappings,
+                                    &meta_b.effective_field_mappings,
                                     &biz_dt,
                                     &empty_params,
                                 )?
@@ -965,11 +980,7 @@ pub(super) async fn snapshot_single_table(
                         metrics_b.rows_read.fetch_add(count, Ordering::Relaxed);
                         let mut events = Vec::with_capacity(batch.len());
                         let now_ms = Utc::now().timestamp_millis();
-                        let eff_mappings = effective_realtime_table_mappings(
-                            &cfg_b,
-                            meta_b.override_cfg.as_ref(),
-                        );
-                        let apply_mappings = !eff_mappings.is_empty();
+                        let apply_mappings = !meta_b.effective_field_mappings.is_empty();
                         let biz_dt = if apply_mappings {
                             current_biz_date_in_tz(&cfg_b.source.timezone)
                         } else {
@@ -980,7 +991,7 @@ pub(super) async fn snapshot_single_table(
                             let mapped_base = if apply_mappings {
                                 apply_field_mappings(
                                     &row,
-                                    eff_mappings,
+                                    &meta_b.effective_field_mappings,
                                     &biz_dt,
                                     &empty_params,
                                 )?

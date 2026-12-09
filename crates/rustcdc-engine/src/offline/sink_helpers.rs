@@ -522,6 +522,7 @@ pub(crate) fn project_schema_for_mappings(
             pk_ordinal: None,
             auto_increment: false,
             is_generated: false,
+            is_virtual_generated: false,
             is_identity: false,
             identity_always: false,
         });

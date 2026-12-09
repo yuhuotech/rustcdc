@@ -137,10 +137,9 @@ pub(super) async fn prepare_doris_watermark_table_meta(
             adv.doris_replication_num
         }
     };
-    let ddl_schema = if config.task_type == TaskType::SingleTable
-        && !config.target.field_mappings.is_empty()
-    {
-        project_realtime_single_table_schema(&src_schema, &config.target.field_mappings)
+    let effective_mappings = effective_realtime_table_mappings(config, override_cfg.as_ref()).to_vec();
+    let ddl_schema = if !effective_mappings.is_empty() {
+        project_realtime_single_table_schema(&src_schema, &effective_mappings)
     } else {
         src_schema.clone()
     };
@@ -173,29 +172,37 @@ pub(super) async fn prepare_doris_watermark_table_meta(
     };
     let built = build_create_table_ddl(&ddl_schema, &create_opts);
     let allow_create = config.runtime.ddl_policy.create_table == DdlAction::AutoApply;
-    let target_schema = match sink_client {
+    let (target_schema, target_existed) = match sink_client {
         RealtimeSinkClient::Mysql(mc) => {
+            let mut existed = true;
             if allow_create {
                 mc.ensure_database(&tdb).await?;
-                mc.execute_sql(&built.ddl).await?;
+                if mc.introspect_table_schema(&tdb, &ttbl).await.is_err() {
+                    existed = false;
+                    mc.execute_sql(&built.ddl).await?;
+                }
             }
-            mc.introspect_table_schema(&tdb, &ttbl).await?
+            (mc.introspect_table_schema(&tdb, &ttbl).await?, existed)
         }
         RealtimeSinkClient::Doris { sql: dc, .. } => {
+            let mut existed = true;
             if allow_create {
                 dc.ensure_database(&tdb).await?;
                 if !dc.table_exists(&tdb, &ttbl).await? {
+                    existed = false;
                     dc.execute_sql(&built.ddl).await?;
                 }
             }
-            dc.introspect_table_schema(&tdb, &ttbl).await?
+            (dc.introspect_table_schema(&tdb, &ttbl).await?, existed)
         }
         RealtimeSinkClient::Generic { catalog, .. } => {
             let res = rustcdc_protocol::ResourceId::new(&tdb, &ttbl);
-            if allow_create {
+            let pre_existing = catalog.introspect_schema(&res).await.ok();
+            let existed = pre_existing.as_ref().is_some_and(|s| !s.columns.is_empty());
+            if allow_create && !existed {
                 let _ = catalog.ensure_resource(&res, &ddl_schema, &create_opts).await;
             }
-            catalog
+            let sc = catalog
                 .introspect_schema(&res)
                 .await
                 .unwrap_or_else(|_| TableSchema {
@@ -206,8 +213,26 @@ pub(super) async fn prepare_doris_watermark_table_meta(
                     unique_keys: Vec::new(),
                     comment: None,
                     table_model: None,
-                })
+                });
+            (sc, existed)
         }
+    };
+    let target_schema = if target_existed {
+        reconcile_existing_target_columns(
+            EngineType::Doris,
+            target_ds.engine_type,
+            sink_client,
+            &src_schema,
+            &ddl_schema,
+            target_schema,
+            &effective_mappings,
+            override_cfg.as_ref(),
+            config,
+            adv,
+        )
+        .await?
+    } else {
+        target_schema
     };
     let target_is_unique = target_schema.is_doris_unique();
     let effective_append = config.target.write_mode == WriteMode::Append
@@ -270,6 +295,7 @@ pub(super) async fn prepare_doris_watermark_table_meta(
         target_schema,
         target_is_unique,
         override_cfg,
+        effective_field_mappings: effective_mappings,
         row_filter: None,
     })
 }
@@ -408,14 +434,13 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                         let _ = stop_tx_hb.send(true);
                         break;
                     }
-                    let cp_snap = cp_hb.lock().await.clone();
-                    if let Err(e) = report_runtime_status(
+                    if let Err(e) = report_runtime_status_locked(
                         task_id,
                         run_id,
                         fencing_token,
                         "running_incremental",
                         &metrics_hb,
-                        &cp_snap,
+                        &cp_hb,
                         None,
                         Some(api),
                     )
@@ -571,14 +596,13 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
             }
             let (exit_status, exit_msg) = stop_exit_status(wal_dir, task_id);
             persist_checkpoint_locked(&checkpoint, &persist_lock, &wal, control_plane).await?;
-            let cp_snap = checkpoint.lock().await.clone();
-            report_runtime_status(
+            report_runtime_status_locked(
                 task_id,
                 run_id,
                 fencing_token,
                 exit_status,
                 &metrics,
-                &cp_snap,
+                &checkpoint,
                 None,
                 control_plane,
             )
@@ -784,8 +808,7 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                                 .rows_read
                                 .fetch_add(batch.len() as u64, Ordering::Relaxed);
                             let now_ms = Utc::now().timestamp_millis();
-                            let apply_mappings = cfg_b.task_type == TaskType::SingleTable
-                                && !cfg_b.target.field_mappings.is_empty();
+                            let apply_mappings = !meta_b.effective_field_mappings.is_empty();
                             let biz_dt = if apply_mappings {
                                 current_biz_date_in_tz(&cfg_b.source.timezone)
                             } else {
@@ -797,7 +820,7 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                                 let mapped_base = if apply_mappings {
                                     apply_field_mappings(
                                         &r,
-                                        &cfg_b.target.field_mappings,
+                                        &meta_b.effective_field_mappings,
                                         &biz_dt,
                                         &empty_params,
                                     )?
@@ -939,14 +962,13 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                 entry.last_event_ts_ms = Some(Utc::now().timestamp_millis());
             }
             persist_checkpoint_locked(&checkpoint, &persist_lock, &wal, control_plane).await?;
-            let cp_snap = checkpoint.lock().await.clone();
-            report_runtime_status(
+            report_runtime_status_locked(
                 task_id,
                 run_id,
                 fencing_token,
                 "running_incremental",
                 &metrics,
-                &cp_snap,
+                &checkpoint,
                 None,
                 control_plane,
             )

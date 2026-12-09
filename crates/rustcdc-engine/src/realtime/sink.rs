@@ -926,7 +926,11 @@ async fn write_events_to_target_inner(
                 .as_ref()
                 .map(|o| o.excluded_columns.len())
                 .unwrap_or(0);
-            let expected_full_cols = meta.source_schema.columns.len().saturating_sub(excl_cnt);
+            let expected_full_cols = if !meta.effective_field_mappings.is_empty() {
+                meta.effective_field_mappings.len()
+            } else {
+                meta.source_schema.columns.len().saturating_sub(excl_cnt)
+            };
             if meta.target_schema.table_model.as_deref() == Some("UNIQUE_MOR")
                 && effective_mode == WriteMode::Upsert
                 && doris_rows

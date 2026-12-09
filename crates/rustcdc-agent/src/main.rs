@@ -1,3 +1,9 @@
+// Use mimalloc as Rust's global allocator (`default-features = false`, leaving libc malloc untouched)
+// so freed pages from bursty snapshot/binlog allocations are purged back to the OS via madvise
+// instead of staying pinned in fragmented glibc heap arenas.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use rustcdc_agent::{manager, resolve_runtime_worker_threads, worker};

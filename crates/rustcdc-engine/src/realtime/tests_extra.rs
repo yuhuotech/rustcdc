@@ -175,6 +175,7 @@ fn realtime_reconcile_pairs_build_metadata_target_where_for_merged_shards() {
         },
         target_is_unique: true,
         override_cfg: None,
+        effective_field_mappings: vec![],
         row_filter: None,
     };
     let mut cfg: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
@@ -1262,4 +1263,149 @@ fn startup_timestamp_fast_forward_ignores_pre_cutoff_lag_and_chunk_eo_labels_are
     assert_eq!(chunk0, chunk0_replay);
     assert_ne!(chunk0, none_chunk);
     assert_ne!(chunk0, chunk1);
+}
+
+#[test]
+fn startup_missing_columns_detection_and_per_table_field_mappings_work() {
+    let mut cfg: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+        "task_type": "whole_db",
+        "source": { "engine_type": "mysql", "data_source_id": 10 },
+        "target": { "engine_type": "doris", "data_source_id": 2 }
+    }))
+    .unwrap();
+    cfg.target.system_metadata.enabled = true;
+    cfg.target.system_metadata.include_processing_time = true;
+    cfg.target.system_metadata.processing_time_column = "processing_time_wedata_di".into();
+
+    let adv = EffectiveAdvancedParams::default();
+    let src_schema = TableSchema {
+        database: "wms_prod".into(),
+        table: "doc_order_header".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("order_no", "varchar(64)"),
+            ColumnSchema::from_raw_type("new_col", "varchar(128)"),
+            ColumnSchema::from_raw_type("ignored_col", "text"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let tgt_schema = TableSchema {
+        database: "ods_wms".into(),
+        table: "doc_order_header".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("order_no", "varchar(192)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("UNIQUE".into()),
+    };
+
+    // 1. Default auto-mapping detects both missing business col and missing system metadata col,
+    //    while honoring excluded_columns and column_type_overrides.
+    let ov_excl = TableMappingOverride {
+        source_db: "wms_prod".into(),
+        source_table: "doc_order_header".into(),
+        target_db: None,
+        target_table: None,
+        custom_primary_keys: vec![],
+        column_type_overrides: BTreeMap::from([("new_col".into(), "STRING".into())]),
+        excluded_columns: vec!["ignored_col".into()],
+        buckets: None,
+        where_filter: None,
+        custom_sql: None,
+        custom_sql_pk_column: None,
+        field_mappings: vec![],
+    };
+    let missing = compute_missing_target_columns(
+        EngineType::Mysql,
+        EngineType::Doris,
+        &src_schema,
+        &src_schema,
+        &tgt_schema,
+        &[],
+        Some(&ov_excl),
+        &cfg,
+        &adv,
+    )
+    .unwrap();
+    let names: Vec<&str> = missing.iter().map(|c| c.target_column.as_str()).collect();
+    assert_eq!(names, vec!["new_col", "processing_time_wedata_di"]);
+    assert_eq!(missing[0].sql_type, "STRING");
+    assert_eq!(
+        build_add_missing_column_sql(EngineType::Doris, "ods_wms", "doc_order_header", &missing[0]),
+        "ALTER TABLE `ods_wms`.`doc_order_header` ADD COLUMN `new_col` STRING NULL"
+    );
+
+    // 2. Per-table override field_mappings (whole_db) supports rename + subset + target_type
+    let ov_mapped = TableMappingOverride {
+        field_mappings: vec![
+            FieldMappingItem {
+                source_column: Some("id".into()),
+                source_type: Some("bigint".into()),
+                constant_expr: None,
+                target_column: "id".into(),
+                target_type: None,
+                transform: None,
+            },
+            FieldMappingItem {
+                source_column: Some("order_no".into()),
+                source_type: Some("varchar(64)".into()),
+                constant_expr: None,
+                target_column: "order_code".into(),
+                target_type: Some("VARCHAR(256)".into()),
+                transform: None,
+            },
+        ],
+        ..ov_excl.clone()
+    };
+    let eff = effective_realtime_table_mappings(&cfg, Some(&ov_mapped));
+    assert_eq!(eff.len(), 2);
+    let ddl_schema = project_realtime_single_table_schema(&src_schema, eff);
+    let missing_mapped = compute_missing_target_columns(
+        EngineType::Mysql,
+        EngineType::Doris,
+        &src_schema,
+        &ddl_schema,
+        &tgt_schema,
+        eff,
+        Some(&ov_mapped),
+        &cfg,
+        &adv,
+    )
+    .unwrap();
+    let mapped_names: Vec<&str> = missing_mapped
+        .iter()
+        .map(|c| c.target_column.as_str())
+        .collect();
+    assert_eq!(mapped_names, vec!["order_code", "processing_time_wedata_di"]);
+    assert_eq!(missing_mapped[0].sql_type, "VARCHAR(256)");
+
+    // 3. Explicit mapping referencing a non-existent source column fails fast with FATAL_POLICY_ERROR
+    let bad_mappings = vec![FieldMappingItem {
+        source_column: Some("does_not_exist".into()),
+        source_type: None,
+        constant_expr: None,
+        target_column: "x".into(),
+        target_type: None,
+        transform: None,
+    }];
+    let err = compute_missing_target_columns(
+        EngineType::Mysql,
+        EngineType::Doris,
+        &src_schema,
+        &project_realtime_single_table_schema(&src_schema, &bad_mappings),
+        &tgt_schema,
+        &bad_mappings,
+        None,
+        &cfg,
+        &adv,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("FATAL_POLICY_ERROR"));
+    assert!(err.to_string().contains("does_not_exist"));
 }

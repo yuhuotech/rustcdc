@@ -10,6 +10,8 @@ Environment="RUSTCDC_DATABASE_URL=sqlite:///var/lib/rustcdc/meta.db"
 Environment="RUSTCDC_MASTER_KEY=change-me-to-a-strong-random-master-key"
 Environment="RUSTCDC_PUBLIC_URL=http://127.0.0.1:8080"
 Environment="RUSTCDC_WAL_DIR=/var/lib/rustcdc/wal"
+Environment="MIMALLOC_PURGE_DELAY=1000"
+Environment="MALLOC_ARENA_MAX=2"
 ExecStart=/usr/local/bin/rustcdc server
 Restart=always
 RestartSec=5

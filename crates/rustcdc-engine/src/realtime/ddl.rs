@@ -22,11 +22,309 @@ pub(super) fn is_idempotent_ddl_replay_error(kind: &DdlEventKind, err_msg: &str)
 
 
 pub(super) fn escape_sql_ident_for_engine(name: &str, engine: EngineType) -> String {
-    if engine == EngineType::Postgres {
+    if matches!(engine, EngineType::Postgres | EngineType::Kingbase) {
         format!("\"{}\"", name.replace('"', "\"\""))
     } else {
         format!("`{}`", name.replace('`', "``"))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MissingTargetColumn {
+    pub(super) target_column: String,
+    pub(super) sql_type: String,
+    pub(super) comment: Option<String>,
+}
+
+/// Validates explicit field mappings against `source_schema` and computes every expected target
+/// column (mapped business columns + enabled system metadata columns) missing from `target_schema`.
+pub(super) fn compute_missing_target_columns(
+    source_engine: EngineType,
+    target_engine: EngineType,
+    source_schema: &TableSchema,
+    ddl_schema: &TableSchema,
+    target_schema: &TableSchema,
+    effective_mappings: &[FieldMappingItem],
+    override_cfg: Option<&TableMappingOverride>,
+    config: &RealtimeTaskConfig,
+    adv: &EffectiveAdvancedParams,
+) -> Result<Vec<MissingTargetColumn>> {
+    // 1. Fail fast if an explicit field mapping references a source column that does not exist.
+    if !effective_mappings.is_empty() {
+        let missing_src: Vec<&str> = effective_mappings
+            .iter()
+            .filter(|m| m.constant_expr.as_deref().map(str::trim).unwrap_or("").is_empty())
+            .filter_map(|m| m.source_column.as_deref().map(str::trim))
+            .filter(|sc| !sc.is_empty() && source_schema.column(sc).is_none())
+            .collect();
+        if !missing_src.is_empty() {
+            return Err(anyhow!(
+                "{} 字段映射校验失败：源表 {}.{} 不存在映射引用的源字段 {:?}（请在「字段映射」中修正或移除）",
+                FATAL_POLICY_PREFIX,
+                source_schema.database,
+                source_schema.table,
+                missing_src
+            ));
+        }
+    }
+
+    let excluded: &[String] = override_cfg
+        .map(|o| o.excluded_columns.as_slice())
+        .unwrap_or(&[]);
+    let type_overrides = override_cfg.map(|o| &o.column_type_overrides);
+
+    let mut expected: Vec<MissingTargetColumn> = Vec::new();
+    let mut seen_lower: HashSet<String> = HashSet::new();
+
+    for col in &ddl_schema.columns {
+        if excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&col.name)) {
+            continue;
+        }
+        let target_col = apply_case(&col.name, config.target.case_strategy);
+        let low = target_col.to_ascii_lowercase();
+        if !seen_lower.insert(low) {
+            continue;
+        }
+        let mapping_ty = effective_mappings
+            .iter()
+            .find(|m| {
+                m.target_column.eq_ignore_ascii_case(&col.name)
+                    || m.target_column.eq_ignore_ascii_case(&target_col)
+            })
+            .and_then(|m| m.target_type.as_deref())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+        let override_ty = mapping_ty.or_else(|| {
+            type_overrides.and_then(|ov| {
+                ov.iter()
+                    .find(|(k, _)| {
+                        k.eq_ignore_ascii_case(&col.name) || k.eq_ignore_ascii_case(&target_col)
+                    })
+                    .map(|(_, v)| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+        });
+        let sql_type = override_ty.unwrap_or_else(|| {
+            map_column_type(
+                source_engine,
+                target_engine,
+                col,
+                false,
+                adv.timestamp_precision,
+            )
+            .sql_type
+        });
+        expected.push(MissingTargetColumn {
+            target_column: target_col,
+            sql_type,
+            comment: col.comment.clone(),
+        });
+    }
+
+    let sys = &config.target.system_metadata;
+    if sys.enabled {
+        let ts_ty = if matches!(target_engine, EngineType::Postgres | EngineType::Kingbase) {
+            "TIMESTAMP(6)"
+        } else {
+            "DATETIME(6)"
+        };
+        let mut push_sys = |raw_name: &str, sql_type: &str, cmt: &str| {
+            let tcol = apply_case(raw_name, config.target.case_strategy);
+            if seen_lower.insert(tcol.to_ascii_lowercase()) {
+                expected.push(MissingTargetColumn {
+                    target_column: tcol,
+                    sql_type: sql_type.to_string(),
+                    comment: Some(cmt.to_string()),
+                });
+            }
+        };
+        if sys.include_processing_time {
+            let pcol = if sys.processing_time_column.trim().is_empty() {
+                "processing_time_wedata_di"
+            } else {
+                sys.processing_time_column.trim()
+            };
+            push_sys(pcol, ts_ty, "RustCDC processing time");
+        }
+        if sys.include_op_type {
+            push_sys("__op_type__", "VARCHAR(16)", "RustCDC DML operation type");
+        }
+        if sys.include_event_time {
+            push_sys("__event_time__", ts_ty, "RustCDC source event time");
+        }
+        if sys.include_source_db {
+            push_sys("__src_db__", "VARCHAR(128)", "RustCDC source database");
+        }
+        if sys.include_source_table {
+            push_sys("__src_table__", "VARCHAR(128)", "RustCDC source table");
+        }
+        if sys.include_source_ds_id {
+            push_sys("__src_ds_id__", "BIGINT", "RustCDC source data source id");
+        }
+    }
+
+    Ok(expected
+        .into_iter()
+        .filter(|col| target_schema.column(&col.target_column).is_none())
+        .collect())
+}
+
+pub(super) fn build_add_missing_column_sql(
+    target_engine: EngineType,
+    target_db: &str,
+    target_table: &str,
+    col: &MissingTargetColumn,
+) -> String {
+    let target_fq = format!(
+        "{}.{}",
+        escape_sql_ident_for_engine(target_db, target_engine),
+        escape_sql_ident_for_engine(target_table, target_engine)
+    );
+    let col_ident = escape_sql_ident_for_engine(&col.target_column, target_engine);
+    if matches!(target_engine, EngineType::Postgres | EngineType::Kingbase) {
+        format!(
+            "ALTER TABLE {} ADD COLUMN {} {}",
+            target_fq, col_ident, col.sql_type
+        )
+    } else {
+        let cmt = col
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" COMMENT '{}'", s.replace('\\', "\\\\").replace('\'', "''")))
+            .unwrap_or_default();
+        format!(
+            "ALTER TABLE {} ADD COLUMN {} {} NULL{}",
+            target_fq, col_ident, col.sql_type, cmt
+        )
+    }
+}
+
+/// Reconciles an already-existing relational/columnar target table against expected mapped columns
+/// at task startup:
+/// - When `ddl_policy.add_column == AutoApply`, automatically executes `ALTER TABLE ADD COLUMN`
+///   for every missing column and returns the refreshed `TableSchema`.
+/// - Otherwise fails fast with `FATAL_POLICY_ERROR` listing the exact unmapped/missing columns.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reconcile_existing_target_columns(
+    source_engine: EngineType,
+    target_engine: EngineType,
+    sink: &RealtimeSinkClient,
+    source_schema: &TableSchema,
+    ddl_schema: &TableSchema,
+    target_schema: TableSchema,
+    effective_mappings: &[FieldMappingItem],
+    override_cfg: Option<&TableMappingOverride>,
+    config: &RealtimeTaskConfig,
+    adv: &EffectiveAdvancedParams,
+) -> Result<TableSchema> {
+    if !matches!(
+        target_engine,
+        EngineType::Doris
+            | EngineType::Mysql
+            | EngineType::Oceanbase
+            | EngineType::Postgres
+            | EngineType::Kingbase
+    ) || target_schema.columns.is_empty()
+    {
+        return Ok(target_schema);
+    }
+
+    let missing = compute_missing_target_columns(
+        source_engine,
+        target_engine,
+        source_schema,
+        ddl_schema,
+        &target_schema,
+        effective_mappings,
+        override_cfg,
+        config,
+        adv,
+    )?;
+    if missing.is_empty() {
+        return Ok(target_schema);
+    }
+
+    let missing_names: Vec<&str> = missing.iter().map(|c| c.target_column.as_str()).collect();
+    if config.runtime.ddl_policy.add_column != DdlAction::AutoApply {
+        return Err(anyhow!(
+            "{} 字段映射校验失败：目标表 {}.{} 缺少 {} 个映射字段 {:?}（请在「字段映射」中移除/修改映射，或开启 DDL「新增列 → 自动同步」自动补齐）",
+            FATAL_POLICY_PREFIX,
+            target_schema.database,
+            target_schema.table,
+            missing_names.len(),
+            missing_names
+        ));
+    }
+
+    info!(
+        "Startup schema alignment: target {}.{} is missing {} mapped column(s) {:?}; auto-adding via add_column=auto_apply",
+        target_schema.database,
+        target_schema.table,
+        missing_names.len(),
+        missing_names
+    );
+    for col in &missing {
+        let add_sql = build_add_missing_column_sql(
+            target_engine,
+            &target_schema.database,
+            &target_schema.table,
+            col,
+        );
+        if let Err(e) =
+            execute_ddl_on_sink(sink, &target_schema.database, &target_schema.table, &add_sql).await
+        {
+            let err_s = format!("{:#}", e);
+            if !is_idempotent_ddl_replay_error(&DdlEventKind::AddColumn, &err_s) {
+                return Err(anyhow!(
+                    "{} 自动补齐目标表 {}.{} 缺失列 `{}` 失败: {} | SQL: {}",
+                    FATAL_POLICY_PREFIX,
+                    target_schema.database,
+                    target_schema.table,
+                    col.target_column,
+                    err_s,
+                    add_sql
+                ));
+            }
+        }
+    }
+
+    // Re-introspect target schema once so downstream writers see all newly added columns.
+    let refreshed = match sink {
+        RealtimeSinkClient::Doris { sql: dc, .. } => {
+            let mut s = dc
+                .introspect_table_schema(&target_schema.database, &target_schema.table)
+                .await?;
+            if s.table_model.as_deref() == Some("UNIQUE_MOR")
+                && target_schema.table_model.as_deref() == Some("UNIQUE")
+            {
+                s.table_model = Some("UNIQUE".to_string());
+            } else if s.table_model.as_deref() == Some("UNIQUE_MOR") {
+                s.table_model = dc
+                    .confirm_table_model(
+                        &target_schema.database,
+                        &target_schema.table,
+                        s.table_model.clone(),
+                    )
+                    .await;
+            }
+            s
+        }
+        RealtimeSinkClient::Mysql(mc) => {
+            mc.introspect_table_schema(&target_schema.database, &target_schema.table)
+                .await?
+        }
+        RealtimeSinkClient::Generic { catalog, .. } => catalog
+            .introspect_schema(&rustcdc_protocol::ResourceId::new(
+                &target_schema.database,
+                &target_schema.table,
+            ))
+            .await
+            .unwrap_or(target_schema),
+    };
+    Ok(refreshed)
 }
 
 pub(super) async fn execute_ddl_on_sink(
@@ -360,6 +658,8 @@ pub(super) async fn apply_ghost_cutover_diff(
         .filter(|s| !s.is_empty())
         .map(RowFilterExpr::parse)
         .transpose()?;
+    let effective_field_mappings =
+        effective_realtime_table_mappings(config, override_cfg.as_ref()).to_vec();
     Ok(TableRuntimeMeta {
         source_db: source_db.to_string(),
         source_table: source_table.to_string(),
@@ -369,6 +669,7 @@ pub(super) async fn apply_ghost_cutover_diff(
         target_schema: refreshed_tgt,
         target_is_unique,
         override_cfg,
+        effective_field_mappings,
         row_filter,
     })
 }
@@ -958,7 +1259,51 @@ pub(super) async fn handle_live_ddl(
         if let Ok(mut g) = schemas.write() {
             for lkey in evolved_tables {
                 if let Some(meta) = g.get_mut(&lkey) {
+                    let prev_col_names: HashSet<String> = meta
+                        .source_schema
+                        .columns
+                        .iter()
+                        .map(|c| c.name.to_ascii_lowercase())
+                        .collect();
                     if evolve_source_schema_from_mysql_ddl(&mut meta.source_schema, sql, default_db) {
+                        // When explicit per-table/single-table field_mappings are active and
+                        // `add_column=auto_apply`, auto-append newly added source columns so
+                        // runtime DDL new columns flow into target automatically.
+                        if config.runtime.ddl_policy.add_column == DdlAction::AutoApply
+                            && !meta.effective_field_mappings.is_empty()
+                        {
+                            let excluded: &[String] = meta
+                                .override_cfg
+                                .as_ref()
+                                .map(|o| o.excluded_columns.as_slice())
+                                .unwrap_or(&[]);
+                            for col in &meta.source_schema.columns {
+                                let low = col.name.to_ascii_lowercase();
+                                if prev_col_names.contains(&low)
+                                    || excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&col.name))
+                                {
+                                    continue;
+                                }
+                                let already_mapped = meta.effective_field_mappings.iter().any(|m| {
+                                    m.source_column
+                                        .as_deref()
+                                        .is_some_and(|sc| sc.eq_ignore_ascii_case(&col.name))
+                                });
+                                if !already_mapped {
+                                    meta.effective_field_mappings.push(FieldMappingItem {
+                                        source_column: Some(col.name.clone()),
+                                        source_type: Some(col.raw_column_type.clone()),
+                                        constant_expr: None,
+                                        target_column: apply_case(
+                                            &col.name,
+                                            config.target.case_strategy,
+                                        ),
+                                        target_type: None,
+                                        transform: None,
+                                    });
+                                }
+                            }
+                        }
                         updated_schemas.push((
                             CheckpointState::table_key(&meta.source_db, &meta.source_table),
                             meta.source_schema.clone(),

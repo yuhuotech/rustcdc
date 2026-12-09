@@ -631,14 +631,14 @@ pub async fn run_generic_realtime_pipeline(
                 }
 
                 // Persist checkpoint durably off the async runtime thread (WAL errors and FencingRejected MUST surface)
-                let cp_snap = {
+                let cp_snap = Arc::new({
                     let mut cp = cp_arc.lock().await;
                     cp.source_offset = offset_snap.clone();
                     cp.updated_at = Utc::now();
                     cp.clone()
-                };
+                });
                 let wal_disk = wal.clone();
-                let cp_disk = cp_snap.clone();
+                let cp_disk = Arc::clone(&cp_snap);
                 tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk))
                     .await
                     .map_err(|e| anyhow!("本地通用断点 WAL 保存线程异常: {}", e))?
@@ -763,9 +763,9 @@ pub async fn run_generic_realtime_pipeline(
                 }
                 *latest_offset.lock().await = Some(anchor.clone());
                 *last_persisted_offset.lock().await = Some(anchor.clone());
-                let cp_snap = cp_arc.lock().await.clone();
+                let cp_snap = Arc::new(cp_arc.lock().await.clone());
                 let wal_disk = wal.clone();
-                let cp_disk = cp_snap.clone();
+                let cp_disk = Arc::clone(&cp_snap);
                 tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk))
                     .await
                     .map_err(|e| anyhow!("保存全量前锚点 WAL 线程异常: {}", e))?
@@ -985,9 +985,9 @@ pub async fn run_generic_realtime_pipeline(
                     }
                     cp.updated_at = Utc::now();
                 }
-                let cp_snap = cp_arc.lock().await.clone();
+                let cp_snap = Arc::new(cp_arc.lock().await.clone());
                 let wal_disk = wal.clone();
-                let cp_disk = cp_snap.clone();
+                let cp_disk = Arc::clone(&cp_snap);
                 tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk)).await??;
                 if let Some(api) = control_plane {
                     let _ = api.report_checkpoint(&cp_snap).await;
@@ -998,9 +998,9 @@ pub async fn run_generic_realtime_pipeline(
                 cp.phase = rustcdc_protocol::TaskPhase::Incremental;
                 cp.updated_at = Utc::now();
             }
-            let cp_snap = cp_arc.lock().await.clone();
+            let cp_snap = Arc::new(cp_arc.lock().await.clone());
             let wal_disk = wal.clone();
-            let cp_disk = cp_snap.clone();
+            let cp_disk = Arc::clone(&cp_snap);
             tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk))
                 .await
                 .map_err(|e| anyhow!("保存快照完成阶段 WAL 线程异常: {}", e))?
@@ -1022,26 +1022,28 @@ pub async fn run_generic_realtime_pipeline(
     // Immediately report running_incremental + spawn background lease-renewal heartbeat
     // so idle streams (e.g. quiet Kafka topic or MongoDB Change Stream) never expire their lease.
     if let Some(api) = control_plane {
-        let cp_snap = cp_arc.lock().await.clone();
-        let init_items: Vec<TableStatusReportItem> = cp_snap
-            .tables
-            .values()
-            .map(|t| TableStatusReportItem {
-                source_db: t.source_db.clone(),
-                source_table: t.source_table.clone(),
-                target_db: t.target_db.clone(),
-                target_table: t.target_table.clone(),
-                stage: "streaming".to_string(),
-                snapshot_total_rows: 0,
-                snapshot_done_rows: 0,
-                snapshot_total_bytes: 0,
-                snapshot_done_bytes: 0,
-                snapshot_eta_secs: None,
-                inc_rows: t.inc_rows,
-                last_event_at: None,
-                last_error: t.last_error.clone(),
-            })
-            .collect();
+        let init_items: Vec<TableStatusReportItem> = {
+            let cp_guard = cp_arc.lock().await;
+            cp_guard
+                .tables
+                .values()
+                .map(|t| TableStatusReportItem {
+                    source_db: t.source_db.clone(),
+                    source_table: t.source_table.clone(),
+                    target_db: t.target_db.clone(),
+                    target_table: t.target_table.clone(),
+                    stage: "streaming".to_string(),
+                    snapshot_total_rows: 0,
+                    snapshot_done_rows: 0,
+                    snapshot_total_bytes: 0,
+                    snapshot_done_bytes: 0,
+                    snapshot_eta_secs: None,
+                    inc_rows: t.inc_rows,
+                    last_event_at: None,
+                    last_error: t.last_error.clone(),
+                })
+                .collect()
+        };
         match api
             .report_status(&TaskStatusReport {
                 task_id,
@@ -1097,28 +1099,30 @@ pub async fn run_generic_realtime_pipeline(
                 if *stop_hb.borrow() {
                     break;
                 }
-                let cp_snap = cp_hb.lock().await.clone();
-                let table_items: Vec<TableStatusReportItem> = cp_snap
-                    .tables
-                    .values()
-                    .map(|t| TableStatusReportItem {
-                        source_db: t.source_db.clone(),
-                        source_table: t.source_table.clone(),
-                        target_db: t.target_db.clone(),
-                        target_table: t.target_table.clone(),
-                        stage: "streaming".to_string(),
-                        snapshot_total_rows: 0,
-                        snapshot_done_rows: 0,
-                        snapshot_total_bytes: 0,
-                        snapshot_done_bytes: 0,
-                        snapshot_eta_secs: None,
-                        inc_rows: t.inc_rows,
-                        last_event_at: t
-                            .last_event_ts_ms
-                            .and_then(chrono::DateTime::from_timestamp_millis),
-                        last_error: t.last_error.clone(),
-                    })
-                    .collect();
+                let table_items: Vec<TableStatusReportItem> = {
+                    let cp_guard = cp_hb.lock().await;
+                    cp_guard
+                        .tables
+                        .values()
+                        .map(|t| TableStatusReportItem {
+                            source_db: t.source_db.clone(),
+                            source_table: t.source_table.clone(),
+                            target_db: t.target_db.clone(),
+                            target_table: t.target_table.clone(),
+                            stage: "streaming".to_string(),
+                            snapshot_total_rows: 0,
+                            snapshot_done_rows: 0,
+                            snapshot_total_bytes: 0,
+                            snapshot_done_bytes: 0,
+                            snapshot_eta_secs: None,
+                            inc_rows: t.inc_rows,
+                            last_event_at: t
+                                .last_event_ts_ms
+                                .and_then(chrono::DateTime::from_timestamp_millis),
+                            last_error: t.last_error.clone(),
+                        })
+                        .collect()
+                };
                 match api_hb
                     .report_status(&TaskStatusReport {
                         task_id,
@@ -1514,28 +1518,30 @@ pub async fn run_generic_realtime_pipeline(
         // for a false disconnect alarm (G-04).
         if let Some(api) = control_plane {
             let (exit_status, exit_msg) = generic_stop_exit_status(wal_dir, task_id);
-            let cp_snap = cp_arc.lock().await.clone();
-            let table_items: Vec<TableStatusReportItem> = cp_snap
-                .tables
-                .values()
-                .map(|t| TableStatusReportItem {
-                    source_db: t.source_db.clone(),
-                    source_table: t.source_table.clone(),
-                    target_db: t.target_db.clone(),
-                    target_table: t.target_table.clone(),
-                    stage: "streaming".to_string(),
-                    snapshot_total_rows: 0,
-                    snapshot_done_rows: 0,
-                    snapshot_total_bytes: 0,
-                    snapshot_done_bytes: 0,
-                    snapshot_eta_secs: None,
-                    inc_rows: t.inc_rows,
-                    last_event_at: t
-                        .last_event_ts_ms
-                        .and_then(chrono::DateTime::from_timestamp_millis),
-                    last_error: t.last_error.clone(),
-                })
-                .collect();
+            let table_items: Vec<TableStatusReportItem> = {
+                let cp_guard = cp_arc.lock().await;
+                cp_guard
+                    .tables
+                    .values()
+                    .map(|t| TableStatusReportItem {
+                        source_db: t.source_db.clone(),
+                        source_table: t.source_table.clone(),
+                        target_db: t.target_db.clone(),
+                        target_table: t.target_table.clone(),
+                        stage: "streaming".to_string(),
+                        snapshot_total_rows: 0,
+                        snapshot_done_rows: 0,
+                        snapshot_total_bytes: 0,
+                        snapshot_done_bytes: 0,
+                        snapshot_eta_secs: None,
+                        inc_rows: t.inc_rows,
+                        last_event_at: t
+                            .last_event_ts_ms
+                            .and_then(chrono::DateTime::from_timestamp_millis),
+                        last_error: t.last_error.clone(),
+                    })
+                    .collect()
+            };
             let _ = api
                 .report_status(&TaskStatusReport {
                     task_id,

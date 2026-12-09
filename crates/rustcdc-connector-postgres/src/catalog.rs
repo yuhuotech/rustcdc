@@ -198,6 +198,7 @@ impl CatalogClient for PostgresConnector {
                 is_identity,
                 identity_always,
                 is_generated,
+                is_virtual_generated: false,
             });
         }
 

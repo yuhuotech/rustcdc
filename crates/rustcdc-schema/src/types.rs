@@ -36,6 +36,8 @@ pub struct ColumnSchema {
     pub identity_always: bool,
     #[serde(default)]
     pub is_generated: bool,
+    #[serde(default)]
+    pub is_virtual_generated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -203,6 +205,7 @@ impl ColumnSchema {
             is_identity: false,
             identity_always: false,
             is_generated: false,
+            is_virtual_generated: false,
         }
     }
 }

@@ -19,6 +19,8 @@ pub(super) fn table_schema_to_saved_cols(schema: &TableSchema) -> (Vec<SavedColu
             numeric_scale: c.numeric_scale,
             datetime_precision: c.datetime_precision,
             is_unsigned: c.is_unsigned,
+            is_generated: c.is_generated,
+            is_virtual_generated: c.is_virtual_generated,
         })
         .collect();
     (cols, schema.primary_keys.clone())
@@ -52,7 +54,8 @@ pub(super) fn saved_cols_to_table_schema(
                 None
             },
             auto_increment: s.auto_increment,
-            is_generated: false,
+            is_generated: s.is_generated,
+            is_virtual_generated: s.is_virtual_generated,
             is_identity: false,
             identity_always: false,
         })
@@ -609,13 +612,13 @@ pub(super) async fn persist_checkpoint_with_mode(
     strict_remote: bool,
 ) -> Result<()> {
     let _pguard = persist_lock.lock().await;
-    let cp_snap = {
+    let cp_snap = Arc::new({
         let mut cp = checkpoint.lock().await;
         cp.updated_at = Utc::now();
         cp.clone()
-    };
+    });
     let wal_clone = wal.clone();
-    let cp_for_disk = cp_snap.clone();
+    let cp_for_disk = Arc::clone(&cp_snap);
     tokio::task::spawn_blocking(move || wal_clone.save(&cp_for_disk))
         .await
         .context("WAL save task panicked")?

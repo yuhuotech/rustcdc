@@ -1,7 +1,7 @@
 use super::preprocess::preprocess_mysql_alter_ddl_plan;
 use super::sql_ast::{
     apply_default_expr_to_column, extract_column_from_def, is_any_generated_option,
-    is_virtual_generated_column, is_virtual_generated_option, split_object_name, unquote_ident,
+    is_virtual_generated_option, split_object_name, unquote_ident,
 };
 use crate::types::{ColumnSchema, TableSchema};
 use sqlparser::ast::{AlterTableOperation, ColumnOption, MySQLColumnPosition, Statement};
@@ -71,10 +71,8 @@ pub fn evolve_source_schema_from_mysql_ddl(
                     column_position,
                     ..
                 } => {
-                    // MySQL omits VIRTUAL generated columns from Binlog TableMapEvent/RowsEvent
-                    if is_virtual_generated_column(&column_def) {
-                        continue;
-                    }
+                    // Keep both VIRTUAL and STORED generated columns so cached source_schema
+                    // ordinals stay 1:1 aligned with Oracle MySQL / TXSQL Binlog row images.
                     let (col, _) = extract_column_from_def(&column_def);
                     working
                         .columns
@@ -149,30 +147,11 @@ pub fn evolve_source_schema_from_mysql_ddl(
                 } => {
                     let old_c = unquote_ident(&old_name.value);
                     let new_c = unquote_ident(&new_name.value);
-                    if options.iter().any(is_virtual_generated_option) {
-                        let before = working.columns.len();
-                        working
-                            .columns
-                            .retain(|c| !c.name.eq_ignore_ascii_case(&old_c));
-                        working
-                            .primary_keys
-                            .retain(|p| !p.eq_ignore_ascii_case(&old_c));
-                        working
-                            .unique_keys
-                            .retain(|uk| !uk.iter().any(|k| k.eq_ignore_ascii_case(&old_c)));
-                        if working.columns.len() != before {
-                            changed = true;
-                        }
-                        continue;
-                    }
                     let Some(idx) = working
                         .columns
                         .iter()
                         .position(|c| c.name.eq_ignore_ascii_case(&old_c))
                     else {
-                        // CONN-P1-3: Target column absent from cached schema (e.g. VIRTUAL
-                        // GENERATED materialized into STORED/normal column) — return `false`
-                        // instead of silently no-oping with stale binlog ordinals.
                         return false;
                     };
                     let existing = &working.columns[idx];
@@ -191,6 +170,7 @@ pub fn evolve_source_schema_from_mysql_ddl(
                             }
                             other if is_any_generated_option(other) => {
                                 updated.is_generated = true;
+                                updated.is_virtual_generated = is_virtual_generated_option(other);
                             }
                             _ => {}
                         }
@@ -218,29 +198,11 @@ pub fn evolve_source_schema_from_mysql_ddl(
                     column_position,
                 } => {
                     let cname = unquote_ident(&col_name.value);
-                    if options.iter().any(is_virtual_generated_option) {
-                        let before = working.columns.len();
-                        working
-                            .columns
-                            .retain(|c| !c.name.eq_ignore_ascii_case(&cname));
-                        working
-                            .primary_keys
-                            .retain(|p| !p.eq_ignore_ascii_case(&cname));
-                        working
-                            .unique_keys
-                            .retain(|uk| !uk.iter().any(|k| k.eq_ignore_ascii_case(&cname)));
-                        if working.columns.len() != before {
-                            changed = true;
-                        }
-                        continue;
-                    }
                     let Some(idx) = working
                         .columns
                         .iter()
                         .position(|c| c.name.eq_ignore_ascii_case(&cname))
                     else {
-                        // CONN-P1-3: Target column absent from cached schema (e.g. VIRTUAL ->
-                        // STORED/normal materialization) — return `false` instead of silent no-op.
                         return false;
                     };
                     let existing = &working.columns[idx];
@@ -259,6 +221,7 @@ pub fn evolve_source_schema_from_mysql_ddl(
                             }
                             other if is_any_generated_option(other) => {
                                 updated.is_generated = true;
+                                updated.is_virtual_generated = is_virtual_generated_option(other);
                             }
                             _ => {}
                         }

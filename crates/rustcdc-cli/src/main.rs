@@ -1,3 +1,9 @@
+// Use mimalloc as Rust's global allocator (`default-features = false`, leaving libc malloc untouched)
+// so freed pages from bursty snapshot/binlog allocations are purged back to the OS via madvise
+// instead of staying pinned in fragmented glibc heap arenas.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use rustcdc_agent::{manager, resolve_runtime_worker_threads, worker};
@@ -506,5 +512,85 @@ async fn wait_shutdown() -> Result<()> {
     {
         tokio::signal::ctrl_c().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod allocator_tests {
+    fn mimalloc_purged_and_pages() -> (u64, u64) {
+        let raw = mimalloc::MiMalloc::stats_json().expect("mi_stats_get_json must succeed");
+        let v: serde_json::Value =
+            serde_json::from_str(raw.to_str().expect("valid utf8 stats json"))
+                .expect("valid json");
+        let purged = v.get("purged").and_then(|x| x.as_u64()).unwrap_or(0);
+        let pages_current = v
+            .get("pages")
+            .and_then(|x| x.get("current"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        (purged, pages_current)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_rss_bytes() -> u64 {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let pid = Pid::from_u32(std::process::id());
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::new().with_memory(),
+        );
+        sys.process(pid).map(|p| p.memory()).unwrap_or(0)
+    }
+
+    #[test]
+    fn mimalloc_global_allocator_releases_burst_heap_to_os() {
+        let (purged_before, _) = mimalloc_purged_and_pages();
+        let mut burst: Vec<Vec<u8>> = Vec::with_capacity(1024);
+        let mut tiny_strings: Vec<String> = Vec::with_capacity(16_384);
+        for i in 0..1024u32 {
+            let mut buf = vec![0u8; 64 * 1024];
+            for b in buf.iter_mut().step_by(4096) {
+                *b = (i & 0xff) as u8;
+            }
+            burst.push(buf);
+            for j in 0..16u32 {
+                tiny_strings.push(format!("col_schema_entry_{}_{}", i, j));
+            }
+        }
+        let anchor = Box::new(42u64);
+        let (_, pages_peak) = mimalloc_purged_and_pages();
+        #[cfg(target_os = "linux")]
+        let rss_peak = current_rss_bytes();
+
+        drop(burst);
+        drop(tiny_strings);
+        rustcdc_engine::telemetry::release_unused_heap_to_os();
+        let (purged_after, pages_after) = mimalloc_purged_and_pages();
+        let _ = *anchor;
+
+        let reclaimed_bytes = purged_after.saturating_sub(purged_before);
+        assert!(
+            reclaimed_bytes >= 48 * 1024 * 1024,
+            "expected mimalloc + release_unused_heap_to_os to purge >=48 MiB back to OS (got {} bytes)",
+            reclaimed_bytes
+        );
+        assert!(
+            pages_after < pages_peak / 2,
+            "expected active mimalloc pages to drop sharply after burst free (peak={}, after={})",
+            pages_peak,
+            pages_after
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let rss_after = current_rss_bytes();
+            assert!(
+                rss_peak.saturating_sub(rss_after) >= 32 * 1024 * 1024,
+                "expected Linux VmRSS to drop by >=32 MiB via MADV_DONTNEED (peak={}, after={})",
+                rss_peak,
+                rss_after
+            );
+        }
     }
 }
