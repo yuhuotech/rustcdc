@@ -113,13 +113,13 @@ fn all_six_transform_expressions_and_realtime_row_matrix_work() {
                 name: "id".into(), raw_column_type: "int".into(), data_type: "int".into(),
                 char_max_len: None, numeric_precision: None, numeric_scale: None, datetime_precision: None,
                 is_unsigned: false, nullable: false, default_value: None, default_is_expr: false,
-                comment: None, is_primary_key: true, pk_ordinal: Some(1), auto_increment: false, is_generated: false,
+                comment: None, is_primary_key: true, pk_ordinal: Some(1), auto_increment: false, is_generated: false, is_identity: false, identity_always: false,
             },
             rustcdc_schema::ColumnSchema {
                 name: "qty".into(), raw_column_type: "int".into(), data_type: "int".into(),
                 char_max_len: None, numeric_precision: None, numeric_scale: None, datetime_precision: None,
                 is_unsigned: false, nullable: false, default_value: None, default_is_expr: false,
-                comment: None, is_primary_key: false, pk_ordinal: None, auto_increment: false, is_generated: false,
+                comment: None, is_primary_key: false, pk_ordinal: None, auto_increment: false, is_generated: false, is_identity: false, identity_always: false,
             },
         ],
     };
@@ -652,4 +652,81 @@ fn apply_field_mappings_supports_nested_es_mongo_paths_and_transforms() {
     );
     assert_eq!(mapped.get("city"), Some(&CellValue::String("Beijing".into())));
     assert_eq!(mapped.get("first_sku"), Some(&CellValue::String("SKU-99".into())));
+}
+
+#[test]
+fn apply_field_mappings_supports_uuid_clear_prepend_append_epoch_bytes_and_template() {
+    let row = RowRecord {
+        columns: vec![
+            "first".into(),
+            "last".into(),
+            "raw_bin".into(),
+            "created_at".into(),
+            "epoch_ms".into(),
+            "secret".into(),
+        ],
+        values: vec![
+            CellValue::String("Ada".into()),
+            CellValue::String("Lovelace".into()),
+            CellValue::Bytes(b"hello".to_vec()),
+            CellValue::String("2026-12-09 08:00:00".into()),
+            CellValue::Int(1_700_000_000_000),
+            CellValue::String("dropme".into()),
+        ],
+    };
+    let mk = |src: Option<&str>, cst: Option<&str>, tgt: &str, tf: Option<&str>| FieldMappingItem {
+        source_column: src.map(String::from),
+        source_type: None,
+        constant_expr: cst.map(String::from),
+        target_column: tgt.into(),
+        target_type: None,
+        transform: tf.map(String::from),
+    };
+    let mappings = vec![
+        mk(None, Some("UUID()"), "row_uuid", None),
+        mk(Some("secret"), None, "cleared", Some("clear")),
+        mk(Some("first"), None, "prefixed", Some("prepend:Dr. |append:!")),
+        mk(Some("raw_bin"), None, "bin_utf8", Some("bytes_to_string:utf8")),
+        mk(Some("raw_bin"), None, "bin_hex", Some("bytes_to_string:hex")),
+        mk(Some("raw_bin"), None, "bin_b64", Some("bytes_to_string:base64")),
+        mk(Some("created_at"), None, "ts_epoch", Some("timestamp_to_epoch:sec")),
+        mk(Some("epoch_ms"), None, "epoch_str", Some("epoch_to_timestamp:ms")),
+        mk(
+            None,
+            Some("template:${first}_${last}"),
+            "full_name",
+            Some("upper"),
+        ),
+    ];
+    let mapped = apply_field_mappings(&row, &mappings, "20261209", &BTreeMap::new()).unwrap();
+    assert_eq!(
+        mapped.get("row_uuid").and_then(|v| v.to_display_string()).unwrap().len(),
+        36
+    );
+    assert_eq!(mapped.get("cleared"), Some(&CellValue::Null));
+    assert_eq!(
+        mapped.get("prefixed"),
+        Some(&CellValue::String("Dr. Ada!".into()))
+    );
+    assert_eq!(
+        mapped.get("bin_utf8"),
+        Some(&CellValue::String("hello".into()))
+    );
+    assert_eq!(
+        mapped.get("bin_hex"),
+        Some(&CellValue::String("68656c6c6f".into()))
+    );
+    assert_eq!(
+        mapped.get("bin_b64"),
+        Some(&CellValue::String("aGVsbG8=".into()))
+    );
+    assert!(matches!(mapped.get("ts_epoch"), Some(CellValue::Int(v)) if *v > 1_700_000_000));
+    assert_eq!(
+        mapped.get("epoch_str"),
+        Some(&CellValue::String("2023-11-15 06:13:20".into()))
+    );
+    assert_eq!(
+        mapped.get("full_name"),
+        Some(&CellValue::String("ADA_LOVELACE".into()))
+    );
 }

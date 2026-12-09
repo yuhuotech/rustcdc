@@ -13,6 +13,8 @@ use crate::types::{build_pg_select_list, escape_pg_ident};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PgSplitSpec {
     pub(crate) where_clause: Option<String>,
+    #[serde(default)]
+    pub(crate) custom_sql: Option<String>,
 }
 
 pub fn is_pg_integer_split_udt(udt_name: &str) -> bool {
@@ -42,6 +44,7 @@ pub fn build_pg_integer_splits(
             description: format!("pg {} non-integer split_key ({}) fallback", resource, udt_name),
             spec: serde_json::to_value(PgSplitSpec {
                 where_clause: base_where_owned,
+                custom_sql: None,
             })?,
             estimated_rows: None,
         }]);
@@ -59,6 +62,7 @@ pub fn build_pg_integer_splits(
             description: format!("pg {} split {} (IS NULL)", resource, sid),
             spec: serde_json::to_value(PgSplitSpec {
                 where_clause: Some(combined),
+                custom_sql: None,
             })?,
             estimated_rows: None,
         })
@@ -79,6 +83,7 @@ pub fn build_pg_integer_splits(
             description: format!("pg {} single value", resource),
             spec: serde_json::to_value(PgSplitSpec {
                 where_clause: base_where_owned,
+                custom_sql: None,
             })?,
             estimated_rows: Some(1),
         }]);
@@ -106,6 +111,7 @@ pub fn build_pg_integer_splits(
             description: format!("pg {} split {}", resource, sid),
             spec: serde_json::to_value(PgSplitSpec {
                 where_clause: Some(combined),
+                custom_sql: None,
             })?,
             estimated_rows: None,
         });
@@ -134,6 +140,24 @@ impl BatchSource for PostgresConnector {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        if let Some(csql) = self
+            .ds
+            .extra_config
+            .get("__custom_sql__")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(vec![SplitPlan {
+                split_id: 0,
+                description: format!("pg custom_sql {}", resource),
+                spec: serde_json::to_value(PgSplitSpec {
+                    where_clause: base_where,
+                    custom_sql: Some(csql.to_string()),
+                })?,
+                estimated_rows: None,
+            }]);
+        }
         let parts = concurrency.clamp(1, 32);
         let Some(pk) = split_key.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(vec![SplitPlan {
@@ -141,6 +165,7 @@ impl BatchSource for PostgresConnector {
                 description: format!("pg {} full scan", resource),
                 spec: serde_json::to_value(PgSplitSpec {
                     where_clause: base_where,
+                    custom_sql: None,
                 })?,
                 estimated_rows: None,
             }]);
@@ -151,6 +176,7 @@ impl BatchSource for PostgresConnector {
                 description: format!("pg {} single split", resource),
                 spec: serde_json::to_value(PgSplitSpec {
                     where_clause: base_where,
+                    custom_sql: None,
                 })?,
                 estimated_rows: None,
             }]);
@@ -175,6 +201,7 @@ impl BatchSource for PostgresConnector {
                 description: format!("pg {} missing split_key fallback", resource),
                 spec: serde_json::to_value(PgSplitSpec {
                     where_clause: base_where,
+                    custom_sql: None,
                 })?,
                 estimated_rows: None,
             }]);
@@ -210,6 +237,7 @@ impl BatchSource for PostgresConnector {
                     description: format!("pg {} query fallback", resource),
                     spec: serde_json::to_value(PgSplitSpec {
                         where_clause: base_where,
+                        custom_sql: None,
                     })?,
                     estimated_rows: None,
                 }]);
@@ -239,14 +267,22 @@ impl BatchSource for PostgresConnector {
     ) -> Result<u64> {
         let client = self.connect().await?;
         self.apply_statement_timeout(&client).await?;
-        let schema = self.resolve_schema(resource);
         let spec: PgSplitSpec = serde_json::from_value(split.spec.clone())?;
-        let table_schema = self.introspect_schema(resource).await.ok();
-        let col_sql = build_pg_select_list(columns, table_schema.as_ref());
-        let fq = format!("{}.{}", escape_pg_ident(&schema), escape_pg_ident(&resource.name));
-        let sql = match spec.where_clause.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(w) => format!("SELECT {} FROM {} WHERE {}", col_sql, fq, w),
-            None => format!("SELECT {} FROM {}", col_sql, fq),
+        let sql = if let Some(ref csql) = spec.custom_sql {
+            let trimmed = csql.trim().trim_end_matches(';');
+            match spec.where_clause.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(w) => format!("SELECT * FROM ({trimmed}) _rcdc_q WHERE ({w})"),
+                None => format!("SELECT * FROM ({trimmed}) _rcdc_q"),
+            }
+        } else {
+            let schema = self.resolve_schema(resource);
+            let table_schema = self.introspect_schema(resource).await.ok();
+            let col_sql = build_pg_select_list(columns, table_schema.as_ref());
+            let fq = format!("{}.{}", escape_pg_ident(&schema), escape_pg_ident(&resource.name));
+            match spec.where_clause.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(w) => format!("SELECT {} FROM {} WHERE {}", col_sql, fq, w),
+                None => format!("SELECT {} FROM {}", col_sql, fq),
+            }
         };
 
         let stream = client.query_raw(&sql, std::iter::empty::<&str>()).await?;

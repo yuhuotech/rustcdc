@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use tracing::debug;
 use rustcdc_connector_api::CatalogClient;
 use rustcdc_protocol::{EngineType, ResourceId};
-use rustcdc_schema::{build_create_table_ddl, ColumnSchema, CreateTableOptions, TableSchema};
+use rustcdc_schema::{
+    build_create_table_ddl, build_pg_safe_using_alter_sql, ColumnSchema, CreateTableOptions,
+    TableIndexMeta, TableSchema,
+};
 
 use crate::client::PostgresConnector;
 use crate::types::{escape_pg_ident, format_pg_raw_column_type};
@@ -31,10 +34,23 @@ WHERE i.indisunique AND NOT i.indisprimary AND i.indisvalid \
   AND n.nspname = $1 AND c.relname = $2 \
 ORDER BY i.indexrelid, k.ord";
 
+pub(crate) const PG_ALL_IDX_INTROSPECT_SQL: &str = "\
+SELECT c2.relname AS index_name, i.indisunique, i.indisprimary, a.attname \
+FROM pg_index i \
+JOIN pg_class c ON c.oid = i.indrelid \
+JOIN pg_class c2 ON c2.oid = i.indexrelid \
+JOIN pg_namespace n ON n.oid = c.relnamespace \
+JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) ON k.ord <= i.indnkeyatts \
+JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+WHERE i.indisvalid AND NOT i.indisprimary \
+  AND n.nspname = $1 AND c.relname = $2 \
+ORDER BY c2.relname, k.ord";
+
 pub(crate) const PG_COLS_INTROSPECT_SQL: &str = "\
 SELECT column_name, data_type, udt_name, character_maximum_length, \
        numeric_precision, numeric_scale, datetime_precision, \
-       is_nullable, column_default, udt_schema, domain_schema, domain_name, is_generated \
+       is_nullable, column_default, udt_schema, domain_schema, domain_name, is_generated, \
+       is_identity, identity_generation \
 FROM information_schema.columns \
 WHERE table_schema = $1 AND table_name = $2 \
 ORDER BY ordinal_position";
@@ -140,6 +156,18 @@ impl CatalogClient for PostgresConnector {
                 .flatten()
                 .unwrap_or_default();
             let is_generated = is_gen_str.eq_ignore_ascii_case("ALWAYS");
+            let is_id_str: String = r
+                .try_get::<_, Option<String>>(13)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let id_gen_str: String = r
+                .try_get::<_, Option<String>>(14)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let is_identity = is_id_str.eq_ignore_ascii_case("YES");
+            let identity_always = is_identity && id_gen_str.eq_ignore_ascii_case("ALWAYS");
             let pk_pos = primary_keys
                 .iter()
                 .position(|p| p.eq_ignore_ascii_case(&name))
@@ -166,7 +194,9 @@ impl CatalogClient for PostgresConnector {
                 comment: None,
                 is_primary_key: pk_pos.is_some(),
                 pk_ordinal: pk_pos,
-                auto_increment: false,
+                auto_increment: is_identity,
+                is_identity,
+                identity_always,
                 is_generated,
             });
         }
@@ -189,8 +219,42 @@ impl CatalogClient for PostgresConnector {
             primary_keys,
             unique_keys,
             comment: None,
-            table_model: Some("POSTGRES".to_string()),
+            table_model: Some(if self.ds.engine_type == EngineType::Kingbase {
+                "KINGBASE".to_string()
+            } else {
+                "POSTGRES".to_string()
+            }),
         })
+    }
+
+    async fn list_indexes(&self, resource: &ResourceId) -> Result<Vec<TableIndexMeta>> {
+        let client = self.connect().await?;
+        let schema = self.resolve_schema(resource);
+        let table = resource.name.trim();
+        let idx_rows = client
+            .query(PG_ALL_IDX_INTROSPECT_SQL, &[&schema, &table])
+            .await
+            .with_context(|| format!("PostgreSQL index introspection failed on {}.{}", schema, table))?;
+        let mut idx_map: BTreeMap<String, (bool, bool, Vec<String>)> = BTreeMap::new();
+        for r in idx_rows {
+            let idx_name: String = r.get(0);
+            let is_unique: bool = r.get(1);
+            let is_primary: bool = r.get(2);
+            let col_name: String = r.get(3);
+            let entry = idx_map
+                .entry(idx_name)
+                .or_insert_with(|| (is_unique, is_primary, Vec::new()));
+            entry.2.push(col_name);
+        }
+        Ok(idx_map
+            .into_iter()
+            .map(|(name, (unique, primary, cols))| TableIndexMeta {
+                name,
+                columns: cols,
+                unique,
+                primary,
+            })
+            .collect())
     }
 
     async fn ensure_resource(
@@ -205,7 +269,11 @@ impl CatalogClient for PostgresConnector {
             .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", escape_pg_ident(&schema)))
             .await?;
         let mut pg_opts = opts.clone();
-        pg_opts.target_engine = EngineType::Postgres;
+        pg_opts.target_engine = if self.ds.engine_type == EngineType::Kingbase {
+            EngineType::Kingbase
+        } else {
+            EngineType::Postgres
+        };
         pg_opts.target_db = schema;
         let built = build_create_table_ddl(source_schema, &pg_opts);
         if !built.ddl.is_empty() {
@@ -232,11 +300,39 @@ impl CatalogClient for PostgresConnector {
             return Ok(true);
         }
         let client = self.connect().await?;
-        tokio::time::timeout(self.timeout, client.batch_execute(trimmed))
+        let first_res = tokio::time::timeout(self.timeout, client.batch_execute(trimmed))
             .await
-            .map_err(|_| anyhow!("PostgreSQL execute_ddl timed out"))?
-            .with_context(|| format!("PostgreSQL execute_ddl failed: {}", trimmed))?;
-        Ok(true)
+            .map_err(|_| anyhow!("PostgreSQL execute_ddl timed out"))?;
+        match first_res {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                // SQLSTATE 42804 (`datatype_mismatch`): retry cross-family ALTER COLUMN TYPE
+                // with a regex-guarded safe `USING CASE WHEN ...` clause.
+                let is_cast_mismatch = err
+                    .code()
+                    .map(|c| c.code() == "42804")
+                    .unwrap_or(false)
+                    || err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("cannot be cast automatically");
+                if is_cast_mismatch {
+                    if let Some(using_sql) = build_pg_safe_using_alter_sql(trimmed) {
+                        tokio::time::timeout(self.timeout, client.batch_execute(&using_sql))
+                            .await
+                            .map_err(|_| anyhow!("PostgreSQL execute_ddl (USING retry) timed out"))?
+                            .with_context(|| {
+                                format!(
+                                    "PostgreSQL execute_ddl (USING retry) failed: {}",
+                                    using_sql
+                                )
+                            })?;
+                        return Ok(true);
+                    }
+                }
+                Err(err).with_context(|| format!("PostgreSQL execute_ddl failed: {}", trimmed))
+            }
+        }
     }
 
     async fn cluster_fingerprint(&self) -> Result<Option<String>> {

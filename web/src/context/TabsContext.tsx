@@ -18,6 +18,7 @@ export type TabKind =
   | "realtime_editor"
   | "offline"
   | "reconcile"
+  | "lineage"
   | "runs"
   | "cluster"
   | "alerts"
@@ -54,6 +55,7 @@ export const STATIC_NAV_META: NavMeta[] = [
   { path: "/realtime", kind: "realtime", groupKey: "nav.group.integration", titleKey: "nav.realtime", closable: true },
   { path: "/offline", kind: "offline", groupKey: "nav.group.integration", titleKey: "nav.offline", closable: true },
   { path: "/reconcile", kind: "reconcile", groupKey: "nav.group.integration", titleKey: "nav.reconcile", closable: true },
+  { path: "/lineage", kind: "lineage", groupKey: "nav.group.integration", titleKey: "nav.lineage", closable: true },
   { path: "/runs", kind: "runs", groupKey: "nav.group.integration", titleKey: "nav.runs", closable: true },
   { path: "/cluster", kind: "cluster", groupKey: "nav.group.ops", titleKey: "nav.cluster", closable: true },
   { path: "/alerts", kind: "alerts", groupKey: "nav.group.ops", titleKey: "nav.alerts", closable: true },

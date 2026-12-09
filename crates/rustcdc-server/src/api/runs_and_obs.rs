@@ -709,6 +709,13 @@ async fn get_task_dirty_records(
                 "reason": r.get_str("reason").unwrap_or_default(),
                 "raw_sample": r.get_json("raw_sample_json"),
                 "external_error_url": r.get_opt_str("external_error_url").ok().flatten(),
+                "replay_status": r
+                    .get_opt_str("replay_status")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "pending".into()),
+                "replayed_at": r.get_opt_str("replayed_at").ok().flatten(),
                 "created_at": r.get_str("created_at").unwrap_or_default(),
             })
         })

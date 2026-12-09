@@ -33,6 +33,8 @@ struct MysqlSplitSpec {
     keyset_upper_inclusive: Option<Vec<String>>,
     #[serde(default)]
     avg_row_bytes: u64,
+    #[serde(default)]
+    custom_sql: Option<String>,
 }
 
 fn resolve_connector_timezone(ds: &DataSourceSpec) -> String {
@@ -99,6 +101,12 @@ impl CatalogClient for MysqlConnector {
             .await
     }
 
+    async fn list_indexes(&self, resource: &ResourceId) -> Result<Vec<rustcdc_schema::TableIndexMeta>> {
+        self.client
+            .list_table_indexes(&resource.namespace, &resource.name)
+            .await
+    }
+
     async fn ensure_resource(
         &self,
         resource: &ResourceId,
@@ -136,6 +144,36 @@ impl BatchSource for MysqlConnector {
         filter: Option<&str>,
         concurrency: u32,
     ) -> Result<Vec<SplitPlan>> {
+        if let Some(csql) = self
+            .ds
+            .extra_config
+            .get("__custom_sql__")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let spec = MysqlSplitSpec {
+                pk_column: None,
+                lower_inclusive: None,
+                upper_exclusive: None,
+                upper_inclusive: false,
+                is_null_only: false,
+                is_numeric_range: false,
+                custom_where: filter.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+                prefix_eq: Vec::new(),
+                keyset_pk_columns: Vec::new(),
+                keyset_lower_exclusive: None,
+                keyset_upper_inclusive: None,
+                avg_row_bytes: 0,
+                custom_sql: Some(csql.to_string()),
+            };
+            return Ok(vec![SplitPlan {
+                split_id: 0,
+                description: format!("mysql custom_sql {}", resource),
+                spec: serde_json::to_value(spec)?,
+                estimated_rows: None,
+            }]);
+        }
         let schema = self
             .client
             .introspect_table_schema(&resource.namespace, &resource.name)
@@ -164,6 +202,7 @@ impl BatchSource for MysqlConnector {
                     keyset_lower_exclusive: c.keyset_lower_exclusive,
                     keyset_upper_inclusive: c.keyset_upper_inclusive,
                     avg_row_bytes: c.avg_row_bytes,
+                    custom_sql: None,
                 };
                 SplitPlan {
                     split_id: c.chunk_id,
@@ -186,12 +225,26 @@ impl BatchSource for MysqlConnector {
         batch_size: usize,
         on_batch: &mut BatchCallback<'_>,
     ) -> Result<u64> {
+        let spec: MysqlSplitSpec = serde_json::from_value(split.spec.clone())
+            .map_err(|e| anyhow!("invalid MySQL split spec: {}", e))?;
+        if let Some(ref csql) = spec.custom_sql {
+            let trimmed = csql.trim().trim_end_matches(';');
+            let sql = match spec.custom_where.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(w) => format!("SELECT * FROM ({trimmed}) _rcdc_q WHERE ({w})"),
+                None => format!("SELECT * FROM ({trimmed}) _rcdc_q"),
+            };
+            let rows = self.client.query_records(&sql).await?;
+            let total = rows.len() as u64;
+            let chunk_sz = batch_size.max(1);
+            for chunk in rows.chunks(chunk_sz) {
+                on_batch(chunk.to_vec()).await?;
+            }
+            return Ok(total);
+        }
         let schema = self
             .client
             .introspect_table_schema(&resource.namespace, &resource.name)
             .await?;
-        let spec: MysqlSplitSpec = serde_json::from_value(split.spec.clone())
-            .map_err(|e| anyhow!("invalid MySQL split spec: {}", e))?;
         let plan = SnapshotChunkPlan {
             chunk_id: split.split_id,
             pk_column: spec.pk_column,
@@ -327,6 +380,51 @@ impl ConnectorFactory for MysqlConnectorFactory {
     }
 }
 
+/// OceanBase (MySQL Tenant) pure-Rust connector reusing MySQL protocol + `obbinlog` Binlog V4 streaming.
+pub struct OceanbaseConnectorFactory;
+
+impl ConnectorFactory for OceanbaseConnectorFactory {
+    fn engine_type(&self) -> EngineType {
+        EngineType::Oceanbase
+    }
+
+    fn capabilities(&self) -> ConnectorCapabilities {
+        ConnectorCapabilities {
+            batch_source: true,
+            batch_sink: true,
+            streaming_source: true,
+            streaming_sink: true,
+            supports_ddl: true,
+            supports_upsert: true,
+            supports_delete: true,
+        }
+    }
+
+    fn create_catalog(
+        &self,
+        ds: &DataSourceSpec,
+        adv: &EffectiveAdvancedParams,
+    ) -> Result<Arc<dyn CatalogClient>> {
+        Ok(Arc::new(MysqlConnector::new(ds, adv)?))
+    }
+
+    fn create_batch_source(
+        &self,
+        ds: &DataSourceSpec,
+        adv: &EffectiveAdvancedParams,
+    ) -> Result<Arc<dyn BatchSource>> {
+        Ok(Arc::new(MysqlConnector::new(ds, adv)?))
+    }
+
+    fn create_batch_sink(
+        &self,
+        ds: &DataSourceSpec,
+        adv: &EffectiveAdvancedParams,
+    ) -> Result<Arc<dyn BatchSink>> {
+        Ok(Arc::new(MysqlConnector::new(ds, adv)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +464,20 @@ mod tests {
         // Explicit with_timezone builder override
         let overridden = configured_conn.with_timezone("UTC");
         assert_eq!(overridden.timezone(), "UTC");
+
+        // OceanBase dedicated obbinlog endpoint resolution
+        let mut ob_extra = BTreeMap::new();
+        ob_extra.insert("obbinlog_host".into(), serde_json::json!("10.0.0.88"));
+        ob_extra.insert("obbinlog_port".into(), serde_json::json!(2983));
+        let mut ob_ds = sample_ds(ob_extra);
+        ob_ds.engine_type = EngineType::Oceanbase;
+        assert_eq!(
+            crate::binlog::MysqlBinlogConsumer::resolve_binlog_endpoint(&ob_ds),
+            ("10.0.0.88".to_string(), 2983)
+        );
+        assert_eq!(
+            OceanbaseConnectorFactory.engine_type(),
+            EngineType::Oceanbase
+        );
     }
 }

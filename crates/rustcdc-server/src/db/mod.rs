@@ -21,6 +21,9 @@ const MYSQL_MIGRATION_0001: &str = include_str!("../../migrations/mysql/0001_ini
 const SQLITE_MIGRATION_0002: &str = include_str!("../../migrations/sqlite/0002_sso_and_acl.sql");
 const POSTGRES_MIGRATION_0002: &str = include_str!("../../migrations/postgres/0002_sso_and_acl.sql");
 const MYSQL_MIGRATION_0002: &str = include_str!("../../migrations/mysql/0002_sso_and_acl.sql");
+const SQLITE_MIGRATION_0003: &str = include_str!("../../migrations/sqlite/0003_enhancements.sql");
+const POSTGRES_MIGRATION_0003: &str = include_str!("../../migrations/postgres/0003_enhancements.sql");
+const MYSQL_MIGRATION_0003: &str = include_str!("../../migrations/mysql/0003_enhancements.sql");
 
 #[derive(Debug, Clone, Copy)]
 pub struct MigrationSpec {
@@ -82,6 +85,11 @@ pub fn builtin_migrations_for_dialect(dialect: DbDialect) -> &'static [Migration
             description: "新增 OIDC/OAuth2 SSO 提供商与资源级细粒度 ACL 权限表",
             sql: SQLITE_MIGRATION_0002,
         },
+        MigrationSpec {
+            version: "0003_enhancements",
+            description: "新增数据源源/目标角色防误配字段与脏数据在线重放状态跟踪字段",
+            sql: SQLITE_MIGRATION_0003,
+        },
     ];
     const POSTGRES_MIGRATIONS: &[MigrationSpec] = &[
         MigrationSpec {
@@ -94,6 +102,11 @@ pub fn builtin_migrations_for_dialect(dialect: DbDialect) -> &'static [Migration
             description: "新增 OIDC/OAuth2 SSO 提供商与资源级细粒度 ACL 权限表",
             sql: POSTGRES_MIGRATION_0002,
         },
+        MigrationSpec {
+            version: "0003_enhancements",
+            description: "新增数据源源/目标角色防误配字段与脏数据在线重放状态跟踪字段",
+            sql: POSTGRES_MIGRATION_0003,
+        },
     ];
     const MYSQL_MIGRATIONS: &[MigrationSpec] = &[
         MigrationSpec {
@@ -105,6 +118,11 @@ pub fn builtin_migrations_for_dialect(dialect: DbDialect) -> &'static [Migration
             version: "0002_sso_and_acl",
             description: "新增 OIDC/OAuth2 SSO 提供商与资源级细粒度 ACL 权限表",
             sql: MYSQL_MIGRATION_0002,
+        },
+        MigrationSpec {
+            version: "0003_enhancements",
+            description: "新增数据源源/目标角色防误配字段与脏数据在线重放状态跟踪字段",
+            sql: MYSQL_MIGRATION_0003,
         },
     ];
     match dialect {
@@ -905,14 +923,20 @@ mod tests {
     async fn sqlite_migration_and_leader_lease_work() {
         let db = MetaDb::connect("sqlite::memory:").await.unwrap();
         let r1 = db.run_migrations().await.unwrap();
-        assert_eq!(r1.newly_applied, vec!["0001_init", "0002_sso_and_acl"]);
+        assert_eq!(
+            r1.newly_applied,
+            vec!["0001_init", "0002_sso_and_acl", "0003_enhancements"]
+        );
         assert!(r1.applied_before.is_empty());
 
         // Second run skips already-applied versions
         let r2 = db.run_migrations().await.unwrap();
         assert!(r2.newly_applied.is_empty());
-        assert_eq!(r2.applied_before, vec!["0001_init", "0002_sso_and_acl"]);
-        assert_eq!(r2.current_version.as_deref(), Some("0002_sso_and_acl"));
+        assert_eq!(
+            r2.applied_before,
+            vec!["0001_init", "0002_sso_and_acl", "0003_enhancements"]
+        );
+        assert_eq!(r2.current_version.as_deref(), Some("0003_enhancements"));
 
         assert!(db.try_acquire_leader_lease("scheduler", "node-a", 30).await.unwrap());
         assert!(!db.try_acquire_leader_lease("scheduler", "node-b", 30).await.unwrap());
@@ -929,29 +953,29 @@ mod tests {
         let mut upgraded: Vec<MigrationSpec> =
             builtin_migrations_for_dialect(DbDialect::Sqlite).to_vec();
         upgraded.push(MigrationSpec {
-            version: "0003_test_upgrade_col",
+            version: "0004_test_upgrade_col",
             description: "模拟未来版本新增字段",
             sql: "ALTER TABLE users ADD COLUMN upgrade_marker VARCHAR(32) DEFAULT 'ok';",
         });
 
         let first_upgrade = db.run_migration_specs(&upgraded).await.unwrap();
-        assert_eq!(first_upgrade.newly_applied, vec!["0003_test_upgrade_col"]);
+        assert_eq!(first_upgrade.newly_applied, vec!["0004_test_upgrade_col"]);
         assert_eq!(
             first_upgrade.current_version.as_deref(),
-            Some("0003_test_upgrade_col")
+            Some("0004_test_upgrade_col")
         );
 
-        // Re-running after restart must skip 0003 and NOT fail on duplicate ALTER TABLE column
+        // Re-running after restart must skip 0004 and NOT fail on duplicate ALTER TABLE column
         let second_boot = db.run_migration_specs(&upgraded).await.unwrap();
         assert!(second_boot.newly_applied.is_empty());
         assert_eq!(
             second_boot.current_version.as_deref(),
-            Some("0003_test_upgrade_col")
+            Some("0004_test_upgrade_col")
         );
 
         let summary = db.list_migrations().await.unwrap();
         assert!(summary.up_to_date);
-        assert_eq!(summary.applied_count, 3);
+        assert_eq!(summary.applied_count, 4);
     }
 
     #[tokio::test]
@@ -965,7 +989,7 @@ mod tests {
         let info = MetaDb::probe_url(&url).await.unwrap();
         assert_eq!(info.dialect, "sqlite");
         assert!(!info.is_existing_rustcdc_db);
-        assert_eq!(info.pending_migrations.len(), 2);
+        assert_eq!(info.pending_migrations.len(), 3);
         assert!(!db_file.exists(), "probe_url must not leave a stray sqlite file behind");
     }
 }

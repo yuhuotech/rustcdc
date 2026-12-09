@@ -18,6 +18,7 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   MoonOutlined,
+  PartitionOutlined,
   ReconciliationOutlined,
   ReloadOutlined,
   ScheduleOutlined,
@@ -59,6 +60,7 @@ import { AuditPage } from "../pages/AuditPage";
 import { ClusterPage } from "../pages/ClusterPage";
 import { DataSourcesPage } from "../pages/DataSourcesPage";
 import { IamPage } from "../pages/IamPage";
+import { LineagePage } from "../pages/LineagePage";
 import { OfflinePage } from "../pages/OfflinePage";
 import { OverviewPage } from "../pages/OverviewPage";
 import { RealtimeEditorTabPage } from "../pages/RealtimeEditorTabPage";
@@ -101,6 +103,8 @@ function getTabIcon(kind: TabKind): React.ReactNode {
       return <ScheduleOutlined />;
     case "reconcile":
       return <ReconciliationOutlined />;
+    case "lineage":
+      return <PartitionOutlined />;
     case "runs":
       return <FileTextOutlined />;
     case "cluster":
@@ -130,6 +134,8 @@ function renderTabPage(tab: WorkspaceTab): React.ReactNode {
       return <OfflinePage />;
     case "reconcile":
       return <ReconcileCenterPage />;
+    case "lineage":
+      return <LineagePage />;
     case "runs":
       return <RunsPage />;
     case "cluster":

@@ -122,6 +122,8 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
               buckets: o.buckets || "",
               excluded_columns: (o.excluded_columns || []).join(","),
               where_filter: o.where_filter || "",
+              custom_sql: o.custom_sql || "",
+              custom_sql_pk_column: o.custom_sql_pk_column || "",
               field_mappings: Array.isArray(o.field_mappings) ? o.field_mappings : [],
             })),
           );
@@ -149,7 +151,10 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
             target_ds_id: found.target_ds_id,
             resource_group_id: found.resource_group_id,
             scope_mode: c.source?.scope_mode || "selected_databases",
-            source_db: rule.database || "",
+            source_db:
+              Array.isArray(c.source?.database_rules) && c.source.database_rules.length > 0
+                ? c.source.database_rules.map((r: any) => r.database).filter(Boolean).join(",")
+                : rule.database || "",
             table_regex: rule.table_regex || ".*",
             exclude_table_regex: rule.exclude_table_regex || "",
             filtered_ops: c.source?.filtered_ops || [],
@@ -364,6 +369,8 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
             : [],
           buckets: o.buckets?.trim() || null,
           where_filter: o.where_filter?.trim() || null,
+          custom_sql: o.custom_sql?.trim() || null,
+          custom_sql_pk_column: o.custom_sql_pk_column?.trim() || null,
           field_mappings: (o.field_mappings || []).filter((m) => m.target_column?.trim()),
         })),
       field_mappings: globalFieldMappings.filter((m) => m.target_column?.trim()),
@@ -484,13 +491,15 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
         scope_mode: scopeMode,
         database_rules:
           scopeMode === "selected_databases" && vals.source_db
-            ? [
-                {
-                  database: vals.source_db,
+            ? String(vals.source_db)
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .map((dbName) => ({
+                  database: dbName,
                   table_regex: vals.table_regex || ".*",
                   exclude_table_regex: vals.exclude_table_regex || null,
-                },
-              ]
+                }))
             : [],
         selected_tables:
           scopeMode === "selected_tables"

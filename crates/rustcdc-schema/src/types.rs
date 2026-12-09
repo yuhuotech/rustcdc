@@ -30,7 +30,22 @@ pub struct ColumnSchema {
     #[serde(default)]
     pub auto_increment: bool,
     #[serde(default)]
+    pub is_identity: bool,
+    /// True for PostgreSQL/Kingbase `GENERATED ALWAYS AS IDENTITY` (requires `OVERRIDING SYSTEM VALUE`).
+    #[serde(default)]
+    pub identity_always: bool,
+    #[serde(default)]
     pub is_generated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableIndexMeta {
+    pub name: String,
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub unique: bool,
+    #[serde(default)]
+    pub primary: bool,
 }
 
 fn default_true() -> bool {
@@ -185,6 +200,8 @@ impl ColumnSchema {
             is_primary_key: false,
             pk_ordinal: None,
             auto_increment: false,
+            is_identity: false,
+            identity_always: false,
             is_generated: false,
         }
     }

@@ -13,6 +13,7 @@ import {
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import {
+  App as AntdApp,
   AutoComplete,
   Button,
   Checkbox,
@@ -30,6 +31,7 @@ import {
 } from "antd";
 import type { FormInstance } from "antd";
 import { useNavigate } from "react-router-dom";
+import { api } from "../api/client";
 import { useI18n, type MessageKey } from "../i18n";
 import { FieldMapperEditor, type FieldMappingRow } from "./FieldMapperEditor";
 import { DateTimeSecondPicker } from "./DateTimeSecondPicker";
@@ -44,6 +46,8 @@ export interface WizardTableOverrideRow {
   buckets: string;
   excluded_columns: string;
   where_filter: string;
+  custom_sql?: string;
+  custom_sql_pk_column?: string;
   field_mappings: FieldMappingRow[];
 }
 
@@ -66,6 +70,9 @@ const QUICK_LINKS = [
   { src: "mysql", dst: "doris", label: "MySQL → Doris / StarRocks", tag: "常用入仓" },
   { src: "mysql", dst: "clickhouse", label: "MySQL → ClickHouse", tag: "实时数仓" },
   { src: "postgres", dst: "doris", label: "PostgreSQL → Doris", tag: "PG 入仓" },
+  { src: "kingbase", dst: "doris", label: "人大金仓 → Doris", tag: "信创同步" },
+  { src: "oceanbase", dst: "doris", label: "OceanBase → Doris", tag: "OB 实时" },
+  { src: "sqlserver", dst: "doris", label: "SQL Server → Doris", tag: "纯Rust TDS" },
   { src: "mysql", dst: "mysql", label: "MySQL → MySQL", tag: "同构实时" },
   { src: "mysql", dst: "elasticsearch", label: "MySQL → Elasticsearch", tag: "搜索索引" },
   { src: "mongodb", dst: "doris", label: "MongoDB → Doris", tag: "文档入仓" },
@@ -76,6 +83,9 @@ const QUICK_LINKS = [
 const ENGINE_LABELS: Record<string, string> = {
   mysql: "MySQL / MariaDB / TiDB",
   postgres: "PostgreSQL",
+  kingbase: "人大金仓 KingbaseES",
+  oceanbase: "OceanBase (MySQL 模式)",
+  sqlserver: "Microsoft SQL Server",
   doris: "Apache Doris / StarRocks",
   clickhouse: "ClickHouse",
   mongodb: "MongoDB",
@@ -87,12 +97,25 @@ const ENGINE_LABELS: Record<string, string> = {
   snowflake: "Snowflake",
 };
 
-const SOURCE_ENGINE_LIST = ["mysql", "postgres", "mongodb", "kafka", "doris", "clickhouse"];
+const SOURCE_ENGINE_LIST = [
+  "mysql",
+  "postgres",
+  "kingbase",
+  "oceanbase",
+  "sqlserver",
+  "mongodb",
+  "kafka",
+  "doris",
+  "clickhouse",
+];
 const TARGET_ENGINE_LIST = [
   "doris",
   "clickhouse",
   "mysql",
   "postgres",
+  "kingbase",
+  "oceanbase",
+  "sqlserver",
   "elasticsearch",
   "kafka",
   "mongodb",
@@ -205,6 +228,8 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
 }) => {
   const navigate = useNavigate();
   const { t } = useI18n();
+  const { message } = AntdApp.useApp();
+  const [mappingAllBizDbs, setMappingAllBizDbs] = useState(false);
 
   // Watched form values merged with initialValues so Step 6 preview renders accurately on first frame
   const watchedVals = Form.useWatch([], form);
@@ -274,26 +299,63 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
   const effectiveSrcEngine = srcDsObj?.engine_type || srcEngine;
   const effectiveDstEngine = tgtDsObj?.engine_type || dstEngine;
 
+  const sourceAllowedDs = useMemo(
+    () => dataSources.filter((d) => d.allowed_role !== "target_only"),
+    [dataSources],
+  );
+  const targetAllowedDs = useMemo(
+    () => dataSources.filter((d) => d.allowed_role !== "source_only"),
+    [dataSources],
+  );
+
   const filteredSrcDs = useMemo(() => {
-    const matched = dataSources.filter((d) => d.engine_type === srcEngine);
-    return matched.length > 0 ? matched : dataSources;
-  }, [dataSources, srcEngine]);
+    const matched = sourceAllowedDs.filter((d) => d.engine_type === srcEngine);
+    return matched.length > 0 ? matched : sourceAllowedDs;
+  }, [sourceAllowedDs, srcEngine]);
 
   const filteredTgtDs = useMemo(() => {
-    const matched = dataSources.filter((d) => d.engine_type === dstEngine);
-    return matched.length > 0 ? matched : dataSources;
-  }, [dataSources, dstEngine]);
+    const matched = targetAllowedDs.filter((d) => d.engine_type === dstEngine);
+    return matched.length > 0 ? matched : targetAllowedDs;
+  }, [targetAllowedDs, dstEngine]);
 
   const sameEngineExtraCandidates = useMemo(
     () =>
-      dataSources.filter(
+      sourceAllowedDs.filter(
         (d) =>
           d.id !== watchSourceDsId &&
           d.id !== watchTargetDsId &&
           (!srcDsObj || d.engine_type === srcDsObj.engine_type),
       ),
-    [dataSources, srcDsObj, watchSourceDsId, watchTargetDsId],
+    [sourceAllowedDs, srcDsObj, watchSourceDsId, watchTargetDsId],
   );
+
+  const handleMapAllBusinessDbs = async () => {
+    if (!currentProjectId || !watchSourceDsId) {
+      message.warning("请先选择源数据源");
+      return;
+    }
+    setMappingAllBizDbs(true);
+    try {
+      const res = await api.get(
+        `/api/v1/projects/${currentProjectId}/data-sources/${watchSourceDsId}/namespaces?exclude_system=true`,
+      );
+      const bizDbs: string[] = res?.items || [];
+      if (bizDbs.length === 0) {
+        message.warning("未发现可映射的非系统业务库");
+        return;
+      }
+      form.setFieldsValue({
+        scope_mode: "selected_databases",
+        source_db: bizDbs.join(","),
+        table_regex: form.getFieldValue("table_regex") || ".*",
+      });
+      message.success(`已自动排除系统库并映射 ${bizDbs.length} 个业务库`);
+    } catch (e: any) {
+      message.error(e?.message || "探测业务库列表失败");
+    } finally {
+      setMappingAllBizDbs(false);
+    }
+  };
 
   const handleSwitchEngines = (nextSrc: string, nextDst: string) => {
     setSrcEngine(nextSrc);
@@ -777,6 +839,16 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                             <ReloadOutlined spin={catalogLoading} />
                             <span>探测</span>
                           </button>
+                          <button
+                            type="button"
+                            className="ddp-picker-refresh-btn"
+                            disabled={mappingAllBizDbs || !watchSourceDsId}
+                            onClick={() => void handleMapAllBusinessDbs()}
+                            title="自动排除系统库并将全部业务库一键填入同步范围（逗号分隔）"
+                          >
+                            <ThunderboltOutlined />
+                            <span>{mappingAllBizDbs ? "探测中..." : "一键映射全部业务库"}</span>
+                          </button>
                         </span>
                         <span>表名包含正则 (Regex)</span>
                         <span>表名排除正则（选填）</span>
@@ -1214,6 +1286,8 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                                     buckets: "",
                                     excluded_columns: "",
                                     where_filter: "",
+                                    custom_sql: "",
+                                    custom_sql_pk_column: "",
                                     field_mappings: [],
                                   },
                                 ])
@@ -1322,6 +1396,36 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                                       setTableOverrides(n);
                                     }}
                                   />
+                                ),
+                              },
+                              {
+                                title: "自定义 SQL (DQL 补全)",
+                                width: 210,
+                                render: (_: any, r: WizardTableOverrideRow, i: number) => (
+                                  <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                                    <Input
+                                      size="small"
+                                      placeholder="SELECT ... FROM ... JOIN ..."
+                                      value={r.custom_sql || ""}
+                                      onChange={(e) => {
+                                        const n = [...tableOverrides];
+                                        n[i] = { ...n[i], custom_sql: e.target.value };
+                                        setTableOverrides(n);
+                                      }}
+                                    />
+                                    {Boolean(r.custom_sql?.trim()) && (
+                                      <Input
+                                        size="small"
+                                        placeholder="反查主键列（默认取主表PK）"
+                                        value={r.custom_sql_pk_column || ""}
+                                        onChange={(e) => {
+                                          const n = [...tableOverrides];
+                                          n[i] = { ...n[i], custom_sql_pk_column: e.target.value };
+                                          setTableOverrides(n);
+                                        }}
+                                      />
+                                    )}
+                                  </Space>
                                 ),
                               },
                               {

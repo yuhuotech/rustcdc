@@ -10,6 +10,7 @@ import {
   PlusOutlined,
   ReloadOutlined,
   RollbackOutlined,
+  SafetyCertificateOutlined,
   SearchOutlined,
   StopOutlined,
   UnlockOutlined,
@@ -37,6 +38,7 @@ import { normalizeTimestampToSecondMs } from "../components/DateTimeSecondPicker
 import { type FieldMappingRow } from "../components/FieldMapperEditor";
 import { RealtimeOpsDrawer } from "../components/RealtimeOpsDrawer";
 import { RealtimeTaskWizard } from "../components/RealtimeTaskWizard";
+import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
 import { useAuth } from "../context/AuthContext";
 import { useTabs } from "../context/TabsContext";
 import { useI18n, type MessageKey } from "../i18n";
@@ -68,13 +70,16 @@ const ENGINE_SHORT_LABELS: Record<string, string> = {
   mysql: "MySQL",
   doris: "Doris",
   postgres: "PostgreSQL",
+  kingbase: "KingbaseES",
+  oceanbase: "OceanBase",
+  sqlserver: "SQL Server",
   elasticsearch: "Elasticsearch",
   kafka: "Kafka",
   mongodb: "MongoDB",
   redis: "Redis",
   clickhouse: "ClickHouse",
-  oracle: "Oracle",
-  sqlserver: "SQL Server",
+  hdfs: "HDFS",
+  snowflake: "Snowflake",
   cos: "COS / S3",
   s3: "S3",
 };
@@ -159,6 +164,8 @@ interface TableOverrideRow {
   buckets: string;
   excluded_columns: string;
   where_filter: string;
+  custom_sql?: string;
+  custom_sql_pk_column?: string;
   field_mappings: FieldMappingRow[];
 }
 
@@ -224,6 +231,7 @@ export const RealtimePage: React.FC = () => {
   // Ops Drawer
   const [opsOpen, setOpsOpen] = useState(false);
   const [opsTaskId, setOpsTaskId] = useState<number | null>(null);
+  const [precheckTarget, setPrecheckTarget] = useState<any | null>(null);
 
   // Version Diff Modal
   const [diffOpen, setDiffOpen] = useState(false);
@@ -418,6 +426,8 @@ export const RealtimePage: React.FC = () => {
             : [],
           buckets: o.buckets?.trim() || null,
           where_filter: o.where_filter?.trim() || null,
+          custom_sql: o.custom_sql?.trim() || null,
+          custom_sql_pk_column: o.custom_sql_pk_column?.trim() || null,
           field_mappings: (o.field_mappings || []).filter((m) => m.target_column?.trim()),
         })),
       field_mappings: globalFieldMappings.filter((m) => m.target_column?.trim()),
@@ -588,6 +598,8 @@ export const RealtimePage: React.FC = () => {
         buckets: o.buckets || "",
         excluded_columns: (o.excluded_columns || []).join(","),
         where_filter: o.where_filter || "",
+        custom_sql: o.custom_sql || "",
+        custom_sql_pk_column: o.custom_sql_pk_column || "",
         field_mappings: Array.isArray(o.field_mappings) ? o.field_mappings : [],
       })),
     );
@@ -617,7 +629,10 @@ export const RealtimePage: React.FC = () => {
       target_ds_id: task.target_ds_id,
       resource_group_id: task.resource_group_id,
       scope_mode: c.source?.scope_mode || "selected_databases",
-      source_db: rule.database || "",
+      source_db:
+        Array.isArray(c.source?.database_rules) && c.source.database_rules.length > 0
+          ? c.source.database_rules.map((r: any) => r.database).filter(Boolean).join(",")
+          : rule.database || "",
       table_regex: rule.table_regex || ".*",
       exclude_table_regex: rule.exclude_table_regex || "",
       filtered_ops: c.source?.filtered_ops || [],
@@ -697,13 +712,15 @@ export const RealtimePage: React.FC = () => {
         scope_mode: scopeMode,
         database_rules:
           scopeMode === "selected_databases" && vals.source_db
-            ? [
-                {
-                  database: vals.source_db,
+            ? String(vals.source_db)
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .map((dbName) => ({
+                  database: dbName,
                   table_regex: vals.table_regex || ".*",
                   exclude_table_regex: vals.exclude_table_regex || null,
-                },
-              ]
+                }))
             : [],
         selected_tables:
           scopeMode === "selected_tables"
@@ -1361,6 +1378,12 @@ export const RealtimePage: React.FC = () => {
                                   ]
                                 : []),
                               {
+                                key: "precheck",
+                                icon: <SafetyCertificateOutlined />,
+                                label: "启动前兼容预检",
+                                onClick: () => setPrecheckTarget(r),
+                              },
+                              {
                                 key: "lock",
                                 icon: r.lock_username ? <UnlockOutlined /> : <LockOutlined />,
                                 label: r.lock_username
@@ -1691,6 +1714,26 @@ export const RealtimePage: React.FC = () => {
           ]}
         />
       </Modal>
+
+      <TaskPrecheckModal
+        projectId={currentProjectId}
+        taskId={precheckTarget?.id ?? null}
+        taskName={precheckTarget?.name}
+        open={Boolean(precheckTarget)}
+        onClose={() => setPrecheckTarget(null)}
+        onProceedStart={
+          precheckTarget && !ACTIVE_LIST_STATUSES.has(precheckTarget.status) && precheckTarget.status !== "draft"
+            ? async () => {
+                await api.post(
+                  `/api/v1/projects/${currentProjectId}/tasks/${precheckTarget.id}/start`,
+                  {},
+                );
+                message.success("任务启动指令已下发");
+                loadAll();
+              }
+            : undefined
+        }
+      />
     </div>
   );
 };

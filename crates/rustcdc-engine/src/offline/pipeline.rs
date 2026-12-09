@@ -28,8 +28,15 @@ pub(super) async fn execute_offline_pipeline(
     verify_distinct_physical_tables(source_ds, target_ds, config, adv_src, adv_tgt, timezone)
         .await?;
 
-    // 0.5 Dispatch non-(MySQL/Doris <-> MySQL/Doris) pairs through the unified Connector Trait pipeline
-    if !matches!(source_ds.engine_type, EngineType::Mysql | EngineType::Doris)
+    // 0.5 Dispatch non-(MySQL/Doris <-> MySQL/Doris) pairs or custom_sql sources through the unified Connector Trait pipeline
+    let has_custom_sql = config
+        .source
+        .custom_sql
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_custom_sql
+        || !matches!(source_ds.engine_type, EngineType::Mysql | EngineType::Doris)
         || !matches!(target_ds.engine_type, EngineType::Mysql | EngineType::Doris)
     {
         return crate::generic_pipeline::run_generic_offline_pipeline(

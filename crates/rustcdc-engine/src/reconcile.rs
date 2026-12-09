@@ -8,11 +8,13 @@ use rustcdc_connector_clickhouse::ClickhouseConnector;
 use rustcdc_connector_doris::DorisSqlClient;
 use rustcdc_connector_mysql::MysqlClient;
 use rustcdc_connector_postgres::PostgresConnector;
+use rustcdc_connector_sqlserver::SqlServerConnector;
 use rustcdc_protocol::{
-    DataSourceSpec, EffectiveAdvancedParams, EngineType, ReconcileMode, ReconcileReportRequest,
-    ReconcileTableResult, ResourceId,
+    DataSourceSpec, EffectiveAdvancedParams, EngineType, ReconcileFieldDiffRow,
+    ReconcileKeyDiffDetail, ReconcileMode, ReconcileReportRequest, ReconcileTableResult,
+    ResourceId,
 };
-use rustcdc_schema::TableSchema;
+use rustcdc_schema::{to_canonical, TableIndexMeta, TableSchema};
 
 #[derive(Debug, Clone)]
 pub struct ReconcileTablePair {
@@ -63,10 +65,11 @@ enum ReconcileDialect {
 
 #[derive(Clone)]
 enum ReconcileClient {
-    Mysql(MysqlClient),
+    Mysql(MysqlClient, EngineType),
     Doris(DorisSqlClient),
-    Postgres(PostgresConnector),
+    Postgres(PostgresConnector, EngineType),
     Clickhouse(ClickhouseConnector),
+    Sqlserver(SqlServerConnector),
     Generic {
         engine: EngineType,
         catalog: Arc<dyn CatalogClient>,
@@ -74,16 +77,27 @@ enum ReconcileClient {
 }
 
 impl ReconcileClient {
+    fn engine(&self) -> EngineType {
+        match self {
+            Self::Mysql(_, e) => *e,
+            Self::Doris(_) => EngineType::Doris,
+            Self::Postgres(_, e) => *e,
+            Self::Clickhouse(_) => EngineType::Clickhouse,
+            Self::Sqlserver(_) => EngineType::Sqlserver,
+            Self::Generic { engine, .. } => *engine,
+        }
+    }
+
     fn dialect(&self) -> ReconcileDialect {
         match self {
-            Self::Postgres(_) => ReconcileDialect::Postgres,
+            Self::Postgres(_, _) => ReconcileDialect::Postgres,
             Self::Clickhouse(_) => ReconcileDialect::Clickhouse,
             _ => ReconcileDialect::MysqlOrDoris,
         }
     }
 
     fn requires_md5_hash(&self) -> bool {
-        matches!(self, Self::Postgres(_) | Self::Clickhouse(_))
+        matches!(self, Self::Postgres(_, _) | Self::Clickhouse(_))
     }
 
     fn connect(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams, timezone: &str) -> Result<Self> {
@@ -93,10 +107,17 @@ impl ReconcileClient {
             timezone
         };
         match ds.engine_type {
-            EngineType::Mysql => Ok(Self::Mysql(MysqlClient::connect(ds, adv, eff_tz)?)),
+            EngineType::Mysql | EngineType::Oceanbase => Ok(Self::Mysql(
+                MysqlClient::connect(ds, adv, eff_tz)?,
+                ds.engine_type,
+            )),
             EngineType::Doris => Ok(Self::Doris(DorisSqlClient::connect(ds, adv)?)),
-            EngineType::Postgres => Ok(Self::Postgres(PostgresConnector::new(ds, adv)?)),
+            EngineType::Postgres | EngineType::Kingbase => Ok(Self::Postgres(
+                PostgresConnector::new(ds, adv)?,
+                ds.engine_type,
+            )),
             EngineType::Clickhouse => Ok(Self::Clickhouse(ClickhouseConnector::new(ds, adv)?)),
+            EngineType::Sqlserver => Ok(Self::Sqlserver(SqlServerConnector::new(ds, adv)?)),
             other => {
                 let reg = build_default_registry();
                 let catalog = reg.get(other)?.create_catalog(ds, adv)?;
@@ -110,9 +131,9 @@ impl ReconcileClient {
 
     async fn count_rows(&self, db: &str, tbl: &str, where_clause: Option<&str>) -> Result<i64> {
         match self {
-            Self::Mysql(c) => c.count_rows(db, tbl, where_clause).await,
+            Self::Mysql(c, _) => c.count_rows(db, tbl, where_clause).await,
             Self::Doris(c) => c.count_rows(db, tbl, where_clause).await,
-            Self::Postgres(c) => c
+            Self::Postgres(c, _) => c
                 .count_rows(&ResourceId::new(db, tbl), where_clause)
                 .await?
                 .ok_or_else(|| anyhow!("PostgreSQL count_rows returned None")),
@@ -120,6 +141,10 @@ impl ReconcileClient {
                 .count_rows(&ResourceId::new(db, tbl), where_clause)
                 .await?
                 .ok_or_else(|| anyhow!("ClickHouse count_rows returned None")),
+            Self::Sqlserver(c) => c
+                .count_rows(&ResourceId::new(db, tbl), where_clause)
+                .await?
+                .ok_or_else(|| anyhow!("SQL Server count_rows returned None")),
             Self::Generic { engine, catalog } => catalog
                 .count_rows(&ResourceId::new(db, tbl), where_clause)
                 .await?
@@ -129,22 +154,35 @@ impl ReconcileClient {
 
     async fn introspect(&self, db: &str, tbl: &str) -> Result<TableSchema> {
         match self {
-            Self::Mysql(c) => c.introspect_table_schema(db, tbl).await,
+            Self::Mysql(c, _) => c.introspect_table_schema(db, tbl).await,
             Self::Doris(c) => c.introspect_table_schema(db, tbl).await,
-            Self::Postgres(c) => c.introspect_schema(&ResourceId::new(db, tbl)).await,
+            Self::Postgres(c, _) => c.introspect_schema(&ResourceId::new(db, tbl)).await,
             Self::Clickhouse(c) => c.introspect_schema(&ResourceId::new(db, tbl)).await,
+            Self::Sqlserver(c) => c.introspect_schema(&ResourceId::new(db, tbl)).await,
             Self::Generic { catalog, .. } => {
                 catalog.introspect_schema(&ResourceId::new(db, tbl)).await
             }
         }
     }
 
+    async fn list_indexes(&self, db: &str, tbl: &str) -> Result<Vec<TableIndexMeta>> {
+        match self {
+            Self::Mysql(c, _) => c.list_table_indexes(db, tbl).await,
+            Self::Doris(c) => c.list_table_indexes(db, tbl).await,
+            Self::Postgres(c, _) => c.list_indexes(&ResourceId::new(db, tbl)).await,
+            Self::Sqlserver(c) => c.list_indexes(&ResourceId::new(db, tbl)).await,
+            Self::Clickhouse(c) => c.list_indexes(&ResourceId::new(db, tbl)).await,
+            Self::Generic { catalog, .. } => catalog.list_indexes(&ResourceId::new(db, tbl)).await,
+        }
+    }
+
     async fn query_scalar_string(&self, sql: &str) -> Result<Option<String>> {
         match self {
-            Self::Mysql(c) => c.query_scalar_string(sql).await,
+            Self::Mysql(c, _) => c.query_scalar_string(sql).await,
             Self::Doris(c) => c.query_scalar_string(sql).await,
-            Self::Postgres(c) => c.probe_scalar_text(sql).await,
+            Self::Postgres(c, _) => c.probe_scalar_text(sql).await,
             Self::Clickhouse(c) => Ok(c.query_string_column(sql).await?.into_iter().next()),
+            Self::Sqlserver(c) => c.query_scalar_string(sql).await,
             Self::Generic { engine, .. } => Err(anyhow!(
                 "SQL checksum/sample reconciliation is not supported for {:?}",
                 engine
@@ -154,10 +192,11 @@ impl ReconcileClient {
 
     async fn query_string_column(&self, sql: &str) -> Result<Vec<String>> {
         match self {
-            Self::Mysql(c) => c.query_string_column(sql).await,
+            Self::Mysql(c, _) => c.query_string_column(sql).await,
             Self::Doris(c) => c.query_string_column(sql).await,
-            Self::Postgres(c) => c.query_string_column(sql).await,
+            Self::Postgres(c, _) => c.query_string_column(sql).await,
             Self::Clickhouse(c) => c.query_string_column(sql).await,
+            Self::Sqlserver(c) => c.query_string_column(sql).await,
             Self::Generic { engine, .. } => Err(anyhow!(
                 "SQL sample diff reconciliation is not supported for {:?}",
                 engine
@@ -297,6 +336,8 @@ pub async fn run_reconciliation_full_with_tz(
             ReconcileMode::RowCount => "row_count".to_string(),
             ReconcileMode::Checksum => "checksum".to_string(),
             ReconcileMode::SampleRowDiff => "sample_row_diff".to_string(),
+            ReconcileMode::SchemaDiff => "schema_diff".to_string(),
+            ReconcileMode::IndexDiff => "index_diff".to_string(),
         },
         status,
         total_tables: pairs.len(),
@@ -312,6 +353,11 @@ async fn reconcile_single_pair(
     pair: &ReconcileTablePair,
     mode: ReconcileMode,
 ) -> ReconcileTableResult {
+    // Metadata-only modes (SchemaDiff / IndexDiff) do not require full table COUNT(*) scans.
+    if matches!(mode, ReconcileMode::SchemaDiff | ReconcileMode::IndexDiff) {
+        return reconcile_metadata_pair(src_client, tgt_client, pair, mode).await;
+    }
+
     let src_cnt_res = src_client
         .count_rows(&pair.source_db, &pair.source_table, pair.where_clause.as_deref())
         .await;
@@ -330,6 +376,7 @@ async fn reconcile_single_pair(
             let mut checksum_source = None;
             let mut checksum_target = None;
             let mut sample_diff_keys = Vec::new();
+            let mut extra_target_keys = Vec::new();
             let mut compared_columns = Vec::new();
             let mut skipped_columns = Vec::new();
             let mut err_detail = None;
@@ -449,6 +496,9 @@ async fn reconcile_single_pair(
                                     diffs.push(format!("src_only:{}", k));
                                 }
                                 for k in t_keys.difference(&s_keys) {
+                                    if extra_target_keys.len() < 50 {
+                                        extra_target_keys.push((*k).clone());
+                                    }
                                     if diffs.len() >= 50 {
                                         break;
                                     }
@@ -491,6 +541,7 @@ async fn reconcile_single_pair(
                         }
                     }
                 }
+                ReconcileMode::SchemaDiff | ReconcileMode::IndexDiff => {}
             }
 
             ReconcileTableResult {
@@ -505,6 +556,9 @@ async fn reconcile_single_pair(
                 checksum_source,
                 checksum_target,
                 sample_diff_keys,
+                extra_target_keys,
+                schema_diffs: Vec::new(),
+                index_diffs: Vec::new(),
                 compared_columns,
                 skipped_columns,
                 error: err_detail,
@@ -528,11 +582,183 @@ async fn reconcile_single_pair(
                 checksum_source: None,
                 checksum_target: None,
                 sample_diff_keys: Vec::new(),
+                extra_target_keys: Vec::new(),
+                schema_diffs: Vec::new(),
+                index_diffs: Vec::new(),
                 compared_columns: Vec::new(),
                 skipped_columns: Vec::new(),
                 error: Some(err_msg),
             }
         }
+    }
+}
+
+async fn reconcile_metadata_pair(
+    src_client: &ReconcileClient,
+    tgt_client: &ReconcileClient,
+    pair: &ReconcileTablePair,
+    mode: ReconcileMode,
+) -> ReconcileTableResult {
+    let mut schema_diffs = Vec::new();
+    let mut index_diffs = Vec::new();
+    let mut compared_columns = Vec::new();
+    let mut err_detail = None;
+
+    match mode {
+        ReconcileMode::SchemaDiff => {
+            match (
+                src_client.introspect(&pair.source_db, &pair.source_table).await,
+                tgt_client.introspect(&pair.target_db, &pair.target_table).await,
+            ) {
+                (Ok(src_s), Ok(tgt_s)) => {
+                    let s_pks: Vec<String> = src_s
+                        .primary_keys
+                        .iter()
+                        .map(|k| k.to_ascii_lowercase())
+                        .collect();
+                    let t_pks: Vec<String> = tgt_s
+                        .primary_keys
+                        .iter()
+                        .map(|k| k.to_ascii_lowercase())
+                        .collect();
+                    if s_pks != t_pks {
+                        schema_diffs.push(format!(
+                            "主键不一致: 源({:?}) vs 目标({:?})",
+                            src_s.primary_keys, tgt_s.primary_keys
+                        ));
+                    }
+                    for sc in &src_s.columns {
+                        compared_columns.push(sc.name.clone());
+                        match tgt_s.column(&sc.name) {
+                            None => schema_diffs.push(format!(
+                                "目标表缺失列 `{}` ({})",
+                                sc.name, sc.raw_column_type
+                            )),
+                            Some(tc) => {
+                                let s_canon = to_canonical(src_client.engine(), sc);
+                                let t_canon = to_canonical(tgt_client.engine(), tc);
+                                if std::mem::discriminant(&s_canon) != std::mem::discriminant(&t_canon) {
+                                    schema_diffs.push(format!(
+                                        "列 `{}` 类型类别差异: 源 {} ({:?}) vs 目标 {} ({:?})",
+                                        sc.name,
+                                        sc.raw_column_type,
+                                        s_canon,
+                                        tc.raw_column_type,
+                                        t_canon
+                                    ));
+                                }
+                                if sc.nullable != tc.nullable {
+                                    schema_diffs.push(format!(
+                                        "列 `{}` 可空性差异: 源({}) vs 目标({})",
+                                        sc.name,
+                                        if sc.nullable { "NULL" } else { "NOT NULL" },
+                                        if tc.nullable { "NULL" } else { "NOT NULL" }
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    for tc in &tgt_s.columns {
+                        if !is_xsync_system_metadata_col(&tc.name)
+                            && src_s.column(&tc.name).is_none()
+                        {
+                            schema_diffs.push(format!(
+                                "目标表多余列 `{}` ({})",
+                                tc.name, tc.raw_column_type
+                            ));
+                        }
+                    }
+                }
+                (sr, tr) => {
+                    err_detail = Some(format!(
+                        "schema_diff introspect failed: src={:?}, tgt={:?}",
+                        sr.err().map(|e| e.to_string()),
+                        tr.err().map(|e| e.to_string())
+                    ));
+                }
+            }
+        }
+        ReconcileMode::IndexDiff => {
+            match (
+                src_client
+                    .list_indexes(&pair.source_db, &pair.source_table)
+                    .await,
+                tgt_client
+                    .list_indexes(&pair.target_db, &pair.target_table)
+                    .await,
+            ) {
+                (Ok(src_idxs), Ok(tgt_idxs)) => {
+                    let norm_cols = |cols: &[String]| -> String {
+                        cols.iter()
+                            .map(|c| c.to_ascii_lowercase())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let mut src_by_sig: BTreeMap<(bool, String), String> = BTreeMap::new();
+                    for idx in &src_idxs {
+                        if !idx.primary {
+                            src_by_sig.insert((idx.unique, norm_cols(&idx.columns)), idx.name.clone());
+                        }
+                    }
+                    let mut tgt_by_sig: BTreeMap<(bool, String), String> = BTreeMap::new();
+                    for idx in &tgt_idxs {
+                        if !idx.primary {
+                            tgt_by_sig.insert((idx.unique, norm_cols(&idx.columns)), idx.name.clone());
+                        }
+                    }
+                    for ((uniq, cols), name) in &src_by_sig {
+                        if !tgt_by_sig.contains_key(&(*uniq, cols.clone())) {
+                            index_diffs.push(format!(
+                                "目标表缺失{}索引 `{}` ({})",
+                                if *uniq { "唯一" } else { "普通" },
+                                name,
+                                cols
+                            ));
+                        }
+                    }
+                    for ((uniq, cols), name) in &tgt_by_sig {
+                        if !src_by_sig.contains_key(&(*uniq, cols.clone())) {
+                            index_diffs.push(format!(
+                                "目标表多余{}索引 `{}` ({})",
+                                if *uniq { "唯一" } else { "普通" },
+                                name,
+                                cols
+                            ));
+                        }
+                    }
+                }
+                (sr, tr) => {
+                    err_detail = Some(format!(
+                        "index_diff failed: src={:?}, tgt={:?}",
+                        sr.err().map(|e| e.to_string()),
+                        tr.err().map(|e| e.to_string())
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let diff_count = (schema_diffs.len() + index_diffs.len()) as i64;
+    let matched = err_detail.is_none() && diff_count == 0;
+    ReconcileTableResult {
+        source_db: pair.source_db.clone(),
+        source_table: pair.source_table.clone(),
+        target_db: pair.target_db.clone(),
+        target_table: pair.target_table.clone(),
+        source_count: 0,
+        target_count: 0,
+        diff_count,
+        matched,
+        checksum_source: None,
+        checksum_target: None,
+        sample_diff_keys: Vec::new(),
+        extra_target_keys: Vec::new(),
+        schema_diffs,
+        index_diffs,
+        compared_columns,
+        skipped_columns: Vec::new(),
+        error: err_detail,
     }
 }
 
@@ -1115,6 +1341,197 @@ pub struct DiffRepairOutcome {
     pub failed_keys: Vec<String>,
 }
 
+/// Unwraps `src_only:` / `tgt_only:` / `val_diff:` tags and length-prefixed single keys (`3:101` -> `101`).
+pub fn unwrap_reconcile_diff_key(raw: &str) -> (&str, String) {
+    let (tag, body) = if let Some(rest) = raw.strip_prefix("src_only:") {
+        ("src_only", rest)
+    } else if let Some(rest) = raw.strip_prefix("tgt_only:") {
+        ("tgt_only", rest)
+    } else if let Some(rest) = raw.strip_prefix("val_diff:") {
+        ("val_diff", rest)
+    } else {
+        ("raw", raw)
+    };
+    if let Some((len_str, val)) = body.split_once(':') {
+        if let Ok(n) = len_str.parse::<usize>() {
+            if val.chars().count() == n {
+                return (tag, val.to_string());
+            }
+        }
+    }
+    (tag, body.to_string())
+}
+
+fn build_single_pk_filter(engine: EngineType, col: &str, key_val: &str) -> String {
+    let escaped = key_val.replace('\'', "''");
+    match engine {
+        EngineType::Postgres | EngineType::Kingbase => {
+            format!("\"{}\"::text = '{}'", col.replace('"', "\"\""), escaped)
+        }
+        EngineType::Clickhouse => {
+            format!("toString(`{}`) = '{}'", col.replace('`', "``"), escaped)
+        }
+        EngineType::Snowflake => {
+            format!(
+                "CAST(\"{}\" AS VARCHAR) = '{}'",
+                col.replace('"', "\"\""),
+                escaped
+            )
+        }
+        EngineType::Sqlserver => {
+            format!(
+                "CAST([{}] AS NVARCHAR(MAX)) = N'{}'",
+                col.replace(']', "]]"),
+                escaped
+            )
+        }
+        _ => {
+            format!("CAST(`{}` AS CHAR) = '{}'", col.replace('`', "``"), escaped)
+        }
+    }
+}
+
+async fn fetch_single_row_by_pk(
+    batch_src: &Arc<dyn rustcdc_connector_api::BatchSource>,
+    res: &ResourceId,
+    engine: EngineType,
+    pk_col: &str,
+    key_val: &str,
+) -> Result<Option<rustcdc_protocol::RowRecord>> {
+    let filter = build_single_pk_filter(engine, pk_col, key_val);
+    let splits = batch_src.plan_splits(res, None, Some(&filter), 1).await?;
+    let fetched = Arc::new(tokio::sync::Mutex::new(Vec::<rustcdc_protocol::RowRecord>::new()));
+    for sp in &splits {
+        let f_arc = fetched.clone();
+        let mut cb: rustcdc_connector_api::BatchCallback<'_> = Box::new(move |rows| {
+            let f_arc = f_arc.clone();
+            Box::pin(async move {
+                f_arc.lock().await.extend(rows);
+                Ok(())
+            })
+        });
+        let _ = batch_src.read_split(res, &[], sp, 10, &mut cb).await;
+    }
+    let _ = batch_src.finish_splits(&splits).await;
+    let first = fetched.lock().await.first().cloned();
+    Ok(first)
+}
+
+/// Fetches live source & target rows for specific mismatched primary keys and produces a
+/// structured 3-column (`column`, `source_value`, `target_value`, `diff_kind`) comparison.
+#[allow(clippy::too_many_arguments)]
+pub async fn inspect_reconcile_key_diff(
+    source_ds: &DataSourceSpec,
+    target_ds: &DataSourceSpec,
+    source_db: &str,
+    source_table: &str,
+    target_db: &str,
+    target_table: &str,
+    pk_columns: &[String],
+    diff_keys: &[String],
+    adv: &EffectiveAdvancedParams,
+) -> Result<Vec<ReconcileKeyDiffDetail>> {
+    if pk_columns.len() != 1 {
+        return Err(anyhow!(
+            "字段级差异明细当前仅支持单主键表（当前主键列数={}）",
+            pk_columns.len()
+        ));
+    }
+    let reg = build_default_registry();
+    let src_batch = reg
+        .get(source_ds.engine_type)?
+        .create_batch_source(source_ds, adv)?;
+    let tgt_batch = reg
+        .get(target_ds.engine_type)?
+        .create_batch_source(target_ds, adv)?;
+    let src_res = ResourceId::new(source_db, source_table);
+    let tgt_res = ResourceId::new(target_db, target_table);
+    let pk_col = &pk_columns[0];
+
+    let mut out = Vec::new();
+    for raw in diff_keys.iter().take(50) {
+        let (_, clean_key) = unwrap_reconcile_diff_key(raw);
+        let src_row = fetch_single_row_by_pk(
+            &src_batch,
+            &src_res,
+            source_ds.engine_type,
+            pk_col,
+            &clean_key,
+        )
+        .await?;
+        let tgt_row = fetch_single_row_by_pk(
+            &tgt_batch,
+            &tgt_res,
+            target_ds.engine_type,
+            pk_col,
+            &clean_key,
+        )
+        .await?;
+
+        let mut col_names: Vec<String> = Vec::new();
+        if let Some(ref sr) = src_row {
+            for c in &sr.columns {
+                if !col_names.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                    col_names.push(c.clone());
+                }
+            }
+        }
+        if let Some(ref tr) = tgt_row {
+            for c in &tr.columns {
+                if !is_xsync_system_metadata_col(c)
+                    && !col_names.iter().any(|x| x.eq_ignore_ascii_case(c))
+                {
+                    col_names.push(c.clone());
+                }
+            }
+        }
+
+        let mut fields = Vec::with_capacity(col_names.len());
+        let mut any_changed = false;
+        for c in &col_names {
+            let sv = src_row
+                .as_ref()
+                .and_then(|r| r.get(c))
+                .and_then(|v| v.to_display_string());
+            let tv = tgt_row
+                .as_ref()
+                .and_then(|r| r.get(c))
+                .and_then(|v| v.to_display_string());
+            let diff_kind = match (&src_row, &tgt_row) {
+                (Some(_), None) => "missing_in_target",
+                (None, Some(_)) => "extra_in_target",
+                (Some(_), Some(_)) => {
+                    if sv == tv {
+                        "same"
+                    } else {
+                        any_changed = true;
+                        "changed"
+                    }
+                }
+                (None, None) => "same",
+            };
+            fields.push(ReconcileFieldDiffRow {
+                column: c.clone(),
+                source_value: sv,
+                target_value: tv,
+                diff_kind: diff_kind.to_string(),
+            });
+        }
+        let status = match (&src_row, &tgt_row) {
+            (Some(_), None) => "missing_in_target",
+            (None, Some(_)) => "extra_in_target",
+            (Some(_), Some(_)) if any_changed => "changed",
+            _ => "matched",
+        };
+        out.push(ReconcileKeyDiffDetail {
+            pk_key: clean_key,
+            status: status.to_string(),
+            fields,
+        });
+    }
+    Ok(out)
+}
+
 /// Repairs mismatched primary keys detected by reconciliation by re-reading authoritative rows
 /// from the source engine and applying targeted Upsert / Delete writes onto the target sink.
 #[allow(clippy::too_many_arguments)]
@@ -1128,6 +1545,36 @@ pub async fn run_diff_repair(
     pk_columns: &[String],
     diff_keys: &[String],
     adv: &EffectiveAdvancedParams,
+) -> Result<DiffRepairOutcome> {
+    run_diff_repair_with_options(
+        source_ds,
+        target_ds,
+        source_db,
+        source_table,
+        target_db,
+        target_table,
+        pk_columns,
+        diff_keys,
+        adv,
+        true,
+        500,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_diff_repair_with_options(
+    source_ds: &DataSourceSpec,
+    target_ds: &DataSourceSpec,
+    source_db: &str,
+    source_table: &str,
+    target_db: &str,
+    target_table: &str,
+    pk_columns: &[String],
+    diff_keys: &[String],
+    adv: &EffectiveAdvancedParams,
+    allow_reverse_delete: bool,
+    max_rows: usize,
 ) -> Result<DiffRepairOutcome> {
     if pk_columns.is_empty() {
         return Err(anyhow!("差异修复需要明确指定主键列"));
@@ -1160,25 +1607,12 @@ pub async fn run_diff_repair(
     let mut repaired_deletes = 0u64;
     let mut failed_keys = Vec::new();
     let single_pk = pk_columns.len() == 1;
+    let effective_limit = max_rows.clamp(1, 500);
 
-    for raw_key in diff_keys.iter().take(500) {
+    for raw_key in diff_keys.iter().take(effective_limit) {
+        let (_, clean_key) = unwrap_reconcile_diff_key(raw_key);
         let filter = if single_pk {
-            let escaped = raw_key.replace('\'', "''");
-            let col = &pk_columns[0];
-            match source_ds.engine_type {
-                EngineType::Postgres => {
-                    format!("\"{}\"::text = '{}'", col.replace('"', "\"\""), escaped)
-                }
-                EngineType::Clickhouse => {
-                    format!("toString(`{}`) = '{}'", col.replace('`', "``"), escaped)
-                }
-                EngineType::Snowflake => {
-                    format!("CAST(\"{}\" AS VARCHAR) = '{}'", col.replace('"', "\"\""), escaped)
-                }
-                _ => {
-                    format!("CAST(`{}` AS CHAR) = '{}'", col.replace('`', "``"), escaped)
-                }
-            }
+            build_single_pk_filter(source_ds.engine_type, &pk_columns[0], &clean_key)
         } else {
             failed_keys.push(format!("{}(复合主键暂请使用单表重刷全量)", raw_key));
             continue;
@@ -1187,7 +1621,7 @@ pub async fn run_diff_repair(
         let splits = match src_batch.plan_splits(&src_res, None, Some(&filter), 1).await {
             Ok(s) => s,
             Err(e) => {
-                failed_keys.push(format!("{}: {}", raw_key, e));
+                failed_keys.push(format!("{}: {}", clean_key, e));
                 continue;
             }
         };
@@ -1207,10 +1641,17 @@ pub async fn run_diff_repair(
 
         let rows = fetched.lock().await.clone();
         if rows.is_empty() {
+            if !allow_reverse_delete {
+                failed_keys.push(format!(
+                    "{}(目标多余行：未授权反向删除，已跳过)",
+                    clean_key
+                ));
+                continue;
+            }
             // Row no longer exists on source -> delete from target
             let del_row = rustcdc_protocol::RowRecord {
                 columns: vec![pk_columns[0].clone()],
-                values: vec![rustcdc_protocol::CellValue::String(raw_key.clone())],
+                values: vec![rustcdc_protocol::CellValue::String(clean_key.clone())],
             };
             match tgt_sink
                 .write_batch(
@@ -1223,7 +1664,7 @@ pub async fn run_diff_repair(
                 .await
             {
                 Ok(out) => repaired_deletes += out.written_rows.max(1),
-                Err(e) => failed_keys.push(format!("{}(delete): {}", raw_key, e)),
+                Err(e) => failed_keys.push(format!("{}(delete): {}", clean_key, e)),
             }
         } else {
             let events: Vec<_> = rows
@@ -1241,7 +1682,7 @@ pub async fn run_diff_repair(
                 .await
             {
                 Ok(out) => repaired_upserts += out.written_rows,
-                Err(e) => failed_keys.push(format!("{}(upsert): {}", raw_key, e)),
+                Err(e) => failed_keys.push(format!("{}(upsert): {}", clean_key, e)),
             }
         }
     }
@@ -1251,7 +1692,7 @@ pub async fn run_diff_repair(
         source_table: source_table.into(),
         target_db: target_db.into(),
         target_table: target_table.into(),
-        requested_keys: diff_keys.len(),
+        requested_keys: diff_keys.len().min(effective_limit),
         repaired_upserts,
         repaired_deletes,
         failed_keys,

@@ -7,27 +7,31 @@ use rustcdc_connector_elasticsearch::ElasticsearchConnectorFactory;
 use rustcdc_connector_hdfs::HdfsConnectorFactory;
 use rustcdc_connector_kafka::KafkaConnectorFactory;
 use rustcdc_connector_mongodb::MongoDbConnectorFactory;
-use rustcdc_connector_mysql::MysqlConnectorFactory;
+use rustcdc_connector_mysql::{MysqlConnectorFactory, OceanbaseConnectorFactory};
 use rustcdc_connector_objectstore::ObjectStoreConnectorFactory;
-use rustcdc_connector_postgres::PostgresConnectorFactory;
+use rustcdc_connector_postgres::{KingbaseConnectorFactory, PostgresConnectorFactory};
 use rustcdc_connector_redis::RedisConnectorFactory;
 use rustcdc_connector_snowflake::SnowflakeConnectorFactory;
+use rustcdc_connector_sqlserver::SqlServerConnectorFactory;
 use rustcdc_protocol::{DataSourceSpec, EffectiveAdvancedParams};
 
-/// Builds the default `ConnectorRegistry` containing all 11 compiled-in pure-Rust connectors.
+/// Builds the default `ConnectorRegistry` containing all 14 compiled-in pure-Rust connectors.
 pub fn build_default_registry() -> ConnectorRegistry {
     let mut reg = ConnectorRegistry::new();
     reg.register(Arc::new(MysqlConnectorFactory));
+    reg.register(Arc::new(OceanbaseConnectorFactory));
     reg.register(Arc::new(DorisConnectorFactory));
     reg.register(Arc::new(ElasticsearchConnectorFactory));
     reg.register(Arc::new(KafkaConnectorFactory));
     reg.register(Arc::new(ObjectStoreConnectorFactory));
     reg.register(Arc::new(PostgresConnectorFactory));
+    reg.register(Arc::new(KingbaseConnectorFactory));
     reg.register(Arc::new(MongoDbConnectorFactory));
     reg.register(Arc::new(RedisConnectorFactory));
     reg.register(Arc::new(ClickhouseConnectorFactory));
     reg.register(Arc::new(HdfsConnectorFactory));
     reg.register(Arc::new(SnowflakeConnectorFactory));
+    reg.register(Arc::new(SqlServerConnectorFactory));
     reg
 }
 
@@ -46,15 +50,17 @@ mod tests {
     use rustcdc_protocol::EngineType;
 
     #[test]
-    fn default_registry_registers_all_eleven_engines() {
+    fn default_registry_registers_all_fourteen_engines() {
         let reg = build_default_registry();
-        assert_eq!(reg.registered_engines().len(), 11);
+        assert_eq!(reg.registered_engines().len(), 14);
         assert!(reg.get(EngineType::Mysql).unwrap().capabilities().streaming_source);
+        assert!(reg.get(EngineType::Oceanbase).unwrap().capabilities().streaming_source);
         assert!(reg.get(EngineType::Doris).unwrap().capabilities().batch_sink);
         assert!(reg.get(EngineType::Elasticsearch).unwrap().capabilities().batch_source);
         assert!(reg.get(EngineType::Kafka).unwrap().capabilities().streaming_source);
         assert!(reg.get(EngineType::Cos).unwrap().capabilities().batch_source);
         assert!(reg.get(EngineType::Postgres).unwrap().capabilities().supports_ddl);
+        assert!(reg.get(EngineType::Kingbase).unwrap().capabilities().streaming_source);
         assert!(reg.get(EngineType::Mongodb).unwrap().capabilities().streaming_source);
         let redis_cap = reg.get(EngineType::Redis).unwrap().capabilities();
         assert!(!redis_cap.batch_source && redis_cap.batch_sink && redis_cap.streaming_sink);
@@ -64,5 +70,7 @@ mod tests {
         assert!(hdfs_cap.batch_source && hdfs_cap.batch_sink && !hdfs_cap.streaming_source);
         let sf_cap = reg.get(EngineType::Snowflake).unwrap().capabilities();
         assert!(sf_cap.batch_source && sf_cap.batch_sink && sf_cap.supports_ddl && sf_cap.supports_upsert);
+        let mssql_cap = reg.get(EngineType::Sqlserver).unwrap().capabilities();
+        assert!(mssql_cap.batch_source && mssql_cap.batch_sink && mssql_cap.streaming_source && mssql_cap.supports_ddl);
     }
 }

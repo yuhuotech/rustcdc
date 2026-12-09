@@ -10,7 +10,7 @@ use rustcdc_protocol::{
     ChangeEvent, DataSourceSpec, DmlOp, EffectiveAdvancedParams, EngineType, ResourceId, RowRecord,
     WriteMode,
 };
-use rustcdc_schema::{CreateTableOptions, TableSchema};
+use rustcdc_schema::{CreateTableOptions, TableIndexMeta, TableSchema};
 
 /// Describes what sync directions and capabilities a connector supports.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +72,10 @@ pub trait CatalogClient: Send + Sync {
     async fn list_namespaces(&self) -> Result<Vec<String>>;
     async fn list_resources(&self, namespace: &str) -> Result<Vec<String>>;
     async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema>;
+    /// Lists secondary / non-PK indexes on a relational resource (used on-demand by `IndexDiff` reconciliation).
+    async fn list_indexes(&self, _resource: &ResourceId) -> Result<Vec<TableIndexMeta>> {
+        Ok(Vec::new())
+    }
     async fn ensure_resource(
         &self,
         _resource: &ResourceId,

@@ -340,6 +340,35 @@ impl MysqlBinlogConsumer {
         &self.position
     }
 
+    /// Resolves the TCP endpoint for Binlog streaming. For OceanBase MySQL mode (or any MySQL source
+    /// with a dedicated Binlog service), honors `obbinlog_host`/`binlog_host` and `obbinlog_port`/`binlog_port`
+    /// from `ds.extra_config`, falling back cleanly to `(ds.host, ds.port)`.
+    pub fn resolve_binlog_endpoint(ds: &DataSourceSpec) -> (String, u16) {
+        let host = ["obbinlog_host", "binlog_host"]
+            .iter()
+            .find_map(|k| {
+                ds.extra_config
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(&ds.host)
+            .to_string();
+        let port = ["obbinlog_port", "binlog_port"]
+            .iter()
+            .find_map(|k| {
+                ds.extra_config.get(*k).and_then(|v| {
+                    v.as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+                })
+            })
+            .filter(|&p| p > 0)
+            .unwrap_or(ds.port);
+        (host, port)
+    }
+
     /// Streams decoded Binlog events until `stop_rx` signals cancellation or the connection drops.
     /// The caller provides a schema lookup callback and an event handler.
     pub async fn run_stream<FSchema, FEvent, FutEvent>(
@@ -353,9 +382,10 @@ impl MysqlBinlogConsumer {
         FEvent: FnMut(BinlogMessage) -> FutEvent,
         FutEvent: std::future::Future<Output = Result<()>>,
     {
+        let (binlog_host, binlog_port) = Self::resolve_binlog_endpoint(&self.ds);
         let mut opts = OptsBuilder::default()
-            .ip_or_hostname(self.ds.host.clone())
-            .tcp_port(self.ds.port)
+            .ip_or_hostname(binlog_host.clone())
+            .tcp_port(binlog_port)
             .user(Some(self.ds.username.clone()))
             .pass(Some(self.ds.password.clone()))
             .tcp_keepalive(Some(30_000u32))
@@ -368,11 +398,11 @@ impl MysqlBinlogConsumer {
             .map_err(|_| {
                 anyhow!(
                     "Binlog connect timed out after 20s: {}:{}",
-                    self.ds.host,
-                    self.ds.port
+                    binlog_host,
+                    binlog_port
                 )
             })?
-            .with_context(|| format!("Binlog connect failed: {}:{}", self.ds.host, self.ds.port))?;
+            .with_context(|| format!("Binlog connect failed: {}:{}", binlog_host, binlog_port))?;
 
         // Ensure UTF-8 session charset & CRC32 checksum handshake on MySQL 5.7/8.0/8.4
         use mysql_async::prelude::Queryable;

@@ -709,12 +709,19 @@ async fn full_control_plane_and_agent_protocol_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(graf["uid"], "rustcdc-overview-v1");
 
-    // 19. 11-engine capability matrix & ClickHouse / HDFS / Snowflake data source CRUD
+    // 19. 14-engine capability matrix & new pure-Rust engines (Kingbase / OceanBase / SQL Server) CRUD
     let (st, eng_res) = send_json(&app, Method::GET, "/api/v1/engines", Some(&admin_token), None).await;
     assert_eq!(st, StatusCode::OK);
     let engines = eng_res["items"].as_array().unwrap();
-    assert_eq!(engines.len(), 11);
-    for expected in ["clickhouse", "hdfs", "snowflake"] {
+    assert_eq!(engines.len(), 14);
+    for expected in [
+        "clickhouse",
+        "hdfs",
+        "snowflake",
+        "kingbase",
+        "oceanbase",
+        "sqlserver",
+    ] {
         assert!(
             engines.iter().any(|e| e["engine"] == expected),
             "missing engine {}",
@@ -726,6 +733,9 @@ async fn full_control_plane_and_agent_protocol_e2e() {
         ("prod-clickhouse-dw", "clickhouse", "10.0.1.10", 8123, "dwd"),
         ("prod-hdfs-hive", "hdfs", "10.0.1.20", 9870, "/user/hive/warehouse"),
         ("prod-snowflake-dw", "snowflake", "xy12345.snowflakecomputing.com", 443, "PROD_DW"),
+        ("prod-kingbase-v9", "kingbase", "10.0.1.30", 54321, "finance"),
+        ("prod-oceanbase-mysql", "oceanbase", "10.0.1.31", 2881, "orders"),
+        ("prod-sqlserver-2022", "sqlserver", "10.0.1.32", 1433, "erp"),
     ] {
         let (st, created) = send_json(
             &app,
@@ -745,7 +755,232 @@ async fn full_control_plane_and_agent_protocol_e2e() {
         .await;
         assert_eq!(st, StatusCode::OK, "failed creating {} ds: {:?}", eng, created);
         assert_eq!(created["engine_type"], eng);
+        assert_eq!(created["allowed_role"], "both");
     }
+
+    // 20. DataSource allowed_role guardrail + one-click encrypted clone
+    let (st, src_only_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "guarded-prod-source",
+            "engine_type": "mysql",
+            "allowed_role": "source_only",
+            "host": "10.0.2.1",
+            "port": 3306,
+            "database_name": "shop",
+            "username": "ro",
+            "password": "super-secret-password"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let src_only_id = src_only_ds["id"].as_i64().unwrap();
+    assert_eq!(src_only_ds["allowed_role"], "source_only");
+
+    let (st, tgt_only_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "guarded-dw-target",
+            "engine_type": "doris",
+            "allowed_role": "target_only",
+            "host": "10.0.2.2",
+            "port": 9030,
+            "database_name": "dw",
+            "username": "writer",
+            "password": "dw-secret-password"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tgt_only_id = tgt_only_ds["id"].as_i64().unwrap();
+    assert_eq!(tgt_only_ds["allowed_role"], "target_only");
+
+    // Reversing roles (target_only as source / source_only as target) must fail with 400
+    let (st, role_err) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "bad-reversed-task",
+            "sync_mode": "offline",
+            "source_ds_id": tgt_only_id,
+            "target_ds_id": src_only_id,
+            "config": {
+                "source": { "engine_type": "doris", "data_source_id": tgt_only_id, "database": "dw", "table": "t1" },
+                "target": { "engine_type": "mysql", "data_source_id": src_only_id, "database": "shop", "table": "t1" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected role rejection, got {:?}", role_err);
+
+    // Clone datasource keeps secret encrypted (masked in API) & auto-generates unique Copy name
+    let (st, cloned_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources/{}/clone", pid, src_only_id),
+        Some(&admin_token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clone ds failed: {:?}", cloned_ds);
+    assert_eq!(cloned_ds["name"], "guarded-prod-source - Copy");
+    assert_eq!(cloned_ds["allowed_role"], "source_only");
+    assert_eq!(cloned_ds["password"], "********");
+
+    // 21. Custom SQL offline task -> PreCheck (valid + blocked DML) + Promote to Realtime + Lineage DAG
+    let (st, off_task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "offline-orders-custom-sql",
+            "sync_mode": "offline",
+            "source_ds_id": src_only_id,
+            "target_ds_id": tgt_only_id,
+            "config": {
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": src_only_id,
+                    "database": "shop",
+                    "table": "orders",
+                    "split_pk": "id",
+                    "where_clause": "status = 'paid'",
+                    "custom_sql": "SELECT id, amount, customer_id FROM shop.orders WHERE status = 'paid'"
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": tgt_only_id,
+                    "database": "dw",
+                    "table": "dwd_orders",
+                    "write_mode": "upsert",
+                    "auto_create_table": true
+                },
+                "field_mappings": [
+                    { "source_column": "id", "target_column": "order_id" },
+                    { "source_column": "amount", "target_column": "pay_amount", "transform": "default:0" }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create offline custom_sql task failed: {:?}", off_task);
+    let off_task_id = off_task["id"].as_i64().unwrap();
+
+    // PreCheck on valid read-only custom_sql passes cleanly
+    let (st, pc_ok) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/precheck", pid, off_task_id),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "precheck failed: {:?}", pc_ok);
+    assert_eq!(pc_ok["ok"], true);
+    assert_eq!(pc_ok["blocking_count"], 0);
+
+    // PreCheck on dangerous DML custom_sql blocks with PC101 error
+    let (st, bad_sql_task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "offline-bad-sql",
+            "sync_mode": "offline",
+            "source_ds_id": src_only_id,
+            "target_ds_id": tgt_only_id,
+            "config": {
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": src_only_id,
+                    "database": "shop",
+                    "table": "orders",
+                    "custom_sql": "DROP TABLE shop.orders"
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": tgt_only_id,
+                    "database": "dw",
+                    "table": "dwd_orders"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bad_sql_tid = bad_sql_task["id"].as_i64().unwrap();
+    let (st, pc_bad) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/precheck", pid, bad_sql_tid),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pc_bad["ok"], false);
+    assert!(pc_bad["blocking_count"].as_u64().unwrap() >= 1);
+
+    // Promote offline task -> realtime task (uses lossless startup_mode=initial)
+    let (st, promoted) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/promote-realtime", pid, off_task_id),
+        Some(&admin_token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "promote-realtime failed: {:?}", promoted);
+    assert_eq!(promoted["sync_mode"], "realtime");
+    assert_eq!(promoted["config"]["source"]["startup_position"]["mode"], "initial");
+    assert_eq!(
+        promoted["config"]["target"]["table_overrides"][0]["custom_sql_pk_column"],
+        "id"
+    );
+
+    // Project-wide cross-task Lineage DAG (table & database granularities)
+    let (st, lineage_tbl) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/lineage?granularity=table&keyword=dwd_orders", pid),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "lineage table query failed: {:?}", lineage_tbl);
+    assert!(lineage_tbl["nodes"].as_array().unwrap().len() >= 2);
+    let edges = lineage_tbl["edges"].as_array().unwrap();
+    assert!(
+        edges.iter().any(|e| e["task_id"] == off_task_id
+            && e["field_mappings"].as_array().unwrap().len() == 2),
+        "expected offline task lineage edge with 2 field mappings, got {:?}",
+        edges
+    );
+
+    let (st, lineage_db) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/lineage?granularity=database", pid),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(lineage_db["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|n| n["node_type"] == "database"));
 }
 
 #[tokio::test]
@@ -804,7 +1039,7 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
     assert_eq!(st, StatusCode::OK, "test-db failed: {:?}", test_res);
     assert_eq!(test_res["ok"], true);
     assert_eq!(test_res["probe"]["is_existing_rustcdc_db"], false);
-    assert_eq!(test_res["probe"]["pending_migrations"].as_array().unwrap().len(), 2);
+    assert_eq!(test_res["probe"]["pending_migrations"].as_array().unwrap().len(), 3);
     assert!(!db_path.exists(), "read-only probe should not create sqlite db file yet");
 
     // 3. Complete visual installation: migrates DB, seeds admin, writes config (0600), hot-switches live router!
@@ -837,7 +1072,7 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
     assert_eq!(complete_res["attached_existing_db"], false);
     assert_eq!(
         complete_res["migration_report"]["newly_applied"],
-        json!(["0001_init", "0002_sso_and_acl"])
+        json!(["0001_init", "0002_sso_and_acl", "0003_enhancements"])
     );
     let access_token = complete_res["access_token"].as_str().unwrap().to_string();
     assert!(!access_token.is_empty());
@@ -849,7 +1084,7 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_status["installed"], true);
     assert_eq!(after_status["setup_required"], false);
-    assert_eq!(after_status["schema_version"], "0002_sso_and_acl");
+    assert_eq!(after_status["schema_version"], "0003_enhancements");
 
     let (st, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&access_token), None).await;
     assert_eq!(st, StatusCode::OK, "/auth/me after hot-switch failed: {:?}", me);
@@ -865,7 +1100,7 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
     .await;
     assert_eq!(st, StatusCode::OK, "/system/migrations failed: {:?}", migs);
     assert_eq!(migs["migrations"]["up_to_date"], true);
-    assert_eq!(migs["migrations"]["applied_count"], 2);
+    assert_eq!(migs["migrations"]["applied_count"], 3);
 
     // 5. Security lockout: re-running /install/complete or /install/test-db must be rejected with 409 Conflict
     let (st, _) = send_json(&app, Method::POST, "/api/v1/install/complete", None, Some(json!({}))).await;
@@ -887,7 +1122,7 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
         second_mig.newly_applied.is_empty(),
         "already-applied migrations must be skipped on restart"
     );
-    assert_eq!(second_mig.current_version.as_deref(), Some("0002_sso_and_acl"));
+    assert_eq!(second_mig.current_version.as_deref(), Some("0003_enhancements"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

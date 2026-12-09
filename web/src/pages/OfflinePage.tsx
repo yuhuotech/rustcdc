@@ -31,14 +31,17 @@ import {
   HistoryOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
   SearchOutlined,
   SendOutlined,
   TableOutlined,
+  ThunderboltOutlined,
   UnorderedListOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/client";
 import { FieldMapperEditor, type FieldMappingRow } from "../components/FieldMapperEditor";
 import { SourceTablePicker, type TableRefItem } from "../components/SourceTablePicker";
+import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
 import { useAuth } from "../context/AuthContext";
 import { useI18n } from "../i18n";
 
@@ -48,13 +51,14 @@ const ENGINE_SHORT_LABELS: Record<string, string> = {
   mysql: "MySQL",
   doris: "Doris",
   postgres: "PostgreSQL",
+  kingbase: "KingbaseES",
+  oceanbase: "OceanBase",
+  sqlserver: "SQL Server",
   elasticsearch: "Elasticsearch",
   kafka: "Kafka",
   mongodb: "MongoDB",
   redis: "Redis",
   clickhouse: "ClickHouse",
-  oracle: "Oracle",
-  sqlserver: "SQL Server",
   hdfs: "HDFS",
   cos: "COS / S3",
   s3: "S3",
@@ -171,6 +175,7 @@ export const OfflinePage: React.FC = () => {
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffData, setDiffData] = useState<any | null>(null);
   const [diffLabel, setDiffLabel] = useState<string>("");
+  const [precheckTarget, setPrecheckTarget] = useState<any | null>(null);
 
   const loadAll = useCallback(async () => {
     if (!currentProjectId) return;
@@ -259,6 +264,7 @@ export const OfflinePage: React.FC = () => {
           table: v.source_table,
           split_pk: v.split_pk || null,
           where_clause: v.where_clause || null,
+          custom_sql: v.custom_sql?.trim() || null,
           advanced_params: {},
         },
         target: {
@@ -318,6 +324,7 @@ export const OfflinePage: React.FC = () => {
         source_table: c.source?.table,
         split_pk: c.source?.split_pk,
         where_clause: c.source?.where_clause,
+        custom_sql: c.source?.custom_sql || "",
         target_db: c.target?.database,
         target_table: c.target?.table,
         write_mode: c.target?.write_mode || "upsert",
@@ -395,6 +402,7 @@ export const OfflinePage: React.FC = () => {
           source_table: c.source?.table,
           split_pk: c.source?.split_pk,
           where_clause: c.source?.where_clause,
+          custom_sql: c.source?.custom_sql || "",
           target_db: c.target?.database,
           target_table: c.target?.table,
           write_mode: c.target?.write_mode || "upsert",
@@ -1000,6 +1008,36 @@ export const OfflinePage: React.FC = () => {
                             ]
                           : []),
                         {
+                          key: "precheck",
+                          icon: <SafetyCertificateOutlined />,
+                          label: "结构兼容预检",
+                          onClick: () => setPrecheckTarget(r),
+                        },
+                        {
+                          key: "promote-realtime",
+                          icon: <ThunderboltOutlined />,
+                          label: "一键转为实时任务",
+                          onClick: () => {
+                            modal.confirm({
+                              title: "将离线任务升级为实时 CDC 任务？",
+                              content: `将基于「${r.name}」的源目标表、字段映射与过滤条件生成一条新的实时任务草稿，并默认使用无损全量+增量锚点（StartupMode=initial），不会丢失切换期间事务。`,
+                              okText: "确认转换",
+                              cancelText: "取消",
+                              onOk: async () => {
+                                try {
+                                  const created = await api.post(
+                                    `/api/v1/projects/${currentProjectId}/tasks/${r.id}/promote-realtime`,
+                                    {},
+                                  );
+                                  message.success(`已生成实时任务草稿：${created.name} (#${created.id})，请前往「实时同步」查看与发布`);
+                                } catch (e: any) {
+                                  message.error(e.message || "转为实时任务失败");
+                                }
+                              },
+                            });
+                          },
+                        },
+                        {
                           key: "versions",
                           icon: <BranchesOutlined />,
                           label: t("offline.versions"),
@@ -1213,10 +1251,12 @@ export const OfflinePage: React.FC = () => {
                           showSearch
                           optionFilterProp="label"
                           placeholder="选择源数据源"
-                          options={dataSources.map((d) => ({
-                            value: d.id,
-                            label: `${d.name} (${formatEngineLabel(d.engine_type)})`,
-                          }))}
+                          options={dataSources
+                            .filter((d) => d.allowed_role !== "target_only")
+                            .map((d) => ({
+                              value: d.id,
+                              label: `${d.name} (${formatEngineLabel(d.engine_type)})`,
+                            }))}
                         />
                       </Form.Item>
                     </div>
@@ -1271,6 +1311,20 @@ export const OfflinePage: React.FC = () => {
                         <div className="ddp-hint">支持 ${"{yyyyMMdd-1d}"}、${"{yyyy-MM-dd-1d}"} 等业务日期宏变量</div>
                       </div>
                     </div>
+
+                    <div className="ddp-row">
+                      <label className="ddp-label">自定义 SQL 源</label>
+                      <div>
+                        <Form.Item name="custom_sql" style={{ marginBottom: 0 }}>
+                          <Input.TextArea
+                            rows={3}
+                            style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }}
+                            placeholder="可选：填写只读 SELECT / WITH 多表关联查询，留空则按上方单表抽取"
+                          />
+                        </Form.Item>
+                        <div className="ddp-hint">仅允许单条只读 SELECT / WITH 查询（AST 安全校验禁止 DML/DDL）；填写后将以子查询流式抽取结果集</div>
+                      </div>
+                    </div>
                   </div>
 
                   {/* Target Block */}
@@ -1301,10 +1355,12 @@ export const OfflinePage: React.FC = () => {
                           showSearch
                           optionFilterProp="label"
                           placeholder="选择目标数据源"
-                          options={dataSources.map((d) => ({
-                            value: d.id,
-                            label: `${d.name} (${formatEngineLabel(d.engine_type)})`,
-                          }))}
+                          options={dataSources
+                            .filter((d) => d.allowed_role !== "source_only")
+                            .map((d) => ({
+                              value: d.id,
+                              label: `${d.name} (${formatEngineLabel(d.engine_type)})`,
+                            }))}
                         />
                       </Form.Item>
                     </div>
@@ -2036,6 +2092,27 @@ export const OfflinePage: React.FC = () => {
           />
         )}
       </Modal>
+
+      <TaskPrecheckModal
+        projectId={currentProjectId}
+        taskId={precheckTarget?.id ?? null}
+        taskName={precheckTarget?.name}
+        open={Boolean(precheckTarget)}
+        onClose={() => setPrecheckTarget(null)}
+        proceedLabel="确认并立即执行"
+        onProceedStart={
+          precheckTarget
+            ? async () => {
+                await api.post(
+                  `/api/v1/projects/${currentProjectId}/tasks/${precheckTarget.id}/run-now`,
+                  {},
+                );
+                message.success(t("offline.runNowSuccess"));
+                loadAll();
+              }
+            : undefined
+        }
+      />
     </div>
   );
 };

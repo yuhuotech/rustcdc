@@ -1,4 +1,5 @@
 pub mod api_client;
+pub mod custom_sql;
 pub mod generic_pipeline;
 pub mod offline;
 pub mod realtime;
@@ -8,6 +9,7 @@ pub mod telemetry;
 pub mod transform;
 
 pub use api_client::*;
+pub use custom_sql::*;
 pub use generic_pipeline::*;
 pub use offline::*;
 pub use realtime::*;

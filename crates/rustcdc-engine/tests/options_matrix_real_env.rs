@@ -209,6 +209,7 @@ async fn opt1_offline_mysql_to_doris_mappings_transforms_macros_ratelimit_reconc
             table: "orders_raw".into(),
             split_pk: Some("id".into()),
             where_clause: Some("biz_dt = '${yyyy-MM-dd}'".into()),
+            custom_sql: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -430,6 +431,7 @@ async fn opt2_offline_mysql_to_mysql_write_modes_dirty_threshold_and_session_par
             table: "items".into(),
             split_pk: Some("id".into()),
             where_clause: None,
+            custom_sql: None,
             advanced_params: src_adv,
         },
         target: OfflineTargetConfig {
@@ -561,6 +563,7 @@ async fn opt3_offline_doris_to_mysql_and_doris_to_doris_plus_real_reconcile_diff
             table: "d_src".into(),
             split_pk: Some("id".into()),
             where_clause: None,
+            custom_sql: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {

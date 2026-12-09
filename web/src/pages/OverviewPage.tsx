@@ -4,6 +4,7 @@ import {
   ArrowRightOutlined,
   ClusterOutlined,
   DatabaseOutlined,
+  PartitionOutlined,
   PlusOutlined,
   ReloadOutlined,
   SyncOutlined,
@@ -81,6 +82,9 @@ export const OverviewPage: React.FC = () => {
           </Typography.Text>
         </Space>
         <Space size={8}>
+          <Button icon={<PartitionOutlined />} onClick={() => navigate("/lineage")}>
+            {t("nav.lineage")}
+          </Button>
           <Button icon={<DatabaseOutlined />} onClick={() => navigate("/datasources")}>
             {t("nav.datasources")}
           </Button>
@@ -127,7 +131,12 @@ export const OverviewPage: React.FC = () => {
         </Col>
 
         <Col xs={24} sm={12} lg={6}>
-          <Card className="rustcdc-kpi-card" styles={{ body: { padding: "16px 18px" } }}>
+          <Card
+            className="rustcdc-kpi-card"
+            styles={{ body: { padding: "16px 18px" } }}
+            style={{ cursor: "pointer" }}
+            onClick={() => navigate("/runs")}
+          >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
               <div>
                 <div style={{ fontSize: 12.5, color: "#64748b", fontWeight: 500 }}>

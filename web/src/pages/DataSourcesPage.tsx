@@ -28,6 +28,7 @@ import {
   CheckCircleOutlined,
   CloseCircleOutlined,
   CloudServerOutlined,
+  CopyOutlined,
   DeleteOutlined,
   DownloadOutlined,
   EllipsisOutlined,
@@ -46,6 +47,9 @@ const ENGINE_OPTIONS = [
   { value: "mysql", label: "MySQL / MariaDB / TiDB", defaultPort: 3306 },
   { value: "doris", label: "Apache Doris / StarRocks", defaultPort: 9030 },
   { value: "postgres", label: "PostgreSQL", defaultPort: 5432 },
+  { value: "kingbase", label: "人大金仓 KingbaseES (V8/V9)", defaultPort: 54321 },
+  { value: "oceanbase", label: "OceanBase (MySQL 模式)", defaultPort: 2881 },
+  { value: "sqlserver", label: "Microsoft SQL Server (纯 Rust TDS)", defaultPort: 1433 },
   { value: "clickhouse", label: "ClickHouse", defaultPort: 8123 },
   { value: "hdfs", label: "Apache HDFS / Hive (WebHDFS)", defaultPort: 9870 },
   { value: "snowflake", label: "Snowflake Cloud DW", defaultPort: 443 },
@@ -56,10 +60,25 @@ const ENGINE_OPTIONS = [
   { value: "redis", label: "Redis", defaultPort: 6379 },
 ];
 
+const ROLE_OPTIONS = [
+  { value: "both", label: "双向 (源/目标)" },
+  { value: "source_only", label: "仅源端 (防误写入)" },
+  { value: "target_only", label: "仅目标端 (防误抽取)" },
+];
+
 const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
   mysql: ["charset", "server_id"],
-  doris: ["stream_load_format", "be_http_hosts"],
+  doris: ["dialect", "stream_load_format", "be_http_hosts"],
   postgres: ["cdc_mode", "replication_slot", "publication_name", "watermark_column"],
+  kingbase: [
+    "cdc_mode",
+    "replication_plugin",
+    "replication_slot",
+    "publication_name",
+    "watermark_column",
+  ],
+  oceanbase: ["charset", "server_id", "obbinlog_host", "obbinlog_port"],
+  sqlserver: ["encrypt", "trust_server_certificate", "cdc_mode", "watermark_column"],
   clickhouse: ["table_engine", "cluster_name", "compress", "soft_delete_column", "watermark_column"],
   hdfs: [
     "base_path",
@@ -101,6 +120,7 @@ export const DataSourcesPage: React.FC = () => {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [engineFilter, setEngineFilter] = useState<string>("");
+  const [roleFilter, setRoleFilter] = useState<string>("");
   const [keyword, setKeyword] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<any | null>(null);
@@ -155,6 +175,7 @@ export const DataSourcesPage: React.FC = () => {
     try {
       const qs = new URLSearchParams();
       if (engineFilter) qs.set("engine_type", engineFilter);
+      if (roleFilter) qs.set("allowed_role", roleFilter);
       if (keyword) qs.set("keyword", keyword);
       const res = await api.get(
         `/api/v1/projects/${currentProjectId}/data-sources?${qs.toString()}`,
@@ -165,7 +186,7 @@ export const DataSourcesPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [currentProjectId, engineFilter, keyword, message]);
+  }, [currentProjectId, engineFilter, roleFilter, keyword, message]);
 
   useEffect(() => {
     load();
@@ -177,10 +198,15 @@ export const DataSourcesPage: React.FC = () => {
     form.setFieldsValue({
       engine_type: "mysql",
       env_tag: "prod",
+      allowed_role: "both",
       port: 3306,
       verify_ssl: false,
       ex_charset: "utf8mb4",
+      ex_dialect: "doris",
       ex_cdc_mode: "pgoutput",
+      ex_replication_plugin: "syslogical_output",
+      ex_encrypt: "optional",
+      ex_trust_server_certificate: true,
       ex_stream_load_format: "json",
       ex_codec: "json",
       ex_auth_source: "admin",
@@ -241,6 +267,7 @@ export const DataSourcesPage: React.FC = () => {
       name: vals.name,
       engine_type: vals.engine_type,
       env_tag: vals.env_tag,
+      allowed_role: vals.allowed_role || "both",
       protocol: vals.protocol || null,
       host: vals.host,
       port: vals.port,
@@ -268,6 +295,21 @@ export const DataSourcesPage: React.FC = () => {
       message.error(e.message || "保存失败");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleClone = async (rec: any) => {
+    if (!currentProjectId) return;
+    try {
+      const cloned = await api.post(
+        `/api/v1/projects/${currentProjectId}/data-sources/${rec.id}/clone`,
+        {},
+      );
+      message.success(`已克隆数据源：${cloned.name}`);
+      notifyDataChanged("datasources");
+      load();
+    } catch (e: any) {
+      message.error(e.message || "克隆数据源失败");
     }
   };
 
@@ -505,7 +547,17 @@ export const DataSourcesPage: React.FC = () => {
               <span className="rustcdc-form-section-title">Apache Doris / StarRocks 专属参数</span>
             </div>
             <Row gutter={12}>
-              <Col span={10}>
+              <Col span={8}>
+                <Form.Item name="ex_dialect" label="兼容方言" tooltip="StarRocks 写入 VARBINARY 时自动启用 to_binary 十六进制编码">
+                  <Select
+                    options={[
+                      { value: "doris", label: "Apache Doris" },
+                      { value: "starrocks", label: "StarRocks" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
                 <Form.Item name="ex_stream_load_format" label="Stream Load 格式">
                   <Select
                     options={[
@@ -515,12 +567,127 @@ export const DataSourcesPage: React.FC = () => {
                   />
                 </Form.Item>
               </Col>
-              <Col span={14}>
+              <Col span={10}>
                 <Form.Item name="ex_be_http_hosts" label="BE HTTP 直连地址" tooltip="多个节点逗号分隔，可选">
                   <Input placeholder="例如：10.0.0.11:8040,10.0.0.12:8040" />
                 </Form.Item>
               </Col>
             </Row>
+          </div>
+        );
+      case "kingbase":
+        return (
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">人大金仓 KingbaseES (V8/V9) 逻辑复制参数</span>
+            </div>
+            <Row gutter={12}>
+              <Col span={12}>
+                <Form.Item name="ex_cdc_mode" label="实时 CDC 模式">
+                  <Select
+                    options={[
+                      { value: "pgoutput", label: "WAL 逻辑复制（推荐，自动兼容 syslogical_output）" },
+                      { value: "watermark_cursor", label: "水位线增量游标轮询" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_replication_plugin" label="逻辑复制插件" tooltip="默认 syslogical_output，不存在时自动降级 pgoutput">
+                  <Input placeholder="syslogical_output" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_replication_slot" label="逻辑复制槽">
+                  <Input placeholder="例如：rustcdc_kes_slot" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_publication_name" label="发布名称">
+                  <Input placeholder="例如：rustcdc_kes_pub" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_watermark_column" label="水位线列名">
+                  <Input placeholder="例如：updated_at" />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
+        );
+      case "oceanbase":
+        return (
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">OceanBase (MySQL 模式) 与 obbinlog 参数</span>
+            </div>
+            <Row gutter={12}>
+              <Col span={12}>
+                <Form.Item name="ex_obbinlog_host" label="obbinlog 服务主机" tooltip="独立部署 obbinlog 服务时填写；留空则复用主连接 Host">
+                  <Input placeholder="例如：10.0.0.50" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_obbinlog_port" label="obbinlog 服务端口" tooltip="通常为 2983；留空则复用主连接 Port">
+                  <InputNumber style={{ width: "100%" }} placeholder="例如：2983" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_charset" label="连接字符集">
+                  <Input placeholder="utf8mb4" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="ex_server_id" label="默认 Binlog server_id">
+                  <InputNumber style={{ width: "100%" }} placeholder="留空自动分配" />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
+        );
+      case "sqlserver":
+        return (
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">SQL Server (纯 Rust TDS 协议) 参数</span>
+            </div>
+            <Row gutter={12}>
+              <Col span={8}>
+                <Form.Item name="ex_encrypt" label="TDS 加密模式">
+                  <Select
+                    options={[
+                      { value: "optional", label: "Optional (推荐)" },
+                      { value: "required", label: "Required (强制 TLS)" },
+                      { value: "off", label: "Off (明文内网)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_cdc_mode" label="实时采集模式">
+                  <Select
+                    options={[
+                      { value: "cdc", label: "原生 CDC 表 (cdc.fn_cdc_get_all_changes_*)" },
+                      { value: "watermark", label: "水位线增量轮询" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_watermark_column" label="水位线列名" tooltip="仅水位线轮询模式使用">
+                  <Input placeholder="例如：updated_at" />
+                </Form.Item>
+              </Col>
+            </Row>
+            <div className="rustcdc-switch-row">
+              <div>
+                <Typography.Text strong style={{ fontSize: 12.5 }}>信任服务端自签名证书 (TrustServerCertificate)</Typography.Text>
+                <div style={{ fontSize: 12, color: "#64748b" }}>内网自签 TLS 证书环境建议开启，生产公网可关闭</div>
+              </div>
+              <Form.Item name="ex_trust_server_certificate" valuePropName="checked" noStyle>
+                <Switch size="small" />
+              </Form.Item>
+            </div>
           </div>
         );
       case "postgres":
@@ -943,6 +1110,14 @@ export const DataSourcesPage: React.FC = () => {
               onChange={(v) => setEngineFilter(v || "")}
               options={ENGINE_OPTIONS}
             />
+            <Select
+              allowClear
+              placeholder="角色限制"
+              style={{ width: 145 }}
+              value={roleFilter || undefined}
+              onChange={(v) => setRoleFilter(v || "")}
+              options={ROLE_OPTIONS}
+            />
             <Input.Search
               placeholder={t("datasources.searchPlaceholder")}
               style={{ width: 230 }}
@@ -996,8 +1171,17 @@ export const DataSourcesPage: React.FC = () => {
             {
               title: t("datasources.colEngine"),
               dataIndex: "engine_type",
-              width: 140,
-              render: (v: string) => <Tag color="geekblue">{v.toUpperCase()}</Tag>,
+              width: 195,
+              render: (v: string, r: any) => {
+                const role = r.allowed_role || "both";
+                return (
+                  <Space size={4}>
+                    <Tag color="geekblue">{v.toUpperCase()}</Tag>
+                    {role === "source_only" && <Tag color="orange">仅源端</Tag>}
+                    {role === "target_only" && <Tag color="purple">仅目标端</Tag>}
+                  </Space>
+                );
+              },
             },
             {
               title: t("datasources.colEndpoint"),
@@ -1051,6 +1235,12 @@ export const DataSourcesPage: React.FC = () => {
                     placement="bottomRight"
                     menu={{
                       items: [
+                        {
+                          key: "clone",
+                          icon: <CopyOutlined />,
+                          label: "一键克隆",
+                          onClick: () => handleClone(r),
+                        },
                         {
                           key: "node-test",
                           icon: <CloudServerOutlined />,
@@ -1115,12 +1305,12 @@ export const DataSourcesPage: React.FC = () => {
               <span className="rustcdc-form-section-title">基础信息与连接地址</span>
             </div>
             <Row gutter={12}>
-              <Col span={11}>
+              <Col span={10}>
                 <Form.Item name="name" label="数据源名称" rules={[{ required: true, message: "请输入数据源名称" }]}>
                   <Input placeholder="例如：prod-mysql-orders" />
                 </Form.Item>
               </Col>
-              <Col span={8}>
+              <Col span={7}>
                 <Form.Item name="engine_type" label="引擎类型" rules={[{ required: true, message: "请选择引擎" }]}>
                   <Select
                     options={ENGINE_OPTIONS}
@@ -1134,8 +1324,8 @@ export const DataSourcesPage: React.FC = () => {
                   />
                 </Form.Item>
               </Col>
-              <Col span={5}>
-                <Form.Item name="env_tag" label="环境标签">
+              <Col span={3}>
+                <Form.Item name="env_tag" label="环境">
                   <Select
                     options={[
                       { value: "prod", label: "生产" },
@@ -1143,6 +1333,11 @@ export const DataSourcesPage: React.FC = () => {
                       { value: "dev", label: "开发" },
                     ]}
                   />
+                </Form.Item>
+              </Col>
+              <Col span={4}>
+                <Form.Item name="allowed_role" label="角色护栏" tooltip="限制此数据源只能作源端或目标端，防止误选生产库写入">
+                  <Select options={ROLE_OPTIONS} />
                 </Form.Item>
               </Col>
             </Row>

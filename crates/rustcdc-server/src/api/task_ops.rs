@@ -44,8 +44,20 @@ pub fn router() -> Router<AppState> {
             post(trigger_reconcile),
         )
         .route(
+            "/projects/{pid}/tasks/{id}/reconcile/diff-detail",
+            post(inspect_reconcile_diff_detail),
+        )
+        .route(
             "/projects/{pid}/tasks/{id}/reconcile/repair",
             post(repair_reconcile_diff),
+        )
+        .route(
+            "/projects/{pid}/tasks/{id}/precheck",
+            post(precheck_task),
+        )
+        .route(
+            "/projects/{pid}/tasks/{id}/dirty-records/{dirty_id}/replay",
+            post(replay_dirty_record),
         )
         .route("/projects/{pid}/tasks/{id}/run-now", post(run_offline_now))
         .route(
@@ -347,9 +359,10 @@ async fn add_tables(
 ) -> ApiResult<Json<Value>> {
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
-    if task.get_str("source_engine")? != "mysql" {
+    let src_eng = task.get_str("source_engine")?;
+    if src_eng != "mysql" && src_eng != "oceanbase" {
         return Err(ApiError::unprocessable(
-            "当前仅 MySQL 实时同步源支持运行中在线动态加表",
+            "当前仅 MySQL / OceanBase 实时同步源支持运行中在线动态加表",
         ));
     }
     let node_id = task
@@ -497,9 +510,9 @@ async fn reset_checkpoint(
                     )
                 }
                 "specific_offset" => {
-                    if src_engine != "mysql" {
+                    if src_engine != "mysql" && src_engine != "oceanbase" {
                         return Err(ApiError::unprocessable(
-                            "仅 MySQL 源引擎支持按 Binlog File + Position 重置位点",
+                            "仅 MySQL / OceanBase 源引擎支持按 Binlog File + Position 重置位点",
                         ));
                     }
                     let file = body
@@ -520,9 +533,9 @@ async fn reset_checkpoint(
                     )
                 }
                 "gtid" => {
-                    if src_engine != "mysql" {
+                    if src_engine != "mysql" && src_engine != "oceanbase" {
                         return Err(ApiError::unprocessable(
-                            "仅 MySQL 源引擎支持按 GTID 集合重置位点",
+                            "仅 MySQL / OceanBase 源引擎支持按 GTID 集合重置位点",
                         ));
                     }
                     let gtid = body
@@ -712,6 +725,54 @@ async fn trigger_reconcile(
 }
 
 #[derive(Deserialize)]
+struct DiffDetailIn {
+    source_db: String,
+    source_table: String,
+    target_db: String,
+    target_table: String,
+    pk_columns: Vec<String>,
+    diff_keys: Vec<String>,
+}
+
+async fn inspect_reconcile_diff_detail(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+    Json(body): Json<DiffDetailIn>,
+) -> ApiResult<Json<Value>> {
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
+    let task = verify_task_in_project(&state, pid, id).await?;
+    let (src_spec, _) = crate::services::catalog::load_data_source_spec(
+        &state.db,
+        &state.crypto,
+        task.get_i64("source_ds_id")?,
+        Some(pid),
+    )
+    .await?;
+    let (tgt_spec, _) = crate::services::catalog::load_data_source_spec(
+        &state.db,
+        &state.crypto,
+        task.get_i64("target_ds_id")?,
+        Some(pid),
+    )
+    .await?;
+    let items = rustcdc_engine::inspect_reconcile_key_diff(
+        &src_spec,
+        &tgt_spec,
+        &body.source_db,
+        &body.source_table,
+        &body.target_db,
+        &body.target_table,
+        &body.pk_columns,
+        &body.diff_keys,
+        &rustcdc_protocol::EffectiveAdvancedParams::default(),
+    )
+    .await
+    .map_err(|e| ApiError::bad_request(format!("读取差异字段明细失败: {}", e)))?;
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
 struct RepairDiffIn {
     source_db: String,
     source_table: String,
@@ -719,6 +780,9 @@ struct RepairDiffIn {
     target_table: String,
     pk_columns: Vec<String>,
     diff_keys: Vec<String>,
+    #[serde(default)]
+    allow_reverse_delete: bool,
+    max_rows: Option<usize>,
 }
 
 async fn repair_reconcile_diff(
@@ -744,7 +808,8 @@ async fn repair_reconcile_diff(
         Some(pid),
     )
     .await?;
-    let outcome = rustcdc_engine::run_diff_repair(
+    let max_rows = body.max_rows.unwrap_or(100).clamp(1, 500);
+    let outcome = rustcdc_engine::run_diff_repair_with_options(
         &src_spec,
         &tgt_spec,
         &body.source_db,
@@ -754,6 +819,8 @@ async fn repair_reconcile_diff(
         &body.pk_columns,
         &body.diff_keys,
         &rustcdc_protocol::EffectiveAdvancedParams::default(),
+        body.allow_reverse_delete,
+        max_rows,
     )
     .await
     .map_err(|e| ApiError::bad_request(format!("差异数据修复失败: {}", e)))?;
@@ -767,10 +834,401 @@ async fn repair_reconcile_diff(
         "task.reconcile.repair",
         "task",
         Some(id),
-        serde_json::to_value(&outcome)?,
+        json!({
+            "outcome": &outcome,
+            "allow_reverse_delete": body.allow_reverse_delete,
+            "max_rows": max_rows,
+        }),
     )
     .await;
     Ok(Json(serde_json::to_value(outcome)?))
+}
+
+async fn precheck_task(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
+    let task = verify_task_in_project(&state, pid, id).await?;
+    let sync_mode = task.get_str("sync_mode")?;
+    let (src_spec, _) = crate::services::catalog::load_data_source_spec(
+        &state.db,
+        &state.crypto,
+        task.get_i64("source_ds_id")?,
+        Some(pid),
+    )
+    .await?;
+    let (tgt_spec, _) = crate::services::catalog::load_data_source_spec(
+        &state.db,
+        &state.crypto,
+        task.get_i64("target_ds_id")?,
+        Some(pid),
+    )
+    .await?;
+
+    let reg = rustcdc_engine::build_default_registry();
+    let adv = rustcdc_protocol::EffectiveAdvancedParams::default();
+    let src_cat = reg
+        .get(src_spec.engine_type)
+        .map_err(|e| ApiError::bad_request(format!("源连接器不可用: {}", e)))?
+        .create_catalog(&src_spec, &adv)
+        .map_err(|e| ApiError::bad_request(format!("初始化源目录客户端失败: {}", e)))?;
+    let tgt_cat = reg
+        .get(tgt_spec.engine_type)
+        .map_err(|e| ApiError::bad_request(format!("目标连接器不可用: {}", e)))?
+        .create_catalog(&tgt_spec, &adv)
+        .map_err(|e| ApiError::bad_request(format!("初始化目标目录客户端失败: {}", e)))?;
+
+    let mut extra_items: Vec<rustcdc_protocol::TaskPrecheckItem> = Vec::new();
+    let mut table_entries: Vec<(
+        String,
+        rustcdc_schema::TableSchema,
+        Option<rustcdc_schema::TableSchema>,
+        Vec<rustcdc_protocol::FieldMappingItem>,
+        Vec<String>,
+        rustcdc_protocol::CaseStrategy,
+        bool,
+        bool,
+    )> = Vec::new();
+
+    if sync_mode == "realtime" {
+        let rt_cfg: rustcdc_protocol::RealtimeTaskConfig =
+            serde_json::from_value(task.get_json("config_json"))
+                .map_err(|e| ApiError::bad_request(format!("解析实时任务配置失败: {}", e)))?;
+        let mut pairs: Vec<(String, String)> = rt_cfg
+            .source
+            .selected_tables
+            .iter()
+            .map(|t| (t.database.clone(), t.table.clone()))
+            .collect();
+        if pairs.is_empty() && !rt_cfg.source.database_rules.is_empty() {
+            for rule in &rt_cfg.source.database_rules {
+                if pairs.len() >= 50 {
+                    break;
+                }
+                if let Ok(tbls) = src_cat.list_resources(&rule.database).await {
+                    for tbl in tbls {
+                        if pairs.len() >= 50 {
+                            break;
+                        }
+                        pairs.push((rule.database.clone(), tbl));
+                    }
+                }
+            }
+        }
+        let allow_upd_del = !rt_cfg
+            .source
+            .filtered_ops
+            .contains(&rustcdc_protocol::DmlOp::Update)
+            || !rt_cfg
+                .source
+                .filtered_ops
+                .contains(&rustcdc_protocol::DmlOp::Delete);
+        for (sdb, stbl) in pairs.into_iter().take(50) {
+            let ov = rt_cfg
+                .target
+                .table_overrides
+                .iter()
+                .find(|o| o.source_db == sdb && o.source_table == stbl);
+            if let Some(csql) = ov.and_then(|o| o.custom_sql.as_deref()).filter(|s| !s.trim().is_empty()) {
+                if let Err(err) =
+                    rustcdc_engine::validate_readonly_custom_sql(csql, src_spec.engine_type)
+                {
+                    extra_items.push(rustcdc_protocol::TaskPrecheckItem {
+                        code: "PC101".into(),
+                        severity: rustcdc_protocol::TaskPrecheckSeverity::Error,
+                        table: format!("{}.{}", sdb, stbl),
+                        column: None,
+                        message: format!("自定义 SQL 校验失败: {}", err),
+                        suggestion: Some("仅允许单条只读 SELECT / WITH 查询语句，禁止包含 DML/DDL".into()),
+                    });
+                }
+            }
+            let (tdb, ttbl) = rustcdc_schema::resolve_target_names(&sdb, &stbl, &rt_cfg.target);
+            let src_schema = match src_cat
+                .introspect_schema(&rustcdc_protocol::ResourceId::new(&sdb, &stbl))
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    extra_items.push(rustcdc_protocol::TaskPrecheckItem {
+                        code: "PC104".into(),
+                        severity: rustcdc_protocol::TaskPrecheckSeverity::Error,
+                        table: format!("{}.{}", sdb, stbl),
+                        column: None,
+                        message: format!("无法探测源表结构: {}", e),
+                        suggestion: Some("请检查数据源连通性与表名是否正确".into()),
+                    });
+                    continue;
+                }
+            };
+            let tgt_schema = tgt_cat
+                .introspect_schema(&rustcdc_protocol::ResourceId::new(&tdb, &ttbl))
+                .await
+                .ok();
+            table_entries.push((
+                format!("{}.{} -> {}.{}", sdb, stbl, tdb, ttbl),
+                src_schema,
+                tgt_schema,
+                ov.map(|o| o.field_mappings.clone()).unwrap_or_default(),
+                ov.map(|o| o.excluded_columns.clone()).unwrap_or_default(),
+                rt_cfg.target.case_strategy,
+                true,
+                allow_upd_del,
+            ));
+        }
+    } else {
+        let off_cfg: rustcdc_protocol::OfflineTaskConfig =
+            serde_json::from_value(task.get_json("config_json"))
+                .map_err(|e| ApiError::bad_request(format!("解析离线任务配置失败: {}", e)))?;
+        let table_label = if off_cfg.source.custom_sql.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            format!("(custom_sql) -> {}.{}", off_cfg.target.database, off_cfg.target.table)
+        } else {
+            format!(
+                "{}.{} -> {}.{}",
+                off_cfg.source.database,
+                off_cfg.source.table,
+                off_cfg.target.database,
+                off_cfg.target.table
+            )
+        };
+        if let Some(csql) = off_cfg.source.custom_sql.as_deref().filter(|s| !s.trim().is_empty()) {
+            match rustcdc_engine::validate_readonly_custom_sql(csql, src_spec.engine_type) {
+                Ok(_) => {
+                    extra_items.push(rustcdc_protocol::TaskPrecheckItem {
+                        code: "PC105".into(),
+                        severity: rustcdc_protocol::TaskPrecheckSeverity::Info,
+                        table: table_label,
+                        column: None,
+                        message: "自定义 SQL 静态只读安全检查已通过（执行时将动态探测投影列结构）".into(),
+                        suggestion: None,
+                    });
+                }
+                Err(err) => {
+                    extra_items.push(rustcdc_protocol::TaskPrecheckItem {
+                        code: "PC101".into(),
+                        severity: rustcdc_protocol::TaskPrecheckSeverity::Error,
+                        table: table_label,
+                        column: None,
+                        message: format!("自定义 SQL 安全检查未通过: {}", err),
+                        suggestion: Some("仅允许单条只读 SELECT / WITH 查询语句，禁止分号多语句及写操作".into()),
+                    });
+                }
+            }
+        } else {
+            let src_schema = src_cat
+                .introspect_schema(&rustcdc_protocol::ResourceId::new(
+                    &off_cfg.source.database,
+                    &off_cfg.source.table,
+                ))
+                .await
+                .map_err(|e| ApiError::bad_request(format!("探测源表结构失败: {}", e)))?;
+            let tgt_schema = tgt_cat
+                .introspect_schema(&rustcdc_protocol::ResourceId::new(
+                    &off_cfg.target.database,
+                    &off_cfg.target.table,
+                ))
+                .await
+                .ok();
+            table_entries.push((
+                table_label,
+                src_schema,
+                tgt_schema,
+                off_cfg.field_mappings,
+                vec![],
+                rustcdc_protocol::CaseStrategy::KeepSource,
+                false,
+                false,
+            ));
+        }
+    }
+
+    let inputs: Vec<rustcdc_schema::PrecheckTableInput<'_>> = table_entries
+        .iter()
+        .map(
+            |(label, src_s, tgt_s, fms, excl, case_s, is_rt, allow_ud)| {
+                rustcdc_schema::PrecheckTableInput {
+                    table_label: label.clone(),
+                    source_engine: src_spec.engine_type,
+                    target_engine: tgt_spec.engine_type,
+                    source_schema: src_s,
+                    target_schema: tgt_s.as_ref(),
+                    field_mappings: fms,
+                    excluded_columns: excl,
+                    case_strategy: *case_s,
+                    is_realtime: *is_rt,
+                    allow_update_or_delete: *allow_ud,
+                }
+            },
+        )
+        .collect();
+
+    let mut report = rustcdc_schema::run_schema_precheck(&inputs);
+    if !extra_items.is_empty() {
+        for item in extra_items {
+            if item.severity == rustcdc_protocol::TaskPrecheckSeverity::Error {
+                report.blocking_count += 1;
+            } else if item.severity == rustcdc_protocol::TaskPrecheckSeverity::Warn {
+                report.warning_count += 1;
+            }
+            report.items.push(item);
+        }
+        report.ok = report.blocking_count == 0;
+    }
+
+    Ok(Json(serde_json::to_value(report)?))
+}
+
+#[derive(Deserialize)]
+struct ReplayDirtyRecordIn {
+    target_db: Option<String>,
+    target_table: Option<String>,
+    edited_row: serde_json::Map<String, Value>,
+    op: Option<String>,
+}
+
+async fn replay_dirty_record(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id, dirty_id)): Path<(i64, i64, i64)>,
+    headers: HeaderMap,
+    Json(body): Json<ReplayDirtyRecordIn>,
+) -> ApiResult<Json<Value>> {
+    require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
+    let task = verify_task_in_project(&state, pid, id).await?;
+    let dirty_row = state
+        .db
+        .fetch_optional(
+            "SELECT * FROM sync_dirty_records WHERE id = ? AND task_id = ?",
+            vec![dirty_id.into(), id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("脏数据记录不存在"))?;
+
+    if body.edited_row.is_empty() {
+        return Err(ApiError::bad_request("重放记录 edited_row 不能为空"));
+    }
+
+    let source_db = dirty_row.get_str("source_db").unwrap_or_default();
+    let source_table = dirty_row.get_str("source_table").unwrap_or_default();
+    let sync_mode = task.get_str("sync_mode")?;
+    let (default_tdb, default_ttbl) = if sync_mode == "realtime" {
+        serde_json::from_value::<rustcdc_protocol::RealtimeTaskConfig>(task.get_json("config_json"))
+            .map(|cfg| rustcdc_schema::resolve_target_names(&source_db, &source_table, &cfg.target))
+            .unwrap_or_else(|_| (source_db.clone(), source_table.clone()))
+    } else {
+        serde_json::from_value::<rustcdc_protocol::OfflineTaskConfig>(task.get_json("config_json"))
+            .map(|cfg| (cfg.target.database, cfg.target.table))
+            .unwrap_or_else(|_| (source_db.clone(), source_table.clone()))
+    };
+    let target_db = body
+        .target_db
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_tdb);
+    let target_table = body
+        .target_table
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_ttbl);
+
+    let (tgt_spec, _) = crate::services::catalog::load_data_source_spec(
+        &state.db,
+        &state.crypto,
+        task.get_i64("target_ds_id")?,
+        Some(pid),
+    )
+    .await?;
+
+    let mut cols = Vec::with_capacity(body.edited_row.len());
+    let mut vals = Vec::with_capacity(body.edited_row.len());
+    for (k, v) in body.edited_row {
+        cols.push(k);
+        vals.push(rustcdc_protocol::CellValue::from_json_value(v));
+    }
+    let record = rustcdc_protocol::RowRecord {
+        columns: cols,
+        values: vals,
+    };
+    let dml_op = match body.op.as_deref().map(str::trim) {
+        Some("delete") | Some("DELETE") => rustcdc_protocol::DmlOp::Delete,
+        Some("update") | Some("UPDATE") => rustcdc_protocol::DmlOp::Update,
+        _ => rustcdc_protocol::DmlOp::Insert,
+    };
+
+    let reg = rustcdc_engine::build_default_registry();
+    let adv = rustcdc_protocol::EffectiveAdvancedParams::default();
+    let tgt_factory = reg
+        .get(tgt_spec.engine_type)
+        .map_err(|e| ApiError::bad_request(format!("目标连接器不可用: {}", e)))?;
+    let tgt_cat = tgt_factory
+        .create_catalog(&tgt_spec, &adv)
+        .map_err(|e| ApiError::bad_request(format!("初始化目标目录失败: {}", e)))?;
+    let tgt_sink = tgt_factory
+        .create_batch_sink(&tgt_spec, &adv)
+        .map_err(|e| ApiError::bad_request(format!("初始化目标写入器失败: {}", e)))?;
+    let tgt_res = rustcdc_protocol::ResourceId::new(&target_db, &target_table);
+    let tgt_schema = tgt_cat.introspect_schema(&tgt_res).await.ok();
+
+    let outcome = tgt_sink
+        .write_batch(
+            &tgt_res,
+            &[(dml_op, record)],
+            rustcdc_protocol::WriteMode::Upsert,
+            tgt_schema.as_ref(),
+            false,
+        )
+        .await
+        .map_err(|e| ApiError::bad_request(format!("单行重放写入目标表失败: {}", e)))?;
+
+    if !outcome.dirty_rows.is_empty() {
+        let reasons: Vec<String> = outcome
+            .dirty_rows
+            .iter()
+            .map(|(_, reason)| reason.clone())
+            .collect();
+        return Err(ApiError::bad_request(format!(
+            "单行重放被目标表拒绝: {}",
+            reasons.join("; ")
+        )));
+    }
+
+    let now = now_iso();
+    state
+        .db
+        .execute(
+            "UPDATE sync_dirty_records SET replay_status = 'replayed', replayed_at = ? WHERE id = ?",
+            vec![now.clone().into(), dirty_id.into()],
+        )
+        .await?;
+
+    record_audit(
+        &state.db,
+        Some(pid),
+        Some(user.id),
+        Some(&user.username),
+        extract_client_ip(&headers).as_deref(),
+        "task.dirty_record.replay",
+        "task",
+        Some(id),
+        json!({
+            "dirty_record_id": dirty_id,
+            "target_db": target_db,
+            "target_table": target_table,
+            "written_rows": outcome.written_rows,
+        }),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "written_rows": outcome.written_rows,
+        "target_db": target_db,
+        "target_table": target_table,
+        "replay_status": "replayed",
+        "replayed_at": now,
+    })))
 }
 
 #[derive(Deserialize, Default)]

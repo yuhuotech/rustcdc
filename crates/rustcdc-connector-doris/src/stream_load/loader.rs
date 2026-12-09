@@ -421,8 +421,13 @@ impl DorisStreamLoader {
                     .and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)))
                     .map(|(_, v)| v.as_str())
                 {
-                    // Wrap BITMAP (`to_bitmap`) or HLL (`hll_hash`) target columns cleanly in Doris Stream Load
-                    format!("{0}={1}({0})", esc, expr_fn)
+                    // Support parameterized templates (e.g. StarRocks `to_binary({col}, 'hex')`)
+                    // as well as simple Doris unary functions (`to_bitmap`, `hll_hash`).
+                    if expr_fn.contains("{col}") {
+                        format!("{}={}", esc, expr_fn.replace("{col}", &esc))
+                    } else {
+                        format!("{0}={1}({0})", esc, expr_fn)
+                    }
                 } else {
                     esc
                 }

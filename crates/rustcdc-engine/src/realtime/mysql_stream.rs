@@ -645,6 +645,52 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                     let now_ms = Utc::now().timestamp_millis();
                                     metrics_m.record_source_event(ev.event_ts_ms, now_ms);
 
+                                    let effective_row = if effective_op != DmlOp::Delete {
+                                        if let Some(custom_sql) = meta
+                                            .override_cfg
+                                            .as_ref()
+                                            .and_then(|o| o.custom_sql.as_deref())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            let pk_col = meta
+                                                .override_cfg
+                                                .as_ref()
+                                                .and_then(|o| o.custom_sql_pk_column.as_deref())
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .or_else(|| meta.source_schema.primary_keys.first().map(String::as_str));
+                                            if let Some(pk_c) = pk_col {
+                                                if let Some(pk_val) = filtered_row
+                                                    .get(pk_c)
+                                                    .and_then(|v| v.to_display_string())
+                                                {
+                                                    match crate::custom_sql::hydrate_dql_row_by_pk(
+                                                        &src_ds_m,
+                                                        &adv_m,
+                                                        custom_sql,
+                                                        pk_c,
+                                                        &pk_val,
+                                                        &cfg_m.source.timezone,
+                                                    )
+                                                    .await?
+                                                    {
+                                                        Some(hydrated) => hydrated,
+                                                        None => continue,
+                                                    }
+                                                } else {
+                                                    filtered_row
+                                                }
+                                            } else {
+                                                filtered_row
+                                            }
+                                        } else {
+                                            filtered_row
+                                        }
+                                    } else {
+                                        filtered_row
+                                    };
+
                                     let eff_mappings = effective_realtime_table_mappings(
                                         &cfg_m,
                                         meta.override_cfg.as_ref(),
@@ -652,7 +698,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                     let mapped_base = if !eff_mappings.is_empty() {
                                         let biz_dt = current_biz_date_in_tz(&cfg_m.source.timezone);
                                         apply_field_mappings_with_options(
-                                            &filtered_row,
+                                            &effective_row,
                                             eff_mappings,
                                             &biz_dt,
                                             &BTreeMap::new(),
@@ -661,7 +707,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                                 || row_img_m.eq_ignore_ascii_case("MINIMAL"),
                                         )?
                                     } else {
-                                        filtered_row
+                                        effective_row
                                     };
                                     let excl = meta
                                         .override_cfg

@@ -429,6 +429,15 @@ pub struct ReconcileTableResult {
     pub checksum_target: Option<String>,
     #[serde(default)]
     pub sample_diff_keys: Vec<String>,
+    /// Keys present in target but absent from source (detected during reverse scan).
+    #[serde(default)]
+    pub extra_target_keys: Vec<String>,
+    /// Column/type/PK differences reported in `schema_diff` mode.
+    #[serde(default)]
+    pub schema_diffs: Vec<String>,
+    /// Secondary index differences reported in `index_diff` mode.
+    #[serde(default)]
+    pub index_diffs: Vec<String>,
     #[serde(default)]
     pub compared_columns: Vec<String>,
     #[serde(default)]
@@ -467,6 +476,96 @@ pub struct LogBatchRequest {
     pub run_id: i64,
     pub fencing_token: i64,
     pub entries: Vec<LogEntryItem>,
+}
+
+/// Single column value comparison for reconcile 3-column field diff viewer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileFieldDiffRow {
+    pub column: String,
+    pub source_value: Option<String>,
+    pub target_value: Option<String>,
+    /// "changed" | "missing_in_target" | "extra_in_target" | "same"
+    pub diff_kind: String,
+}
+
+/// Full source vs target comparison for one primary key value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileKeyDiffDetail {
+    pub pk_key: String,
+    /// "changed" | "missing_in_target" | "extra_in_target" | "matched"
+    pub status: String,
+    pub fields: Vec<ReconcileFieldDiffRow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPrecheckSeverity {
+    Error,
+    Warn,
+    Info,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskPrecheckItem {
+    pub code: String,
+    pub severity: TaskPrecheckSeverity,
+    pub table: String,
+    #[serde(default)]
+    pub column: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub suggestion: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskPrecheckResponse {
+    pub ok: bool,
+    pub blocking_count: usize,
+    pub warning_count: usize,
+    pub items: Vec<TaskPrecheckItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageNode {
+    pub id: String,
+    pub label: String,
+    pub node_type: String, // "database" | "table"
+    pub data_source_id: i64,
+    pub data_source_name: String,
+    pub engine_type: String,
+    pub database: String,
+    #[serde(default)]
+    pub table: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageFieldEdge {
+    pub source_column: String,
+    pub target_column: String,
+    #[serde(default)]
+    pub transform: Option<String>,
+    #[serde(default)]
+    pub constant_expr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageEdge {
+    pub id: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub task_id: i64,
+    pub task_name: String,
+    pub sync_mode: String,
+    pub task_status: String,
+    pub granularity: String, // "database" | "table"
+    #[serde(default)]
+    pub field_mappings: Vec<LineageFieldEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageGraphResponse {
+    pub nodes: Vec<LineageNode>,
+    pub edges: Vec<LineageEdge>,
 }
 
 #[cfg(test)]

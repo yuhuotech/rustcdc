@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   CheckCircleOutlined,
+  DiffOutlined,
   ExclamationCircleOutlined,
   ReloadOutlined,
   SyncOutlined,
@@ -11,7 +12,6 @@ import {
   Button,
   Card,
   Col,
-  Popconfirm,
   Row,
   Select,
   Space,
@@ -21,6 +21,12 @@ import {
   Typography,
 } from "antd";
 import { api } from "../api/client";
+import {
+  extractDiffKeys,
+  ReconcileFieldDiffModal,
+  ReconcileRepairModal,
+  type ReconcileDetailItem,
+} from "../components/ReconcileDiffModals";
 import { useAuth } from "../context/AuthContext";
 import { useI18n } from "../i18n";
 
@@ -34,6 +40,14 @@ export const ReconcileCenterPage: React.FC = () => {
   const [selectedTaskId, setSelectedTaskId] = useState<number | undefined>(undefined);
   const [selectedMode, setSelectedMode] = useState<string>("row_count");
   const [triggering, setTriggering] = useState(false);
+  const [diffModalState, setDiffModalState] = useState<{
+    taskId: number;
+    detail: ReconcileDetailItem;
+  } | null>(null);
+  const [repairModalState, setRepairModalState] = useState<{
+    taskId: number;
+    detail: ReconcileDetailItem;
+  } | null>(null);
 
   const load = useCallback(async () => {
     if (!currentProjectId) return;
@@ -79,40 +93,6 @@ export const ReconcileCenterPage: React.FC = () => {
     }
   };
 
-  const handleRepair = async (taskId: number, detail: any) => {
-    if (!currentProjectId) return;
-    const hide = message.loading(
-      t("reconcile.repairingMsg", {
-        table: `${detail.source_db}.${detail.source_table}`,
-        count: (detail.diff_keys || []).length,
-      }),
-      0,
-    );
-    try {
-      const res = await api.post(
-        `/api/v1/projects/${currentProjectId}/tasks/${taskId}/reconcile/repair`,
-        {
-          source_db: detail.source_db,
-          source_table: detail.source_table,
-          target_db: detail.target_db || detail.source_db,
-          target_table: detail.target_table || detail.source_table,
-          pk_columns: detail.pk_columns || ["id"],
-          diff_keys: detail.diff_keys || [],
-        },
-      );
-      hide();
-      message.success(
-        t("reconcile.repairSuccess", {
-          upserts: res.repaired_upserts || 0,
-          deletes: res.repaired_deletes || 0,
-        }),
-      );
-    } catch (e: any) {
-      hide();
-      message.error(e.message || t("reconcile.repairFailed"));
-    }
-  };
-
   const totalJobs = jobs.length;
   const diffJobs = jobs.filter((j) => (j.diff_tables || 0) > 0).length;
   const cleanJobs = jobs.filter((j) => j.status === "completed" && (j.diff_tables || 0) === 0).length;
@@ -134,13 +114,15 @@ export const ReconcileCenterPage: React.FC = () => {
               }))}
             />
             <Select
-              style={{ width: 155 }}
+              style={{ width: 165 }}
               value={selectedMode}
               onChange={setSelectedMode}
               options={[
                 { value: "row_count", label: t("reconcile.modeRowCount") },
                 { value: "checksum", label: t("reconcile.modeChecksum") },
                 { value: "sample_row_diff", label: t("reconcile.modeSampleDiff") },
+                { value: "schema_diff", label: t("reconcile.modeSchemaDiff") },
+                { value: "index_diff", label: t("reconcile.modeIndexDiff") },
               ]}
             />
             <Button
@@ -236,31 +218,65 @@ export const ReconcileCenterPage: React.FC = () => {
                     },
                     {
                       title: t("reconcile.colDiffKeys"),
-                      dataIndex: "diff_keys",
-                      render: (keys: any[]) =>
-                        Array.isArray(keys) && keys.length > 0
+                      render: (_: any, d: any) => {
+                        const keys = extractDiffKeys(d);
+                        const sDiffs: string[] = Array.isArray(d.schema_diffs) ? d.schema_diffs : [];
+                        const iDiffs: string[] = Array.isArray(d.index_diffs) ? d.index_diffs : [];
+                        if (sDiffs.length > 0 || iDiffs.length > 0) {
+                          const all = [...sDiffs, ...iDiffs];
+                          return (
+                            <div style={{ fontSize: 12 }}>
+                              {all.slice(0, 4).map((msg, i) => (
+                                <div key={i} style={{ color: "#cf1322" }}>
+                                  • {msg}
+                                </div>
+                              ))}
+                              {all.length > 4 && (
+                                <Typography.Text type="secondary">
+                                  …共 {all.length} 处结构/索引差异
+                                </Typography.Text>
+                              )}
+                            </div>
+                          );
+                        }
+                        if (d.error) {
+                          return <Typography.Text type="danger">{d.error}</Typography.Text>;
+                        }
+                        return keys.length > 0
                           ? t("reconcile.diffKeysTotal", {
                               sample: keys.slice(0, 6).join(", "),
                               count: keys.length,
                             })
-                          : "-",
+                          : "-";
+                      },
                     },
                     {
                       title: t("reconcile.colRepair"),
-                      width: 150,
-                      render: (_: any, d: any) =>
-                        Array.isArray(d.diff_keys) && d.diff_keys.length > 0 ? (
-                          <Popconfirm
-                            title={t("reconcile.repairConfirm", { count: d.diff_keys.length })}
-                            onConfirm={() => handleRepair(job.task_id, d)}
-                          >
-                            <Button size="small" type="primary" icon={<ToolOutlined />}>
+                      width: 210,
+                      render: (_: any, d: any) => {
+                        const keys = extractDiffKeys(d);
+                        return keys.length > 0 ? (
+                          <Space size={6}>
+                            <Button
+                              size="small"
+                              icon={<DiffOutlined />}
+                              onClick={() => setDiffModalState({ taskId: job.task_id, detail: d })}
+                            >
+                              字段明细
+                            </Button>
+                            <Button
+                              size="small"
+                              type="primary"
+                              icon={<ToolOutlined />}
+                              onClick={() => setRepairModalState({ taskId: job.task_id, detail: d })}
+                            >
                               {t("reconcile.repairBtn")}
                             </Button>
-                          </Popconfirm>
+                          </Space>
                         ) : (
                           "-"
-                        ),
+                        );
+                      },
                     },
                   ]}
                 />
@@ -311,6 +327,22 @@ export const ReconcileCenterPage: React.FC = () => {
           ]}
         />
       </Card>
+
+      <ReconcileFieldDiffModal
+        projectId={currentProjectId}
+        taskId={diffModalState?.taskId ?? null}
+        detail={diffModalState?.detail ?? null}
+        open={Boolean(diffModalState)}
+        onClose={() => setDiffModalState(null)}
+      />
+      <ReconcileRepairModal
+        projectId={currentProjectId}
+        taskId={repairModalState?.taskId ?? null}
+        detail={repairModalState?.detail ?? null}
+        open={Boolean(repairModalState)}
+        onClose={() => setRepairModalState(null)}
+        onRepaired={load}
+      />
     </div>
   );
 };

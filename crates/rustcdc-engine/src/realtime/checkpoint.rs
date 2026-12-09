@@ -53,6 +53,8 @@ pub(super) fn saved_cols_to_table_schema(
             },
             auto_increment: s.auto_increment,
             is_generated: false,
+            is_identity: false,
+            identity_always: false,
         })
         .collect();
     // Legacy checkpoints created before `source_primary_keys` existed still carry per-column

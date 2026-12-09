@@ -111,7 +111,7 @@ pub async fn run_realtime_task(
     stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let res = match source_ds.engine_type {
-        EngineType::Mysql => {
+        EngineType::Mysql | EngineType::Oceanbase => {
             run_mysql_realtime_pipeline(
                 task_id,
                 run_id,

@@ -46,6 +46,7 @@ pub struct DorisConnector {
     sql: DorisSqlClient,
     loader: DorisStreamLoader,
     two_phase_commit: bool,
+    is_starrocks: bool,
 }
 
 impl DorisConnector {
@@ -55,10 +56,21 @@ impl DorisConnector {
             .get("two_phase_commit")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let is_starrocks = ds
+            .extra_config
+            .get("dialect")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("starrocks"))
+            || ds
+                .extra_config
+                .get("is_starrocks")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         Ok(Self {
             sql: DorisSqlClient::connect(ds, adv)?,
             loader: DorisStreamLoader::new(ds.clone(), adv)?,
             two_phase_commit,
+            is_starrocks,
         })
     }
 }
@@ -80,6 +92,12 @@ impl CatalogClient for DorisConnector {
     async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
         self.sql
             .introspect_table_schema(&resource.namespace, &resource.name)
+            .await
+    }
+
+    async fn list_indexes(&self, resource: &ResourceId) -> Result<Vec<rustcdc_schema::TableIndexMeta>> {
+        self.sql
+            .list_table_indexes(&resource.namespace, &resource.name)
             .await
     }
 
@@ -207,6 +225,7 @@ impl BatchSink for DorisConnector {
             .unwrap_or(matches!(mode, WriteMode::Upsert | WriteMode::Replace));
         let use_delete_sign =
             target_is_unique && matches!(mode, WriteMode::Upsert | WriteMode::Replace);
+        let is_starrocks = self.is_starrocks;
         let mut special_exprs = BTreeMap::new();
         if let Some(ts) = target_schema {
             for col in &ts.columns {
@@ -214,6 +233,15 @@ impl BatchSink for DorisConnector {
                     special_exprs.insert(col.name.clone(), "to_bitmap".to_string());
                 } else if col.data_type.eq_ignore_ascii_case("hll") {
                     special_exprs.insert(col.name.clone(), "hll_hash".to_string());
+                } else if is_starrocks
+                    && matches!(
+                        col.data_type.to_ascii_lowercase().as_str(),
+                        "binary" | "varbinary"
+                    )
+                {
+                    // StarRocks Stream Load requires `to_binary(col, 'hex')` for hex-encoded JSON bytes.
+                    special_exprs
+                        .insert(col.name.clone(), "to_binary({col}, 'hex')".to_string());
                 }
             }
         }

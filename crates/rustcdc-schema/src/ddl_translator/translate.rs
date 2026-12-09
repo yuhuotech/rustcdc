@@ -316,18 +316,24 @@ fn translate_alter_op(
             let tcol = apply_case(&col.name, case_strategy);
             let target_sql = if policy.add_column == DdlAction::AutoApply {
                 match target_engine {
-                    EngineType::Postgres => Some(format!(
+                    EngineType::Postgres | EngineType::Kingbase => Some(format!(
                         "ALTER TABLE {} ADD COLUMN {} {}",
+                        target_fq,
+                        escape_ident_for_engine(&tcol, target_engine),
+                        mapped.sql_type
+                    )),
+                    EngineType::Sqlserver => Some(format!(
+                        "ALTER TABLE {} ADD {} {} NULL;",
                         target_fq,
                         escape_ident_for_engine(&tcol, target_engine),
                         mapped.sql_type
                     )),
                     _ => {
                         // Doris ADD COLUMN requires NULL or a default value; force NULL for safety on existing rows.
-                        // MySQL preserves NOT NULL + DEFAULT so non-empty tables under strict mode succeed.
+                        // MySQL/OceanBase preserve NOT NULL + DEFAULT so non-empty tables under strict mode succeed.
                         let (null_clause, def_clause) = match target_engine {
                             EngineType::Doris => ("NULL", String::new()),
-                            EngineType::Mysql => {
+                            EngineType::Mysql | EngineType::Oceanbase => {
                                 let nc = if col.nullable { "NULL" } else { "NOT NULL" };
                                 let dc = if policy.sync_default_value == DdlAction::AutoApply {
                                     format_mysql_alter_default(&col, default_is_sql_null)
@@ -397,7 +403,10 @@ fn translate_alter_op(
                     escape_ident_for_engine(&old_c, target_engine),
                     match target_engine {
                         EngineType::Doris => escape_ident(&new_c),
-                        EngineType::Mysql | EngineType::Postgres => {
+                        EngineType::Mysql
+                        | EngineType::Oceanbase
+                        | EngineType::Postgres
+                        | EngineType::Kingbase => {
                             format!("TO {}", escape_ident_for_engine(&new_c, target_engine))
                         }
                         _ => escape_ident(&new_c),
@@ -453,7 +462,7 @@ fn translate_alter_op(
                 is_key_col,
                 ts_prec_override,
             );
-            let def_clause = if target_engine == EngineType::Mysql
+            let def_clause = if target_engine.is_mysql_protocol()
                 && policy.sync_default_value == DdlAction::AutoApply
             {
                 format_mysql_alter_default(&col, default_is_sql_null)
@@ -462,7 +471,7 @@ fn translate_alter_op(
             };
             let cmt = format_alter_comment(col.comment.as_deref(), target_engine);
             let renamed = !old_c.eq_ignore_ascii_case(&new_c);
-            let mysql_combined_change = target_engine == EngineType::Mysql
+            let mysql_combined_change = target_engine.is_mysql_protocol()
                 && renamed
                 && policy.rename_column == DdlAction::AutoApply
                 && policy.modify_column_type == DdlAction::AutoApply;
@@ -475,7 +484,7 @@ fn translate_alter_op(
                             escape_ident(&old_c),
                             escape_ident(&new_c)
                         )),
-                        EngineType::Mysql => {
+                        EngineType::Mysql | EngineType::Oceanbase => {
                             // CORE-P0-10: Never silently bypass `policy.modify_column_type` via
                             // `CHANGE COLUMN ... <new_type>`. Emit combined CHANGE only when BOTH
                             // rename and modify are AutoApply; emit rename-only `RENAME COLUMN`
@@ -500,7 +509,7 @@ fn translate_alter_op(
                                 DdlAction::ErrorStop => None,
                             }
                         }
-                        EngineType::Postgres => Some(format!(
+                        EngineType::Postgres | EngineType::Kingbase => Some(format!(
                             "ALTER TABLE \"{}\".\"{}\" RENAME COLUMN \"{}\" TO \"{}\"",
                             target_db.replace('"', "\"\""),
                             target_table.replace('"', "\"\""),
@@ -543,11 +552,18 @@ fn translate_alter_op(
                 };
                 let modify_sql = if policy.modify_column_type == DdlAction::AutoApply {
                     match target_engine {
-                        EngineType::Postgres => Some(format!(
+                        EngineType::Postgres | EngineType::Kingbase => Some(format!(
                             "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
                             target_fq,
                             escape_ident_for_engine(target_col, target_engine),
                             mapped.sql_type
+                        )),
+                        EngineType::Sqlserver => Some(format!(
+                            "ALTER TABLE {} ALTER COLUMN {} {} {};",
+                            target_fq,
+                            escape_ident_for_engine(target_col, target_engine),
+                            mapped.sql_type,
+                            if effective_nullable { "NULL" } else { "NOT NULL" }
                         )),
                         _ => Some(format!(
                             "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}",
@@ -608,7 +624,7 @@ fn translate_alter_op(
                 is_key_col,
                 ts_prec_override,
             );
-            let def_clause = if target_engine == EngineType::Mysql
+            let def_clause = if target_engine.is_mysql_protocol()
                 && policy.sync_default_value == DdlAction::AutoApply
             {
                 format_mysql_alter_default(&col, default_is_sql_null)
@@ -629,11 +645,18 @@ fn translate_alter_op(
             };
             let target_sql = if policy.modify_column_type == DdlAction::AutoApply {
                 match target_engine {
-                    EngineType::Postgres => Some(format!(
+                    EngineType::Postgres | EngineType::Kingbase => Some(format!(
                         "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
                         target_fq,
                         escape_ident_for_engine(&tcol, target_engine),
                         mapped.sql_type
+                    )),
+                    EngineType::Sqlserver => Some(format!(
+                        "ALTER TABLE {} ALTER COLUMN {} {} {};",
+                        target_fq,
+                        escape_ident_for_engine(&tcol, target_engine),
+                        mapped.sql_type,
+                        if effective_nullable { "NULL" } else { "NOT NULL" }
                     )),
                     _ => Some(format!(
                         "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}",
@@ -695,18 +718,20 @@ fn translate_alter_op(
                         target_fq,
                         escape_ident(&new_target_tbl)
                     )),
-                    EngineType::Mysql => Some(format!(
+                    EngineType::Mysql | EngineType::Oceanbase => Some(format!(
                         "ALTER TABLE {} RENAME TO {}.{}",
                         target_fq,
                         escape_ident(&new_target_db),
                         escape_ident(&new_target_tbl)
                     )),
-                    EngineType::Postgres => Some(format_postgres_rename_table_sql(
-                        target_db,
-                        target_table,
-                        &new_target_db,
-                        &new_target_tbl,
-                    )),
+                    EngineType::Postgres | EngineType::Kingbase => Some(
+                        format_postgres_rename_table_sql(
+                            target_db,
+                            target_table,
+                            &new_target_db,
+                            &new_target_tbl,
+                        ),
+                    ),
                     _ => None,
                 }
             } else {
@@ -725,7 +750,7 @@ fn translate_alter_op(
         AlterTableOperation::AlterColumn { column_name, op } => {
             let tcol = apply_case(&unquote_ident(&column_name.value), case_strategy);
             let target_sql = if policy.sync_default_value == DdlAction::AutoApply
-                && target_engine == EngineType::Mysql
+                && target_engine.is_mysql_protocol()
             {
                 match op {
                     AlterColumnOperation::SetDefault { value } => {

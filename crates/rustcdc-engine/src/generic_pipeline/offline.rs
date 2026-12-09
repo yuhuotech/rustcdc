@@ -28,9 +28,32 @@ pub(crate) async fn run_generic_offline_pipeline(
     let src_factory = reg.get(source_ds.engine_type)?;
     let tgt_factory = reg.get(target_ds.engine_type)?;
 
-    let src_catalog = src_factory.create_catalog(source_ds, adv_src)?;
+    // Validate optional read-only custom SQL (DQL) source fail-fast via AST and attach cleanly
+    let mut effective_source_ds = source_ds.clone();
+    if let Some(raw_sql) = config
+        .source
+        .custom_sql
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let rendered_custom_sql = crate::transform::render_schedule_macros_at_tz(
+            raw_sql,
+            biz_date,
+            scheduled_for,
+            &config.schedule_params,
+            timezone,
+        );
+        let validated =
+            crate::custom_sql::validate_readonly_custom_sql(&rendered_custom_sql, source_ds.engine_type)?;
+        effective_source_ds
+            .extra_config
+            .insert("__custom_sql__".to_string(), serde_json::Value::String(validated));
+    }
+
+    let src_catalog = src_factory.create_catalog(&effective_source_ds, adv_src)?;
     let tgt_catalog = tgt_factory.create_catalog(target_ds, adv_tgt)?;
-    let src_batch = src_factory.create_batch_source(source_ds, adv_src)?;
+    let src_batch = src_factory.create_batch_source(&effective_source_ds, adv_src)?;
     let tgt_sink = tgt_factory.create_batch_sink(target_ds, adv_tgt)?;
 
     let use_atomic_swap = adv_tgt.atomic_swap && config.target.truncate_before_write;

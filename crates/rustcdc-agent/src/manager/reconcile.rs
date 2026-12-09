@@ -29,6 +29,8 @@ pub(super) async fn execute_reconcile_command(
     let mode = match mode_str {
         "checksum" => ReconcileMode::Checksum,
         "sample_row_diff" => ReconcileMode::SampleRowDiff,
+        "schema_diff" => ReconcileMode::SchemaDiff,
+        "index_diff" => ReconcileMode::IndexDiff,
         _ => ReconcileMode::RowCount,
     };
     let boot = api.fetch_bootstrap(task_id, 0).await?;
@@ -44,6 +46,8 @@ pub(super) async fn execute_reconcile_command(
             ReconcileMode::RowCount => "row_count".to_string(),
             ReconcileMode::Checksum => "checksum".to_string(),
             ReconcileMode::SampleRowDiff => "sample_row_diff".to_string(),
+            ReconcileMode::SchemaDiff => "schema_diff".to_string(),
+            ReconcileMode::IndexDiff => "index_diff".to_string(),
         },
         status: "matched".to_string(),
         total_tables: 0,
@@ -311,14 +315,18 @@ async fn build_reconcile_groups_from_bootstrap(
 
             let quote_tgt_col = |raw_col: &str| {
                 let cased = apply_case(raw_col, config.target.case_strategy);
-                if boot.target_ds.engine_type == rustcdc_protocol::EngineType::Postgres {
+                if boot.target_ds.engine_type.is_postgres_protocol() {
                     format!("\"{}\"", cased.replace('"', "\"\""))
+                } else if boot.target_ds.engine_type == rustcdc_protocol::EngineType::Sqlserver {
+                    format!("[{}]", cased.replace(']', "]]"))
                 } else {
                     format!("`{}`", cased.replace('`', "``"))
                 }
             };
             let quote_sql_str = |v: &str| {
-                if boot.target_ds.engine_type == rustcdc_protocol::EngineType::Postgres {
+                if boot.target_ds.engine_type.is_postgres_protocol()
+                    || boot.target_ds.engine_type == rustcdc_protocol::EngineType::Sqlserver
+                {
                     format!("'{}'", v.replace('\'', "''"))
                 } else {
                     format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''"))

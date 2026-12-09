@@ -89,10 +89,21 @@ pub fn build_pg_upsert_sql_with_schema(
         }
         rows_sql.push(format!("({})", phs.join(", ")));
     }
+    let needs_overriding_system_value = target_schema.is_some_and(|ts| {
+        columns
+            .iter()
+            .any(|c| ts.column(c).is_some_and(|col| col.identity_always))
+    });
+    let overriding_clause = if needs_overriding_system_value {
+        " OVERRIDING SYSTEM VALUE"
+    } else {
+        ""
+    };
     let base = format!(
-        "INSERT INTO {} ({}) VALUES {}",
+        "INSERT INTO {} ({}){} VALUES {}",
         fq,
         cols_sql,
+        overriding_clause,
         rows_sql.join(", ")
     );
     if mode == WriteMode::Append || primary_keys.is_empty() {

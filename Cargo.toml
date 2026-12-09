@@ -15,6 +15,7 @@ members = [
     "crates/rustcdc-connector-clickhouse",
     "crates/rustcdc-connector-hdfs",
     "crates/rustcdc-connector-snowflake",
+    "crates/rustcdc-connector-sqlserver",
     "crates/rustcdc-engine",
     "crates/rustcdc-agent",
     "crates/rustcdc-server",
@@ -55,6 +56,7 @@ rand = "0.8"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
 rust-embed = "8.5"
+rust_decimal = "1.36"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
@@ -64,11 +66,12 @@ sqlparser = "0.52"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres", "mysql", "chrono", "json", "macros", "migrate"] }
 sysinfo = "0.32"
 thiserror = "2.0"
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls-webpki-roots", "chrono", "rust_decimal"] }
 tokio = { version = "1.42", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
 tokio-postgres-rustls = "0.13"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "compat"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "decompression-gzip", "trace", "limit"] }
 tracing = "0.1"

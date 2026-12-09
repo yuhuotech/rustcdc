@@ -57,13 +57,16 @@ pub fn map_column_type(
     timestamp_precision_override: Option<u8>,
 ) -> MappedType {
     match (src_engine, dst_engine) {
-        (EngineType::Mysql, EngineType::Doris) => {
+        (EngineType::Mysql | EngineType::Oceanbase, EngineType::Doris) => {
             map_mysql_to_doris(col, is_key_col, timestamp_precision_override)
         }
-        (EngineType::Doris, EngineType::Mysql) => {
+        (EngineType::Doris, EngineType::Mysql | EngineType::Oceanbase) => {
             map_doris_to_mysql(col, is_key_col, timestamp_precision_override)
         }
-        (EngineType::Mysql, EngineType::Mysql) => map_mysql_to_mysql(col),
+        (
+            EngineType::Mysql | EngineType::Oceanbase,
+            EngineType::Mysql | EngineType::Oceanbase,
+        ) => map_mysql_to_mysql(col),
         (EngineType::Doris, EngineType::Doris) => map_doris_to_doris(col, is_key_col),
         _ => {
             let canonical = crate::canonical::to_canonical(src_engine, col);

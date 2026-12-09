@@ -36,6 +36,8 @@ fn decodes_minimal_binlog_row_images_using_sparse_column_ordinals() {
         is_primary_key: name == "id",
         pk_ordinal: if name == "id" { Some(1) } else { None },
         auto_increment: false,
+        is_identity: false,
+        identity_always: false,
         is_generated: false,
     };
     let schema = TableSchema {

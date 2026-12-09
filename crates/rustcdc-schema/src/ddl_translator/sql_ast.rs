@@ -41,7 +41,9 @@ fn escape_doris_double_quoted(val: &str) -> String {
 pub(super) fn format_alter_comment(comment: Option<&str>, target_engine: EngineType) -> String {
     match comment.filter(|s| !s.is_empty()) {
         Some(c) => match target_engine {
-            EngineType::Mysql => format!(" COMMENT '{}'", escape_mysql_single_quoted(c)),
+            EngineType::Mysql | EngineType::Oceanbase => {
+                format!(" COMMENT '{}'", escape_mysql_single_quoted(c))
+            }
             EngineType::Doris => format!(" COMMENT \"{}\"", escape_doris_double_quoted(c)),
             _ => String::new(),
         },
@@ -123,7 +125,8 @@ pub(super) fn escape_ident(s: &str) -> String {
 
 pub(super) fn escape_ident_for_engine(s: &str, target_engine: EngineType) -> String {
     match target_engine {
-        EngineType::Postgres => format!("\"{}\"", s.replace('"', "\"\"")),
+        EngineType::Postgres | EngineType::Kingbase => format!("\"{}\"", s.replace('"', "\"\"")),
+        EngineType::Sqlserver => format!("[{}]", s.replace(']', "]]")),
         _ => escape_ident(s),
     }
 }

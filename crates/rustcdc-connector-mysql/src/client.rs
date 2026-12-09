@@ -879,8 +879,50 @@ impl MysqlClient {
             primary_keys,
             unique_keys,
             comment: tbl_comment,
-            table_model: Some("MYSQL".to_string()),
+            table_model: Some(if self.ds.engine_type == rustcdc_protocol::EngineType::Oceanbase {
+                "OCEANBASE".to_string()
+            } else {
+                "MYSQL".to_string()
+            }),
         })
+    }
+
+    pub async fn list_table_indexes(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<rustcdc_schema::TableIndexMeta>> {
+        let mut conn = self.get_initialized_conn().await?;
+        let idx_rows: Vec<Row> = conn
+            .exec(
+                "SELECT index_name, non_unique, column_name FROM information_schema.statistics \
+                 WHERE table_schema = ? AND table_name = ? AND index_name != 'PRIMARY' \
+                 ORDER BY index_name, seq_in_index",
+                (database, table),
+            )
+            .await
+            .with_context(|| format!("MySQL list_table_indexes failed on {}.{}", database, table))?;
+        let mut sec_idx_map: std::collections::BTreeMap<String, (bool, Vec<String>)> =
+            std::collections::BTreeMap::new();
+        for r in idx_rows {
+            let idx_name = row_str(&r, 0);
+            let non_unique = row_opt_u64(&r, 1).unwrap_or(1);
+            if let Some(col_name) = row_opt_str(&r, 2).filter(|s| !s.is_empty()) {
+                let entry = sec_idx_map
+                    .entry(idx_name)
+                    .or_insert_with(|| (non_unique == 0, Vec::new()));
+                entry.1.push(col_name);
+            }
+        }
+        Ok(sec_idx_map
+            .into_iter()
+            .map(|(name, (unique, columns))| rustcdc_schema::TableIndexMeta {
+                name,
+                columns,
+                unique,
+                primary: false,
+            })
+            .collect())
     }
 
     pub async fn count_rows(&self, database: &str, table: &str, where_clause: Option<&str>) -> Result<i64> {
@@ -930,6 +972,26 @@ impl MysqlClient {
         conn.query_drop(sql)
             .await
             .with_context(|| format!("MySQL SQL failed: {}", truncate_chars(sql, 300)))
+    }
+
+    pub async fn query_records(&self, sql: &str) -> Result<Vec<rustcdc_protocol::RowRecord>> {
+        let mut conn = self.get_initialized_conn().await?;
+        let rows: Vec<Row> = conn
+            .query(sql)
+            .await
+            .with_context(|| format!("MySQL query_records failed: {}", truncate_chars(sql, 300)))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let cols_meta = row.columns_ref();
+            let mut columns = Vec::with_capacity(cols_meta.len());
+            let mut values = Vec::with_capacity(cols_meta.len());
+            for (i, cm) in cols_meta.iter().enumerate() {
+                columns.push(cm.name_str().to_string());
+                values.push(mysql_value_to_cell(row.as_ref(i), None));
+            }
+            out.push(rustcdc_protocol::RowRecord { columns, values });
+        }
+        Ok(out)
     }
 
     pub async fn execute_statements(&self, raw_sql: &str) -> Result<()> {

@@ -73,7 +73,9 @@ pub(super) fn try_translate_partition_ddl(
         let target_sql = if policy.truncate_table == DdlAction::AutoApply {
             match target_engine {
                 EngineType::Doris => Some(format!("TRUNCATE TABLE {}", target_fq)),
-                EngineType::Mysql => Some(format!("ALTER TABLE {} TRUNCATE PARTITION ALL", target_fq)),
+                EngineType::Mysql | EngineType::Oceanbase => {
+                    Some(format!("ALTER TABLE {} TRUNCATE PARTITION ALL", target_fq))
+                }
                 _ => None,
             }
         } else {
@@ -119,7 +121,7 @@ pub(super) fn try_translate_partition_ddl(
                 description: format!("{} partition {}", op_word, p),
             });
         }
-    } else if target_engine == EngineType::Postgres {
+    } else if target_engine.is_postgres_protocol() || target_engine == EngineType::Sqlserver {
         // PostgreSQL partition management uses DETACH/DROP TABLE rather than MySQL ALTER TABLE ... DROP PARTITION
         out.push(TranslatedDdlOp {
             kind,
@@ -285,19 +287,21 @@ pub(super) fn translate_rename_table(
                     escape_ident(&old_target_tbl),
                     escape_ident(&new_target_tbl)
                 )),
-                EngineType::Mysql => Some(format!(
+                EngineType::Mysql | EngineType::Oceanbase => Some(format!(
                     "RENAME TABLE {}.{} TO {}.{}",
                     escape_ident(&old_target_db),
                     escape_ident(&old_target_tbl),
                     escape_ident(&new_target_db),
                     escape_ident(&new_target_tbl)
                 )),
-                EngineType::Postgres => Some(format_postgres_rename_table_sql(
-                    &old_target_db,
-                    &old_target_tbl,
-                    &new_target_db,
-                    &new_target_tbl,
-                )),
+                EngineType::Postgres | EngineType::Kingbase => Some(
+                    format_postgres_rename_table_sql(
+                        &old_target_db,
+                        &old_target_tbl,
+                        &new_target_db,
+                        &new_target_tbl,
+                    ),
+                ),
                 _ => None,
             }
         } else {

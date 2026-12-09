@@ -191,6 +191,19 @@ impl PostgresConnector {
         Ok(out)
     }
 
+    pub async fn query_records(&self, sql: &str) -> Result<Vec<rustcdc_protocol::RowRecord>> {
+        let client = self.connect().await?;
+        self.apply_statement_timeout(&client).await?;
+        let rows = tokio::time::timeout(self.timeout, client.query(sql, &[]))
+            .await
+            .map_err(|_| anyhow!("PostgreSQL query_records timed out"))??;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(crate::decode::pg_row_to_record(&r)?);
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn connect(&self) -> Result<Client> {
         let mut cfg = tokio_postgres::Config::new();
         cfg.host(&self.ds.host);

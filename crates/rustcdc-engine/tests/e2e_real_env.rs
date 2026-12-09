@@ -115,6 +115,7 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             table: "after_sale_return_cost".into(),
             split_pk: Some("Id".into()),
             where_clause: None,
+            custom_sql: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -216,6 +217,7 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             table: "off_after_sale_return_cost".into(),
             split_pk: Some("Id".into()),
             where_clause: None,
+            custom_sql: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -588,6 +590,7 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             table: "rt_orders".into(),
             split_pk: Some("id".into()),
             where_clause: None,
+            custom_sql: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {
@@ -674,6 +677,7 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             table: "ads_backflow_src".into(),
             split_pk: Some("customer_id".into()),
             where_clause: Some("biz_date = '${yyyy-MM-dd}'".into()),
+            custom_sql: None,
             advanced_params: BTreeMap::new(),
         },
         target: OfflineTargetConfig {

@@ -27,6 +27,10 @@ pub fn router() -> Router<AppState> {
             get(get_task).put(update_task).delete(delete_task),
         )
         .route("/projects/{pid}/tasks/{id}/copy", post(copy_task))
+        .route(
+            "/projects/{pid}/tasks/{id}/promote-realtime",
+            post(promote_offline_to_realtime),
+        )
         .route("/projects/{pid}/tasks/{id}/submit", post(submit_task))
         .route("/projects/{pid}/tasks/{id}/lock", post(lock_task))
         .route("/projects/{pid}/tasks/{id}/unlock", post(unlock_task))
@@ -378,6 +382,29 @@ fn validate_task_config(sync_mode: &str, config: &Value) -> ApiResult<()> {
     Ok(())
 }
 
+fn enforce_ds_allowed_role(row: &DbRow, is_source: bool) -> ApiResult<()> {
+    let raw = row
+        .get_opt_str("allowed_role")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "both".into());
+    let role = rustcdc_protocol::DataSourceRole::parse_str(&raw);
+    let ds_name = row.get_str("name").unwrap_or_default();
+    if is_source && !role.can_be_source() {
+        return Err(ApiError::bad_request(format!(
+            "数据源 '{}' 已限制为「仅目标端 (target_only)」，不允许作为同步源端使用",
+            ds_name
+        )));
+    }
+    if !is_source && !role.can_be_target() {
+        return Err(ApiError::bad_request(format!(
+            "数据源 '{}' 已限制为「仅源端 (source_only)」，不允许作为同步目标端写入",
+            ds_name
+        )));
+    }
+    Ok(())
+}
+
 async fn create_task(
     State(state): State<AppState>,
     user: AuthUser,
@@ -391,7 +418,7 @@ async fn create_task(
     let src = state
         .db
         .fetch_optional(
-            "SELECT engine_type FROM data_sources WHERE id = ? AND project_id = ?",
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
             vec![body.source_ds_id.into(), pid.into()],
         )
         .await?
@@ -399,11 +426,13 @@ async fn create_task(
     let tgt = state
         .db
         .fetch_optional(
-            "SELECT engine_type FROM data_sources WHERE id = ? AND project_id = ?",
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
             vec![body.target_ds_id.into(), pid.into()],
         )
         .await?
         .ok_or_else(|| ApiError::bad_request("目标数据源不存在或不属于当前项目"))?;
+    enforce_ds_allowed_role(&src, true)?;
+    enforce_ds_allowed_role(&tgt, false)?;
 
     let src_eng = src.get_str("engine_type")?;
     let tgt_eng = tgt.get_str("engine_type")?;
@@ -547,24 +576,26 @@ async fn update_task(
 
     let new_src_id = body.source_ds_id.unwrap_or(existing.get_i64("source_ds_id")?);
     let new_tgt_id = body.target_ds_id.unwrap_or(existing.get_i64("target_ds_id")?);
-    let src_eng = state
+    let src_row = state
         .db
         .fetch_optional(
-            "SELECT engine_type FROM data_sources WHERE id = ? AND project_id = ?",
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
             vec![new_src_id.into(), pid.into()],
         )
         .await?
-        .ok_or_else(|| ApiError::bad_request("源数据源不存在"))?
-        .get_str("engine_type")?;
-    let tgt_eng = state
+        .ok_or_else(|| ApiError::bad_request("源数据源不存在"))?;
+    let tgt_row = state
         .db
         .fetch_optional(
-            "SELECT engine_type FROM data_sources WHERE id = ? AND project_id = ?",
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
             vec![new_tgt_id.into(), pid.into()],
         )
         .await?
-        .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?
-        .get_str("engine_type")?;
+        .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
+    enforce_ds_allowed_role(&src_row, true)?;
+    enforce_ds_allowed_role(&tgt_row, false)?;
+    let src_eng = src_row.get_str("engine_type")?;
+    let tgt_eng = tgt_row.get_str("engine_type")?;
 
     let new_cfg_val = body.config.unwrap_or_else(|| existing.get_json("config_json"));
     validate_task_config(&sync_mode, &new_cfg_val)?;
@@ -1106,24 +1137,26 @@ async fn batch_create_offline(
     Json(body): Json<BatchCreateOfflineIn>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "task:write").await?;
-    let src_eng = state
+    let src_row = state
         .db
         .fetch_optional(
-            "SELECT engine_type FROM data_sources WHERE id = ? AND project_id = ?",
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
             vec![body.source_ds_id.into(), pid.into()],
         )
         .await?
-        .ok_or_else(|| ApiError::bad_request("源数据源不存在"))?
-        .get_str("engine_type")?;
-    let tgt_eng = state
+        .ok_or_else(|| ApiError::bad_request("源数据源不存在"))?;
+    let tgt_row = state
         .db
         .fetch_optional(
-            "SELECT engine_type FROM data_sources WHERE id = ? AND project_id = ?",
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
             vec![body.target_ds_id.into(), pid.into()],
         )
         .await?
-        .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?
-        .get_str("engine_type")?;
+        .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
+    enforce_ds_allowed_role(&src_row, true)?;
+    enforce_ds_allowed_role(&tgt_row, false)?;
+    let src_eng = src_row.get_str("engine_type")?;
+    let tgt_eng = tgt_row.get_str("engine_type")?;
 
     let prefix = body.name_prefix.unwrap_or_else(|| "offline".into());
     let write_mode = body.write_mode.unwrap_or_else(|| "upsert".into());
@@ -1292,6 +1325,206 @@ async fn export_task(
         "config": row.get_json("config_json"),
         "schedule": row.get_json("schedule_json"),
     })))
+}
+
+#[derive(Deserialize, Default)]
+struct PromoteRealtimeIn {
+    name: Option<String>,
+    read_mode: Option<String>,
+    startup_mode: Option<String>,
+}
+
+async fn promote_offline_to_realtime(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((pid, id)): Path<(i64, i64)>,
+    headers: HeaderMap,
+    body: Option<Json<PromoteRealtimeIn>>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:write").await?;
+    let existing = state
+        .db
+        .fetch_optional(
+            "SELECT * FROM sync_tasks WHERE id = ? AND project_id = ?",
+            vec![id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("任务不存在"))?;
+
+    if existing.get_str("sync_mode")? != "offline" {
+        return Err(ApiError::bad_request("仅离线任务支持升级转换为实时同步任务"));
+    }
+    let src_eng = existing.get_str("source_engine")?;
+    let tgt_eng = existing.get_str("target_engine")?;
+    let caps = crate::domain::engines::engine_capabilities();
+    let src_supports_rt = caps
+        .iter()
+        .find(|c| c.engine == src_eng)
+        .is_some_and(|c| c.realtime_source);
+    let tgt_supports_rt = caps
+        .iter()
+        .find(|c| c.engine == tgt_eng)
+        .is_some_and(|c| c.realtime_target);
+    if !src_supports_rt {
+        return Err(ApiError::unprocessable(format!(
+            "源引擎 '{}' 不支持实时 CDC 增量采集，无法转为实时任务",
+            src_eng
+        )));
+    }
+    if !tgt_supports_rt {
+        return Err(ApiError::unprocessable(format!(
+            "目标引擎 '{}' 不支持实时同步写入，无法转为实时任务",
+            tgt_eng
+        )));
+    }
+
+    let source_ds_id = existing.get_i64("source_ds_id")?;
+    let target_ds_id = existing.get_i64("target_ds_id")?;
+    let off_cfg: rustcdc_protocol::OfflineTaskConfig =
+        serde_json::from_value(existing.get_json("config_json")).map_err(|e| {
+            ApiError::bad_request(format!("解析离线任务配置失败，无法自动转换: {}", e))
+        })?;
+
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let read_mode = req
+        .read_mode
+        .as_deref()
+        .filter(|s| matches!(*s, "full_and_incremental" | "incremental_only"))
+        .unwrap_or("full_and_incremental");
+    // Default to `initial` so rustcdc captures a consistent pre-snapshot CDC anchor/slot
+    // before streaming incremental changes (zero lost-transaction gap).
+    let startup_mode = req
+        .startup_mode
+        .as_deref()
+        .filter(|s| matches!(*s, "initial" | "latest_offset"))
+        .unwrap_or("initial");
+
+    let new_name = req
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{} (实时)", existing.get_str("name").unwrap_or_default()));
+
+    let mut table_override = json!({
+        "source_db": off_cfg.source.database,
+        "source_table": off_cfg.source.table,
+        "target_db": off_cfg.target.database,
+        "target_table": off_cfg.target.table,
+        "field_mappings": off_cfg.field_mappings,
+    });
+    if let Some(ref wf) = off_cfg.source.where_clause {
+        if !wf.trim().is_empty() {
+            table_override["where_filter"] = json!(wf);
+        }
+    }
+    if let Some(ref csql) = off_cfg.source.custom_sql {
+        if !csql.trim().is_empty() {
+            table_override["custom_sql"] = json!(csql);
+            if let Some(ref pk) = off_cfg.source.split_pk {
+                if !pk.trim().is_empty() {
+                    table_override["custom_sql_pk_column"] = json!(pk);
+                }
+            }
+        }
+    }
+
+    let rt_config = json!({
+        "task_type": "single_table",
+        "source": {
+            "engine_type": src_eng,
+            "data_source_id": source_ds_id,
+            "scope_mode": "selected_tables",
+            "read_mode": read_mode,
+            "startup_position": {
+                "mode": startup_mode,
+            },
+            "selected_tables": [{
+                "database": off_cfg.source.database,
+                "table": off_cfg.source.table,
+            }],
+            "database_rules": [],
+            "advanced_params": off_cfg.source.advanced_params,
+        },
+        "target": {
+            "engine_type": tgt_eng,
+            "data_source_id": target_ds_id,
+            "case_strategy": "keep_source",
+            "auto_create_table": off_cfg.target.auto_create_table,
+            "table_overrides": [table_override],
+            "advanced_params": off_cfg.target.advanced_params,
+        },
+        "runtime": {
+            "snapshot_concurrency": off_cfg.channel.concurrency.clamp(1, 16),
+        }
+    });
+
+    let task_uid = format!("rcdc-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let cfg_json = serde_json::to_string(&rt_config)?;
+    let now = now_iso();
+    let new_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_tasks \
+             (task_uid, project_id, name, description, sync_mode, task_type, config_mode, source_engine, target_engine, source_ds_id, target_ds_id, resource_group_id, status, is_submitted, current_version, owner_ids_json, config_json, schedule_json, alert_rule_ids_json, creator_id, creator_name, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'realtime', 'single_table', 'form', ?, ?, ?, ?, ?, 'draft', 0, 1, ?, ?, NULL, ?, ?, ?, ?, ?)",
+            vec![
+                task_uid.into(),
+                pid.into(),
+                new_name.clone().into(),
+                Some(format!("由离线任务 #{} 升级转换（全量+无损锚点增量）", id)).into(),
+                src_eng.into(),
+                tgt_eng.into(),
+                source_ds_id.into(),
+                target_ds_id.into(),
+                existing.get_opt_i64("resource_group_id")?.into(),
+                existing.get_str("owner_ids_json")?.into(),
+                cfg_json.clone().into(),
+                existing.get_str("alert_rule_ids_json")?.into(),
+                Some(user.id).into(),
+                Some(user.display_name.clone()).into(),
+                now.clone().into(),
+                now.clone().into(),
+            ],
+        )
+        .await?;
+
+    state
+        .db
+        .execute(
+            "INSERT INTO sync_task_versions (task_id, version, source_ds_id, target_ds_id, config_json, schedule_json, commit_message, is_submitted, created_by, created_by_name, created_at) \
+             VALUES (?, 1, ?, ?, ?, NULL, ?, 0, ?, ?, ?)",
+            vec![
+                new_id.into(),
+                Some(source_ds_id).into(),
+                Some(target_ds_id).into(),
+                cfg_json.into(),
+                format!("由离线任务 #{} 升级为实时同步任务", id).into(),
+                Some(user.id).into(),
+                Some(user.display_name.clone()).into(),
+                now.into(),
+            ],
+        )
+        .await?;
+
+    record_audit(
+        &state.db,
+        Some(pid),
+        Some(user.id),
+        Some(&user.username),
+        extract_client_ip(&headers).as_deref(),
+        "task.promote_realtime",
+        "task",
+        Some(new_id),
+        json!({ "from_offline_task_id": id, "name": new_name, "read_mode": read_mode, "startup_mode": startup_mode }),
+    )
+    .await;
+
+    let row = state
+        .db
+        .fetch_optional("SELECT * FROM sync_tasks WHERE id = ?", vec![new_id.into()])
+        .await?
+        .ok_or_else(|| ApiError::internal("failed to reload promoted realtime task"))?;
+    Ok(Json(serialize_task(&row)))
 }
 
 async fn import_task(

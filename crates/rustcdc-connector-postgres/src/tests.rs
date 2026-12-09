@@ -876,3 +876,52 @@ fn pg_atomic_swap_identifiers_respect_63_byte_limit_and_generate_transactional_s
     assert_eq!(stmts[2], r#"ALTER TABLE "public"."__rcdc_s_42_orders" RENAME TO "orders""#);
     assert_eq!(stmts[3], r#"DROP TABLE "public"."__rcdc_o_42_orders""#);
 }
+
+#[test]
+fn pg_emits_overriding_system_value_for_identity_always_and_kingbase_defaults_syslogical_output() {
+    let mut id_col = ColumnSchema::from_raw_type("id", "int8");
+    id_col.is_primary_key = true;
+    id_col.is_identity = true;
+    id_col.identity_always = true;
+    let ts = TableSchema {
+        database: "public".into(),
+        table: "orders".into(),
+        columns: vec![id_col, ColumnSchema::from_raw_type("name", "varchar")],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("POSTGRES".into()),
+    };
+    let sql = build_pg_upsert_sql_with_schema(
+        "public",
+        "orders",
+        &["id".into(), "name".into()],
+        &["id".into()],
+        1,
+        WriteMode::Upsert,
+        Some(&ts),
+    );
+    assert!(
+        sql.contains("OVERRIDING SYSTEM VALUE VALUES"),
+        "expected OVERRIDING SYSTEM VALUE in {}",
+        sql
+    );
+
+    let kb_ds = DataSourceSpec {
+        id: 2,
+        name: "kb".into(),
+        engine_type: EngineType::Kingbase,
+        protocol: None,
+        host: "127.0.0.1".into(),
+        port: 54321,
+        http_port: None,
+        database: "test".into(),
+        username: "system".into(),
+        password: "pwd".into(),
+        verify_ssl: false,
+        extra_config: Default::default(),
+    };
+    let kb_conn = PostgresConnector::new(&kb_ds, &EffectiveAdvancedParams::default()).unwrap();
+    assert_eq!(kb_conn.resolve_replication_plugin(), "syslogical_output");
+    assert_eq!(KingbaseConnectorFactory.engine_type(), EngineType::Kingbase);
+}

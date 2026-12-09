@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tracing::{info, warn};
 use rustcdc_connector_api::{StreamCallback, StreamMessage};
-use rustcdc_protocol::{CellValue, ChangeEvent, DmlOp, ResourceId, RowRecord};
+use rustcdc_protocol::{CellValue, ChangeEvent, DmlOp, EngineType, ResourceId, RowRecord};
 
 use crate::client::PostgresConnector;
 use crate::types::escape_pg_ident;
@@ -438,7 +438,80 @@ impl PostgresConnector {
         (slot_name, pub_name, auto_create_slot, poll_ms)
     }
 
-    /// Ensures the PostgreSQL publication and logical replication slot exist, returning the
+    pub(crate) fn resolve_replication_plugin(&self) -> String {
+        if let Some(p) = self
+            .ds
+            .extra_config
+            .get("replication_plugin")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return p.to_string();
+        }
+        if self.ds.engine_type == EngineType::Kingbase {
+            "syslogical_output".to_string()
+        } else {
+            "pgoutput".to_string()
+        }
+    }
+
+    async fn query_current_wal_lsn(&self, client: &tokio_postgres::Client) -> Result<String> {
+        if let Ok(row) = client
+            .query_one("SELECT pg_current_wal_lsn()::text", &[])
+            .await
+        {
+            return Ok(row.get(0));
+        }
+        if self.ds.engine_type == EngineType::Kingbase {
+            let row = client
+                .query_one("SELECT sys_current_wal_lsn()::text", &[])
+                .await
+                .context("Kingbase sys_current_wal_lsn() failed")?;
+            return Ok(row.get(0));
+        }
+        Err(anyhow!("pg_current_wal_lsn() failed"))
+    }
+
+    async fn advance_logical_slot(
+        &self,
+        client: &tokio_postgres::Client,
+        slot_name: &str,
+        lsn: &str,
+    ) -> Result<()> {
+        match client
+            .query_opt(
+                "SELECT pg_replication_slot_advance($1, $2::pg_lsn)",
+                &[&slot_name, &lsn],
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if self.ds.engine_type == EngineType::Kingbase => {
+                client
+                    .query_opt(
+                        "SELECT sys_replication_slot_advance($1, $2::pg_lsn)",
+                        &[&slot_name, &lsn],
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Kingbase sys_replication_slot_advance failed on slot '{}' (pg_err={})",
+                            slot_name, e
+                        )
+                    })?;
+                Ok(())
+            }
+            Err(e) => Err(anyhow::Error::from(e)).with_context(|| {
+                format!(
+                    "failed to advance replication slot '{}' to lsn {}",
+                    slot_name, lsn
+                )
+            }),
+        }
+    }
+
+    /// Ensures the PostgreSQL / KingbaseES publication and logical replication slot exist, returning the
     /// slot's anchored LSN (newly created slot LSN or existing `confirmed_flush_lsn` / current WAL LSN).
     async fn ensure_pgoutput_publication_and_slot(
         &self,
@@ -476,7 +549,7 @@ impl PostgresConnector {
                     .batch_execute(&create_pub_sql)
                     .await
                     .with_context(|| format!("failed to auto-create publication '{}'", pub_name))?;
-                info!("Auto-created PostgreSQL publication '{}'", pub_name);
+                info!("Auto-created publication '{}'", pub_name);
             }
         }
 
@@ -493,37 +566,67 @@ impl PostgresConnector {
             if let Some(lsn) = confirmed.or(restart) {
                 return Ok(lsn);
             }
-            let cur = client
-                .query_one("SELECT pg_current_wal_lsn()::text", &[])
-                .await?;
-            return Ok(cur.get::<_, String>(0));
+            return self.query_current_wal_lsn(client).await;
         }
 
         if !auto_create_slot {
             return Err(anyhow!(
-                "FATAL_POLICY_ERROR: PostgreSQL logical replication slot '{}' does not exist and auto_create_slot=false",
+                "FATAL_POLICY_ERROR: logical replication slot '{}' does not exist and auto_create_slot=false",
                 slot_name
             ));
         }
 
-        let created = client
-            .query_one(
-                "SELECT lsn::text FROM pg_create_logical_replication_slot($1, 'pgoutput')",
-                &[&slot_name],
-            )
-            .await
+        let primary_plugin = self.resolve_replication_plugin();
+        let mut plugins_to_try = vec![primary_plugin.clone()];
+        if self.ds.engine_type == EngineType::Kingbase && primary_plugin != "pgoutput" {
+            plugins_to_try.push("pgoutput".to_string());
+        }
+
+        let mut last_err: Option<anyhow::Error> = None;
+        for plugin in &plugins_to_try {
+            let pg_try = client
+                .query_one(
+                    "SELECT lsn::text FROM pg_create_logical_replication_slot($1, $2)",
+                    &[&slot_name, plugin],
+                )
+                .await;
+            match pg_try {
+                Ok(created) => {
+                    let lsn: String = created.get(0);
+                    info!(
+                        "Auto-created logical replication slot '{}' (plugin={}) anchored at lsn={}",
+                        slot_name, plugin, lsn
+                    );
+                    return Ok(lsn);
+                }
+                Err(e) => {
+                    if self.ds.engine_type == EngineType::Kingbase {
+                        if let Ok(created) = client
+                            .query_one(
+                                "SELECT lsn::text FROM sys_create_logical_replication_slot($1, $2)",
+                                &[&slot_name, plugin],
+                            )
+                            .await
+                        {
+                            let lsn: String = created.get(0);
+                            info!(
+                                "Auto-created Kingbase logical replication slot '{}' (plugin={}) anchored at lsn={}",
+                                slot_name, plugin, lsn
+                            );
+                            return Ok(lsn);
+                        }
+                    }
+                    last_err = Some(anyhow::Error::from(e));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("failed to create logical replication slot")))
             .with_context(|| {
                 format!(
-                    "failed to auto-create logical replication slot '{}' (verify wal_level=logical and REPLICATION privilege)",
-                    slot_name
+                    "failed to auto-create logical replication slot '{}' (plugins={:?}; verify wal_level=logical and REPLICATION privilege)",
+                    slot_name, plugins_to_try
                 )
-            })?;
-        let lsn: String = created.get(0);
-        info!(
-            "Auto-created PostgreSQL logical replication slot '{}' anchored at lsn={}",
-            slot_name, lsn
-        );
-        Ok(lsn)
+            })
     }
 
     /// Creates/verifies publication & logical slot BEFORE initial full snapshot starts, anchoring
@@ -548,10 +651,9 @@ impl PostgresConnector {
         // Capture current WAL LSN right before snapshot begins: any transaction committed
         // strictly before snapshot is already in snapshot; any concurrent transaction committing
         // during/after snapshot has LSN >= current_lsn and is retained by the slot.
-        let current_lsn: String = client
-            .query_one("SELECT pg_current_wal_lsn()::text", &[])
+        let current_lsn: String = self
+            .query_current_wal_lsn(&client)
             .await
-            .map(|r| r.get(0))
             .unwrap_or(slot_lsn);
         Ok(json!({
             "mode": "pgoutput",
@@ -600,11 +702,8 @@ impl PostgresConnector {
             .and_then(|v| v.get("lsn"))
             .and_then(|v| v.as_str())
         {
-            let _ = client
-                .query_opt(
-                    "SELECT pg_replication_slot_advance($1, $2::pg_lsn)",
-                    &[&slot_name, &confirmed_lsn],
-                )
+            let _ = self
+                .advance_logical_slot(&client, &slot_name, confirmed_lsn)
                 .await;
         }
 
@@ -613,13 +712,35 @@ impl PostgresConnector {
         const MAX_CHANGES_PER_PEEK: i32 = 4096;
 
         while !*stop_rx.borrow() {
-            let rows = client
+            let rows = match client
                 .query(
                     "SELECT lsn::text, xid::text, data FROM pg_logical_slot_peek_binary_changes($1, NULL, $2, 'proto_version', '1', 'publication_names', $3)",
                     &[&slot_name, &MAX_CHANGES_PER_PEEK, &pub_name],
                 )
                 .await
-                .with_context(|| format!("pg_logical_slot_peek_binary_changes failed on slot '{}'", slot_name))?;
+            {
+                Ok(r) => r,
+                Err(e) if self.ds.engine_type == EngineType::Kingbase => client
+                    .query(
+                        "SELECT lsn::text, xid::text, data FROM sys_logical_slot_peek_binary_changes($1, NULL, $2, 'proto_version', '1', 'publication_names', $3)",
+                        &[&slot_name, &MAX_CHANGES_PER_PEEK, &pub_name],
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Kingbase logical slot peek failed on slot '{}' (pg_err={})",
+                            slot_name, e
+                        )
+                    })?,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "pg_logical_slot_peek_binary_changes failed on slot '{}'",
+                            slot_name
+                        )
+                    });
+                }
+            };
 
             let batch_full = rows.len() >= MAX_CHANGES_PER_PEEK as usize;
             let mut last_lsn: Option<String> = None;
@@ -736,18 +857,8 @@ impl PostgresConnector {
                     "lsn": confirmed_lsn,
                 })))
                 .await?;
-                client
-                    .query_opt(
-                        "SELECT pg_replication_slot_advance($1, $2::pg_lsn)",
-                        &[&slot_name, confirmed_lsn],
-                    )
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "failed to advance replication slot '{}' to lsn {}",
-                            slot_name, confirmed_lsn
-                        )
-                    })?;
+                self.advance_logical_slot(&client, &slot_name, confirmed_lsn)
+                    .await?;
             }
 
             on_message(StreamMessage::Heartbeat {

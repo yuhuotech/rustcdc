@@ -253,6 +253,7 @@ async fn stress_large_million_row_tables_performance() {
                 table: src_tbl.into(),
                 split_pk: split_pk.map(String::from),
                 where_clause: None,
+                custom_sql: None,
                 advanced_params: src_adv,
             },
             target: OfflineTargetConfig {

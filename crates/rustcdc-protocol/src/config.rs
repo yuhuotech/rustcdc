@@ -30,6 +30,9 @@ pub enum EngineType {
     Clickhouse,
     Hdfs,
     Snowflake,
+    Kingbase,
+    Oceanbase,
+    Sqlserver,
 }
 
 impl EngineType {
@@ -46,6 +49,9 @@ impl EngineType {
             EngineType::Clickhouse => "clickhouse",
             EngineType::Hdfs => "hdfs",
             EngineType::Snowflake => "snowflake",
+            EngineType::Kingbase => "kingbase",
+            EngineType::Oceanbase => "oceanbase",
+            EngineType::Sqlserver => "sqlserver",
         }
     }
 
@@ -57,7 +63,54 @@ impl EngineType {
                 | EngineType::Postgres
                 | EngineType::Clickhouse
                 | EngineType::Snowflake
+                | EngineType::Kingbase
+                | EngineType::Oceanbase
+                | EngineType::Sqlserver
         )
+    }
+
+    pub fn is_mysql_protocol(&self) -> bool {
+        matches!(self, EngineType::Mysql | EngineType::Oceanbase)
+    }
+
+    pub fn is_postgres_protocol(&self) -> bool {
+        matches!(self, EngineType::Postgres | EngineType::Kingbase)
+    }
+}
+
+/// Restricts whether a configured DataSource may be used as a sync source, target, or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataSourceRole {
+    #[default]
+    Both,
+    SourceOnly,
+    TargetOnly,
+}
+
+impl DataSourceRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DataSourceRole::Both => "both",
+            DataSourceRole::SourceOnly => "source_only",
+            DataSourceRole::TargetOnly => "target_only",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "source_only" | "source" => DataSourceRole::SourceOnly,
+            "target_only" | "target" => DataSourceRole::TargetOnly,
+            _ => DataSourceRole::Both,
+        }
+    }
+
+    pub fn can_be_source(&self) -> bool {
+        matches!(self, DataSourceRole::Both | DataSourceRole::SourceOnly)
+    }
+
+    pub fn can_be_target(&self) -> bool {
+        matches!(self, DataSourceRole::Both | DataSourceRole::TargetOnly)
     }
 }
 
@@ -162,6 +215,8 @@ pub enum ReconcileMode {
     RowCount,
     Checksum,
     SampleRowDiff,
+    SchemaDiff,
+    IndexDiff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +461,12 @@ pub struct TableMappingOverride {
     pub buckets: Option<String>,
     #[serde(default)]
     pub where_filter: Option<String>,
+    /// Optional read-only custom SQL (DQL-on-CDC) wrapped as a subquery and hydrated by driving-table PK.
+    #[serde(default)]
+    pub custom_sql: Option<String>,
+    /// Optional PK column name in `custom_sql` output matching the driving table's PK.
+    #[serde(default)]
+    pub custom_sql_pk_column: Option<String>,
     /// Per-table explicit field mappings (overrides global `target.field_mappings` for this table).
     #[serde(default)]
     pub field_mappings: Vec<FieldMappingItem>,
@@ -675,6 +736,9 @@ pub struct OfflineSourceConfig {
     pub split_pk: Option<String>,
     #[serde(default)]
     pub where_clause: Option<String>,
+    /// Optional read-only custom SQL query source wrapped safely as `SELECT * FROM (<custom_sql>) _rcdc_q`.
+    #[serde(default)]
+    pub custom_sql: Option<String>,
     #[serde(default)]
     pub advanced_params: BTreeMap<String, String>,
 }

@@ -5,6 +5,7 @@ pub mod cluster;
 pub mod datasources;
 pub mod iam;
 pub mod install;
+pub mod lineage;
 pub mod middleware;
 pub mod runs_and_obs;
 pub mod sso;
@@ -40,6 +41,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(iam::router())
         .merge(sso::router())
         .merge(datasources::router())
+        .merge(lineage::router())
         .merge(tasks::router())
         .merge(task_ops::router())
         .merge(runs_and_obs::router())
@@ -85,8 +87,10 @@ async fn openapi_spec() -> impl IntoResponse {
         ("/api/v1/auth/sso/{id}/authorize", json!({ "get": { "summary": "Redirect to OIDC/OAuth2 authorization endpoint" } })),
         ("/api/v1/auth/sso/{id}/callback", json!({ "get": { "summary": "OIDC/OAuth2 authorization code callback" } })),
         ("/api/v1/sso-providers", json!({ "get": { "summary": "Admin list SSO providers" }, "post": { "summary": "Create OIDC/OAuth2 SSO provider" } })),
-        ("/api/v1/engines", json!({ "get": { "summary": "Supported connector capabilities matrix (8 engines)" } })),
+        ("/api/v1/engines", json!({ "get": { "summary": "Supported connector capabilities matrix (14 engines)" } })),
         ("/api/v1/projects/{pid}/data-sources", json!({ "get": { "summary": "List data sources" }, "post": { "summary": "Create data source" } })),
+        ("/api/v1/projects/{pid}/data-sources/{id}/clone", json!({ "post": { "summary": "Clone data source with encrypted secrets intact" } })),
+        ("/api/v1/projects/{pid}/lineage", json!({ "get": { "summary": "Project-wide cross-task data lineage DAG (database/table/field)" } })),
         ("/api/v1/projects/{pid}/data-sources/export", json!({ "get": { "summary": "Export redacted data source templates" } })),
         ("/api/v1/projects/{pid}/data-sources/import", json!({ "post": { "summary": "Batch import data sources" } })),
         ("/api/v1/projects/{pid}/data-sources/{id}/test", json!({ "post": { "summary": "Test data source connectivity" } })),
@@ -100,8 +104,12 @@ async fn openapi_spec() -> impl IntoResponse {
         ("/api/v1/projects/{pid}/tasks/{id}/stop", json!({ "post": { "summary": "Stop realtime CDC task" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/run-now", json!({ "post": { "summary": "Trigger offline task immediately" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/backfill", json!({ "post": { "summary": "Expand and trigger historical backfill" } })),
-        ("/api/v1/projects/{pid}/tasks/{id}/reconcile", json!({ "post": { "summary": "Trigger data reconciliation" } })),
-        ("/api/v1/projects/{pid}/tasks/{id}/reconcile/repair", json!({ "post": { "summary": "Repair mismatched diff primary keys" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/precheck", json!({ "post": { "summary": "Run pre-start type, length, PK, and NOT NULL compatibility precheck" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/promote-realtime", json!({ "post": { "summary": "Promote offline sync task to realtime CDC task with lossless pre-snapshot anchor" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/dirty-records/{dirty_id}/replay", json!({ "post": { "summary": "Edit and directly replay a single dirty record to target table" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/reconcile", json!({ "post": { "summary": "Trigger data/schema/index reconciliation" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/reconcile/diff-detail", json!({ "post": { "summary": "Inspect live 3-column field value diffs for mismatched keys" } })),
+        ("/api/v1/projects/{pid}/tasks/{id}/reconcile/repair", json!({ "post": { "summary": "Repair mismatched diff primary keys (with reverse-delete guard)" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/versions/diff", json!({ "get": { "summary": "Diff two task versions" } })),
         ("/api/v1/projects/{pid}/runs/{run_id}/logs/stream", json!({ "get": { "summary": "SSE real-time run log stream" } })),
         ("/api/v1/projects/{pid}/alert-channels", json!({ "get": { "summary": "List alert channels" }, "post": { "summary": "Create Feishu/DingTalk/WeCom/Slack/Webhook/Email channel" } })),

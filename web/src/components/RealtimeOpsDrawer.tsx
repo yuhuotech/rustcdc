@@ -13,6 +13,8 @@ import {
   ReloadOutlined,
   RightOutlined,
   RollbackOutlined,
+  SafetyCertificateOutlined,
+  SendOutlined,
   StopOutlined,
   SyncOutlined,
   ToolOutlined,
@@ -26,6 +28,14 @@ import {
   type EngineCapabilityLite,
   type TableRefItem,
 } from "./DynamicAddTablesDialog";
+import {
+  DirtyRecordReplayModal,
+  extractDiffKeys,
+  ReconcileFieldDiffModal,
+  ReconcileRepairModal,
+  type ReconcileDetailItem,
+} from "./ReconcileDiffModals";
+import { TaskPrecheckModal } from "./TaskPrecheckModal";
 
 export type OpsTabKey =
   | "tables"
@@ -100,6 +110,33 @@ const FALLBACK_ENGINE_CAPS: Record<string, EngineCapabilityLite> = {
   postgres: {
     engine: "postgres",
     label: "PostgreSQL",
+    supports_catalog_discovery: true,
+    supports_dynamic_tables: false,
+    supports_reconcile: true,
+    namespace_label: "Schema",
+    resource_label: "数据表",
+  },
+  kingbase: {
+    engine: "kingbase",
+    label: "人大金仓 KingbaseES",
+    supports_catalog_discovery: true,
+    supports_dynamic_tables: false,
+    supports_reconcile: true,
+    namespace_label: "Schema",
+    resource_label: "数据表",
+  },
+  oceanbase: {
+    engine: "oceanbase",
+    label: "OceanBase (MySQL 模式)",
+    supports_catalog_discovery: true,
+    supports_dynamic_tables: true,
+    supports_reconcile: true,
+    namespace_label: "数据库",
+    resource_label: "数据表",
+  },
+  sqlserver: {
+    engine: "sqlserver",
+    label: "Microsoft SQL Server",
     supports_catalog_discovery: true,
     supports_dynamic_tables: false,
     supports_reconcile: true,
@@ -253,6 +290,13 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
 
   // Dynamic add tables modal (dual-pane tree picker matching DDP)
   const [addModalOpen, setAddModalOpen] = useState(false);
+
+  // PreCheck, Dirty Replay, 3-Column Diff & Safe Repair modals
+  const [precheckOpen, setPrecheckOpen] = useState(false);
+  const [replayRecord, setReplayRecord] = useState<any | null>(null);
+  const [reconcileModeChoice, setReconcileModeChoice] = useState<string>("row_count");
+  const [diffDetailTarget, setDiffDetailTarget] = useState<ReconcileDetailItem | null>(null);
+  const [repairTarget, setRepairTarget] = useState<ReconcileDetailItem | null>(null);
 
   // Reset checkpoint 5-mode modal (matching DDP)
   const [resetModalOpen, setResetModalOpen] = useState(false);
@@ -683,36 +727,6 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
     }
   };
 
-  const handleRepairDiff = async (detail: any) => {
-    if (!projectId || !taskId) return;
-    const keys: any[] = detail.diff_keys || detail.sample_diff_keys || [];
-    const hide = message.loading(
-      `正在修复 ${detail.source_db}.${detail.source_table} 的 ${keys.length} 条差异主键...`,
-      0,
-    );
-    try {
-      const res = await api.post(
-        `/api/v1/projects/${projectId}/tasks/${taskId}/reconcile/repair`,
-        {
-          source_db: detail.source_db,
-          source_table: detail.source_table,
-          target_db: detail.target_db || detail.source_db,
-          target_table: detail.target_table || detail.source_table,
-          pk_columns: detail.pk_columns || ["id"],
-          diff_keys: keys,
-        },
-      );
-      hide();
-      message.success(
-        `修复完成：Upsert ${res?.repaired_upserts || 0} 条，Delete ${res?.repaired_deletes || 0} 条`,
-      );
-      if (taskId) void refreshActiveTabOnly(taskId, "reconcile");
-    } catch (e: any) {
-      hide();
-      message.error(e?.message || "差异修复失败");
-    }
-  };
-
   const status = task?.status || "";
   const statusMeta = task
     ? TASK_STATUS_META[status] || { label: status || "-", tone: "neutral" }
@@ -735,7 +749,8 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
   const supportsReconcile = Boolean(
     srcEngineMeta?.supports_reconcile && tgtEngineMeta?.supports_reconcile,
   );
-  const supportsBinlogReset = task?.source_engine === "mysql";
+  const supportsBinlogReset =
+    task?.source_engine === "mysql" || task?.source_engine === "oceanbase";
 
   const openResetModal = () => {
     if (!supportsBinlogReset && (resetMode === "specific_offset" || resetMode === "gtid")) {
@@ -1097,7 +1112,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     onClick={() =>
                       void doAction("数据对账", () =>
                         postTaskAction(task.id, "reconcile", {
-                          mode: task.config?.reconcile?.mode || "row_count",
+                          mode: reconcileModeChoice || task.config?.reconcile?.mode || "row_count",
                         }),
                       )
                     }
@@ -1105,6 +1120,14 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     立即对账
                   </Button>
                 )}
+                <Button
+                  size="small"
+                  icon={<SafetyCertificateOutlined />}
+                  disabled={acting}
+                  onClick={() => setPrecheckOpen(true)}
+                >
+                  兼容预检
+                </Button>
                 {!hideEditAction && onOpenEdit && (
                   <Button
                     size="small"
@@ -1559,39 +1582,99 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                       {dirtyRecords.length === 0 ? (
                         <div className="ddp-ops-empty">暂无脏数据 / 写入异常记录</div>
                       ) : (
-                        dirtyRecords.map((dr) => (
-                          <div key={dr.id} className="ddp-ops-dirty-card">
-                            <div className="ddp-ops-item-head">
-                              <span className="ddp-ops-dirty-title">
-                                {dr.source_db}.{dr.source_table}: {dr.reason}
-                              </span>
-                              {dr.created_at && (
-                                <span className="ddp-ops-item-meta">
-                                  {formatTimeShort(dr.created_at)}
+                        dirtyRecords.map((dr) => {
+                          const isReplayed = dr.replay_status === "replayed";
+                          return (
+                            <div key={dr.id} className="ddp-ops-dirty-card">
+                              <div className="ddp-ops-item-head">
+                                <span className="ddp-ops-dirty-title">
+                                  {dr.source_db}.{dr.source_table}: {dr.reason}
                                 </span>
+                                <Space size={8}>
+                                  <span
+                                    className={`ddp-ops-badge ddp-ops-badge--${
+                                      isReplayed ? "emerald" : "amber"
+                                    }`}
+                                  >
+                                    {isReplayed ? "已重放" : "待处理"}
+                                  </span>
+                                  {dr.created_at && (
+                                    <span className="ddp-ops-item-meta">
+                                      {formatTimeShort(dr.created_at)}
+                                    </span>
+                                  )}
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    icon={<SendOutlined />}
+                                    onClick={() => setReplayRecord(dr)}
+                                  >
+                                    {isReplayed ? "再次重放" : "编辑并重放"}
+                                  </Button>
+                                </Space>
+                              </div>
+                              {dr.raw_sample != null && (
+                                <pre className="ddp-ops-dirty-pre">
+                                  {typeof dr.raw_sample === "string"
+                                    ? dr.raw_sample
+                                    : JSON.stringify(dr.raw_sample, null, 2)}
+                                </pre>
+                              )}
+                              {dr.replayed_at && (
+                                <div className="ddp-ops-item-meta">
+                                  最近重放时间：{formatTimeShort(dr.replayed_at)}
+                                </div>
+                              )}
+                              {(dr.external_error_url || dr.doris_error_url) && (
+                                <div className="ddp-ops-item-meta" style={{ wordBreak: "break-all" }}>
+                                  ErrorURL: {dr.external_error_url || dr.doris_error_url}
+                                </div>
                               )}
                             </div>
-                            {dr.raw_sample != null && (
-                              <pre className="ddp-ops-dirty-pre">
-                                {typeof dr.raw_sample === "string"
-                                  ? dr.raw_sample
-                                  : JSON.stringify(dr.raw_sample, null, 2)}
-                              </pre>
-                            )}
-                            {(dr.external_error_url || dr.doris_error_url) && (
-                              <div className="ddp-ops-item-meta" style={{ wordBreak: "break-all" }}>
-                                ErrorURL: {dr.external_error_url || dr.doris_error_url}
-                              </div>
-                            )}
-                          </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   )}
 
-                  {/* Tab 5: 对账报告 (DDP accordion + Checksum col + Error + One-click Repair) */}
+                  {/* Tab 5: 对账报告 (DDP accordion + Checksum/Schema/Index + 3-col Diff + Safe Repair) */}
                   {activeTab === "reconcile" && (
                     <div className="ddp-ops-scroll-stack">
+                      {supportsReconcile && !isDraft && (
+                        <div className="ddp-ops-summary-bar" style={{ marginBottom: 8 }}>
+                          <Space size={8}>
+                            <span className="ddp-ops-item-meta">对账模式：</span>
+                            <Select
+                              size="small"
+                              style={{ width: 150 }}
+                              value={reconcileModeChoice}
+                              onChange={setReconcileModeChoice}
+                              options={[
+                                { value: "row_count", label: "行数比对" },
+                                { value: "checksum", label: "聚合校验和" },
+                                { value: "sample_row_diff", label: "抽样主键差异" },
+                                { value: "schema_diff", label: "表结构比对" },
+                                { value: "index_diff", label: "索引比对" },
+                              ]}
+                            />
+                            <Button
+                              size="small"
+                              type="primary"
+                              icon={<SyncOutlined />}
+                              disabled={acting}
+                              onClick={() =>
+                                void doAction("数据对账", () =>
+                                  postTaskAction(task.id, "reconcile", {
+                                    mode: reconcileModeChoice,
+                                  }),
+                                )
+                              }
+                            >
+                              按所选模式执行对账
+                            </Button>
+                          </Space>
+                        </div>
+                      )}
                       {reconcileJobs.length === 0 ? (
                         <div className="ddp-ops-empty">
                           {supportsReconcile
@@ -1685,8 +1768,11 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                               d.checksum_target ?? d.target_checksum ?? null;
                                             const csMismatch =
                                               Boolean(srcCs || tgtCs) && srcCs !== tgtCs;
-                                            const keys: any[] =
-                                              d.diff_keys || d.sample_diff_keys || [];
+                                            const keys: string[] = extractDiffKeys(d);
+                                            const structDiffs: string[] = [
+                                              ...(Array.isArray(d.schema_diffs) ? d.schema_diffs : []),
+                                              ...(Array.isArray(d.index_diffs) ? d.index_diffs : []),
+                                            ];
                                             return (
                                               <tr key={`${d.source_db || ""}.${d.source_table || idx}`}>
                                                 <td className="ddp-ops-mono-cell">
@@ -1744,6 +1830,15 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                                 <td className="ddp-ops-mono-cell">
                                                   {d.error ? (
                                                     <span className="ddp-ops-text-red">{d.error}</span>
+                                                  ) : structDiffs.length > 0 ? (
+                                                    <div className="ddp-ops-text-red" style={{ fontSize: 11 }}>
+                                                      {structDiffs.slice(0, 4).map((msg, si) => (
+                                                        <div key={si}>• {msg}</div>
+                                                      ))}
+                                                      {structDiffs.length > 4 && (
+                                                        <span>…共 {structDiffs.length} 项差异</span>
+                                                      )}
+                                                    </div>
                                                   ) : keys.length > 0 ? (
                                                     <span className="ddp-ops-text-amber">
                                                       {keys.slice(0, 10).join(", ")}
@@ -1754,18 +1849,24 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                                 </td>
                                                 <td className="is-right is-nowrap">
                                                   {keys.length > 0 ? (
-                                                    <Popconfirm
-                                                      title={`按源表最新值修复 ${keys.length} 条差异主键？`}
-                                                      onConfirm={() => void handleRepairDiff(d)}
-                                                    >
+                                                    <Space size={8}>
+                                                      <button
+                                                        type="button"
+                                                        className="ddp-ops-link"
+                                                        onClick={() => setDiffDetailTarget(d)}
+                                                      >
+                                                        <DiffOutlined style={{ marginRight: 3 }} />
+                                                        字段明细
+                                                      </button>
                                                       <button
                                                         type="button"
                                                         className="ddp-ops-link ddp-ops-link--blue"
+                                                        onClick={() => setRepairTarget(d)}
                                                       >
                                                         <ToolOutlined style={{ marginRight: 3 }} />
-                                                        一键修复
+                                                        安全修复
                                                       </button>
-                                                    </Popconfirm>
+                                                    </Space>
                                                   ) : (
                                                     <span className="ddp-ops-text-muted">-</span>
                                                   )}
@@ -2272,6 +2373,51 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
           {confirmAction?.description}
         </div>
       </Modal>
+
+      <TaskPrecheckModal
+        projectId={projectId}
+        taskId={taskId}
+        taskName={task?.name}
+        open={precheckOpen}
+        onClose={() => setPrecheckOpen(false)}
+        onProceedStart={
+          !isRunning && !isStarting && !isDraft && task
+            ? async () => {
+                await doAction("启动", () => postTaskAction(task.id, "start"));
+              }
+            : undefined
+        }
+      />
+
+      <DirtyRecordReplayModal
+        projectId={projectId}
+        taskId={taskId}
+        dirtyRecord={replayRecord}
+        open={Boolean(replayRecord)}
+        onClose={() => setReplayRecord(null)}
+        onReplayed={() => {
+          if (taskId) void refreshActiveTabOnly(taskId, "dirty");
+        }}
+      />
+
+      <ReconcileFieldDiffModal
+        projectId={projectId}
+        taskId={taskId}
+        detail={diffDetailTarget}
+        open={Boolean(diffDetailTarget)}
+        onClose={() => setDiffDetailTarget(null)}
+      />
+
+      <ReconcileRepairModal
+        projectId={projectId}
+        taskId={taskId}
+        detail={repairTarget}
+        open={Boolean(repairTarget)}
+        onClose={() => setRepairTarget(null)}
+        onRepaired={() => {
+          if (taskId) void refreshActiveTabOnly(taskId, "reconcile");
+        }}
+      />
     </>
   );
 };

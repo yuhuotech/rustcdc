@@ -238,9 +238,23 @@ pub fn build_create_table_ddl(
 
     match opts.target_engine {
         EngineType::Doris => build_doris_create_table(src_schema, &active_cols, &effective_pks, opts),
-        EngineType::Mysql => build_mysql_create_table(src_schema, &active_cols, &effective_pks, opts),
-        EngineType::Postgres => {
-            build_postgres_create_table(src_schema, &active_cols, &effective_pks, opts)
+        EngineType::Mysql | EngineType::Oceanbase => {
+            let mut built = build_mysql_create_table(src_schema, &active_cols, &effective_pks, opts);
+            if opts.target_engine == EngineType::Oceanbase {
+                built.target_model = "OCEANBASE".to_string();
+            }
+            built
+        }
+        EngineType::Postgres | EngineType::Kingbase => {
+            let mut built =
+                build_postgres_create_table(src_schema, &active_cols, &effective_pks, opts);
+            if opts.target_engine == EngineType::Kingbase {
+                built.target_model = "KINGBASE".to_string();
+            }
+            built
+        }
+        EngineType::Sqlserver => {
+            build_sqlserver_create_table(src_schema, &active_cols, &effective_pks, opts)
         }
         EngineType::Clickhouse => {
             build_clickhouse_create_table(src_schema, &active_cols, &effective_pks, opts)
@@ -1117,6 +1131,136 @@ fn build_snowflake_create_table(
     }
 }
 
+fn escape_mssql_ident(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+fn build_sqlserver_create_table(
+    _src_schema: &TableSchema,
+    active_cols: &[&ColumnSchema],
+    effective_pks: &[String],
+    opts: &CreateTableOptions,
+) -> BuiltCreateTable {
+    let mut col_defs: Vec<String> = Vec::with_capacity(active_cols.len() + 6);
+    let mut ordered_col_names: Vec<String> = Vec::new();
+    let mut key_col_names: Vec<String> = Vec::new();
+
+    for col in active_cols {
+        let is_pk = effective_pks
+            .iter()
+            .any(|pk| pk.eq_ignore_ascii_case(&col.name));
+        let sql_type = opts
+            .column_type_overrides
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| {
+                map_column_type(
+                    opts.source_engine,
+                    EngineType::Sqlserver,
+                    col,
+                    is_pk,
+                    opts.timestamp_precision_override,
+                )
+                .sql_type
+            });
+        let target_col_name = apply_case(&col.name, opts.case_strategy);
+        ordered_col_names.push(target_col_name.clone());
+        let null_str = if is_pk || !col.nullable {
+            "NOT NULL"
+        } else {
+            "NULL"
+        };
+        col_defs.push(format!(
+            "  {} {} {}",
+            escape_mssql_ident(&target_col_name),
+            sql_type,
+            null_str
+        ));
+    }
+
+    if opts.system_metadata.enabled {
+        let mut push_meta_col = |raw_name: &str, mssql_type: &str| {
+            let col_name = apply_case(raw_name, opts.case_strategy);
+            if !ordered_col_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&col_name))
+            {
+                let is_pk_meta = effective_pks
+                    .iter()
+                    .any(|pk| pk.eq_ignore_ascii_case(raw_name));
+                ordered_col_names.push(col_name.clone());
+                col_defs.push(format!(
+                    "  {} {} {}",
+                    escape_mssql_ident(&col_name),
+                    mssql_type,
+                    if is_pk_meta { "NOT NULL" } else { "NULL" }
+                ));
+            }
+        };
+        if opts.system_metadata.include_processing_time {
+            push_meta_col(&opts.system_metadata.processing_time_column, "DATETIME2(6)");
+        }
+        if opts.system_metadata.include_op_type {
+            push_meta_col("__op_type__", "NVARCHAR(16)");
+        }
+        if opts.system_metadata.include_event_time {
+            push_meta_col("__event_time__", "DATETIME2(6)");
+        }
+        if opts.system_metadata.include_source_db {
+            push_meta_col("__src_db__", "NVARCHAR(128)");
+        }
+        if opts.system_metadata.include_source_table {
+            push_meta_col("__src_table__", "NVARCHAR(128)");
+        }
+        if opts.system_metadata.include_source_ds_id {
+            push_meta_col("__src_ds_id__", "BIGINT");
+        }
+    }
+
+    for pk in effective_pks {
+        let target_pk = apply_case(pk, opts.case_strategy);
+        if ordered_col_names
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&target_pk))
+            && !key_col_names
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&target_pk))
+        {
+            key_col_names.push(target_pk);
+        }
+    }
+    if !key_col_names.is_empty() {
+        let pks_escaped: Vec<String> = key_col_names
+            .iter()
+            .map(|k| escape_mssql_ident(k))
+            .collect();
+        col_defs.push(format!("  PRIMARY KEY ({})", pks_escaped.join(", ")));
+    }
+
+    let schema_name = if opts.target_db.trim().is_empty() {
+        "dbo"
+    } else {
+        opts.target_db.trim()
+    };
+    let fq = format!(
+        "{}.{}",
+        escape_mssql_ident(schema_name),
+        escape_mssql_ident(&opts.target_table)
+    );
+    let fq_lit = fq.replace('\'', "''");
+    let ddl = format!(
+        "IF OBJECT_ID(N'{fq_lit}', N'U') IS NULL\nCREATE TABLE {fq} (\n{}\n);",
+        col_defs.join(",\n")
+    );
+    BuiltCreateTable {
+        ddl,
+        target_model: "SQLSERVER".to_string(),
+        ordered_columns: ordered_col_names,
+        key_columns: key_col_names,
+    }
+}
+
 fn build_schemaless_metadata(
     active_cols: &[&ColumnSchema],
     effective_pks: &[String],
@@ -1261,6 +1405,8 @@ mod tests {
                     is_primary_key: true,
                     pk_ordinal: Some(1),
                     auto_increment: false,
+                    is_identity: false,
+                    identity_always: false,
                     is_generated: false,
                 },
                 ColumnSchema {
@@ -1279,6 +1425,8 @@ mod tests {
                     is_primary_key: false,
                     pk_ordinal: None,
                     auto_increment: false,
+                    is_identity: false,
+                    identity_always: false,
                     is_generated: false,
                 },
             ],

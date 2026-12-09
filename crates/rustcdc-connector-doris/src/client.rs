@@ -451,6 +451,26 @@ impl DorisSqlClient {
         Ok(rows)
     }
 
+    pub async fn query_records(&self, sql: &str) -> Result<Vec<rustcdc_protocol::RowRecord>> {
+        let rows = self.query_rows_with_retry(sql, "query_records").await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let cols_meta = row.columns_ref();
+            let mut columns = Vec::with_capacity(cols_meta.len());
+            let mut values = Vec::with_capacity(cols_meta.len());
+            for (i, cm) in cols_meta.iter().enumerate() {
+                columns.push(cm.name_str().to_string());
+                let cell = match row_opt_str(&row, i) {
+                    Some(s) => rustcdc_protocol::CellValue::String(s),
+                    None => rustcdc_protocol::CellValue::Null,
+                };
+                values.push(cell);
+            }
+            out.push(rustcdc_protocol::RowRecord { columns, values });
+        }
+        Ok(out)
+    }
+
     pub async fn ensure_database(&self, database: &str) -> Result<()> {
         let key = database.to_ascii_lowercase();
         if self
@@ -673,48 +693,132 @@ impl DorisSqlClient {
             quote_doris_sql_string(database),
             quote_doris_sql_string(table),
         );
-        let rows = self
+
+        let mut columns = Vec::new();
+        let mut primary_keys = Vec::new();
+        let mut detected_model: Option<String> = None;
+
+        match self
             .query_rows_with_retry(
                 &col_sql,
                 &format!("introspect_table_schema({}.{})", database, table),
             )
-            .await?;
-        if rows.is_empty() {
-            return Err(anyhow!("Doris table {}.{} not found or has no columns", database, table));
-        }
+            .await
+        {
+            Ok(rows) if !rows.is_empty() => {
+                columns.reserve(rows.len());
+                for (idx, row) in rows.into_iter().enumerate() {
+                    let name = row_str(&row, 0);
+                    let _dt = row_str(&row, 1);
+                    let ct = row_str(&row, 2);
+                    let is_null = row_opt_str(&row, 3).unwrap_or_else(|| "YES".into());
+                    let cdef = row_opt_str(&row, 4);
+                    let ckey = row_str(&row, 5);
+                    let cmt = row_opt_str(&row, 6);
 
-        let mut columns = Vec::with_capacity(rows.len());
-        let mut primary_keys = Vec::new();
-        let mut detected_model: Option<String> = None;
+                    let mut col = ColumnSchema::from_raw_type(name.clone(), ct);
+                    col.nullable = is_null.eq_ignore_ascii_case("YES");
+                    col.default_value = cdef;
+                    col.comment = cmt;
 
-        for (idx, row) in rows.into_iter().enumerate() {
-            let name = row_str(&row, 0);
-            let _dt = row_str(&row, 1);
-            let ct = row_str(&row, 2);
-            let is_null = row_opt_str(&row, 3).unwrap_or_else(|| "YES".into());
-            let cdef = row_opt_str(&row, 4);
-            let ckey = row_str(&row, 5);
-            let cmt = row_opt_str(&row, 6);
-
-            let mut col = ColumnSchema::from_raw_type(name.clone(), ct);
-            col.nullable = is_null.eq_ignore_ascii_case("YES");
-            col.default_value = cdef;
-            col.comment = cmt;
-
-            let key_up = ckey.to_ascii_uppercase();
-            if key_up == "UNI" || key_up == "PRI" {
-                col.is_primary_key = true;
-                col.pk_ordinal = Some(idx as u32 + 1);
-                primary_keys.push(name);
-                // Conservatively assume UNIQUE_MOR until `SHOW CREATE TABLE` explicitly confirms
-                // `enable_unique_key_merge_on_write = "true"` so partial_columns is never enabled blindly.
-                detected_model = Some("UNIQUE_MOR".to_string());
-            } else if key_up == "DUP" && detected_model.is_none() {
-                detected_model = Some("DUPLICATE".to_string());
-            } else if key_up == "AGG" && detected_model.is_none() {
-                detected_model = Some("AGGREGATE".to_string());
+                    let key_up = ckey.to_ascii_uppercase();
+                    if key_up == "UNI" || key_up == "PRI" || key_up == "YES" || key_up == "TRUE" {
+                        col.is_primary_key = true;
+                        col.pk_ordinal = Some(idx as u32 + 1);
+                        primary_keys.push(name);
+                        detected_model = Some("UNIQUE_MOR".to_string());
+                    } else if key_up == "DUP" && detected_model.is_none() {
+                        detected_model = Some("DUPLICATE".to_string());
+                    } else if key_up == "AGG" && detected_model.is_none() {
+                        detected_model = Some("AGGREGATE".to_string());
+                    }
+                    columns.push(col);
+                }
             }
-            columns.push(col);
+            info_err_or_empty => {
+                // Fallback for Doris FE `MEM_ALLOC_FAILED` on information_schema or StarRocks DESC quirks:
+                // Try `SHOW FULL COLUMNS` first, then `DESC`.
+                let fq = format!(
+                    "`{}`.`{}`",
+                    database.replace('`', "``"),
+                    table.replace('`', "``")
+                );
+                let show_sql = format!("SHOW FULL COLUMNS FROM {}", fq);
+                let fallback_rows = match self
+                    .query_rows_with_retry(&show_sql, &format!("SHOW FULL COLUMNS {}", fq))
+                    .await
+                {
+                    Ok(r) if !r.is_empty() => Ok((r, true)),
+                    _ => self
+                        .query_rows_with_retry(&format!("DESC {}", fq), &format!("DESC {}", fq))
+                        .await
+                        .map(|r| (r, false)),
+                };
+                match fallback_rows {
+                    Ok((rows, is_show_full)) if !rows.is_empty() => {
+                        columns.reserve(rows.len());
+                        for (idx, row) in rows.into_iter().enumerate() {
+                            // SHOW FULL COLUMNS: Field(0), Type(1), Collation(2), Null(3), Key(4), Default(5), Extra(6), Privileges(7), Comment(8)
+                            // DESC:              Field(0), Type(1), Null(2), Key(3), Default(4), Extra(5)
+                            let name = row_str(&row, 0);
+                            let ct = row_str(&row, 1);
+                            let (is_null, ckey, cdef, cmt) = if is_show_full {
+                                (
+                                    row_opt_str(&row, 3).unwrap_or_else(|| "YES".into()),
+                                    row_str(&row, 4),
+                                    row_opt_str(&row, 5),
+                                    row_opt_str(&row, 8),
+                                )
+                            } else {
+                                (
+                                    row_opt_str(&row, 2).unwrap_or_else(|| "YES".into()),
+                                    row_str(&row, 3),
+                                    row_opt_str(&row, 4),
+                                    None,
+                                )
+                            };
+                            let mut col = ColumnSchema::from_raw_type(name.clone(), ct);
+                            col.nullable = is_null.eq_ignore_ascii_case("YES");
+                            col.default_value = cdef;
+                            col.comment = cmt;
+                            let key_up = ckey.to_ascii_uppercase();
+                            if key_up == "UNI" || key_up == "PRI" || key_up == "YES" || key_up == "TRUE" {
+                                col.is_primary_key = true;
+                                col.pk_ordinal = Some(idx as u32 + 1);
+                                primary_keys.push(name);
+                                detected_model = Some("UNIQUE_MOR".to_string());
+                            } else if key_up == "DUP" && detected_model.is_none() {
+                                detected_model = Some("DUPLICATE".to_string());
+                            } else if key_up == "AGG" && detected_model.is_none() {
+                                detected_model = Some("AGGREGATE".to_string());
+                            }
+                            columns.push(col);
+                        }
+                    }
+                    Ok(_) => {
+                        if let Err(orig_err) = info_err_or_empty {
+                            return Err(orig_err);
+                        }
+                        return Err(anyhow!(
+                            "Doris/StarRocks table {}.{} not found or has no columns",
+                            database,
+                            table
+                        ));
+                    }
+                    Err(fb_err) => {
+                        if let Err(orig_err) = info_err_or_empty {
+                            return Err(anyhow!(
+                                "Doris/StarRocks introspect failed on {}.{} (information_schema: {}; fallback SHOW FULL COLUMNS/DESC: {})",
+                                database,
+                                table,
+                                orig_err,
+                                fb_err
+                            ));
+                        }
+                        return Err(fb_err);
+                    }
+                }
+            }
         }
 
         let cmt_sql = format!(
@@ -766,6 +870,46 @@ impl DorisSqlClient {
             comment: tbl_comment,
             table_model: detected_model,
         })
+    }
+
+    pub async fn list_table_indexes(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<rustcdc_schema::TableIndexMeta>> {
+        let sql = format!(
+            "SHOW INDEX FROM `{}`.`{}`",
+            database.replace('`', "``"),
+            table.replace('`', "``")
+        );
+        let rows = self
+            .query_rows_with_retry(&sql, &format!("SHOW INDEX {}.{}", database, table))
+            .await
+            .unwrap_or_default();
+        let mut map: std::collections::BTreeMap<String, (bool, Vec<String>)> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            // SHOW INDEX: Table(0), Non_unique(1), Key_name(2), Seq_in_index(3), Column_name(4)
+            let non_unique = row_str(&row, 1) != "0";
+            let key_name = row_str(&row, 2);
+            let col_name = row_str(&row, 4);
+            if key_name.is_empty() || key_name.eq_ignore_ascii_case("PRIMARY") || col_name.is_empty() {
+                continue;
+            }
+            let entry = map
+                .entry(key_name)
+                .or_insert_with(|| (!non_unique, Vec::new()));
+            entry.1.push(col_name);
+        }
+        Ok(map
+            .into_iter()
+            .map(|(name, (unique, columns))| rustcdc_schema::TableIndexMeta {
+                name,
+                columns,
+                unique,
+                primary: false,
+            })
+            .collect())
     }
 
     /// Batch-introspects all existing Doris tables & columns across `databases` in just 2 SQL queries

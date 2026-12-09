@@ -87,14 +87,92 @@ pub async fn ping_data_source(spec: &DataSourceSpec) -> Result<Option<String>, S
     Ok(fp)
 }
 
+/// Returns `true` if `ns` is a built-in system database/schema that should be excluded when the
+/// user requests business-only schemas (e.g., "一键映射全部业务库").
+pub fn is_system_namespace(engine: EngineType, ns: &str) -> bool {
+    let lower = ns.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    match engine {
+        EngineType::Mysql => matches!(
+            lower.as_str(),
+            "information_schema" | "mysql" | "performance_schema" | "sys"
+        ),
+        EngineType::Oceanbase => matches!(
+            lower.as_str(),
+            "information_schema"
+                | "mysql"
+                | "performance_schema"
+                | "sys"
+                | "oceanbase"
+                | "ocs"
+                | "__recyclebin"
+                | "__public"
+        ),
+        EngineType::Postgres => {
+            matches!(lower.as_str(), "pg_catalog" | "information_schema" | "pg_toast")
+                || lower.starts_with("pg_temp_")
+                || lower.starts_with("pg_toast_temp_")
+        }
+        EngineType::Kingbase => {
+            matches!(
+                lower.as_str(),
+                "pg_catalog"
+                    | "information_schema"
+                    | "pg_toast"
+                    | "sys"
+                    | "sys_catalog"
+                    | "sysmac"
+                    | "anon"
+                    | "xlog_record_read"
+                    | "src_restrict"
+            ) || lower.starts_with("pg_temp_")
+                || lower.starts_with("pg_toast_temp_")
+                || lower.starts_with("sys_temp_")
+        }
+        EngineType::Sqlserver => {
+            matches!(
+                lower.as_str(),
+                "sys"
+                    | "information_schema"
+                    | "cdc"
+                    | "guest"
+                    | "master"
+                    | "tempdb"
+                    | "model"
+                    | "msdb"
+            ) || lower.starts_with("db_")
+        }
+        EngineType::Doris => matches!(
+            lower.as_str(),
+            "__internal_schema" | "information_schema" | "_statistics_" | "mysql"
+        ),
+        EngineType::Clickhouse => {
+            matches!(lower.as_str(), "system" | "information_schema")
+        }
+        _ => false,
+    }
+}
+
 pub async fn list_namespaces(spec: &DataSourceSpec) -> ApiResult<Vec<String>> {
+    list_namespaces_filtered(spec, false).await
+}
+
+pub async fn list_namespaces_filtered(
+    spec: &DataSourceSpec,
+    exclude_system: bool,
+) -> ApiResult<Vec<String>> {
     let reg = build_default_registry();
     let factory = reg.get(spec.engine_type)?;
     let catalog = factory.create_catalog(spec, &EffectiveAdvancedParams::default())?;
-    let list = catalog
+    let mut list = catalog
         .list_namespaces()
         .await
         .map_err(|e| ApiError::bad_request(format!("获取库/命名空间列表失败: {}", e)))?;
+    if exclude_system {
+        list.retain(|ns| !is_system_namespace(spec.engine_type, ns));
+    }
     Ok(list)
 }
 
@@ -397,7 +475,23 @@ pub async fn preflight_check_data_source(spec: &DataSourceSpec) -> Vec<Preflight
 
     // 4. Engine-specific real SQL CDC readiness probes
     match spec.engine_type {
-        EngineType::Mysql => {
+        EngineType::Mysql | EngineType::Oceanbase => {
+            if spec.engine_type == EngineType::Oceanbase {
+                let (ob_host, ob_port) =
+                    rustcdc_connector_mysql::binlog::MysqlBinlogConsumer::resolve_binlog_endpoint(
+                        spec,
+                    );
+                checks.push(PreflightCheckItem {
+                    code: "oceanbase_obbinlog_endpoint".into(),
+                    name: "OceanBase obbinlog 增量服务地址".into(),
+                    status: "pass".into(),
+                    detail: format!("增量 Binlog 消费端点: {}:{}", ob_host, ob_port),
+                    fix_hint: Some(
+                        "若独立部署了 obbinlog 服务，可在扩展参数配置 obbinlog_host / obbinlog_port"
+                            .into(),
+                    ),
+                });
+            }
             if let Ok(mc) = rustcdc_connector_mysql::MysqlClient::connect(spec, &adv, "Asia/Shanghai") {
                 let log_bin = mc
                     .query_scalar_string("SELECT CAST(@@log_bin AS CHAR)")
@@ -460,7 +554,7 @@ pub async fn preflight_check_data_source(spec: &DataSourceSpec) -> Vec<Preflight
                 });
             }
         }
-        EngineType::Postgres => {
+        EngineType::Postgres | EngineType::Kingbase => {
             if let Ok(pg) = rustcdc_connector_postgres::PostgresConnector::new(spec, &adv) {
                 let wal_level = pg
                     .probe_scalar_text("SHOW wal_level")
@@ -481,15 +575,32 @@ pub async fn preflight_check_data_source(spec: &DataSourceSpec) -> Vec<Preflight
                     .flatten()
                     .unwrap_or_default();
                 let logical_ok = wal_level.eq_ignore_ascii_case("logical");
+                let engine_title = if spec.engine_type == EngineType::Kingbase {
+                    "人大金仓 KingbaseES wal_level 与逻辑复制插件检查"
+                } else {
+                    "PostgreSQL wal_level 与复制槽配额检查"
+                };
+                let plugin_note = if spec.engine_type == EngineType::Kingbase {
+                    let p = spec
+                        .extra_config
+                        .get("replication_plugin")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("syslogical_output");
+                    format!("，逻辑复制插件={}", p)
+                } else {
+                    String::new()
+                };
                 checks.push(PreflightCheckItem {
                     code: "pg_wal_level".into(),
-                    name: "PostgreSQL wal_level 与复制槽配额检查".into(),
+                    name: engine_title.into(),
                     status: if logical_ok { "pass" } else { "warn" }.into(),
                     detail: format!(
-                        "实测 wal_level={}, max_replication_slots={}, 当前账号 REPLICATION 权限={}",
+                        "实测 wal_level={}, max_replication_slots={}, 当前账号 REPLICATION 权限={}{}",
                         if wal_level.is_empty() { "unknown" } else { &wal_level },
                         if max_slots.is_empty() { "unknown" } else { &max_slots },
-                        if has_repl.is_empty() { "unknown" } else { &has_repl }
+                        if has_repl.is_empty() { "unknown" } else { &has_repl },
+                        plugin_note
                     ),
                     fix_hint: if logical_ok && has_repl == "yes" {
                         None
@@ -498,6 +609,18 @@ pub async fn preflight_check_data_source(spec: &DataSourceSpec) -> Vec<Preflight
                     },
                 });
             }
+        }
+        EngineType::Sqlserver => {
+            checks.push(PreflightCheckItem {
+                code: "sqlserver_cdc_readiness".into(),
+                name: "SQL Server 原生 CDC 准备提示".into(),
+                status: "pass".into(),
+                detail: format!(
+                    "纯 Rust TDS 协议连通成功（目标库: {}）；实时同步依赖 sys.sp_cdc_enable_db 与表级 sp_cdc_enable_table",
+                    if spec.database.trim().is_empty() { "default" } else { spec.database.trim() }
+                ),
+                fix_hint: Some("实时同步前请确保目标库与订阅表已开启 EXEC sys.sp_cdc_enable_db / sp_cdc_enable_table".into()),
+            });
         }
         EngineType::Doris => {
             if let Ok(dc) = rustcdc_connector_doris::DorisSqlClient::connect(spec, &adv) {

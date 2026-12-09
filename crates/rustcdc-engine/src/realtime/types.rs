@@ -430,6 +430,8 @@ pub(super) fn project_realtime_single_table_schema(
             pk_ordinal: None,
             auto_increment: false,
             is_generated: false,
+            is_identity: false,
+            identity_always: false,
         });
     }
     TableSchema {

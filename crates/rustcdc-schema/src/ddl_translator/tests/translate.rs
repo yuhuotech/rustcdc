@@ -248,6 +248,10 @@ fn translates_alter_ddl_for_postgres_with_double_quotes_and_alter_column_type() 
         ops[2].target_sql.as_deref(),
         Some("ALTER TABLE \"public\".\"orders\" ALTER COLUMN \"amount\" TYPE NUMERIC(20, 4)")
     );
+    let safe_using = crate::build_pg_safe_using_alter_sql(ops[2].target_sql.as_deref().unwrap())
+        .expect("safe using sql");
+    assert!(safe_using.contains("USING CASE WHEN btrim(\"amount\"::text)"));
+    assert!(safe_using.contains("::NUMERIC(20, 4)"));
     assert_eq!(
         ops[3].target_sql.as_deref(),
         Some("ALTER TABLE \"public\".\"orders\" RENAME COLUMN \"a\" TO \"b\"")

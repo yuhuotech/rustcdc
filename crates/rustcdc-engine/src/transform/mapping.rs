@@ -283,15 +283,28 @@ pub fn apply_field_mappings_with_options_at_tz(
                 None => CellValue::Null,
             }
         } else if let Some(expr) = m.constant_expr.as_deref() {
-            eval_constant_expr_tz(expr, biz_date, scheduled_for, schedule_params, timezone)
+            if let Some(tpl) = expr.trim().strip_prefix("template:") {
+                CellValue::String(render_row_template(tpl, row))
+            } else {
+                eval_constant_expr_tz(expr, biz_date, scheduled_for, schedule_params, timezone)
+            }
         } else {
             CellValue::Null
         };
 
-        if let Some(tf) = m.transform.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(tf) = m
+            .transform
+            .as_deref()
+            .map(str::trim_start)
+            .filter(|s| !s.trim().is_empty())
+        {
             for step in split_transform_pipeline(tf) {
                 if !step.is_empty() {
-                    cell = apply_single_transform(cell, &step);
+                    if let Some(tpl) = step.strip_prefix("template:") {
+                        cell = CellValue::String(render_row_template(tpl, row));
+                    } else {
+                        cell = apply_single_transform_tz(cell, &step, timezone);
+                    }
                 }
             }
         }
@@ -319,6 +332,9 @@ fn eval_constant_expr_tz(
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         return CellValue::String(now_str);
+    }
+    if trimmed.eq_ignore_ascii_case("UUID()") {
+        return CellValue::String(uuid::Uuid::new_v4().to_string());
     }
     if trimmed.eq_ignore_ascii_case("NULL") {
         return CellValue::Null;
@@ -471,6 +487,19 @@ fn json_extract_path(raw: &str, path: &str) -> CellValue {
     }
 }
 
+fn finalize_transform_stage(raw: &str) -> Option<String> {
+    let lead_trimmed = raw.trim_start();
+    if lead_trimmed.trim().is_empty() {
+        return None;
+    }
+    let lower = lead_trimmed.to_ascii_lowercase();
+    if lower.starts_with("prepend:") || lower.starts_with("append:") || lower.starts_with("template:") {
+        Some(lead_trimmed.to_string())
+    } else {
+        Some(lead_trimmed.trim_end().to_string())
+    }
+}
+
 /// Splits a pipe-delimited transform pipeline while honoring `\|` escapes so regex alternations
 /// like `regex_replace:foo\|bar=>baz|upper` stay intact.
 fn split_transform_pipeline(tf: &str) -> Vec<String> {
@@ -482,14 +511,16 @@ fn split_transform_pipeline(tf: &str) -> Vec<String> {
             chars.next();
             cur.push('|');
         } else if ch == '|' {
-            parts.push(cur.trim().to_string());
+            if let Some(stage) = finalize_transform_stage(&cur) {
+                parts.push(stage);
+            }
             cur.clear();
         } else {
             cur.push(ch);
         }
     }
-    if !cur.trim().is_empty() {
-        parts.push(cur.trim().to_string());
+    if let Some(stage) = finalize_transform_stage(&cur) {
+        parts.push(stage);
     }
     parts
 }
@@ -512,8 +543,141 @@ fn cached_regex(pat: &str) -> Option<Regex> {
     Some(compiled)
 }
 
+/// Interpolates `${col}` / `${$.nested.path}` placeholders from the live source `RowRecord`.
+pub fn render_row_template(template: &str, row: &RowRecord) -> String {
+    if !template.contains("${") {
+        return template.to_string();
+    }
+    static RE_ROW_TPL: OnceLock<Regex> = OnceLock::new();
+    let re = RE_ROW_TPL.get_or_init(|| {
+        Regex::new(r"\$\{([^}]+)\}").expect("valid row template regex")
+    });
+    re.replace_all(template, |caps: &regex::Captures| {
+        let key = caps[1].trim();
+        row.get_path(key)
+            .and_then(|c| c.to_display_string())
+            .unwrap_or_default()
+    })
+    .into_owned()
+}
+
+fn parse_any_timestamp_ms(raw: &str, tz: chrono_tz::Tz) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            if let Some(dt) = tz.from_local_datetime(&ndt).earliest() {
+                return Some(dt.timestamp_millis());
+            }
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(ndt) = d.and_hms_opt(0, 0, 0) {
+            if let Some(dt) = tz.from_local_datetime(&ndt).earliest() {
+                return Some(dt.timestamp_millis());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 pub(super) fn apply_single_transform(val: CellValue, transform: &str) -> CellValue {
-    let t = transform.trim();
+    apply_single_transform_tz(val, transform, "Asia/Shanghai")
+}
+
+pub(super) fn apply_single_transform_tz(
+    val: CellValue,
+    transform: &str,
+    timezone: &str,
+) -> CellValue {
+    let raw_lead = transform.trim_start();
+    if let Some(prefix) = raw_lead.strip_prefix("prepend:") {
+        let base = val.to_display_string().unwrap_or_default();
+        return CellValue::String(format!("{}{}", prefix, base));
+    }
+    if let Some(suffix) = raw_lead.strip_prefix("append:") {
+        let base = val.to_display_string().unwrap_or_default();
+        return CellValue::String(format!("{}{}", base, suffix));
+    }
+    let t = raw_lead.trim_end();
+    if t.eq_ignore_ascii_case("clear") {
+        return CellValue::Null;
+    }
+    if t.eq_ignore_ascii_case("uuid") {
+        return CellValue::String(uuid::Uuid::new_v4().to_string());
+    }
+    if t.eq_ignore_ascii_case("bytes_to_string") || t.starts_with("bytes_to_string:") {
+        let mode = t
+            .split_once(':')
+            .map(|(_, m)| m.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "utf8".to_string());
+        return match val {
+            CellValue::Null => CellValue::Null,
+            CellValue::Bytes(b) => match mode.as_str() {
+                "hex" => CellValue::String(hex::encode(b)),
+                "base64" => {
+                    use base64::Engine as _;
+                    CellValue::String(base64::engine::general_purpose::STANDARD.encode(b))
+                }
+                _ => CellValue::String(String::from_utf8_lossy(&b).into_owned()),
+            },
+            other => other
+                .to_display_string()
+                .map(CellValue::String)
+                .unwrap_or(CellValue::Null),
+        };
+    }
+    if t.eq_ignore_ascii_case("timestamp_to_epoch")
+        || t.eq_ignore_ascii_case("timestamp_to_epoch:ms")
+        || t.eq_ignore_ascii_case("timestamp_to_epoch:sec")
+    {
+        let as_sec = t.to_ascii_lowercase().ends_with(":sec");
+        if let Some(s) = val.to_display_string() {
+            let tz = parse_tz(timezone);
+            if let Some(ms) = parse_any_timestamp_ms(&s, tz) {
+                return CellValue::Int(if as_sec { ms / 1000 } else { ms });
+            }
+        }
+        return val;
+    }
+    if t.eq_ignore_ascii_case("epoch_to_timestamp")
+        || t.eq_ignore_ascii_case("epoch_to_timestamp:ms")
+        || t.eq_ignore_ascii_case("epoch_to_timestamp:sec")
+    {
+        let force_sec = t.to_ascii_lowercase().ends_with(":sec");
+        let force_ms = t.to_ascii_lowercase().ends_with(":ms");
+        let num_opt = match &val {
+            CellValue::Int(i) => Some(*i),
+            CellValue::UInt(u) => i64::try_from(*u).ok(),
+            CellValue::String(s) | CellValue::Decimal(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(raw_num) = num_opt {
+            // Auto-detect sec vs ms when unit not explicitly specified (>= 1e11 treated as ms)
+            let is_ms = force_ms || (!force_sec && raw_num.abs() >= 100_000_000_000);
+            let dt_utc = if is_ms {
+                chrono::DateTime::from_timestamp_millis(raw_num)
+            } else {
+                chrono::DateTime::from_timestamp(raw_num, 0)
+            };
+            if let Some(dt) = dt_utc {
+                let local = dt.with_timezone(&parse_tz(timezone));
+                return CellValue::String(local.format("%Y-%m-%d %H:%M:%S").to_string());
+            }
+        }
+        return val;
+    }
     if let Some(def_val) = t.strip_prefix("default:").or_else(|| t.strip_prefix("coalesce:")) {
         if val.is_null() {
             return CellValue::String(def_val.to_string());
