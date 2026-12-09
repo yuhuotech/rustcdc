@@ -507,3 +507,75 @@ fn omit_null_fields_skips_nulls_for_doris_defaults_and_guards_empty_duplicate_ro
     let dup_line = String::from_utf8(bytes_dup).unwrap();
     assert_eq!(dup_line.trim(), r#"{"a":null}"#);
 }
+
+#[test]
+fn json_scalars_preserve_source_semantics_distinct_from_sql_null() {
+    let rows = vec![DorisBatchRow {
+        columns: vec![
+            "id".into(),
+            "sql_null".into(),
+            "j_null".into(),
+            "j_true".into(),
+            "j_false".into(),
+            "j_str".into(),
+            "j_str_null".into(),
+            "j_empty".into(),
+            "j_num".into(),
+            "j_obj".into(),
+            "j_arr".into(),
+        ],
+        values: vec![
+            CellValue::Int(1),
+            CellValue::Null,
+            CellValue::Json(serde_json::Value::Null),
+            CellValue::Json(serde_json::json!(true)),
+            CellValue::Json(serde_json::json!(false)),
+            CellValue::Json(serde_json::json!("hello")),
+            CellValue::Json(serde_json::json!("null")),
+            CellValue::Json(serde_json::json!("")),
+            CellValue::Json(serde_json::json!(123)),
+            CellValue::Json(serde_json::json!({"k": 1, "n": null})),
+            CellValue::Json(serde_json::json!([1, null, true])),
+        ],
+        op: DmlOp::Insert,
+    }];
+    let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
+
+    // omit_null_fields=false: SQL NULL -> bare null, JSON scalar null -> "null"
+    let (bytes, _) =
+        DorisStreamLoader::encode_json_lines_refs_with_options(&refs, false, false).unwrap();
+    let parsed: JsonValue =
+        serde_json::from_str(std::str::from_utf8(&bytes).unwrap().trim()).unwrap();
+    assert!(parsed["sql_null"].is_null());
+    assert_eq!(parsed["j_null"], serde_json::json!("null"));
+    assert_eq!(parsed["j_true"], serde_json::json!("true"));
+    assert_eq!(parsed["j_false"], serde_json::json!("false"));
+    assert_eq!(parsed["j_str"], serde_json::json!("\"hello\""));
+    assert_eq!(parsed["j_str_null"], serde_json::json!("\"null\""));
+    assert_eq!(parsed["j_empty"], serde_json::json!("\"\""));
+    assert_eq!(parsed["j_num"], serde_json::json!(123));
+    assert_eq!(parsed["j_obj"], serde_json::json!({"k": 1, "n": null}));
+    assert_eq!(parsed["j_arr"], serde_json::json!([1, null, true]));
+
+    // omit_null_fields=true: SQL NULL is omitted, while JSON scalar null is NOT omitted
+    let (bytes_omit, _) =
+        DorisStreamLoader::encode_json_lines_refs_with_options(&refs, false, true).unwrap();
+    let parsed_omit: JsonValue =
+        serde_json::from_str(std::str::from_utf8(&bytes_omit).unwrap().trim()).unwrap();
+    let obj_omit = parsed_omit.as_object().unwrap();
+    assert!(!obj_omit.contains_key("sql_null"));
+    assert_eq!(obj_omit.get("j_null"), Some(&serde_json::json!("null")));
+
+    // Nested CellValue::Json inside CellValue::Map keeps raw JSON structure
+    let mut nested_buf = Vec::new();
+    let nested = CellValue::Map(BTreeMap::from([
+        ("inner_null".into(), CellValue::Json(serde_json::Value::Null)),
+        ("inner_bool".into(), CellValue::Json(serde_json::json!(true))),
+        ("inner_obj".into(), CellValue::Json(serde_json::json!({"a": 2}))),
+    ]));
+    write_cell_json(&mut nested_buf, &nested).unwrap();
+    let nested_val: JsonValue = serde_json::from_slice(&nested_buf).unwrap();
+    assert!(nested_val["inner_null"].is_null());
+    assert_eq!(nested_val["inner_bool"], serde_json::json!(true));
+    assert_eq!(nested_val["inner_obj"], serde_json::json!({"a": 2}));
+}

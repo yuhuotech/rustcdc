@@ -218,7 +218,21 @@ fn is_json_null(val: &CellValue) -> bool {
     matches!(val, CellValue::Null) || matches!(val, CellValue::Float(f) if !f.is_finite())
 }
 
+/// Encodes a top-level column value for Doris Stream Load NDJSON.
+///
+/// For `CellValue::Json`, scalar variants (`Null`, `Bool`, `String`) must be serialized as JSON
+/// text strings (`"null"`, `"true"`, `"false"`, `"\"hello\""`) rather than bare JSON literals:
+/// - Bare `null` is parsed by Doris Stream Load as SQL `NULL`, collapsing non-NULL JSON `null`
+///   into SQL `NULL` (diverging from source MySQL/WeData on both `STRING` and native `JSON` cols).
+/// - Bare `true`/`false` is coerced by Doris Stream Load into `'1'`/`'0'` (int).
+/// - Bare `"hello"` strips quotes on `STRING` cols and fails JSON parsing (`NULL`) on `JSON` cols.
+/// `Object`, `Array`, and `Number` preserve identical semantics in compact raw JSON across Doris
+/// `STRING`, `JSON`, and `VARIANT` columns while avoiding double-escaping large documents.
 pub(super) fn write_cell_json<W: Write>(writer: &mut W, val: &CellValue) -> Result<()> {
+    write_cell_json_inner(writer, val, true)
+}
+
+fn write_cell_json_inner<W: Write>(writer: &mut W, val: &CellValue, top_level: bool) -> Result<()> {
     match val {
         CellValue::Null => writer.write_all(b"null")?,
         CellValue::Bool(true) => writer.write_all(b"true")?,
@@ -239,14 +253,31 @@ pub(super) fn write_cell_json<W: Write>(writer: &mut W, val: &CellValue) -> Resu
             let hex_str = hex::encode(bytes);
             serde_json::to_writer(&mut *writer, &hex_str)?;
         }
-        CellValue::Json(v) => serde_json::to_writer(&mut *writer, v)?,
+        CellValue::Json(v) => {
+            if top_level {
+                match v {
+                    serde_json::Value::Null => writer.write_all(b"\"null\"")?,
+                    serde_json::Value::Bool(true) => writer.write_all(b"\"true\"")?,
+                    serde_json::Value::Bool(false) => writer.write_all(b"\"false\"")?,
+                    serde_json::Value::String(_) => {
+                        let json_text = serde_json::to_string(v)?;
+                        serde_json::to_writer(&mut *writer, &json_text)?;
+                    }
+                    serde_json::Value::Number(_)
+                    | serde_json::Value::Array(_)
+                    | serde_json::Value::Object(_) => serde_json::to_writer(&mut *writer, v)?,
+                }
+            } else {
+                serde_json::to_writer(&mut *writer, v)?;
+            }
+        }
         CellValue::Array(items) => {
             writer.write_all(b"[")?;
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     writer.write_all(b",")?;
                 }
-                write_cell_json(writer, item)?;
+                write_cell_json_inner(writer, item, false)?;
             }
             writer.write_all(b"]")?;
         }
@@ -258,7 +289,7 @@ pub(super) fn write_cell_json<W: Write>(writer: &mut W, val: &CellValue) -> Resu
                 }
                 serde_json::to_writer(&mut *writer, k)?;
                 writer.write_all(b":")?;
-                write_cell_json(writer, v)?;
+                write_cell_json_inner(writer, v, false)?;
             }
             writer.write_all(b"}")?;
         }
