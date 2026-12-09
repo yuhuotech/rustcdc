@@ -15,6 +15,7 @@ web/.vite/
 *.db-wal
 *.sqlite
 *.sqlite3
+rustcdc.config.json
 logs/
 wal/
 .env

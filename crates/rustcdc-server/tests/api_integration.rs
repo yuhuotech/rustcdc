@@ -747,3 +747,147 @@ async fn full_control_plane_and_agent_protocol_e2e() {
         assert_eq!(created["engine_type"], eng);
     }
 }
+
+#[tokio::test]
+async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rustcdc-install-e2e-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("rustcdc.config.json");
+    let db_path = tmp_dir.join("meta.db");
+    let wal_path = tmp_dir.join("wal");
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let app = rustcdc_server::build_bootstrap_router(
+        rustcdc_server::BootstrapOptions {
+            listen_addr: "127.0.0.1:18080".into(),
+            config_path: cfg_path.clone(),
+            default_public_url: "http://127.0.0.1:18080".into(),
+            default_wal_dir: wal_path.to_string_lossy().to_string(),
+            default_embedded_agent: true,
+        },
+        rx,
+        None,
+    );
+
+    // 1. First boot detection: /install/status and /auth/status report setup_required=true; business APIs return 503
+    let (st, install_status) = send_json(&app, Method::GET, "/api/v1/install/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(install_status["installed"], false);
+    assert_eq!(install_status["setup_required"], true);
+    assert!(install_status["suggested_master_key"].as_str().unwrap().len() >= 32);
+
+    let (st, auth_status) = send_json(&app, Method::GET, "/api/v1/auth/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(auth_status["setup_required"], true);
+    assert_eq!(auth_status["initialized"], false);
+
+    let (st, blocked) = send_json(&app, Method::GET, "/api/v1/engines", None, None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(blocked["code"], "SYSTEM_NOT_INSTALLED");
+
+    // 2. Test DB connectivity (read-only probe must NOT leave a stray SQLite file behind)
+    let (st, test_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/install/test-db",
+        None,
+        Some(json!({
+            "connect_mode": "form",
+            "dialect": "sqlite",
+            "sqlite_path": db_path.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "test-db failed: {:?}", test_res);
+    assert_eq!(test_res["ok"], true);
+    assert_eq!(test_res["probe"]["is_existing_rustcdc_db"], false);
+    assert_eq!(test_res["probe"]["pending_migrations"].as_array().unwrap().len(), 2);
+    assert!(!db_path.exists(), "read-only probe should not create sqlite db file yet");
+
+    // 3. Complete visual installation: migrates DB, seeds admin, writes config (0600), hot-switches live router!
+    let (st, complete_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/install/complete",
+        None,
+        Some(json!({
+            "db": {
+                "connect_mode": "form",
+                "dialect": "sqlite",
+                "sqlite_path": db_path.to_string_lossy(),
+            },
+            "master_key": "prod-strong-master-key-2026-test",
+            "public_url": "http://192.168.10.20:18080",
+            "wal_dir": wal_path.to_string_lossy(),
+            "embedded_agent": true,
+            "admin": {
+                "username": "superadmin",
+                "password": "StrongPassword!123",
+                "display_name": "平台管理员",
+                "email": "admin@rustcdc.io"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "install/complete failed: {:?}", complete_res);
+    assert_eq!(complete_res["installed"], true);
+    assert_eq!(complete_res["attached_existing_db"], false);
+    assert_eq!(
+        complete_res["migration_report"]["newly_applied"],
+        json!(["0001_init", "0002_sso_and_acl"])
+    );
+    let access_token = complete_res["access_token"].as_str().unwrap().to_string();
+    assert!(!access_token.is_empty());
+    assert!(cfg_path.exists());
+    assert!(db_path.exists());
+
+    // 4. Verify live hot-switch on the EXACT SAME router (no restart needed!)
+    let (st, after_status) = send_json(&app, Method::GET, "/api/v1/install/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_status["installed"], true);
+    assert_eq!(after_status["setup_required"], false);
+    assert_eq!(after_status["schema_version"], "0002_sso_and_acl");
+
+    let (st, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&access_token), None).await;
+    assert_eq!(st, StatusCode::OK, "/auth/me after hot-switch failed: {:?}", me);
+    assert_eq!(me["username"], "superadmin");
+
+    let (st, migs) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/system/migrations",
+        Some(&access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "/system/migrations failed: {:?}", migs);
+    assert_eq!(migs["migrations"]["up_to_date"], true);
+    assert_eq!(migs["migrations"]["applied_count"], 2);
+
+    // 5. Security lockout: re-running /install/complete or /install/test-db must be rejected with 409 Conflict
+    let (st, _) = send_json(&app, Method::POST, "/api/v1/install/complete", None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = send_json(&app, Method::POST, "/api/v1/install/test-db", None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 6. Simulate subsequent server restart / upgrade loading persisted config -> skips applied migrations cleanly
+    let loaded = rustcdc_server::bootstrap::load_persisted_config(&cfg_path)
+        .unwrap()
+        .expect("persisted config must exist");
+    assert_eq!(loaded.db_dialect, "sqlite");
+    assert_eq!(loaded.public_url, "http://192.168.10.20:18080");
+    let reloaded_db = rustcdc_server::db::MetaDb::connect(&loaded.database_url)
+        .await
+        .unwrap();
+    let second_mig = reloaded_db.run_migrations().await.unwrap();
+    assert!(
+        second_mig.newly_applied.is_empty(),
+        "already-applied migrations must be skipped on restart"
+    );
+    assert_eq!(second_mig.current_version.as_deref(), Some("0002_sso_and_acl"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

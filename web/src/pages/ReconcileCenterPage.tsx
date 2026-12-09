@@ -22,9 +22,11 @@ import {
 } from "antd";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { useI18n } from "../i18n";
 
 export const ReconcileCenterPage: React.FC = () => {
   const { currentProjectId } = useAuth();
+  const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [jobs, setJobs] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
@@ -48,11 +50,11 @@ export const ReconcileCenterPage: React.FC = () => {
         setSelectedTaskId(rtList[0].id);
       }
     } catch (e: any) {
-      message.error(e.message || "加载数据对账中心失败");
+      message.error(e.message || t("reconcile.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, [currentProjectId, message, selectedTaskId]);
+  }, [currentProjectId, message, selectedTaskId, t]);
 
   useEffect(() => {
     load();
@@ -60,7 +62,7 @@ export const ReconcileCenterPage: React.FC = () => {
 
   const handleTrigger = async () => {
     if (!currentProjectId || !selectedTaskId) {
-      message.warning("请先选择一个实时任务");
+      message.warning(t("reconcile.selectTaskFirst"));
       return;
     }
     setTriggering(true);
@@ -68,10 +70,10 @@ export const ReconcileCenterPage: React.FC = () => {
       await api.post(`/api/v1/projects/${currentProjectId}/tasks/${selectedTaskId}/reconcile`, {
         mode: selectedMode,
       });
-      message.success("已下发数据对账指令至执行节点");
+      message.success(t("reconcile.triggeredSuccess"));
       load();
     } catch (e: any) {
-      message.error(e.message || "发起对账失败");
+      message.error(e.message || t("reconcile.triggerFailed"));
     } finally {
       setTriggering(false);
     }
@@ -80,7 +82,10 @@ export const ReconcileCenterPage: React.FC = () => {
   const handleRepair = async (taskId: number, detail: any) => {
     if (!currentProjectId) return;
     const hide = message.loading(
-      `正在按源端最新数据修复 ${detail.source_db}.${detail.source_table} 的 ${(detail.diff_keys || []).length} 条差异主键...`,
+      t("reconcile.repairingMsg", {
+        table: `${detail.source_db}.${detail.source_table}`,
+        count: (detail.diff_keys || []).length,
+      }),
       0,
     );
     try {
@@ -97,11 +102,14 @@ export const ReconcileCenterPage: React.FC = () => {
       );
       hide();
       message.success(
-        `修复完成：Upsert ${res.repaired_upserts || 0} 条，Delete ${res.repaired_deletes || 0} 条`,
+        t("reconcile.repairSuccess", {
+          upserts: res.repaired_upserts || 0,
+          deletes: res.repaired_deletes || 0,
+        }),
       );
     } catch (e: any) {
       hide();
-      message.error(e.message || "差异修复失败");
+      message.error(e.message || t("reconcile.repairFailed"));
     }
   };
 
@@ -111,36 +119,28 @@ export const ReconcileCenterPage: React.FC = () => {
   const totalDiffTables = jobs.reduce((acc, j) => acc + (j.diff_tables || 0), 0);
 
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Card>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
-          <div>
-            <Typography.Title level={4} style={{ margin: 0 }}>
-              数据一致性对账与差异修复中心
-            </Typography.Title>
-            <Typography.Text type="secondary">
-              集中监控全项目定时/手动对账结果（行数、校验和、抽样主键 Diff），支持对不一致主键一键定向重放修复
-            </Typography.Text>
-          </div>
-          <Space wrap>
+    <div className="rustcdc-page">
+      <Card styles={{ body: { padding: "12px 18px" } }}>
+        <div className="rustcdc-toolbar" style={{ paddingBottom: 0, marginBottom: 0, borderBottom: "none" }}>
+          <Space wrap size={8}>
             <Select
               style={{ width: 240 }}
-              placeholder="选择要对账的实时任务"
+              placeholder={t("reconcile.taskPlaceholder")}
               value={selectedTaskId}
               onChange={setSelectedTaskId}
-              options={tasks.map((t) => ({
-                value: t.id,
-                label: `${t.name} (${t.source_engine}→${t.target_engine})`,
+              options={tasks.map((taskItem) => ({
+                value: taskItem.id,
+                label: `${taskItem.name} (${taskItem.source_engine}→${taskItem.target_engine})`,
               }))}
             />
             <Select
-              style={{ width: 150 }}
+              style={{ width: 155 }}
               value={selectedMode}
               onChange={setSelectedMode}
               options={[
-                { value: "row_count", label: "行数比对" },
-                { value: "checksum", label: "聚合校验和" },
-                { value: "sample_row_diff", label: "抽样主键差异" },
+                { value: "row_count", label: t("reconcile.modeRowCount") },
+                { value: "checksum", label: t("reconcile.modeChecksum") },
+                { value: "sample_row_diff", label: t("reconcile.modeSampleDiff") },
               ]}
             />
             <Button
@@ -149,25 +149,25 @@ export const ReconcileCenterPage: React.FC = () => {
               loading={triggering}
               onClick={handleTrigger}
             >
-              立即发起对账
-            </Button>
-            <Button icon={<ReloadOutlined />} onClick={load}>
-              刷新
+              {t("reconcile.runCompare")}
             </Button>
           </Space>
+          <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
+            {t("common.refresh")}
+          </Button>
         </div>
       </Card>
 
-      <Row gutter={16}>
+      <Row gutter={[14, 14]}>
         <Col xs={12} md={6}>
           <Card size="small">
-            <Statistic title="累计对账作业" value={totalJobs} />
+            <Statistic title={t("reconcile.statTotalJobs")} value={totalJobs} />
           </Card>
         </Col>
         <Col xs={12} md={6}>
           <Card size="small">
             <Statistic
-              title="完全一致批次"
+              title={t("reconcile.statCleanJobs")}
               value={cleanJobs}
               valueStyle={{ color: "#3f8600" }}
               prefix={<CheckCircleOutlined />}
@@ -177,7 +177,7 @@ export const ReconcileCenterPage: React.FC = () => {
         <Col xs={12} md={6}>
           <Card size="small">
             <Statistic
-              title="存在差异批次"
+              title={t("reconcile.statDiffJobs")}
               value={diffJobs}
               valueStyle={{ color: diffJobs > 0 ? "#cf1322" : undefined }}
               prefix={<ExclamationCircleOutlined />}
@@ -187,7 +187,7 @@ export const ReconcileCenterPage: React.FC = () => {
         <Col xs={12} md={6}>
           <Card size="small">
             <Statistic
-              title="累计差异表次"
+              title={t("reconcile.statTotalDiffTables")}
               value={totalDiffTables}
               valueStyle={{ color: totalDiffTables > 0 ? "#fa8c16" : undefined }}
             />
@@ -195,7 +195,7 @@ export const ReconcileCenterPage: React.FC = () => {
         </Col>
       </Row>
 
-      <Card title="对账任务执行明细（点击行首 + 展开逐表差异与修复按钮）">
+      <Card title={t("reconcile.tableTitle")}>
         <Table
           rowKey="id"
           loading={loading}
@@ -208,7 +208,7 @@ export const ReconcileCenterPage: React.FC = () => {
                 ? job.details.tables
                 : [];
               if (details.length === 0) {
-                return <Typography.Text type="secondary">该批次暂无表级明细（运行中或未上报明细）</Typography.Text>;
+                return <Typography.Text type="secondary">{t("reconcile.emptyDetails")}</Typography.Text>;
               }
               return (
                 <Table
@@ -217,40 +217,45 @@ export const ReconcileCenterPage: React.FC = () => {
                   pagination={false}
                   dataSource={details}
                   columns={[
-                    { title: "源表", render: (_: any, d: any) => `${d.source_db}.${d.source_table}` },
+                    { title: t("reconcile.colSourceTable"), render: (_: any, d: any) => `${d.source_db}.${d.source_table}` },
                     {
-                      title: "目标表",
+                      title: t("reconcile.colTargetTable"),
                       render: (_: any, d: any) =>
                         `${d.target_db || d.source_db}.${d.target_table || d.source_table}`,
                     },
-                    { title: "源行数", dataIndex: "source_count" },
-                    { title: "目标行数", dataIndex: "target_count" },
+                    { title: t("reconcile.colSourceCount"), dataIndex: "source_count" },
+                    { title: t("reconcile.colTargetCount"), dataIndex: "target_count" },
                     {
-                      title: "一致性",
+                      title: t("reconcile.colConsistency"),
                       dataIndex: "matched",
                       render: (ok: boolean) => (
-                        <Tag color={ok ? "green" : "red"}>{ok ? "一致" : "不一致"}</Tag>
+                        <Tag color={ok ? "green" : "red"}>
+                          {ok ? t("reconcile.consistent") : t("reconcile.inconsistent")}
+                        </Tag>
                       ),
                     },
                     {
-                      title: "差异主键样本",
+                      title: t("reconcile.colDiffKeys"),
                       dataIndex: "diff_keys",
                       render: (keys: any[]) =>
                         Array.isArray(keys) && keys.length > 0
-                          ? `${keys.slice(0, 6).join(", ")} (共 ${keys.length} 条)`
+                          ? t("reconcile.diffKeysTotal", {
+                              sample: keys.slice(0, 6).join(", "),
+                              count: keys.length,
+                            })
                           : "-",
                     },
                     {
-                      title: "差异修复",
+                      title: t("reconcile.colRepair"),
                       width: 150,
                       render: (_: any, d: any) =>
                         Array.isArray(d.diff_keys) && d.diff_keys.length > 0 ? (
                           <Popconfirm
-                            title={`按源表最新值修复 ${d.diff_keys.length} 条主键？`}
+                            title={t("reconcile.repairConfirm", { count: d.diff_keys.length })}
                             onConfirm={() => handleRepair(job.task_id, d)}
                           >
                             <Button size="small" type="primary" icon={<ToolOutlined />}>
-                              一键修复
+                              {t("reconcile.repairBtn")}
                             </Button>
                           </Popconfirm>
                         ) : (
@@ -265,7 +270,7 @@ export const ReconcileCenterPage: React.FC = () => {
           columns={[
             { title: "ID", dataIndex: "id", width: 70 },
             {
-              title: "所属实时任务",
+              title: t("reconcile.colTask"),
               render: (_: any, r: any) => (
                 <Space>
                   <Typography.Text strong>{r.task_name}</Typography.Text>
@@ -274,13 +279,19 @@ export const ReconcileCenterPage: React.FC = () => {
               ),
             },
             {
-              title: "触发方式",
+              title: t("reconcile.colTrigger"),
               dataIndex: "trigger_type",
-              render: (t: string) => <Tag>{t === "scheduled" ? "定时 Cron" : "手动触发"}</Tag>,
+              render: (triggerType: string) => (
+                <Tag>
+                  {triggerType === "scheduled"
+                    ? t("reconcile.triggerScheduled")
+                    : t("reconcile.triggerManual")}
+                </Tag>
+              ),
             },
-            { title: "对账模式", dataIndex: "mode" },
+            { title: t("reconcile.colMode"), dataIndex: "mode" },
             {
-              title: "状态",
+              title: t("common.status"),
               dataIndex: "status",
               render: (s: string) => (
                 <Tag color={s === "completed" ? "green" : s === "failed" ? "red" : "processing"}>
@@ -288,18 +299,18 @@ export const ReconcileCenterPage: React.FC = () => {
                 </Tag>
               ),
             },
-            { title: "总表数", dataIndex: "total_tables", width: 80 },
-            { title: "一致表", dataIndex: "matched_tables", width: 80 },
+            { title: t("reconcile.colTotalTables"), dataIndex: "total_tables", width: 85 },
+            { title: t("reconcile.colMatchedTables"), dataIndex: "matched_tables", width: 85 },
             {
-              title: "差异表",
+              title: t("reconcile.colDiffTables"),
               dataIndex: "diff_tables",
               width: 85,
               render: (n: number) => <Tag color={n > 0 ? "red" : "green"}>{n}</Tag>,
             },
-            { title: "开始时间", dataIndex: "started_at", width: 185 },
+            { title: t("reconcile.colStartedAt"), dataIndex: "started_at", width: 185 },
           ]}
         />
       </Card>
-    </Space>
+    </div>
   );
 };

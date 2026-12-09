@@ -111,6 +111,155 @@ struct ListTaskQuery {
     keyword: Option<String>,
 }
 
+async fn enrich_task_json(
+    db: &crate::db::MetaDb,
+    r: &DbRow,
+    obj: &mut Value,
+) -> ApiResult<()> {
+    let tid = r.get_i64("id")?;
+    let status = r.get_str("status").unwrap_or_default();
+    let current_ver = r.get_i64("current_version").unwrap_or(1);
+    let published_ver = r.get_opt_i64("published_version").ok().flatten();
+    let has_unpublished = published_ver.is_some_and(|pv| current_ver > pv);
+    let cfg = r.get_json("config_json");
+    let lag_threshold_secs = cfg
+        .get("runtime")
+        .and_then(|rt| rt.get("lag_alert_threshold_secs"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(600);
+
+    obj["has_unpublished_changes"] = json!(has_unpublished);
+    obj["lag_alert_threshold_secs"] = json!(lag_threshold_secs);
+
+    if let Some(nid) = r.get_opt_i64("assigned_node_id").ok().flatten() {
+        if let Some(nrow) = db
+            .fetch_optional(
+                "SELECT name FROM agent_nodes WHERE id = ?",
+                vec![nid.into()],
+            )
+            .await?
+        {
+            obj["assigned_node_name"] = json!(nrow.get_str("name").unwrap_or_default());
+        }
+    }
+
+    let reset_at: Option<String> = db
+        .fetch_optional(
+            "SELECT checkpoint_json FROM sync_checkpoints WHERE task_id = ?",
+            vec![tid.into()],
+        )
+        .await?
+        .and_then(|cp| {
+            cp.get_json("checkpoint_json")
+                .get("reset_at")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
+
+    let mut session_read = 0i64;
+    let mut session_written = 0i64;
+    let mut session_dirty = 0i64;
+
+    if let Some(latest_run) = db
+        .fetch_optional(
+            "SELECT id, status, worker_pid, rows_read, rows_written, bytes_written, dirty_rows, business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb, telemetry_json, started_at, finished_at, updated_at \
+             FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            vec![tid.into()],
+        )
+        .await?
+    {
+        session_read = latest_run.get_i64("rows_read").unwrap_or(0);
+        session_written = latest_run.get_i64("rows_written").unwrap_or(0);
+        session_dirty = latest_run.get_i64("dirty_rows").unwrap_or(0);
+        let base_lag_ms = latest_run.get_i64("business_lag_ms").unwrap_or(0);
+        let mut eff_lag_ms = base_lag_ms;
+        let mut lag_extrapolated = false;
+
+        if status == "paused" || status == "recovering" {
+            let ref_ts = latest_run
+                .get_opt_str("finished_at")
+                .ok()
+                .flatten()
+                .or_else(|| latest_run.get_opt_str("updated_at").ok().flatten());
+            if let Some(ts_str) = ref_ts {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ts_str) {
+                    let delta = (Utc::now() - dt.with_timezone(&Utc)).num_milliseconds();
+                    if delta > 0 {
+                        eff_lag_ms = base_lag_ms.saturating_add(delta);
+                        lag_extrapolated = true;
+                    }
+                }
+            }
+        }
+
+        obj["latest_run"] = json!({
+            "id": latest_run.get_i64("id").unwrap_or(0),
+            "status": latest_run.get_str("status").unwrap_or_default(),
+            "worker_pid": latest_run.get_opt_i64("worker_pid").ok().flatten(),
+            "rows_read": session_read,
+            "rows_written": session_written,
+            "bytes_written": latest_run.get_i64("bytes_written").unwrap_or(0),
+            "dirty_rows": session_dirty,
+            "business_lag_ms": base_lag_ms,
+            "effective_business_lag_ms": eff_lag_ms,
+            "lag_extrapolated": lag_extrapolated,
+            "transport_lag_ms": latest_run.get_i64("transport_lag_ms").unwrap_or(0),
+            "backpressure_pct": latest_run.get_f64("backpressure_pct").unwrap_or(0.0),
+            "rss_mb": latest_run.get_f64("rss_mb").unwrap_or(0.0),
+            "telemetry": latest_run.get_json("telemetry_json"),
+            "started_at": latest_run.get_opt_str("started_at").ok().flatten(),
+            "finished_at": latest_run.get_opt_str("finished_at").ok().flatten(),
+        });
+    }
+
+    let agg_row = if let Some(ref ra) = reset_at {
+        db.fetch_optional(
+            "SELECT COUNT(*) AS run_count, COALESCE(SUM(rows_read), 0) AS sum_read, COALESCE(SUM(rows_written), 0) AS sum_written, COALESCE(SUM(bytes_written), 0) AS sum_bytes, COALESCE(SUM(dirty_rows), 0) AS sum_dirty \
+             FROM sync_runs WHERE task_id = ? AND created_at >= ?",
+            vec![tid.into(), ra.clone().into()],
+        )
+        .await?
+    } else {
+        db.fetch_optional(
+            "SELECT COUNT(*) AS run_count, COALESCE(SUM(rows_read), 0) AS sum_read, COALESCE(SUM(rows_written), 0) AS sum_written, COALESCE(SUM(bytes_written), 0) AS sum_bytes, COALESCE(SUM(dirty_rows), 0) AS sum_dirty \
+             FROM sync_runs WHERE task_id = ?",
+            vec![tid.into()],
+        )
+        .await?
+    };
+
+    let (run_count, sum_read, sum_written, sum_bytes, sum_dirty) = if let Some(a) = agg_row {
+        (
+            a.get_i64("run_count").unwrap_or(0),
+            a.get_i64("sum_read").unwrap_or(0),
+            a.get_i64("sum_written").unwrap_or(0),
+            a.get_i64("sum_bytes").unwrap_or(0),
+            a.get_i64("sum_dirty").unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+
+    // After checkpoint reset (before next run starts), session counts also zero out.
+    let (s_read, s_written, s_dirty) = if run_count == 0 && reset_at.is_some() {
+        (0, 0, 0)
+    } else {
+        (session_read, session_written, session_dirty)
+    };
+
+    obj["cumulative_metrics"] = json!({
+        "rows_read": sum_read,
+        "rows_written": sum_written,
+        "bytes_written": sum_bytes,
+        "dirty_rows": sum_dirty,
+        "run_count": run_count,
+        "session_rows_read": s_read,
+        "session_rows_written": s_written,
+        "session_dirty_rows": s_dirty,
+    });
+    Ok(())
+}
+
 async fn list_tasks(
     State(state): State<AppState>,
     user: AuthUser,
@@ -156,32 +305,7 @@ async fn list_tasks(
             }
         }
         let mut obj = serialize_task(&r);
-        let tid = r.get_i64("id")?;
-        if let Some(latest_run) = state
-            .db
-            .fetch_optional(
-                "SELECT id, status, rows_read, rows_written, bytes_written, dirty_rows, business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb, telemetry_json, started_at, finished_at \
-                 FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-                vec![tid.into()],
-            )
-            .await?
-        {
-            obj["latest_run"] = json!({
-                "id": latest_run.get_i64("id").unwrap_or(0),
-                "status": latest_run.get_str("status").unwrap_or_default(),
-                "rows_read": latest_run.get_i64("rows_read").unwrap_or(0),
-                "rows_written": latest_run.get_i64("rows_written").unwrap_or(0),
-                "bytes_written": latest_run.get_i64("bytes_written").unwrap_or(0),
-                "dirty_rows": latest_run.get_i64("dirty_rows").unwrap_or(0),
-                "business_lag_ms": latest_run.get_i64("business_lag_ms").unwrap_or(0),
-                "transport_lag_ms": latest_run.get_i64("transport_lag_ms").unwrap_or(0),
-                "backpressure_pct": latest_run.get_f64("backpressure_pct").unwrap_or(0.0),
-                "rss_mb": latest_run.get_f64("rss_mb").unwrap_or(0.0),
-                "telemetry": latest_run.get_json("telemetry_json"),
-                "started_at": latest_run.get_opt_str("started_at").ok().flatten(),
-                "finished_at": latest_run.get_opt_str("finished_at").ok().flatten(),
-            });
-        }
+        enrich_task_json(&state.db, &r, &mut obj).await?;
         items.push(obj);
     }
     Ok(Json(json!({ "items": items })))
@@ -201,7 +325,9 @@ async fn get_task(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("任务不存在"))?;
-    Ok(Json(serialize_task(&row)))
+    let mut obj = serialize_task(&row);
+    enrich_task_json(&state.db, &row, &mut obj).await?;
+    Ok(Json(obj))
 }
 
 #[derive(Deserialize)]

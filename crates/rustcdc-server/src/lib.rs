@@ -1,4 +1,5 @@
 pub mod api;
+pub mod bootstrap;
 pub mod crypto;
 pub mod db;
 pub mod domain;
@@ -6,14 +7,32 @@ pub mod error;
 pub mod services;
 
 use anyhow::Result;
+use api::install::{build_setup_router, InstallContext};
 use api::middleware::NonceReplayCache;
+use axum::Router;
+use bootstrap::{mask_database_url, PersistedConfig};
 use crypto::CryptoService;
 use db::MetaDb;
 use domain::rbac::seed_defaults;
 use services::alerting::NodeCpuTracker;
 use services::orchestrator::run_orchestrator_loop;
+use std::future::Future;
 use std::net::SocketAddr;
-use tokio::sync::watch;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::sync::{watch, Mutex, RwLock};
+use tower::ServiceExt;
+
+pub type OnInstalledHook = Arc<
+    dyn Fn(
+            AppState,
+            PersistedConfig,
+            watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -24,6 +43,18 @@ pub struct AppState {
     pub public_api_url: String,
     pub default_wal_dir: String,
     pub metrics_token: Option<String>,
+    pub config_path: Option<PathBuf>,
+    pub masked_database_url: String,
+    pub embedded_agent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BootstrapOptions {
+    pub listen_addr: String,
+    pub config_path: PathBuf,
+    pub default_public_url: String,
+    pub default_wal_dir: String,
+    pub default_embedded_agent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +71,15 @@ pub struct ServerConfig {
 
 /// Initializes metadata DB, runs dialect migrations, seeds defaults, and builds `AppState`.
 pub async fn init_app_state(cfg: &ServerConfig) -> Result<AppState> {
+    init_app_state_with_meta(cfg, None, false).await
+}
+
+/// Same as `init_app_state`, attaching runtime config metadata for UI status reporting.
+pub async fn init_app_state_with_meta(
+    cfg: &ServerConfig,
+    config_path: Option<PathBuf>,
+    embedded_agent: bool,
+) -> Result<AppState> {
     let db = MetaDb::connect(&cfg.database_url).await?;
     db.run_migrations().await?;
     let crypto = CryptoService::from_master_key(&cfg.master_key);
@@ -64,6 +104,9 @@ pub async fn init_app_state(cfg: &ServerConfig) -> Result<AppState> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from),
+        config_path,
+        masked_database_url: mask_database_url(&cfg.database_url),
+        embedded_agent,
     })
 }
 
@@ -136,6 +179,70 @@ pub async fn run_server_with_state(
     let addr: SocketAddr = listen_addr.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("RustCDC control plane listening on http://{}", addr);
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.wait_for(|&v| v).await;
+            tracing::info!("RustCDC HTTP server shutting down gracefully...");
+        })
+        .await?;
+    Ok(())
+}
+
+/// Builds a hot-switchable Axum router that starts in first-boot Setup Wizard mode
+/// and atomically transitions into the full operational router once `/api/v1/install/complete` succeeds.
+pub fn build_bootstrap_router(
+    opts: BootstrapOptions,
+    shutdown_rx: watch::Receiver<bool>,
+    on_installed: Option<OnInstalledHook>,
+) -> Router {
+    let active_router: Arc<RwLock<Router>> = Arc::new(RwLock::new(Router::new()));
+    let ctx = InstallContext {
+        listen_addr: opts.listen_addr,
+        config_path: opts.config_path,
+        default_public_url: opts.default_public_url,
+        default_wal_dir: opts.default_wal_dir,
+        default_embedded_agent: opts.default_embedded_agent,
+        active_router: active_router.clone(),
+        shutdown_rx,
+        on_installed,
+        install_lock: Arc::new(Mutex::new(false)),
+    };
+    let setup_router = build_setup_router(ctx);
+    *active_router
+        .try_write()
+        .expect("freshly created active_router lock must be uncontended") = setup_router;
+
+    Router::new().fallback(move |req: axum::extract::Request| {
+        let active = active_router.clone();
+        async move {
+            let router = active.read().await.clone();
+            match router.oneshot(req).await {
+                Ok(resp) => resp,
+                Err(infallible) => match infallible {},
+            }
+        }
+    })
+}
+
+/// Starts the server in first-boot visual installation mode on `opts.listen_addr`
+/// and hot-switches into full normal operation immediately after installation completes.
+pub async fn run_server_with_bootstrap(
+    opts: BootstrapOptions,
+    mut shutdown_rx: watch::Receiver<bool>,
+    on_installed: Option<OnInstalledHook>,
+) -> Result<()> {
+    let listen_addr = opts.listen_addr.clone();
+    let config_display = opts.config_path.display().to_string();
+    let app = build_bootstrap_router(opts, shutdown_rx.clone(), on_installed);
+
+    let addr: SocketAddr = listen_addr.parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(
+        "RustCDC first-boot visual installer listening on http://{}/install (config will be saved to {})",
+        addr,
+        config_display
+    );
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

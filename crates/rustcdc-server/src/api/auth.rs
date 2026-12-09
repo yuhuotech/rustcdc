@@ -30,10 +30,19 @@ async fn auth_status(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         .db
         .fetch_count("SELECT COUNT(*) AS cnt FROM users", vec![])
         .await?;
+    let schema_version = state
+        .db
+        .list_migrations()
+        .await
+        .ok()
+        .and_then(|m| m.current_version);
     Ok(Json(json!({
+        "setup_required": false,
+        "installed": true,
         "initialized": cnt > 0,
         "version": env!("CARGO_PKG_VERSION"),
         "db_dialect": state.db.dialect().as_str(),
+        "schema_version": schema_version,
     })))
 }
 
@@ -149,12 +158,12 @@ struct LoginIn {
 }
 
 #[derive(Serialize)]
-struct SessionTokens {
-    access_token: String,
-    refresh_token: String,
+pub(crate) struct SessionTokens {
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: String,
 }
 
-async fn issue_session(
+pub(crate) async fn issue_session(
     state: &AppState,
     user_id: i64,
     username: &str,

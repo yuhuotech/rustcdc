@@ -22,8 +22,10 @@ export interface CurrentUser {
 
 interface AuthContextValue {
   loading: boolean;
+  setupRequired: boolean;
   initialized: boolean;
   dbDialect: string;
+  schemaVersion: string | null;
   version: string;
   user: CurrentUser | null;
   currentProjectId: number | null;
@@ -34,8 +36,10 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue>({
   loading: true,
+  setupRequired: false,
   initialized: true,
   dbDialect: "sqlite",
+  schemaVersion: null,
   version: "0.1.0",
   user: null,
   currentProjectId: null,
@@ -46,8 +50,10 @@ const AuthContext = createContext<AuthContextValue>({
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [loading, setLoading] = useState(true);
+  const [setupRequired, setSetupRequired] = useState(false);
   const [initialized, setInitialized] = useState(true);
   const [dbDialect, setDbDialect] = useState("sqlite");
+  const [schemaVersion, setSchemaVersion] = useState<string | null>(null);
   const [version, setVersion] = useState("0.1.0");
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [currentProjectId, setCurrentProjectIdState] = useState<number | null>(getSavedProjectId());
@@ -59,14 +65,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const refreshAuth = useCallback(async () => {
     try {
-      const status = await api.get<{ initialized: boolean; version: string; db_dialect: string }>(
-        "/api/v1/auth/status",
-      );
+      const status = await api.get<{
+        setup_required?: boolean;
+        initialized: boolean;
+        version: string;
+        db_dialect: string;
+        schema_version?: string | null;
+      }>("/api/v1/auth/status");
+      const needSetup = Boolean(status.setup_required);
+      setSetupRequired(needSetup);
       setInitialized(status.initialized);
       setDbDialect(status.db_dialect || "sqlite");
+      setSchemaVersion(status.schema_version ?? null);
       setVersion(status.version || "0.1.0");
 
-      if (!status.initialized) {
+      if (needSetup || !status.initialized) {
         setUser(null);
         return;
       }
@@ -110,8 +123,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     <AuthContext.Provider
       value={{
         loading,
+        setupRequired,
         initialized,
         dbDialect,
+        schemaVersion,
         version,
         user,
         currentProjectId,

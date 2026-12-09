@@ -28,8 +28,10 @@ import {
 } from "antd";
 import { api } from "../api/client";
 import { MetricsChart } from "../components/MetricsChart";
+import { useI18n } from "../i18n";
 
 export const ClusterPage: React.FC = () => {
+  const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [groups, setGroups] = useState<any[]>([]);
   const [nodes, setNodes] = useState<any[]>([]);
@@ -59,11 +61,11 @@ export const ClusterPage: React.FC = () => {
       setGroups(gRes.items || []);
       setNodes(nRes.items || []);
     } catch (e: any) {
-      message.error(e.message || "加载集群信息失败");
+      message.error(e.message || t("cluster.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, [message]);
+  }, [message, t]);
 
   useEffect(() => {
     load();
@@ -75,7 +77,7 @@ export const ClusterPage: React.FC = () => {
       setDeployData(res);
       setDeployOpen(true);
     } catch (e: any) {
-      message.error(e.message || "获取部署脚本失败");
+      message.error(e.message || t("cluster.deployScriptFailed"));
     }
   };
 
@@ -87,7 +89,7 @@ export const ClusterPage: React.FC = () => {
       const res = await api.get(`/api/v1/nodes/${node.id}/metrics`);
       setNodeMetrics(res.items || []);
     } catch (e: any) {
-      message.error(e.message || "加载节点监控趋势失败");
+      message.error(e.message || t("cluster.nodeMetricsFailed"));
     } finally {
       setMetricsLoading(false);
     }
@@ -96,14 +98,14 @@ export const ClusterPage: React.FC = () => {
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <Card
-        title="集成资源组 (Resource Groups)"
+        title={t("cluster.rgCardTitle")}
         extra={
           <Space>
             <Button icon={<ReloadOutlined />} onClick={load}>
-              刷新
+              {t("common.refresh")}
             </Button>
             <Button type="primary" icon={<PlusOutlined />} onClick={() => setRgOpen(true)}>
-              新建资源组
+              {t("cluster.newRg")}
             </Button>
           </Space>
         }
@@ -115,28 +117,28 @@ export const ClusterPage: React.FC = () => {
           pagination={false}
           dataSource={groups}
           columns={[
-            { title: "资源组名称", dataIndex: "name", render: (v: string) => <strong>{v}</strong> },
-            { title: "类型", dataIndex: "group_type", render: (v: string) => <Tag color="blue">{v}</Tag> },
-            { title: "组最大并发槽位", dataIndex: "max_concurrency" },
+            { title: t("cluster.colRgName"), dataIndex: "name", render: (v: string) => <strong>{v}</strong> },
+            { title: t("common.type"), dataIndex: "group_type", render: (v: string) => <Tag color="blue">{v}</Tag> },
+            { title: t("cluster.colRgMaxConcurrency"), dataIndex: "max_concurrency" },
             {
-              title: "节点健康",
+              title: t("cluster.colNodeHealth"),
               render: (_: any, r: any) => (
                 <Tag color={r.online_node_count > 0 ? "green" : "default"}>
-                  {r.online_node_count} 在线 / 共 {r.node_count}
+                  {t("cluster.onlineOfTotal", { online: r.online_node_count, total: r.node_count })}
                 </Tag>
               ),
             },
-            { title: "描述", dataIndex: "description" },
+            { title: t("common.description"), dataIndex: "description" },
             {
-              title: "操作",
+              title: t("common.actions"),
               width: 100,
               render: (_: any, r: any) => (
                 <Popconfirm
-                  title="确认删除该资源组？"
+                  title={t("cluster.deleteRgConfirm")}
                   onConfirm={async () => {
                     try {
                       await api.delete(`/api/v1/resource-groups/${r.id}`);
-                      message.success("已删除");
+                      message.success(t("cluster.deleted"));
                       load();
                     } catch (e: any) {
                       message.error(e.message);
@@ -152,7 +154,7 @@ export const ClusterPage: React.FC = () => {
       </Card>
 
       <Card
-        title="分布式执行节点 (rustcdc agent)"
+        title={t("cluster.nodesCardTitle")}
         extra={
           <Button
             type="primary"
@@ -163,7 +165,7 @@ export const ClusterPage: React.FC = () => {
               setNodeOpen(true);
             }}
           >
-            注册执行节点
+            {t("cluster.registerNode")}
           </Button>
         }
       >
@@ -173,18 +175,18 @@ export const ClusterPage: React.FC = () => {
           dataSource={nodes}
           columns={[
             {
-              title: "节点名称",
+              title: t("cluster.colNodeName"),
               render: (_: any, r: any) => (
                 <Space direction="vertical" size={0}>
                   <Typography.Text strong>{r.name}</Typography.Text>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {r.node_key} · {r.host_ip || "未上报 IP"} ({r.hostname || "-"})
+                    {r.node_key} · {r.host_ip || t("cluster.unreportedIp")} ({r.hostname || "-"})
                   </Typography.Text>
                 </Space>
               ),
             },
             {
-              title: "状态",
+              title: t("common.status"),
               dataIndex: "status",
               render: (s: string) => (
                 <Tag
@@ -201,7 +203,7 @@ export const ClusterPage: React.FC = () => {
               ),
             },
             {
-              title: "槽位使用",
+              title: t("cluster.colSlots"),
               render: (_: any, r: any) => (
                 <Progress
                   percent={Math.round(((r.used_slots || 0) * 100) / Math.max(1, r.max_slots || 1))}
@@ -211,17 +213,17 @@ export const ClusterPage: React.FC = () => {
               ),
             },
             {
-              title: "CPU / 内存",
+              title: t("cluster.colCpuMem"),
               render: (_: any, r: any) => (
                 <span>
                   CPU {(r.cpu_usage || 0).toFixed(1)}% · MEM {r.mem_usage_mb || 0}/{r.mem_total_mb || 0} MB
                 </span>
               ),
             },
-            { title: "版本", dataIndex: "version", render: (v: string) => v || "-" },
-            { title: "最近心跳", dataIndex: "last_heartbeat_at", width: 180 },
+            { title: t("cluster.colVersion"), dataIndex: "version", render: (v: string) => v || "-" },
+            { title: t("cluster.colHeartbeat"), dataIndex: "last_heartbeat_at", width: 180 },
             {
-              title: "操作",
+              title: t("common.actions"),
               width: 360,
               render: (_: any, r: any) => (
                 <Space size={4} wrap>
@@ -230,21 +232,21 @@ export const ClusterPage: React.FC = () => {
                     icon={<LineChartOutlined />}
                     onClick={() => openNodeMetrics(r)}
                   >
-                    监控
+                    {t("cluster.metricsBtn")}
                   </Button>
                   <Button size="small" icon={<CodeOutlined />} onClick={() => openDeployScript(r.id)}>
-                    部署脚本
+                    {t("cluster.deployScriptBtn")}
                   </Button>
                   {r.status !== "draining" ? (
                     <Button
                       size="small"
                       onClick={async () => {
                         await api.put(`/api/v1/nodes/${r.id}`, { status: "draining" });
-                        message.success("已切换为排水模式，正在迁移实时任务");
+                        message.success(t("cluster.drainSuccess"));
                         load();
                       }}
                     >
-                      排水
+                      {t("cluster.drainBtn")}
                     </Button>
                   ) : (
                     <Button
@@ -253,19 +255,19 @@ export const ClusterPage: React.FC = () => {
                       ghost
                       onClick={async () => {
                         await api.put(`/api/v1/nodes/${r.id}`, { status: "online" });
-                        message.success("已恢复调度");
+                        message.success(t("cluster.resumeSuccess"));
                         load();
                       }}
                     >
-                      恢复
+                      {t("cluster.resumeBtn")}
                     </Button>
                   )}
                   <Popconfirm
-                    title="轮换密钥后需更新该节点配置并重启 Agent，确认？"
+                    title={t("cluster.rotateConfirm")}
                     onConfirm={async () => {
                       const res = await api.post(`/api/v1/nodes/${r.id}/rotate-secret`);
                       Modal.info({
-                        title: "新节点密钥（请妥善保存）",
+                        title: t("cluster.rotateModalTitle"),
                         content: <div className="code-block">{res.node_secret}</div>,
                       });
                     }}
@@ -273,11 +275,11 @@ export const ClusterPage: React.FC = () => {
                     <Button size="small" icon={<KeyOutlined />} />
                   </Popconfirm>
                   <Popconfirm
-                    title="确认删除该节点？"
+                    title={t("cluster.deleteNodeConfirm")}
                     onConfirm={async () => {
                       try {
                         await api.delete(`/api/v1/nodes/${r.id}`);
-                        message.success("节点已删除");
+                        message.success(t("cluster.nodeDeleted"));
                         load();
                       } catch (e: any) {
                         message.error(e.message);
@@ -295,10 +297,10 @@ export const ClusterPage: React.FC = () => {
 
       {/* Node Metrics Drawer */}
       <Drawer
-        title={`节点资源监控趋势 - ${metricsNode?.name || ""}`}
+        title={t("cluster.metricsDrawerTitle", { name: metricsNode?.name || "" })}
         open={metricsOpen}
         onClose={() => setMetricsOpen(false)}
-        width={780}
+        width="50vw"
         extra={
           metricsNode && (
             <Button
@@ -307,7 +309,7 @@ export const ClusterPage: React.FC = () => {
               loading={metricsLoading}
               onClick={() => openNodeMetrics(metricsNode)}
             >
-              刷新
+              {t("common.refresh")}
             </Button>
           )
         }
@@ -316,34 +318,34 @@ export const ClusterPage: React.FC = () => {
           <Space direction="vertical" size={16} style={{ width: "100%" }}>
             <Descriptions bordered size="small" column={2}>
               <Descriptions.Item label="Node Key">{metricsNode.node_key}</Descriptions.Item>
-              <Descriptions.Item label="状态">
+              <Descriptions.Item label={t("common.status")}>
                 <Tag color={metricsNode.status === "online" ? "green" : "orange"}>
                   {metricsNode.status}
                 </Tag>
               </Descriptions.Item>
-              <Descriptions.Item label="主机 / IP">
+              <Descriptions.Item label={t("cluster.descHostIp")}>
                 {metricsNode.hostname || "-"} ({metricsNode.host_ip || "-"})
               </Descriptions.Item>
-              <Descriptions.Item label="并发槽位">
+              <Descriptions.Item label={t("cluster.descSlots")}>
                 {metricsNode.used_slots}/{metricsNode.max_slots}
               </Descriptions.Item>
-              <Descriptions.Item label="当前 CPU">
+              <Descriptions.Item label={t("cluster.descCpu")}>
                 {(metricsNode.cpu_usage || 0).toFixed(1)}%
               </Descriptions.Item>
-              <Descriptions.Item label="当前内存">
+              <Descriptions.Item label={t("cluster.descMem")}>
                 {metricsNode.mem_usage_mb || 0} / {metricsNode.mem_total_mb || 0} MB
               </Descriptions.Item>
             </Descriptions>
 
-            <Card size="small" title="CPU 使用率 & 内存占用趋势">
+            <Card size="small" title={t("cluster.chartTitle")}>
               <MetricsChart
                 height={280}
                 timestamps={nodeMetrics.map((m) => m.ts)}
                 leftAxisName="CPU (%)"
-                rightAxisName="内存 (MB)"
+                rightAxisName={t("cluster.chartMemAxis")}
                 series={[
                   {
-                    name: "CPU 负载",
+                    name: t("cluster.chartSeriesCpu"),
                     unit: "%",
                     data: nodeMetrics.map((m) => Number((m.cpu_pct || 0).toFixed(1))),
                     color: "#fa541c",
@@ -351,7 +353,7 @@ export const ClusterPage: React.FC = () => {
                     yAxisIndex: 0,
                   },
                   {
-                    name: "内存占用",
+                    name: t("cluster.chartSeriesMem"),
                     unit: "MB",
                     data: nodeMetrics.map((m) => Number((m.rss_mb || 0).toFixed(0))),
                     color: "#1677ff",
@@ -365,14 +367,14 @@ export const ClusterPage: React.FC = () => {
       </Drawer>
 
       <Modal
-        title="新建资源组"
+        title={t("cluster.newRg")}
         open={rgOpen}
         onCancel={() => setRgOpen(false)}
         onOk={async () => {
           const v = await rgForm.validateFields();
           try {
             await api.post("/api/v1/resource-groups", v);
-            message.success("资源组已创建");
+            message.success(t("cluster.rgCreated"));
             setRgOpen(false);
             rgForm.resetFields();
             load();
@@ -382,36 +384,36 @@ export const ClusterPage: React.FC = () => {
         }}
       >
         <Form form={rgForm} layout="vertical">
-          <Form.Item name="name" label="名称" rules={[{ required: true }]}>
-            <Input placeholder="例如：realtime-prod-vpc-a" />
+          <Form.Item name="name" label={t("common.name")} rules={[{ required: true }]}>
+            <Input placeholder={t("cluster.rgNamePlaceholder")} />
           </Form.Item>
-          <Form.Item name="group_type" label="用途类型" initialValue="mixed">
+          <Form.Item name="group_type" label={t("cluster.rgTypeLabel")} initialValue="mixed">
             <Select
               options={[
-                { value: "mixed", label: "混合（实时+离线）" },
-                { value: "realtime", label: "实时专用" },
-                { value: "offline", label: "离线专用" },
+                { value: "mixed", label: t("cluster.rgTypeMixed") },
+                { value: "realtime", label: t("cluster.rgTypeRealtime") },
+                { value: "offline", label: t("cluster.rgTypeOffline") },
               ]}
             />
           </Form.Item>
-          <Form.Item name="max_concurrency" label="最大并发槽位" initialValue={32}>
+          <Form.Item name="max_concurrency" label={t("cluster.rgMaxSlotsLabel")} initialValue={32}>
             <InputNumber min={1} max={512} style={{ width: "100%" }} />
           </Form.Item>
-          <Form.Item name="description" label="描述">
+          <Form.Item name="description" label={t("common.description")}>
             <Input />
           </Form.Item>
         </Form>
       </Modal>
 
       <Modal
-        title="注册新执行节点"
+        title={t("cluster.registerNodeModalTitle")}
         open={nodeOpen}
         onCancel={() => setNodeOpen(false)}
         onOk={async () => {
           const v = await nodeForm.validateFields();
           try {
             const res = await api.post("/api/v1/nodes", v);
-            message.success("节点已注册");
+            message.success(t("cluster.nodeRegistered"));
             setNodeOpen(false);
             load();
             openDeployScript(res.id);
@@ -421,40 +423,40 @@ export const ClusterPage: React.FC = () => {
         }}
       >
         <Form form={nodeForm} layout="vertical">
-          <Form.Item name="resource_group_id" label="所属资源组" rules={[{ required: true }]}>
+          <Form.Item name="resource_group_id" label={t("cluster.nodeGroupLabel")} rules={[{ required: true }]}>
             <Select options={groups.map((g) => ({ value: g.id, label: g.name }))} />
           </Form.Item>
-          <Form.Item name="name" label="节点名称" rules={[{ required: true }]}>
-            <Input placeholder="例如：agent-shanghai-01" />
+          <Form.Item name="name" label={t("cluster.colNodeName")} rules={[{ required: true }]}>
+            <Input placeholder={t("cluster.nodeNamePlaceholder")} />
           </Form.Item>
-          <Form.Item name="max_slots" label="最大并行 Worker 槽位数" initialValue={24}>
+          <Form.Item name="max_slots" label={t("cluster.nodeMaxSlotsLabel")} initialValue={24}>
             <InputNumber min={1} max={256} style={{ width: "100%" }} />
           </Form.Item>
         </Form>
       </Modal>
 
       <Modal
-        title="一键部署执行节点 (纯出站 HTTPS + HMAC，无需开放入站端口)"
+        title={t("cluster.deployModalTitle")}
         open={deployOpen}
         width={760}
         onCancel={() => setDeployOpen(false)}
-        footer={<Button onClick={() => setDeployOpen(false)}>关闭</Button>}
+        footer={<Button onClick={() => setDeployOpen(false)}>{t("common.close")}</Button>}
       >
         <Tabs
           items={[
             {
               key: "cli",
-              label: "二进制直接启动",
+              label: t("cluster.deployTabCli"),
               children: <div className="code-block">{deployData?.cli_command}</div>,
             },
             {
               key: "docker",
-              label: "Docker 启动",
+              label: t("cluster.deployTabDocker"),
               children: <div className="code-block">{deployData?.docker_command}</div>,
             },
             {
               key: "systemd",
-              label: "Systemd 守护服务",
+              label: t("cluster.deployTabSystemd"),
               children: <div className="code-block">{deployData?.systemd_unit}</div>,
             },
           ]}

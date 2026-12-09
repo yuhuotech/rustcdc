@@ -239,6 +239,7 @@ async fn list_runs(
                 "task_name": r.get_str("task_name").unwrap_or_default(),
                 "sync_mode": r.get_str("sync_mode").unwrap_or_default(),
                 "node_id": r.get_opt_i64("node_id").ok().flatten(),
+                "worker_pid": r.get_opt_i64("worker_pid").ok().flatten(),
                 "run_type": r.get_str("run_type").unwrap_or_default(),
                 "biz_date": r.get_opt_str("biz_date").ok().flatten(),
                 "status": r.get_str("status").unwrap_or_default(),
@@ -267,6 +268,7 @@ struct LogQuery {
     level: Option<String>,
     keyword: Option<String>,
     after_id: Option<i64>,
+    tail: Option<bool>,
     limit: Option<i64>,
 }
 
@@ -279,14 +281,29 @@ async fn get_run_logs(
     require_project_perm(&state.db, &user, pid, "task:read").await?;
     let lim = q.limit.unwrap_or(200).clamp(1, 1000);
     let after_id = q.after_id.unwrap_or(0);
-    let rows = state
-        .db
-        .fetch_all(
-            "SELECT l.* FROM sync_run_logs l JOIN sync_tasks t ON t.id = l.task_id \
-             WHERE t.project_id = ? AND l.run_id = ? AND l.id > ? ORDER BY l.id ASC LIMIT ?",
-            vec![pid.into(), run_id.into(), after_id.into(), lim.into()],
-        )
-        .await?;
+    let use_tail = q.tail.unwrap_or(false) && after_id == 0;
+    let mut rows = if use_tail {
+        state
+            .db
+            .fetch_all(
+                "SELECT l.* FROM sync_run_logs l JOIN sync_tasks t ON t.id = l.task_id \
+                 WHERE t.project_id = ? AND l.run_id = ? ORDER BY l.id DESC LIMIT ?",
+                vec![pid.into(), run_id.into(), lim.into()],
+            )
+            .await?
+    } else {
+        state
+            .db
+            .fetch_all(
+                "SELECT l.* FROM sync_run_logs l JOIN sync_tasks t ON t.id = l.task_id \
+                 WHERE t.project_id = ? AND l.run_id = ? AND l.id > ? ORDER BY l.id ASC LIMIT ?",
+                vec![pid.into(), run_id.into(), after_id.into(), lim.into()],
+            )
+            .await?
+    };
+    if use_tail {
+        rows.reverse();
+    }
     let lvl_filter = q.level.as_deref().map(|s| s.to_ascii_uppercase());
     let kw_filter = q.keyword.as_deref().map(|s| s.to_ascii_lowercase());
     let items: Vec<Value> = rows
@@ -602,15 +619,26 @@ async fn get_task_table_statuses(
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
+            let stage = r.get_str("stage").unwrap_or_default();
+            let total_rows = r.get_i64("snapshot_total_rows").unwrap_or(0);
+            let done_rows = r.get_i64("snapshot_done_rows").unwrap_or(0);
+            let snapshot_pct = if total_rows > 0 {
+                ((done_rows.saturating_mul(100) + total_rows / 2) / total_rows).clamp(0, 100)
+            } else if stage == "streaming" || stage == "incremental" {
+                100
+            } else {
+                0
+            };
             json!({
                 "id": r.get_i64("id").unwrap_or(0),
                 "source_db": r.get_str("source_db").unwrap_or_default(),
                 "source_table": r.get_str("source_table").unwrap_or_default(),
                 "target_db": r.get_str("target_db").unwrap_or_default(),
                 "target_table": r.get_str("target_table").unwrap_or_default(),
-                "stage": r.get_str("stage").unwrap_or_default(),
-                "snapshot_total_rows": r.get_i64("snapshot_total_rows").unwrap_or(0),
-                "snapshot_done_rows": r.get_i64("snapshot_done_rows").unwrap_or(0),
+                "stage": stage,
+                "snapshot_total_rows": total_rows,
+                "snapshot_done_rows": done_rows,
+                "snapshot_pct": snapshot_pct,
                 "snapshot_total_bytes": r.get_i64("snapshot_total_bytes").unwrap_or(0),
                 "snapshot_done_bytes": r.get_i64("snapshot_done_bytes").unwrap_or(0),
                 "snapshot_eta_secs": r.get_opt_i64("snapshot_eta_secs").ok().flatten(),

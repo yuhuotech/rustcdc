@@ -1,91 +1,152 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CheckOutlined,
-  ControlOutlined,
   CopyOutlined,
   DeleteOutlined,
-  DiffOutlined,
   DownloadOutlined,
-  EditOutlined,
-  EyeOutlined,
+  EllipsisOutlined,
   LockOutlined,
-  PauseCircleOutlined,
-  PlayCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
+  RollbackOutlined,
+  SearchOutlined,
   StopOutlined,
-  SwapOutlined,
-  SyncOutlined,
-  ThunderboltOutlined,
-  ToolOutlined,
   UnlockOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
 import {
-  Alert,
   App as AntdApp,
   Button,
   Card,
-  Checkbox,
   Col,
-  Descriptions,
-  Divider,
   Drawer,
+  Dropdown,
   Form,
   Input,
-  InputNumber,
   Modal,
-  Popconfirm,
-  Progress,
   Row,
   Select,
   Space,
-  Statistic,
-  Steps,
-  Switch,
   Table,
-  Tabs,
   Tag,
   Tooltip,
-  Typography,
 } from "antd";
 import { api } from "../api/client";
-import { FieldMapperEditor, type FieldMappingRow } from "../components/FieldMapperEditor";
-import { MetricsChart } from "../components/MetricsChart";
+import { type FieldMappingRow } from "../components/FieldMapperEditor";
+import { RealtimeOpsDrawer } from "../components/RealtimeOpsDrawer";
+import { RealtimeTaskWizard } from "../components/RealtimeTaskWizard";
 import { useAuth } from "../context/AuthContext";
-import { subscribeRunLogsStream, type StreamLogItem } from "../utils/sseLogs";
+import { useTabs } from "../context/TabsContext";
+import { useI18n, type MessageKey } from "../i18n";
 
-const STATUS_MAP: Record<string, { color: string; text: string }> = {
-  draft: { color: "default", text: "草稿" },
-  submitted: { color: "cyan", text: "已发布" },
-  starting: { color: "blue", text: "启动中" },
-  running_snapshot: { color: "processing", text: "全量快照中" },
-  running_incremental: { color: "green", text: "实时增量中" },
-  running: { color: "green", text: "运行中" },
-  pausing: { color: "orange", text: "暂停中" },
-  paused: { color: "default", text: "已暂停" },
-  stopped: { color: "default", text: "已停止" },
-  recovering: { color: "orange", text: "故障漂移中" },
-  failed: { color: "red", text: "运行失败" },
+const ACTIVE_LIST_STATUSES = new Set([
+  "starting",
+  "running",
+  "running_snapshot",
+  "running_incremental",
+  "pausing",
+  "recovering",
+]);
+
+const STATUS_MAP: Record<string, { tone: string; labelKey: MessageKey }> = {
+  draft: { tone: "neutral", labelKey: "overview.status.draft" },
+  submitted: { tone: "blue", labelKey: "overview.status.submitted" },
+  starting: { tone: "cyan", labelKey: "overview.status.starting" },
+  running_snapshot: { tone: "indigo", labelKey: "runs.statusSnapshot" },
+  running_incremental: { tone: "emerald", labelKey: "runs.statusIncremental" },
+  running: { tone: "emerald", labelKey: "overview.status.running" },
+  pausing: { tone: "amber", labelKey: "overview.status.paused" },
+  paused: { tone: "amber", labelKey: "overview.status.paused" },
+  stopped: { tone: "neutral", labelKey: "overview.status.stopped" },
+  recovering: { tone: "amber", labelKey: "overview.status.recovering" },
+  failed: { tone: "red", labelKey: "overview.status.failed" },
 };
 
-const DDL_ACTION_OPTIONS = [
-  { value: "auto_apply", label: "自动同步" },
-  { value: "ignore", label: "忽略" },
-  { value: "error_stop", label: "报错停止" },
-];
+const ENGINE_SHORT_LABELS: Record<string, string> = {
+  mysql: "MySQL",
+  doris: "Doris",
+  postgres: "PostgreSQL",
+  elasticsearch: "Elasticsearch",
+  kafka: "Kafka",
+  mongodb: "MongoDB",
+  redis: "Redis",
+  clickhouse: "ClickHouse",
+  oracle: "Oracle",
+  sqlserver: "SQL Server",
+  cos: "COS / S3",
+  s3: "S3",
+};
 
-const DDL_ITEMS = [
-  { key: "create_table", label: "新建表 (CREATE TABLE)" },
-  { key: "drop_table", label: "删表 (DROP TABLE)" },
-  { key: "rename_table", label: "重命名表 (RENAME TABLE)" },
-  { key: "truncate_table", label: "清空表 (TRUNCATE)" },
-  { key: "add_column", label: "新增列 (ADD COLUMN)" },
-  { key: "drop_column", label: "删除列 (DROP COLUMN)" },
-  { key: "rename_column", label: "重命名列 (RENAME COL)" },
-  { key: "modify_column_type", label: "修改列类型 (MODIFY)" },
-  { key: "sync_default_value", label: "同步列默认值" },
-];
+function formatEngineLabel(engine?: string | null): string {
+  if (!engine) return "-";
+  return ENGINE_SHORT_LABELS[engine.toLowerCase()] || engine;
+}
+
+function formatSyncScope(task: any): { text: string; title: string } {
+  const src = task?.config?.source;
+  if (!src) return { text: "-", title: "-" };
+  if (src.scope_mode === "all_databases") {
+    return { text: "全部库", title: "同步源实例下全部业务库" };
+  }
+  if (src.scope_mode === "selected_tables") {
+    const list: any[] = Array.isArray(src.selected_tables) ? src.selected_tables : [];
+    const preview = list
+      .slice(0, 8)
+      .map((item) => `${item?.database || ""}.${item?.table || ""}`)
+      .join("、");
+    return {
+      text: `指定表 (${list.length} 张)`,
+      title: list.length > 0 ? `${preview}${list.length > 8 ? ` 等共 ${list.length} 张` : ""}` : "未指定表",
+    };
+  }
+  const rules: any[] = Array.isArray(src.database_rules) ? src.database_rules : [];
+  if (rules.length === 1 && rules[0]?.database) {
+    const r0 = rules[0];
+    const rx = r0.table_regex && r0.table_regex !== ".*" ? ` (${r0.table_regex})` : "";
+    return {
+      text: `库正则：${r0.database}`,
+      title: `${r0.database}${rx}`,
+    };
+  }
+  if (rules.length > 1) {
+    return {
+      text: `按库正则 (${rules.length} 条)`,
+      title: rules.map((r) => `${r.database || "*"}: ${r.table_regex || ".*"}`).join("\n"),
+    };
+  }
+  return { text: "-", title: "-" };
+}
+
+function formatCompactRows(n: number): string {
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
+  return n.toLocaleString();
+}
+
+function formatDurationShort(secs?: number | null): string {
+  const s = Math.max(0, Math.round(Number(secs || 0)));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+  }
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+function formatLagCompact(ms?: number | null): string {
+  const n = Math.max(0, Number(ms || 0));
+  if (n < 1000) return `${Math.round(n)}ms`;
+  if (n < 60_000) return `${(n / 1000).toFixed(1)}s`;
+  return formatDurationShort(n / 1000);
+}
+
+function formatTimeCompact(ts?: string | null): string {
+  if (!ts) return "-";
+  return String(ts).slice(0, 19).replace("T", " ");
+}
 
 interface TableOverrideRow {
   source_db: string;
@@ -107,7 +168,9 @@ interface AdvParamRow {
 
 export const RealtimePage: React.FC = () => {
   const { currentProjectId, user } = useAuth();
-  const { message } = AntdApp.useApp();
+  const { dataRevision } = useTabs();
+  const { t } = useI18n();
+  const { message, modal } = AntdApp.useApp();
   const [tasks, setTasks] = useState<any[]>([]);
   const [dataSources, setDataSources] = useState<any[]>([]);
   const [resourceGroups, setResourceGroups] = useState<any[]>([]);
@@ -119,15 +182,10 @@ export const RealtimePage: React.FC = () => {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [step, setStep] = useState(0);
   const [editingTask, setEditingTask] = useState<any | null>(null);
+  const [wizardInitialValues, setWizardInitialValues] = useState<Record<string, any>>({});
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
-  const watchTaskType = Form.useWatch("task_type", form);
   const watchSourceDsId = Form.useWatch("source_ds_id", form);
-  const watchTargetDsId = Form.useWatch("target_ds_id", form);
-  const watchScopeMode = Form.useWatch("scope_mode", form);
-  const watchStartupMode = Form.useWatch("startup_mode", form);
-  const watchSysMetaEnabled = Form.useWatch("sys_meta_enabled", form);
-  const watchCustomDbName = Form.useWatch("custom_db_name", form);
 
   // Interactive Catalog Picker in Step 2
   const [srcNamespaces, setSrcNamespaces] = useState<string[]>([]);
@@ -155,26 +213,15 @@ export const RealtimePage: React.FC = () => {
   const [importForm] = Form.useForm();
   const [importing, setImporting] = useState(false);
 
+  // List Filters
+  const [searchKeyword, setSearchKeyword] = useState("");
+  const [pipelineFilter, setPipelineFilter] = useState<string | undefined>(undefined);
+  const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
+  const [publishFilter, setPublishFilter] = useState<string>("all");
+
   // Ops Drawer
   const [opsOpen, setOpsOpen] = useState(false);
-  const [opsTask, setOpsTask] = useState<any | null>(null);
-  const [opsTab, setOpsTab] = useState("metrics");
-  const [taskMetrics, setTaskMetrics] = useState<any[]>([]);
-  const [tableStatuses, setTableStatuses] = useState<any[]>([]);
-  const [checkpoint, setCheckpoint] = useState<any>(null);
-  const [ddlLogs, setDdlLogs] = useState<any[]>([]);
-  const [dirtyRecords, setDirtyRecords] = useState<any[]>([]);
-  const [reconcileJobs, setReconcileJobs] = useState<any[]>([]);
-  const [reconcileMode, setReconcileMode] = useState<string>("row_count");
-  const [versions, setVersions] = useState<any[]>([]);
-  const [runs, setRuns] = useState<any[]>([]);
-  const [activeRunId, setActiveRunId] = useState<number | undefined>(undefined);
-  const [runLogs, setRunLogs] = useState<StreamLogItem[]>([]);
-  const [logLevel, setLogLevel] = useState<string>("");
-  const [logKeyword, setLogKeyword] = useState<string>("");
-  const [liveTail, setLiveTail] = useState<boolean>(false);
-  const sseUnsubRef = useRef<(() => void) | null>(null);
-  const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const [opsTaskId, setOpsTaskId] = useState<number | null>(null);
 
   // Version Diff Modal
   const [diffOpen, setDiffOpen] = useState(false);
@@ -182,25 +229,6 @@ export const RealtimePage: React.FC = () => {
   const [diffData, setDiffData] = useState<any | null>(null);
   const [diffFrom, setDiffFrom] = useState<number | undefined>(undefined);
   const [diffTo, setDiffTo] = useState<number | undefined>(undefined);
-
-  // Online Add Tables Modal
-  const [addTablesText, setAddTablesText] = useState("");
-  const [addTablesOpen, setAddTablesOpen] = useState(false);
-
-  // Checkpoint Manual Edit / Reset Modal
-  const [cpResetOpen, setCpResetOpen] = useState(false);
-  const [cpForm] = Form.useForm();
-
-  const stopLogStream = useCallback(() => {
-    if (sseUnsubRef.current) {
-      sseUnsubRef.current();
-      sseUnsubRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => {
-    return () => stopLogStream();
-  }, [stopLogStream]);
 
   const loadAll = useCallback(async () => {
     if (!currentProjectId) return;
@@ -227,98 +255,88 @@ export const RealtimePage: React.FC = () => {
 
   useEffect(() => {
     loadAll();
-  }, [loadAll]);
+  }, [loadAll, dataRevision.realtime_tasks]);
 
-  const fetchRunLogs = useCallback(
-    async (runId: number, lvl?: string, kw?: string) => {
-      if (!currentProjectId) return;
-      const qs = new URLSearchParams({ limit: "300" });
-      if (lvl) qs.set("level", lvl);
-      if (kw) qs.set("keyword", kw);
-      try {
-        const res = await api.get(
-          `/api/v1/projects/${currentProjectId}/runs/${runId}/logs?${qs.toString()}`,
-        );
-        setRunLogs(res.items || []);
-      } catch (e: any) {
-        message.error(e.message || "加载运行日志失败");
-      }
-    },
-    [currentProjectId, message],
+  const hasActiveTask = useMemo(
+    () => tasks.some((item) => ACTIVE_LIST_STATUSES.has(item.status)),
+    [tasks],
   );
 
-  // Manage live SSE subscription when toggle is active
+  // Silent background list refresh every 10s when any realtime task is active and Ops Drawer is closed
   useEffect(() => {
-    stopLogStream();
-    if (!opsOpen || !liveTail || !currentProjectId || !activeRunId) return;
-    const lastId = runLogs.length > 0 ? runLogs[runLogs.length - 1].id : 0;
-    sseUnsubRef.current = subscribeRunLogsStream({
-      projectId: currentProjectId,
-      runId: activeRunId,
-      afterId: lastId,
-      level: logLevel || undefined,
-      keyword: logKeyword || undefined,
-      onBatch: (batch) => {
-        setRunLogs((prev) => {
-          const seen = new Set(prev.map((x) => x.id));
-          const merged = [...prev];
-          for (const item of batch) {
-            if (!seen.has(item.id)) merged.push(item);
-          }
-          return merged.slice(-1500);
-        });
-        window.setTimeout(() => {
-          if (logBoxRef.current) {
-            logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
-          }
-        }, 30);
-      },
-      onError: (err) => {
-        message.warning(`实时日志流已断开: ${err.message}`);
-        setLiveTail(false);
-      },
-      onEnd: () => setLiveTail(false),
-    });
-    return () => stopLogStream();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opsOpen, liveTail, currentProjectId, activeRunId, logLevel, logKeyword]);
-
-  const loadOpsData = useCallback(
-    async (task: any) => {
-      if (!currentProjectId || !task) return;
-      try {
-        const [mRes, ts, cp, ddl, dirty, rec, vers, runRes] = await Promise.all([
-          api.get(`/api/v1/projects/${currentProjectId}/tasks/${task.id}/metrics`),
-          api.get(`/api/v1/projects/${currentProjectId}/tasks/${task.id}/table-statuses`),
-          api.get(`/api/v1/projects/${currentProjectId}/tasks/${task.id}/checkpoint`),
-          api.get(`/api/v1/projects/${currentProjectId}/tasks/${task.id}/ddl-logs`),
-          api.get(`/api/v1/projects/${currentProjectId}/tasks/${task.id}/dirty-records`),
-          api.get(`/api/v1/projects/${currentProjectId}/tasks/${task.id}/reconcile-jobs`),
-          api.get(`/api/v1/projects/${currentProjectId}/tasks/${task.id}/versions`),
-          api.get(`/api/v1/projects/${currentProjectId}/runs?task_id=${task.id}&limit=15`),
-        ]);
-        setTaskMetrics(mRes.items || []);
-        setTableStatuses(ts.items || []);
-        setCheckpoint(cp);
-        setDdlLogs(ddl.items || []);
-        setDirtyRecords(dirty.items || []);
-        setReconcileJobs(rec.items || []);
-        setVersions(vers.items || []);
-        const runList = runRes.items || [];
-        setRuns(runList);
-        if (runList.length > 0) {
-          const rid = runList[0].id;
-          setActiveRunId(rid);
-          await fetchRunLogs(rid, logLevel, logKeyword);
-        } else {
-          setActiveRunId(undefined);
-          setRunLogs([]);
+    if (!currentProjectId || !hasActiveTask || opsOpen || wizardOpen) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      if (cancelled) return;
+      if (!document.hidden) {
+        try {
+          const tRes = await api.get(
+            `/api/v1/projects/${currentProjectId}/tasks?sync_mode=realtime`,
+          );
+          if (!cancelled) setTasks(tRes.items || []);
+        } catch {
+          // keep polling quietly
         }
-      } catch (e: any) {
-        message.error(e.message || "加载运维数据失败");
       }
-    },
-    [currentProjectId, fetchRunLogs, logKeyword, logLevel, message],
+      if (!cancelled) {
+        timer = setTimeout(() => {
+          void poll();
+        }, 10000);
+      }
+    };
+    timer = setTimeout(() => {
+      void poll();
+    }, 10000);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [currentProjectId, hasActiveTask, opsOpen, wizardOpen]);
+
+  const dsNameById = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const ds of dataSources) {
+      map.set(ds.id, ds.name);
+    }
+    return map;
+  }, [dataSources]);
+
+  const pipelineOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const item of tasks) {
+      if (!item.source_engine || !item.target_engine) continue;
+      const key = `${item.source_engine}->${item.target_engine}`;
+      if (!seen.has(key)) {
+        seen.set(
+          key,
+          `${formatEngineLabel(item.source_engine)} → ${formatEngineLabel(item.target_engine)}`,
+        );
+      }
+    }
+    return Array.from(seen.entries()).map(([value, label]) => ({ value, label }));
+  }, [tasks]);
+
+  const filteredTasks = useMemo(() => {
+    const kw = searchKeyword.trim().toLowerCase();
+    return tasks.filter((item) => {
+      if (pipelineFilter) {
+        const key = `${item.source_engine}->${item.target_engine}`;
+        if (key !== pipelineFilter) return false;
+      }
+      if (statusFilter && item.status !== statusFilter) return false;
+      if (publishFilter === "submitted" && !item.is_submitted) return false;
+      if (publishFilter === "draft" && item.is_submitted) return false;
+      if (kw) {
+        const hay = `${item.id ?? ""} ${item.name || ""} ${item.task_uid || ""} ${item.creator_name || ""} ${item.description || ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+  }, [tasks, searchKeyword, pipelineFilter, statusFilter, publishFilter]);
+
+  const hasActiveFilters = Boolean(
+    searchKeyword.trim() || pipelineFilter || statusFilter || publishFilter !== "all",
   );
 
   // Step 2: Load namespaces & resources from source DS
@@ -486,8 +504,7 @@ export const RealtimePage: React.FC = () => {
     setOverrideMapperIdx(null);
     setPreviewItems([]);
     setAdvParams([]);
-    form.resetFields();
-    form.setFieldsValue({
+    const defaults = {
       task_type: "whole_db",
       resource_group_id: resourceGroups[0]?.id,
       extra_data_source_ids: [],
@@ -535,13 +552,14 @@ export const RealtimePage: React.FC = () => {
       lag_alert_threshold_secs: 600,
       snapshot_parallelism: 2,
       incremental_parallelism: 2,
-    });
+    };
+    setWizardInitialValues(defaults);
     setWizardOpen(true);
   };
 
-  const openEditWizard = (task: any) => {
+  const openEditWizard = (task: any, initialStep = 0) => {
     setEditingTask(task);
-    setStep(0);
+    setStep(initialStep);
     setSrcNamespaces([]);
     setPickerNs("");
     setSrcTables([]);
@@ -588,7 +606,7 @@ export const RealtimePage: React.FC = () => {
     }
     setAdvParams(parsedAdv);
 
-    form.setFieldsValue({
+    setWizardInitialValues({
       name: task.name,
       description: task.description,
       task_type: task.task_type || c.task_type || "whole_db",
@@ -786,10 +804,31 @@ export const RealtimePage: React.FC = () => {
       await api.post(`/api/v1/projects/${currentProjectId}/tasks/${task.id}/${action}`, body || {});
       message.success(`${label}操作成功`);
       loadAll();
-      if (opsTask && opsTask.id === task.id) loadOpsData(task);
     } catch (e: any) {
       message.error(e.message || `${label}失败`);
     }
+  };
+
+  const confirmTaskAction = (
+    task: any,
+    action: string,
+    opts: {
+      title: string;
+      content: string;
+      okText: string;
+      label: string;
+      danger?: boolean;
+      body?: any;
+    },
+  ) => {
+    modal.confirm({
+      title: opts.title,
+      content: opts.content,
+      okText: opts.okText,
+      cancelText: "取消",
+      okButtonProps: opts.danger ? { danger: true } : undefined,
+      onOk: () => taskAction(task, action, opts.label, opts.body),
+    });
   };
 
   const handleExportTask = async (task: any) => {
@@ -836,8 +875,8 @@ export const RealtimePage: React.FC = () => {
     }
   };
 
-  const openVersionDiff = async (fromVer: number, toVer: number) => {
-    if (!currentProjectId || !opsTask) return;
+  const openVersionDiff = async (taskId: number, fromVer: number, toVer: number) => {
+    if (!currentProjectId) return;
     setDiffFrom(fromVer);
     setDiffTo(toVer);
     setDiffOpen(true);
@@ -845,41 +884,13 @@ export const RealtimePage: React.FC = () => {
     setDiffData(null);
     try {
       const res = await api.get(
-        `/api/v1/projects/${currentProjectId}/tasks/${opsTask.id}/versions/diff?from=${fromVer}&to=${toVer}`,
+        `/api/v1/projects/${currentProjectId}/tasks/${taskId}/versions/diff?from=${fromVer}&to=${toVer}`,
       );
       setDiffData(res);
     } catch (e: any) {
       message.error(e.message || "加载版本差异失败");
     } finally {
       setDiffLoading(false);
-    }
-  };
-
-  const handleRepairDiff = async (detail: any) => {
-    if (!currentProjectId || !opsTask) return;
-    const hide = message.loading(
-      `正在修复 ${detail.source_db}.${detail.source_table} 的 ${(detail.diff_keys || []).length} 条差异主键...`,
-      0,
-    );
-    try {
-      const res = await api.post(
-        `/api/v1/projects/${currentProjectId}/tasks/${opsTask.id}/reconcile/repair`,
-        {
-          source_db: detail.source_db,
-          source_table: detail.source_table,
-          target_db: detail.target_db || detail.source_db,
-          target_table: detail.target_table || detail.source_table,
-          pk_columns: detail.pk_columns || ["id"],
-          diff_keys: detail.diff_keys || [],
-        },
-      );
-      hide();
-      message.success(
-        `修复完成：Upsert ${res.repaired_upserts || 0} 条，Delete ${res.repaired_deletes || 0} 条`,
-      );
-    } catch (e: any) {
-      hide();
-      message.error(e.message || "差异修复失败");
     }
   };
 
@@ -895,1242 +906,572 @@ export const RealtimePage: React.FC = () => {
   };
 
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Card>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
-          <div>
-            <Typography.Title level={4} style={{ margin: 0 }}>
-              实时同步 (CDC) 中心
-            </Typography.Title>
-            <Typography.Text type="secondary">
-              支持无锁全量快照、MySQL Binlog / PG pgoutput / MongoDB Change Streams / Kafka 增量流、映射预览一键建表与在线动态加表
-            </Typography.Text>
+    <div className="rustcdc-page">
+      <Card styles={{ body: { padding: "14px 16px" } }}>
+        <div className="rt-filter-bar">
+          <div className="rt-filter-left">
+            <Input
+              size="small"
+              allowClear
+              prefix={<SearchOutlined style={{ color: "var(--rcdc-text-muted)" }} />}
+              placeholder="搜索任务 ID / 名称 / 创建人…"
+              value={searchKeyword}
+              onChange={(e) => setSearchKeyword(e.target.value)}
+              style={{ width: 215, height: 28 }}
+            />
+            <Select
+              size="small"
+              allowClear
+              placeholder="同步链路"
+              value={pipelineFilter}
+              onChange={setPipelineFilter}
+              style={{ width: 158 }}
+              options={pipelineOptions}
+            />
+            <Select
+              size="small"
+              allowClear
+              placeholder="运行状态"
+              value={statusFilter}
+              onChange={setStatusFilter}
+              style={{ width: 126 }}
+              options={Object.entries(STATUS_MAP).map(([val, meta]) => ({
+                value: val,
+                label: t(meta.labelKey),
+              }))}
+            />
+            <Select
+              size="small"
+              value={publishFilter}
+              onChange={setPublishFilter}
+              style={{ width: 108 }}
+              options={[
+                { value: "all", label: "全部版本" },
+                { value: "submitted", label: "已发布" },
+                { value: "draft", label: "未发布草稿" },
+              ]}
+            />
+            {hasActiveFilters && (
+              <Button
+                size="small"
+                type="link"
+                style={{ padding: "0 4px", fontSize: 12 }}
+                onClick={() => {
+                  setSearchKeyword("");
+                  setPipelineFilter(undefined);
+                  setStatusFilter(undefined);
+                  setPublishFilter("all");
+                }}
+              >
+                重置
+              </Button>
+            )}
+            <span className="rt-filter-count">
+              {hasActiveFilters
+                ? `匹配 ${filteredTasks.length} / ${tasks.length} 条`
+                : t("realtime.totalCount", { count: tasks.length })}
+            </span>
           </div>
-          <Space wrap>
-            <Button icon={<ReloadOutlined />} onClick={loadAll}>
-              刷新
+          <div className="rt-filter-right">
+            <Button size="small" icon={<ReloadOutlined />} onClick={loadAll} loading={loading}>
+              {t("common.refresh")}
             </Button>
-            <Button icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>
-              导入 JSON
+            <Button size="small" icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>
+              {t("realtime.importJson")}
             </Button>
-            <Button type="primary" icon={<PlusOutlined />} onClick={openCreateWizard}>
-              新建实时任务
+            <Button size="small" type="primary" icon={<PlusOutlined />} onClick={openCreateWizard}>
+              {t("realtime.createBtn")}
             </Button>
-          </Space>
+          </div>
         </div>
-      </Card>
-
-      <Card>
         <Table
+          className="rt-list-table"
           rowKey="id"
+          size="small"
           loading={loading}
-          dataSource={tasks}
+          dataSource={filteredTasks}
+          scroll={{ x: 1120 }}
+          pagination={{
+            pageSize: 12,
+            showSizeChanger: true,
+            size: "small",
+            showTotal: (total) => t("datasources.paginationTotal", { total }),
+          }}
           columns={[
+            {
+              title: "ID",
+              dataIndex: "id",
+              width: 44,
+              align: "center",
+              className: "rt-id-col",
+              render: (id: number) => <span className="rt-id-cell">{id}</span>,
+            },
             {
               title: "任务名称",
               dataIndex: "name",
+              width: 225,
               render: (v: string, r: any) => (
-                <Space direction="vertical" size={2}>
-                  <Space size={6}>
-                    <Typography.Text strong>{v}</Typography.Text>
-                    {r.lock_username && (
-                      <Tooltip title={`编辑锁过期时间: ${r.lock_expires_at || "-"}`}>
-                        <Tag color="gold" icon={<LockOutlined />}>
-                          {r.lock_username}
-                        </Tag>
-                      </Tooltip>
-                    )}
-                  </Space>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {r.task_uid} · v{r.current_version}
-                    {r.published_version ? ` (已发布 v${r.published_version})` : " (未发布)"}
-                  </Typography.Text>
-                </Space>
-              ),
-            },
-            {
-              title: "同步链路",
-              render: (_: any, r: any) => (
-                <Tag color="geekblue">
-                  {r.source_engine?.toUpperCase()} → {r.target_engine?.toUpperCase()}
-                </Tag>
-              ),
-            },
-            {
-              title: "状态",
-              dataIndex: "status",
-              render: (s: string) => {
-                const info = STATUS_MAP[s] || { color: "default", text: s };
-                return <Tag color={info.color}>{info.text}</Tag>;
-              },
-            },
-            {
-              title: "吞吐 / 延迟",
-              render: (_: any, r: any) => {
-                const lr = r.latest_run;
-                if (!lr) return <Typography.Text type="secondary">-</Typography.Text>;
-                const rps = Math.round(lr.telemetry?.rows_per_sec || 0);
-                const lagSec = Math.round((lr.business_lag_ms || 0) / 1000);
-                return (
-                  <Space direction="vertical" size={0}>
-                    <span>
-                      {rps} 行/秒 · 已写 {lr.rows_written} 行
-                    </span>
-                    <Typography.Text type={lagSec > 60 ? "warning" : "secondary"} style={{ fontSize: 12 }}>
-                      业务延迟 {lagSec}s · RSS {(lr.rss_mb || 0).toFixed(1)} MB
-                    </Typography.Text>
-                  </Space>
-                );
-              },
-            },
-            {
-              title: "操作",
-              width: 460,
-              render: (_: any, r: any) => {
-                const active = ["starting", "running", "running_snapshot", "running_incremental"].includes(
-                  r.status,
-                );
-                const isLockedByMe = r.lock_user_id && user && r.lock_user_id === user.id;
-                return (
-                  <Space size={4} wrap>
-                    {!r.is_submitted && (
-                      <Button
-                        size="small"
-                        type="primary"
-                        ghost
-                        icon={<CheckOutlined />}
-                        onClick={() => taskAction(r, "submit", "提交发布")}
-                      >
-                        发布
-                      </Button>
-                    )}
-                    {!active ? (
-                      <Button
-                        size="small"
-                        type="primary"
-                        icon={<PlayCircleOutlined />}
-                        onClick={() =>
-                          taskAction(r, r.status === "paused" ? "resume" : "start", "启动")
-                        }
-                      >
-                        {r.status === "paused" ? "恢复" : "启动"}
-                      </Button>
-                    ) : (
-                      <>
-                        <Button
-                          size="small"
-                          icon={<PauseCircleOutlined />}
-                          onClick={() => taskAction(r, "pause", "暂停")}
-                        >
-                          暂停
-                        </Button>
-                        <Button
-                          size="small"
-                          danger
-                          icon={<StopOutlined />}
-                          onClick={() => taskAction(r, "stop", "停止")}
-                        >
-                          停止
-                        </Button>
-                      </>
-                    )}
-                    <Button
-                      size="small"
-                      icon={<ControlOutlined />}
-                      onClick={() => {
-                        setOpsTask(r);
-                        setLiveTail(false);
-                        setOpsOpen(true);
-                        loadOpsData(r);
-                      }}
+                <div className="rt-task-cell">
+                  <div className="rt-task-title-row">
+                    <button
+                      type="button"
+                      className="rt-task-name-btn"
+                      title={`${v}（点击查看配置详情）`}
+                      onClick={() => openEditWizard(r, 5)}
                     >
-                      运维台
-                    </Button>
-                    <Tooltip title="编辑配置">
-                      <Button
-                        size="small"
-                        icon={<EditOutlined />}
-                        onClick={() => openEditWizard(r)}
-                        disabled={active}
-                      />
-                    </Tooltip>
-                    <Tooltip title={r.lock_username ? "释放编辑锁" : "申请编辑锁"}>
-                      <Button
-                        size="small"
-                        icon={r.lock_username ? <UnlockOutlined /> : <LockOutlined />}
-                        onClick={() =>
-                          taskAction(
-                            r,
-                            r.lock_username ? "unlock" : "lock",
-                            r.lock_username ? "解锁" : "加锁",
-                          )
-                        }
-                        disabled={Boolean(r.lock_username && !isLockedByMe && !user?.is_super_admin)}
-                      />
-                    </Tooltip>
-                    <Tooltip title="导出 JSON">
-                      <Button
-                        size="small"
-                        icon={<DownloadOutlined />}
-                        onClick={() => handleExportTask(r)}
-                      />
-                    </Tooltip>
-                    <Tooltip title="复制任务">
-                      <Button
-                        size="small"
-                        icon={<CopyOutlined />}
-                        onClick={() => taskAction(r, "copy", "复制")}
-                      />
-                    </Tooltip>
-                    <Popconfirm
-                      title="确认删除该实时任务？"
-                      onConfirm={async () => {
-                        try {
-                          await api.delete(`/api/v1/projects/${currentProjectId}/tasks/${r.id}`);
-                          message.success("已删除");
-                          loadAll();
-                        } catch (e: any) {
-                          message.error(e.message || "删除失败");
-                        }
-                      }}
-                    >
-                      <Button size="small" danger icon={<DeleteOutlined />} disabled={active} />
-                    </Popconfirm>
-                  </Space>
-                );
-              },
-            },
-          ]}
-        />
-      </Card>
-
-      {/* 6-Step Realtime Wizard Modal */}
-      <Modal
-        title={editingTask ? `编辑实时同步任务 - ${editingTask.name}` : "新建实时同步 (CDC) 向导"}
-        open={wizardOpen}
-        width={940}
-        onCancel={() => setWizardOpen(false)}
-        footer={
-          <Space>
-            {step > 0 && <Button onClick={() => setStep(step - 1)}>上一步</Button>}
-            {step < 5 ? (
-              <Button type="primary" onClick={() => setStep(step + 1)}>
-                下一步
-              </Button>
-            ) : (
-              <>
-                <Button loading={saving} onClick={() => saveWizard(false)}>
-                  保存草稿
-                </Button>
-                <Button type="primary" loading={saving} onClick={() => saveWizard(true)}>
-                  保存并提交发布
-                </Button>
-              </>
-            )}
-          </Space>
-        }
-      >
-        <Steps
-          current={step}
-          size="small"
-          onChange={setStep}
-          style={{ marginBottom: 20 }}
-          items={[
-            { title: "基础与链路" },
-            { title: "源端选表与位点" },
-            { title: "映射与建表" },
-            { title: "DDL 策略" },
-            { title: "对账与告警" },
-            { title: "运行时与高参" },
-          ]}
-        />
-
-        <Form form={form} layout="vertical">
-          {/* Step 0: Basic & Topology */}
-          <div style={{ display: step === 0 ? "block" : "none" }}>
-            <Row gutter={12}>
-              <Col span={14}>
-                <Form.Item name="name" label="任务名称" rules={[{ required: true }]}>
-                  <Input placeholder="例如：orders-mysql-to-doris-realtime" />
-                </Form.Item>
-              </Col>
-              <Col span={10}>
-                <Form.Item name="task_type" label="同步拓扑">
-                  <Select
-                    options={[
-                      { value: "whole_db", label: "整库同步 (Whole DB)" },
-                      { value: "single_table", label: "单表同步 (Single Table)" },
-                      { value: "sharding", label: "多库分库分表合流 (Sharding)" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-            <Row gutter={12}>
-              <Col span={12}>
-                <Form.Item name="source_ds_id" label="主源数据源" rules={[{ required: true }]}>
-                  <Select
-                    showSearch
-                    optionFilterProp="label"
-                    options={dataSources.map((d) => ({
-                      value: d.id,
-                      label: `${d.name} [${d.engine_type.toUpperCase()}]`,
-                    }))}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item name="target_ds_id" label="目标数据源" rules={[{ required: true }]}>
-                  <Select
-                    showSearch
-                    optionFilterProp="label"
-                    options={dataSources.map((d) => ({
-                      value: d.id,
-                      label: `${d.name} [${d.engine_type.toUpperCase()}]`,
-                    }))}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-            {watchTaskType === "sharding" && (
-              <Form.Item
-                name="extra_data_source_ids"
-                label="附加分片源数据源（多实例合流至同一目标表）"
-              >
-                <Select
-                  mode="multiple"
-                  showSearch
-                  optionFilterProp="label"
-                  placeholder="选择其余分片数据源"
-                  options={dataSources
-                    .filter((d) => d.id !== watchSourceDsId)
-                    .map((d) => ({
-                      value: d.id,
-                      label: `${d.name} [${d.engine_type.toUpperCase()}]`,
-                    }))}
-                />
-              </Form.Item>
-            )}
-            <Row gutter={12}>
-              <Col span={12}>
-                <Form.Item name="resource_group_id" label="执行资源组">
-                  <Select
-                    options={resourceGroups.map((rg) => ({
-                      value: rg.id,
-                      label: `${rg.name} (${rg.online_node_count}/${rg.node_count} 在线)`,
-                    }))}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item name="description" label="任务备注">
-                  <Input placeholder="同步业务域与负责人说明" />
-                </Form.Item>
-              </Col>
-            </Row>
-          </div>
-
-          {/* Step 1: Source Scope & Position */}
-          <div style={{ display: step === 1 ? "block" : "none" }}>
-            <Row gutter={12}>
-              <Col span={8}>
-                <Form.Item name="scope_mode" label="源表匹配方式">
-                  <Select
-                    options={[
-                      { value: "selected_databases", label: "按库 + 正则匹配" },
-                      { value: "selected_tables", label: "显式勾选源表" },
-                      { value: "all_databases", label: "全实例整库匹配" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="read_mode" label="读取模式">
-                  <Select
-                    options={[
-                      { value: "full_and_incremental", label: "全量快照 + 实时增量" },
-                      { value: "incremental_only", label: "仅实时增量" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="consistency" label="一致性语义">
-                  <Select
-                    options={[
-                      { value: "at_least_once", label: "At-Least-Once (高性能)" },
-                      { value: "exactly_once", label: "Exactly-Once (Doris 2PC)" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            {watchScopeMode !== "all_databases" && (
-              <Card
-                size="small"
-                title="交互式源端元数据选择器"
-                extra={
-                  <Button
-                    size="small"
-                    loading={catalogLoading}
-                    icon={<ReloadOutlined />}
-                    onClick={loadSourceNamespaces}
-                  >
-                    加载源端库列表
-                  </Button>
-                }
-                style={{ marginBottom: 14 }}
-              >
-                <Row gutter={12}>
-                  <Col span={8}>
-                    <Select
-                      showSearch
-                      style={{ width: "100%" }}
-                      placeholder="1. 选择数据库 / Schema"
-                      value={pickerNs || undefined}
-                      onChange={(ns) => {
-                        form.setFieldValue("source_db", ns);
-                        loadSourceTables(ns);
-                      }}
-                      options={srcNamespaces.map((n) => ({ value: n, label: n }))}
-                    />
-                  </Col>
-                  <Col span={16}>
-                    <Select
-                      mode="multiple"
-                      showSearch
-                      style={{ width: "100%" }}
-                      placeholder="2. 勾选具体表加入同步清单（用于显式选表或映射预览）"
-                      value={selectedTables
-                        .filter((t) => t.database === pickerNs)
-                        .map((t) => t.table)}
-                      onChange={(vals: string[]) => {
-                        const others = selectedTables.filter((t) => t.database !== pickerNs);
-                        setSelectedTables([
-                          ...others,
-                          ...vals.map((tbl) => ({ database: pickerNs, table: tbl })),
-                        ]);
-                      }}
-                      options={srcTables.map((t) => ({ value: t, label: t }))}
-                    />
-                  </Col>
-                </Row>
-                {selectedTables.length > 0 && (
-                  <div style={{ marginTop: 8 }}>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      已选源表 ({selectedTables.length})：
-                    </Typography.Text>
-                    <Space wrap size={4} style={{ marginTop: 4 }}>
-                      {selectedTables.map((t) => (
-                        <Tag
-                          key={`${t.database}.${t.table}`}
-                          closable
-                          onClose={() =>
-                            setSelectedTables((prev) =>
-                              prev.filter(
-                                (x) => !(x.database === t.database && x.table === t.table),
-                              ),
-                            )
-                          }
-                        >
-                          {t.database}.{t.table}
-                        </Tag>
-                      ))}
-                    </Space>
-                  </div>
-                )}
-              </Card>
-            )}
-
-            {watchScopeMode === "selected_databases" && (
-              <Row gutter={12}>
-                <Col span={8}>
-                  <Form.Item name="source_db" label="源库 / Schema">
-                    <Input placeholder="例如：orders" />
-                  </Form.Item>
-                </Col>
-                <Col span={8}>
-                  <Form.Item name="table_regex" label="表名包含正则">
-                    <Input placeholder=".*" />
-                  </Form.Item>
-                </Col>
-                <Col span={8}>
-                  <Form.Item name="exclude_table_regex" label="表名排除正则">
-                    <Input placeholder="例如：.*_bak$" />
-                  </Form.Item>
-                </Col>
-              </Row>
-            )}
-
-            <Row gutter={12}>
-              <Col span={8}>
-                <Form.Item name="startup_mode" label="增量启动位点">
-                  <Select
-                    options={[
-                      { value: "initial", label: "初始位点" },
-                      { value: "latest_offset", label: "最新位点" },
-                      { value: "timestamp", label: "指定时间戳 (ms)" },
-                      { value: "specific_offset", label: "指定 Binlog File+Pos" },
-                      { value: "gtid", label: "指定 GTID 集合" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="timezone" label="源库时区">
-                  <Input placeholder="Asia/Shanghai" />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item
-                  name="sync_ghost_temp_tables"
-                  label="同步 gh-ost 影子表"
-                  valuePropName="checked"
-                >
-                  <Switch />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            {watchStartupMode === "timestamp" && (
-              <Form.Item name="startup_timestamp_ms" label="启动毫秒时间戳 (epoch ms)">
-                <InputNumber style={{ width: "100%" }} placeholder="例如：1735689600000" />
-              </Form.Item>
-            )}
-            {watchStartupMode === "specific_offset" && (
-              <Row gutter={12}>
-                <Col span={14}>
-                  <Form.Item name="startup_binlog_file" label="Binlog 文件名">
-                    <Input placeholder="mysql-bin.000012" />
-                  </Form.Item>
-                </Col>
-                <Col span={10}>
-                  <Form.Item name="startup_binlog_pos" label="Binlog Position">
-                    <InputNumber style={{ width: "100%" }} min={4} />
-                  </Form.Item>
-                </Col>
-              </Row>
-            )}
-            {watchStartupMode === "gtid" && (
-              <Form.Item name="startup_gtid_set" label="GTID 集合">
-                <Input placeholder="uuid:1-100" />
-              </Form.Item>
-            )}
-
-            <Form.Item name="filtered_ops" label="DML 过滤（勾选表示丢弃该类型变更，留空同步全部）">
-              <Checkbox.Group
-                options={[
-                  { label: "过滤 INSERT", value: "insert" },
-                  { label: "过滤 UPDATE", value: "update" },
-                  { label: "过滤 DELETE（目标保留历史删数）", value: "delete" },
-                ]}
-              />
-            </Form.Item>
-          </div>
-
-          {/* Step 2: Target Mapping, System Metadata, Overrides & Batch Create */}
-          <div style={{ display: step === 2 ? "block" : "none" }}>
-            <Row gutter={12}>
-              <Col span={6}>
-                <Form.Item name="write_mode" label="目标写入模式">
-                  <Select
-                    options={[
-                      { value: "upsert", label: "Upsert" },
-                      { value: "append", label: "Append" },
-                      { value: "replace", label: "Replace" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={6}>
-                <Form.Item name="case_strategy" label="标识符大小写策略">
-                  <Select
-                    options={[
-                      { value: "keep_source", label: "保持源端原样" },
-                      { value: "lower", label: "全部转小写" },
-                      { value: "upper", label: "全部转大写" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={6}>
-                <Form.Item name="db_match_strategy" label="目标库名映射">
-                  <Select
-                    options={[
-                      { value: "same_as_source", label: "与源库同名" },
-                      { value: "custom", label: "指定目标库名" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={6}>
-                <Form.Item name="custom_db_name" label="自定义目标库名">
-                  <Input placeholder="如 ods_orders" />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Row gutter={12}>
-              <Col span={8}>
-                <Form.Item name="table_match_strategy" label="目标表名映射">
-                  <Select
-                    options={[
-                      { value: "same_as_source", label: "与源表同名" },
-                      { value: "custom", label: "命名模板" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={16}>
-                <Form.Item name="custom_table_template" label="目标表名模板">
-                  <Input placeholder="例如：ods_${source_db}_${source_table}" />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Card
-              size="small"
-              title="6 项系统元数据列注入 (System Metadata)"
-              extra={
-                <Form.Item name="sys_meta_enabled" valuePropName="checked" style={{ marginBottom: 0 }}>
-                  <Switch checkedChildren="已启用" unCheckedChildren="关闭" />
-                </Form.Item>
-              }
-              style={{ marginBottom: 14 }}
-            >
-              {watchSysMetaEnabled && (
-                <Row gutter={[12, 4]}>
-                  <Col span={8}>
-                    <Form.Item name="sys_meta_processing_time" valuePropName="checked" style={{ marginBottom: 4 }}>
-                      <Checkbox>入库处理时间列</Checkbox>
-                    </Form.Item>
-                  </Col>
-                  <Col span={16}>
-                    <Form.Item name="sys_meta_processing_time_col" style={{ marginBottom: 4 }}>
-                      <Input size="small" addonBefore="列名" placeholder="_rustcdc_ingest_time" />
-                    </Form.Item>
-                  </Col>
-                  <Col span={8}>
-                    <Form.Item name="sys_meta_op_type" valuePropName="checked" style={{ marginBottom: 0 }}>
-                      <Checkbox>操作类型 (_rustcdc_op)</Checkbox>
-                    </Form.Item>
-                  </Col>
-                  <Col span={8}>
-                    <Form.Item name="sys_meta_event_time" valuePropName="checked" style={{ marginBottom: 0 }}>
-                      <Checkbox>源端事件时间</Checkbox>
-                    </Form.Item>
-                  </Col>
-                  <Col span={8}>
-                    <Form.Item name="sys_meta_source_db" valuePropName="checked" style={{ marginBottom: 0 }}>
-                      <Checkbox>源库名 (_source_db)</Checkbox>
-                    </Form.Item>
-                  </Col>
-                  <Col span={8}>
-                    <Form.Item name="sys_meta_source_table" valuePropName="checked" style={{ marginBottom: 0 }}>
-                      <Checkbox>源表名 (_source_table)</Checkbox>
-                    </Form.Item>
-                  </Col>
-                  <Col span={8}>
-                    <Form.Item name="sys_meta_source_ds_id" valuePropName="checked" style={{ marginBottom: 0 }}>
-                      <Checkbox>源数据源 ID（合流溯源）</Checkbox>
-                    </Form.Item>
-                  </Col>
-                </Row>
-              )}
-            </Card>
-
-            <Card
-              size="small"
-              title={`单表定制覆写与按表字段映射 (${tableOverrides.length})`}
-              extra={
-                <Space size={6}>
-                  {selectedTables.length > 0 && (
-                    <Button
-                      size="small"
-                      onClick={() => {
-                        setTableOverrides((prev) => {
-                          const existing = new Set(
-                            prev.map((o) => `${o.source_db}.${o.source_table}`.toLowerCase()),
-                          );
-                          const additions: TableOverrideRow[] = selectedTables
-                            .filter(
-                              (t) =>
-                                !existing.has(`${t.database}.${t.table}`.toLowerCase()),
-                            )
-                            .map((t) => ({
-                              source_db: t.database,
-                              source_table: t.table,
-                              target_db: "",
-                              target_table: "",
-                              custom_primary_keys: "",
-                              buckets: "",
-                              excluded_columns: "",
-                              where_filter: "",
-                              field_mappings: [],
-                            }));
-                          return [...prev, ...additions];
-                        });
-                      }}
-                    >
-                      导入已选表 ({selectedTables.length})
-                    </Button>
-                  )}
-                  <Button
-                    size="small"
-                    icon={<PlusOutlined />}
-                    onClick={() =>
-                      setTableOverrides((prev) => [
-                        ...prev,
-                        {
-                          source_db: pickerNs || form.getFieldValue("source_db") || "",
-                          source_table: "",
-                          target_db: "",
-                          target_table: "",
-                          custom_primary_keys: "",
-                          buckets: "",
-                          excluded_columns: "",
-                          where_filter: "",
-                          field_mappings: [],
-                        },
-                      ])
-                    }
-                  >
-                    添加单表覆写
-                  </Button>
-                </Space>
-              }
-              style={{ marginBottom: 14 }}
-            >
-              {tableOverrides.length > 0 && (
-                <Table
-                  rowKey={(_, i) => String(i)}
-                  size="small"
-                  pagination={false}
-                  scroll={{ x: 820 }}
-                  dataSource={tableOverrides}
-                  columns={[
-                    {
-                      title: "源库",
-                      width: 110,
-                      render: (_: any, r: TableOverrideRow, i: number) => (
-                        <Input
-                          size="small"
-                          value={r.source_db}
-                          onChange={(e) => {
-                            const n = [...tableOverrides];
-                            n[i] = { ...n[i], source_db: e.target.value };
-                            setTableOverrides(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "源表",
-                      width: 120,
-                      render: (_: any, r: TableOverrideRow, i: number) => (
-                        <Input
-                          size="small"
-                          value={r.source_table}
-                          onChange={(e) => {
-                            const n = [...tableOverrides];
-                            n[i] = { ...n[i], source_table: e.target.value };
-                            setTableOverrides(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "自定义主键(逗号)",
-                      width: 130,
-                      render: (_: any, r: TableOverrideRow, i: number) => (
-                        <Input
-                          size="small"
-                          placeholder="id,tenant_id"
-                          value={r.custom_primary_keys}
-                          onChange={(e) => {
-                            const n = [...tableOverrides];
-                            n[i] = { ...n[i], custom_primary_keys: e.target.value };
-                            setTableOverrides(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "Doris分桶",
-                      width: 85,
-                      render: (_: any, r: TableOverrideRow, i: number) => (
-                        <Input
-                          size="small"
-                          placeholder="10/auto"
-                          value={r.buckets}
-                          onChange={(e) => {
-                            const n = [...tableOverrides];
-                            n[i] = { ...n[i], buckets: e.target.value };
-                            setTableOverrides(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "排除列(逗号)",
-                      width: 130,
-                      render: (_: any, r: TableOverrideRow, i: number) => (
-                        <Input
-                          size="small"
-                          placeholder="secret_col"
-                          value={r.excluded_columns}
-                          onChange={(e) => {
-                            const n = [...tableOverrides];
-                            n[i] = { ...n[i], excluded_columns: e.target.value };
-                            setTableOverrides(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "行过滤 WHERE",
-                      width: 150,
-                      render: (_: any, r: TableOverrideRow, i: number) => (
-                        <Input
-                          size="small"
-                          placeholder="status = 1"
-                          value={r.where_filter}
-                          onChange={(e) => {
-                            const n = [...tableOverrides];
-                            n[i] = { ...n[i], where_filter: e.target.value };
-                            setTableOverrides(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "字段映射",
-                      width: 112,
-                      render: (_: any, r: TableOverrideRow, i: number) => (
-                        <Button
-                          size="small"
-                          type={r.field_mappings?.length ? "primary" : "default"}
-                          ghost={Boolean(r.field_mappings?.length)}
-                          icon={<SwapOutlined />}
-                          onClick={() => setOverrideMapperIdx(i)}
-                        >
-                          {r.field_mappings?.length ? `已配 ${r.field_mappings.length} 列` : "配置映射"}
-                        </Button>
-                      ),
-                    },
-                    {
-                      title: "",
-                      width: 44,
-                      render: (_: any, __: any, i: number) => (
-                        <Button
-                          size="small"
-                          danger
-                          icon={<DeleteOutlined />}
-                          onClick={() =>
-                            setTableOverrides(tableOverrides.filter((_, idx) => idx !== i))
-                          }
-                        />
-                      ),
-                    },
-                  ]}
-                />
-              )}
-            </Card>
-
-            <Card
-              size="small"
-              title={`全局字段映射与清洗（共 ${globalFieldMappings.length} 列；多表场景优先使用上方单表映射）`}
-              style={{ marginBottom: 14 }}
-            >
-              <FieldMapperEditor
-                compact
-                projectId={currentProjectId || undefined}
-                sourceDsId={watchSourceDsId}
-                sourceDb={selectedTables[0]?.database || pickerNs || form.getFieldValue("source_db") || "_default"}
-                sourceTable={selectedTables[0]?.table || srcTables[0] || ""}
-                sourceEngine={dataSources.find((d) => d.id === watchSourceDsId)?.engine_type}
-                targetDsId={watchTargetDsId}
-                targetDb={watchCustomDbName || selectedTables[0]?.database || pickerNs || "_default"}
-                targetTable={selectedTables[0]?.table || srcTables[0] || ""}
-                targetEngine={dataSources.find((d) => d.id === watchTargetDsId)?.engine_type}
-                value={globalFieldMappings}
-                onChange={setGlobalFieldMappings}
-              />
-            </Card>
-
-            {/* Per-Table Field Mapping Drawer */}
-            <Drawer
-              title={
-                overrideMapperIdx !== null && tableOverrides[overrideMapperIdx]
-                  ? `按表字段映射 - ${tableOverrides[overrideMapperIdx].source_db || "_default"}.${tableOverrides[overrideMapperIdx].source_table || "(未填表名)"}`
-                  : "按表字段映射"
-              }
-              open={overrideMapperIdx !== null}
-              width={960}
-              onClose={() => setOverrideMapperIdx(null)}
-              extra={
-                <Button type="primary" onClick={() => setOverrideMapperIdx(null)}>
-                  完成
-                </Button>
-              }
-            >
-              {overrideMapperIdx !== null && tableOverrides[overrideMapperIdx] && (
-                <FieldMapperEditor
-                  projectId={currentProjectId || undefined}
-                  sourceDsId={watchSourceDsId}
-                  sourceDb={tableOverrides[overrideMapperIdx].source_db || "_default"}
-                  sourceTable={tableOverrides[overrideMapperIdx].source_table}
-                  sourceEngine={dataSources.find((d) => d.id === watchSourceDsId)?.engine_type}
-                  targetDsId={watchTargetDsId}
-                  targetDb={
-                    tableOverrides[overrideMapperIdx].target_db ||
-                    watchCustomDbName ||
-                    tableOverrides[overrideMapperIdx].source_db ||
-                    "_default"
-                  }
-                  targetTable={
-                    tableOverrides[overrideMapperIdx].target_table ||
-                    tableOverrides[overrideMapperIdx].source_table
-                  }
-                  targetEngine={dataSources.find((d) => d.id === watchTargetDsId)?.engine_type}
-                  value={tableOverrides[overrideMapperIdx].field_mappings || []}
-                  onChange={(nextRows) => {
-                    setTableOverrides((prev) =>
-                      prev.map((row, idx) =>
-                        idx === overrideMapperIdx ? { ...row, field_mappings: nextRows } : row,
-                      ),
-                    );
-                  }}
-                  defaultWhereFilter={tableOverrides[overrideMapperIdx].where_filter || ""}
-                />
-              )}
-            </Drawer>
-
-            <Card
-              size="small"
-              title="表结构映射预览与目标一键批量建表"
-              extra={
-                <Space>
-                  <Button
-                    size="small"
-                    icon={<EyeOutlined />}
-                    loading={previewLoading}
-                    onClick={handlePreviewMapping}
-                  >
-                    预览映射与 DDL
-                  </Button>
-                  <Button
-                    size="small"
-                    type="primary"
-                    icon={<ThunderboltOutlined />}
-                    loading={batchCreating}
-                    onClick={handleBatchCreateTables}
-                  >
-                    一键批量建表
-                  </Button>
-                </Space>
-              }
-            >
-              {previewItems.length > 0 ? (
-                <Table
-                  rowKey={(r) => `${r.source_db}.${r.source_table}`}
-                  size="small"
-                  pagination={{ pageSize: 5 }}
-                  dataSource={previewItems}
-                  columns={[
-                    { title: "源表", render: (_: any, r: any) => `${r.source_db}.${r.source_table}` },
-                    { title: "目标表", render: (_: any, r: any) => `${r.target_db}.${r.target_table}` },
-                    { title: "目标模型", dataIndex: "target_model" },
-                    { title: "列数", dataIndex: "column_count", width: 65 },
-                    {
-                      title: "目标表状态",
-                      dataIndex: "target_exists",
-                      render: (ex: boolean) => (
-                        <Tag color={ex ? "green" : "orange"}>{ex ? "已存在" : "待创建"}</Tag>
-                      ),
-                    },
-                    {
-                      title: "DDL",
-                      width: 80,
-                      render: (_: any, r: any) => (
-                        <Button size="small" onClick={() => setDdlModalText(r.ddl)}>
-                          查看 DDL
-                        </Button>
-                      ),
-                    },
-                  ]}
-                />
-              ) : (
-                <Typography.Text type="secondary">
-                  点击右上角“预览映射与 DDL”可实时读取源端表结构，自动转换目标引擎建表 DDL 并支持一键批量建表。
-                </Typography.Text>
-              )}
-            </Card>
-          </div>
-
-          {/* Step 3: Complete 9-Item DDL Policy */}
-          <div style={{ display: step === 3 ? "block" : "none" }}>
-            <Alert
-              type="info"
-              showIcon
-              style={{ marginBottom: 16 }}
-              message="完整 9 项 DDL 实时演进策略（支持针对破坏性 DDL 单独忽略或停机保护）"
-            />
-            <Row gutter={12}>
-              {DDL_ITEMS.map((item) => (
-                <Col span={8} key={item.key}>
-                  <Form.Item name={`ddl_${item.key}`} label={item.label}>
-                    <Select options={DDL_ACTION_OPTIONS} />
-                  </Form.Item>
-                </Col>
-              ))}
-            </Row>
-            <Form.Item name="ddl_error_policy" label="DDL 执行异常兜底策略">
-              <Select
-                options={[
-                  { value: "all_error", label: "全部报错停止（最严格）" },
-                  { value: "ignore_if_consistent", label: "若目标表结构已与源端一致则忽略" },
-                  { value: "ignore_if_compatible", label: "若属兼容变更（如幂等加列）则忽略（推荐）" },
-                  { value: "ignore_all", label: "全部忽略继续同步" },
-                ]}
-              />
-            </Form.Item>
-          </div>
-
-          {/* Step 4: Reconciliation & Alert Binding */}
-          <div style={{ display: step === 4 ? "block" : "none" }}>
-            <Card size="small" title="定时数据一致性对账配置" style={{ marginBottom: 16 }}>
-              <Row gutter={12}>
-                <Col span={6}>
-                  <Form.Item name="reconcile_enabled" label="启用自动定时对账" valuePropName="checked">
-                    <Switch />
-                  </Form.Item>
-                </Col>
-                <Col span={6}>
-                  <Form.Item name="reconcile_mode" label="对账模式">
-                    <Select
-                      options={[
-                        { value: "row_count", label: "行数比对 (RowCount)" },
-                        { value: "checksum", label: "聚合校验和 (Checksum)" },
-                        { value: "sample_row_diff", label: "抽样主键差异 (Diff Keys)" },
-                      ]}
-                    />
-                  </Form.Item>
-                </Col>
-                <Col span={12}>
-                  <Form.Item
-                    name="reconcile_schedule_cron"
-                    label="定时 Cron（5/6段，如每天凌晨3点: 0 3 * * *）"
-                  >
-                    <Input placeholder="留空仅手动触发" />
-                  </Form.Item>
-                </Col>
-              </Row>
-              <Row gutter={12}>
-                <Col span={12}>
-                  <Form.Item name="reconcile_lag_tolerance_secs" label="允许实时延迟容忍窗口 (秒)">
-                    <InputNumber min={0} max={3600} style={{ width: "100%" }} />
-                  </Form.Item>
-                </Col>
-                <Col span={12}>
-                  <Form.Item name="reconcile_max_concurrency" label="对账表级并发数">
-                    <InputNumber min={1} max={16} style={{ width: "100%" }} />
-                  </Form.Item>
-                </Col>
-              </Row>
-            </Card>
-
-            <Card size="small" title="绑定独立告警规则">
-              <Form.Item
-                name="alert_rule_ids"
-                label="关联告警规则（留空默认适用当前项目启用的实时规则）"
-              >
-                <Select
-                  mode="multiple"
-                  placeholder="选择项目告警规则"
-                  options={alertRules.map((r) => ({
-                    value: r.id,
-                    label: `${r.name} [${r.scope}]`,
-                  }))}
-                />
-              </Form.Item>
-            </Card>
-          </div>
-
-          {/* Step 5: Runtime & Advanced Param Catalog */}
-          <div style={{ display: step === 5 ? "block" : "none" }}>
-            <Row gutter={12}>
-              <Col span={8}>
-                <Form.Item name="write_error_policy" label="写入异常处理策略">
-                  <Select
-                    options={[
-                      { value: "restart", label: "异常自动重启" },
-                      { value: "partial_stop", label: "单表隔离暂停（不阻断他表）" },
-                      { value: "ignore", label: "跳过并写入脏数据表" },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="checkpoint_interval_secs" label="Checkpoint 周期 (秒)">
-                  <InputNumber min={5} max={600} style={{ width: "100%" }} />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="lag_alert_threshold_secs" label="业务延迟告警阈值 (秒)">
-                  <InputNumber min={0} max={86400} style={{ width: "100%" }} />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="max_restart_attempts" label="最大自动重启次数 (-1 无限)">
-                  <InputNumber min={-1} max={100} style={{ width: "100%" }} />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="snapshot_parallelism" label="全量快照并发数">
-                  <InputNumber min={1} max={32} style={{ width: "100%" }} />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="incremental_parallelism" label="增量写入并发数">
-                  <InputNumber min={1} max={32} style={{ width: "100%" }} />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Divider orientation="left">高级引擎参数 (Advanced Params)</Divider>
-            <Row gutter={12}>
-              <Col span={13}>
-                <Space style={{ marginBottom: 8 }}>
-                  <Button
-                    size="small"
-                    icon={<PlusOutlined />}
-                    onClick={() =>
-                      setAdvParams((prev) => [...prev, { scope: "target", key: "", value: "" }])
-                    }
-                  >
-                    新增自定义参数
-                  </Button>
-                </Space>
-                <Table
-                  rowKey={(_, i) => String(i)}
-                  size="small"
-                  pagination={false}
-                  dataSource={advParams}
-                  locale={{ emptyText: "可从右侧参数目录一键插入或手动添加" }}
-                  columns={[
-                    {
-                      title: "作用域",
-                      width: 95,
-                      render: (_: any, r: AdvParamRow, i: number) => (
-                        <Select
-                          size="small"
-                          style={{ width: 85 }}
-                          value={r.scope}
-                          options={[
-                            { value: "source", label: "source" },
-                            { value: "target", label: "target" },
-                            { value: "runtime", label: "runtime" },
-                          ]}
-                          onChange={(val) => {
-                            const n = [...advParams];
-                            n[i] = { ...n[i], scope: val };
-                            setAdvParams(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "Key",
-                      render: (_: any, r: AdvParamRow, i: number) => (
-                        <Input
-                          size="small"
-                          value={r.key}
-                          onChange={(e) => {
-                            const n = [...advParams];
-                            n[i] = { ...n[i], key: e.target.value };
-                            setAdvParams(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "Value",
-                      width: 110,
-                      render: (_: any, r: AdvParamRow, i: number) => (
-                        <Input
-                          size="small"
-                          value={r.value}
-                          onChange={(e) => {
-                            const n = [...advParams];
-                            n[i] = { ...n[i], value: e.target.value };
-                            setAdvParams(n);
-                          }}
-                        />
-                      ),
-                    },
-                    {
-                      title: "",
-                      width: 38,
-                      render: (_: any, __: any, i: number) => (
-                        <Button
-                          size="small"
-                          danger
-                          icon={<DeleteOutlined />}
-                          onClick={() => setAdvParams(advParams.filter((_, idx) => idx !== i))}
-                        />
-                      ),
-                    },
-                  ]}
-                />
-              </Col>
-              <Col span={11}>
-                <Card
-                  size="small"
-                  title="官方高级参数快捷目录"
-                  styles={{ body: { maxHeight: 240, overflowY: "auto", padding: 8 } }}
-                >
-                  <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                    {paramCatalog.map((doc) => (
-                      <div
-                        key={doc.key}
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          borderBottom: "1px solid #f0f0f0",
-                          paddingBottom: 6,
-                          gap: 8,
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div>
-                            <Tag style={{ marginRight: 4 }}>{doc.scope}</Tag>
-                            <Typography.Text code style={{ fontSize: 11 }}>
-                              {doc.key}
-                            </Typography.Text>
-                          </div>
-                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                            {doc.description}（默认: {doc.default_value || "空"}）
-                          </Typography.Text>
-                        </div>
-                        <Button
-                          size="small"
-                          type="link"
-                          onClick={() => insertParamFromCatalog(doc)}
-                        >
-                          插入
-                        </Button>
+                      {v}
+                    </button>
+                        {r.lock_username && (
+                          <Tooltip
+                            title={t("realtime.lockExpiresTip", { time: r.lock_expires_at || "-" })}
+                          >
+                            <span className="rt-lock-chip">
+                              <LockOutlined style={{ fontSize: 10 }} />
+                              {r.lock_username}
+                            </span>
+                          </Tooltip>
+                        )}
                       </div>
-                    ))}
-                  </Space>
-                </Card>
-              </Col>
-            </Row>
-          </div>
-        </Form>
-      </Modal>
+                      {(r.description || r.creator_name) && (
+                        <div className="rt-sub-meta" title={r.description || r.creator_name}>
+                          {r.description || `创建人：${r.creator_name}`}
+                        </div>
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  title: t("realtime.colPipeline"),
+                  width: 148,
+                  render: (_: any, r: any) => {
+                    const srcDs = dsNameById.get(r.source_ds_id);
+                    const tgtDs = dsNameById.get(r.target_ds_id);
+                    const tip =
+                      srcDs || tgtDs
+                        ? `${srcDs || `#${r.source_ds_id}`} → ${tgtDs || `#${r.target_ds_id}`}`
+                        : undefined;
+                    return (
+                      <Tooltip title={tip}>
+                        <span className="rt-pipeline-cell">
+                          <span>{formatEngineLabel(r.source_engine)}</span>
+                          <span className="rt-pipeline-arrow">→</span>
+                          <span>{formatEngineLabel(r.target_engine)}</span>
+                        </span>
+                      </Tooltip>
+                    );
+                  },
+                },
+                {
+                  title: "同步范围",
+                  width: 140,
+                  render: (_: any, r: any) => {
+                    const scope = formatSyncScope(r);
+                    return (
+                      <Tooltip title={scope.title}>
+                        <div className="rt-scope-cell">{scope.text}</div>
+                      </Tooltip>
+                    );
+                  },
+                },
+                {
+                  title: t("common.status"),
+                  dataIndex: "status",
+                  width: 148,
+                  render: (s: string, r: any) => {
+                    const info = STATUS_MAP[s] || { tone: "neutral", labelKey: null };
+                    const lr = r.latest_run;
+                    const telem = lr?.telemetry;
+                    const effLagMs = Number(
+                      lr?.effective_business_lag_ms ?? lr?.business_lag_ms ?? 0,
+                    );
+                    const snapEta = telem?.snapshot_eta_secs;
+                    const trend = telem?.lag_trend;
+                    const catchupEta = telem?.catchup_eta_secs;
+                    const hasUnpub = Boolean(
+                      r.has_unpublished_changes ||
+                        (r.published_version &&
+                          Number(r.current_version || 0) > Number(r.published_version || 0)),
+                    );
+                    return (
+                      <div className="rt-status-cell">
+                        <div className="rt-status-top">
+                          <span className={`ddp-ops-badge ddp-ops-badge--${info.tone}`}>
+                            {info.labelKey ? t(info.labelKey) : s}
+                          </span>
+                          {r.is_submitted && (
+                            <span className="rt-ver-pill">
+                              v{r.published_version ?? r.current_version}
+                            </span>
+                          )}
+                          {hasUnpub && (
+                            <span className="rt-draft-chip">草稿 v{r.current_version}</span>
+                          )}
+                        </div>
+                        {s === "running_snapshot" && snapEta && snapEta > 0 ? (
+                          <div className="rt-sub-meta ddp-ops-text-indigo">
+                            全量剩约 {formatDurationShort(snapEta)}
+                          </div>
+                        ) : (s === "running_incremental" || s === "paused" || s === "recovering") &&
+                          effLagMs > 5000 ? (
+                          <div
+                            className={`rt-sub-meta ${
+                              trend === "growing" ? "ddp-ops-text-red" : "ddp-ops-text-amber"
+                            }`}
+                          >
+                            延迟 {lr?.lag_extrapolated ? "≈" : ""}
+                            {formatLagCompact(effLagMs)}
+                            {trend === "draining" && catchupEta
+                              ? ` · 约 ${formatDurationShort(catchupEta)} 追平`
+                              : ""}
+                            {trend === "growing" ? " · 扩大中" : ""}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  },
+                },
+                {
+                  title: t("realtime.colMetrics"),
+                  width: 175,
+                  render: (_: any, r: any) => {
+                    const lr = r.latest_run;
+                    const cum = r.cumulative_metrics;
+                    if (!lr && !cum) return <span className="rt-sub-meta">-</span>;
+                    const rps = Math.round(Number(lr?.telemetry?.rows_per_sec || 0));
+                    const totalWritten = Number(cum?.rows_written ?? lr?.rows_written ?? 0);
+                    const effLagMs = Number(
+                      lr?.effective_business_lag_ms ?? lr?.business_lag_ms ?? 0,
+                    );
+                    const rssMb = Number(lr?.rss_mb || 0);
+                    const lagWarn = effLagMs > 60_000;
+                    return (
+                      <Tooltip
+                        title={`实时速率 ${rps.toLocaleString()} 行/s · 累计写入 ${totalWritten.toLocaleString()} 行 · 业务延迟 ${formatLagCompact(effLagMs)} · RSS ${rssMb.toFixed(1)} MB`}
+                      >
+                        <div className="rt-metrics-cell">
+                          <div className="rt-metrics-main">
+                            {rps.toLocaleString()} 行/s · 累计 {formatCompactRows(totalWritten)}
+                          </div>
+                          <div
+                            className={`rt-metrics-sub ${lagWarn ? "ddp-ops-text-amber" : ""}`}
+                          >
+                            延迟 {lr?.lag_extrapolated ? "≈" : ""}
+                            {formatLagCompact(effLagMs)} · RSS {rssMb.toFixed(1)} MB
+                          </div>
+                        </div>
+                      </Tooltip>
+                    );
+                  },
+                },
+                {
+                  title: "运行节点 / 更新时间",
+                  width: 158,
+                  render: (_: any, r: any) => {
+                    const nodeText =
+                      r.assigned_node_name ||
+                      (r.assigned_node_id ? `#${r.assigned_node_id}` : "未分配");
+                    const ts = formatTimeCompact(r.last_run_at || r.updated_at || r.created_at);
+                    return (
+                      <div className="rt-node-cell">
+                        <div
+                          className={`rt-node-name ${
+                            !r.assigned_node_name && !r.assigned_node_id ? "ddp-ops-text-muted" : ""
+                          }`}
+                          title={nodeText}
+                        >
+                          {nodeText}
+                        </div>
+                        <div className="rt-sub-meta">{ts}</div>
+                      </div>
+                    );
+                  },
+                },
+                {
+                  title: t("common.actions"),
+                  width: 168,
+                  align: "center",
+                  fixed: "right",
+                  render: (_: any, r: any) => {
+                    const active = ACTIVE_LIST_STATUSES.has(r.status);
+                    const isRunning = ["running", "running_snapshot", "running_incremental"].includes(
+                      r.status,
+                    );
+                    const isPaused = r.status === "paused";
+                    const isRecovering = r.status === "recovering";
+                    const isPausing = r.status === "pausing";
+                    const isDraft = r.status === "draft";
+                    const isLockedByMe = r.lock_user_id && user && r.lock_user_id === user.id;
+                    const hasUnpub = Boolean(
+                      !r.is_submitted ||
+                        r.has_unpublished_changes ||
+                        (r.published_version &&
+                          Number(r.current_version || 0) > Number(r.published_version || 0)),
+                    );
+
+                    return (
+                      <div className="rt-row-actions">
+                        {isRunning ? (
+                          <button
+                            type="button"
+                            className="rt-action-link rt-action-link--warn"
+                            onClick={() =>
+                              confirmTaskAction(r, "pause", {
+                                title: "确认暂停实时同步任务？",
+                                content: `任务「${r.name}」将落盘当前同步位点并平滑停止消费，暂停期间同步延迟会持续增长。`,
+                                okText: "确认暂停",
+                                label: t("realtime.pauseBtn"),
+                              })
+                            }
+                          >
+                            {t("realtime.pauseBtn")}
+                          </button>
+                        ) : isPaused || isRecovering ? (
+                          <button
+                            type="button"
+                            className="rt-action-link"
+                            onClick={() =>
+                              confirmTaskAction(r, "resume", {
+                                title: "确认恢复实时同步任务？",
+                                content: `将从上次保存的 Checkpoint 位点恢复任务「${r.name}」的实时同步。`,
+                                okText: "确认恢复",
+                                label: t("realtime.resumeBtn"),
+                              })
+                            }
+                          >
+                            {t("realtime.resumeBtn")}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="rt-action-link"
+                            disabled={isDraft || isPausing || r.status === "starting"}
+                            title={isDraft ? "请先提交发布后再启动任务" : undefined}
+                            onClick={() =>
+                              confirmTaskAction(r, "start", {
+                                title: "确认启动实时同步任务？",
+                                content: `将调度运行节点拉起任务「${r.name}」并按线上已发布版本开始同步。`,
+                                okText: "确认启动",
+                                label: t("common.start"),
+                              })
+                            }
+                          >
+                            {t("common.start")}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="rt-action-link"
+                          onClick={() => {
+                            setOpsTaskId(r.id);
+                            setOpsOpen(true);
+                          }}
+                        >
+                          {t("realtime.opsBtn")}
+                        </button>
+                        <button
+                          type="button"
+                          className="rt-action-link"
+                          onClick={() => openEditWizard(r, active ? 5 : 0)}
+                        >
+                          {active ? "查看" : t("common.edit")}
+                        </button>
+                        <Dropdown
+                          placement="bottomRight"
+                          menu={{
+                            items: [
+                              ...(hasUnpub
+                                ? [
+                                    {
+                                      key: "submit",
+                                      icon: <CheckOutlined />,
+                                      label: t("realtime.submitRelease"),
+                                      onClick: () =>
+                                        confirmTaskAction(r, "submit", {
+                                          title: "确认提交发布任务版本？",
+                                          content: `将当前草稿 v${r.current_version} 发布为任务「${r.name}」的线上版本，后续启动或重启将按新版本生效。`,
+                                          okText: "确认发布",
+                                          label: t("realtime.wizardPublish"),
+                                        }),
+                                    },
+                                  ]
+                                : []),
+                              ...(isRunning || r.status === "starting" || isPaused
+                                ? [
+                                    {
+                                      key: "restart",
+                                      icon: <RollbackOutlined />,
+                                      label: "重启任务",
+                                      onClick: () =>
+                                        confirmTaskAction(r, "restart", {
+                                          title: "确认重启实时同步任务？",
+                                          content: `将停止当前 Worker 并重新拉起任务「${r.name}」（从最新 Checkpoint 续传），重启期间同步会短暂中断。`,
+                                          okText: "确认重启",
+                                          label: "重启",
+                                        }),
+                                    },
+                                  ]
+                                : []),
+                              ...(active || isPaused
+                                ? [
+                                    {
+                                      key: "stop",
+                                      icon: <StopOutlined />,
+                                      label: t("realtime.stopTask"),
+                                      danger: true,
+                                      onClick: () =>
+                                        confirmTaskAction(r, "stop", {
+                                          title: "确认停止实时同步任务？",
+                                          content: `停止后任务「${r.name}」将下线，故障恢复不会自动拉起，后续需手动点击「启动」。`,
+                                          okText: "确认停止",
+                                          label: t("common.stop"),
+                                          danger: true,
+                                        }),
+                                    },
+                                  ]
+                                : []),
+                              {
+                                key: "lock",
+                                icon: r.lock_username ? <UnlockOutlined /> : <LockOutlined />,
+                                label: r.lock_username
+                                  ? t("realtime.releaseLock")
+                                  : t("realtime.acquireLock"),
+                                disabled: Boolean(
+                                  r.lock_username && !isLockedByMe && !user?.is_super_admin,
+                                ),
+                                onClick: () =>
+                                  taskAction(
+                                    r,
+                                    r.lock_username ? "unlock" : "lock",
+                                    r.lock_username
+                                      ? t("realtime.releaseLock")
+                                      : t("realtime.acquireLock"),
+                                  ),
+                              },
+                              {
+                                key: "export",
+                                icon: <DownloadOutlined />,
+                                label: t("realtime.exportJson"),
+                                onClick: () => handleExportTask(r),
+                              },
+                              {
+                                key: "copy",
+                                icon: <CopyOutlined />,
+                                label: t("realtime.cloneTask"),
+                                onClick: () => taskAction(r, "copy", t("common.copy")),
+                              },
+                              { type: "divider" },
+                              {
+                                key: "delete",
+                                icon: <DeleteOutlined />,
+                                label: t("realtime.deleteTask"),
+                                danger: true,
+                                disabled: active,
+                                onClick: () => {
+                                  modal.confirm({
+                                    title: t("realtime.deleteConfirmTitle", { name: r.name }),
+                                    content: "删除后将无法恢复。",
+                                    okText: "确认删除",
+                                    cancelText: "取消",
+                                    okButtonProps: { danger: true },
+                                    onOk: async () => {
+                                      try {
+                                        await api.delete(
+                                          `/api/v1/projects/${currentProjectId}/tasks/${r.id}`,
+                                        );
+                                        message.success("已删除");
+                                        loadAll();
+                                      } catch (e: any) {
+                                        message.error(e.message || "删除失败");
+                                      }
+                                    },
+                                  });
+                                },
+                              },
+                            ],
+                          }}
+                        >
+                          <button type="button" className="rt-action-more" aria-label="更多操作">
+                            <EllipsisOutlined />
+                          </button>
+                        </Dropdown>
+                      </div>
+                    );
+                  },
+                },
+              ]}
+            />
+          </Card>
+
+      {/* Realtime Task Create / Edit / Config Preview Drawer (50vw Half-Screen) */}
+      <Drawer
+        title={null}
+        closable={false}
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+        width="50vw"
+        styles={{
+          header: { display: "none" },
+          body: {
+            padding: 0,
+            display: "flex",
+            flexDirection: "column",
+            height: "100%",
+            overflow: "hidden",
+          },
+        }}
+      >
+        <RealtimeTaskWizard
+          key={editingTask ? `edit-${editingTask.id}` : "create"}
+          drawerMode
+          form={form}
+          initialValues={wizardInitialValues}
+          step={step}
+          setStep={setStep}
+          editingTask={editingTask}
+          saving={saving}
+          currentProjectId={currentProjectId}
+          dataSources={dataSources}
+          resourceGroups={resourceGroups}
+          alertRules={alertRules}
+          paramCatalog={paramCatalog}
+          srcNamespaces={srcNamespaces}
+          pickerNs={pickerNs}
+          srcTables={srcTables}
+          catalogLoading={catalogLoading}
+          selectedTables={selectedTables}
+          setSelectedTables={setSelectedTables}
+          tableOverrides={tableOverrides}
+          setTableOverrides={setTableOverrides}
+          globalFieldMappings={globalFieldMappings}
+          setGlobalFieldMappings={setGlobalFieldMappings}
+          overrideMapperIdx={overrideMapperIdx}
+          setOverrideMapperIdx={setOverrideMapperIdx}
+          previewItems={previewItems}
+          setPreviewItems={setPreviewItems}
+          previewLoading={previewLoading}
+          batchCreating={batchCreating}
+          advParams={advParams}
+          setAdvParams={setAdvParams}
+          onLoadSourceNamespaces={loadSourceNamespaces}
+          onLoadSourceTables={loadSourceTables}
+          onPreviewMapping={handlePreviewMapping}
+          onBatchCreateTables={handleBatchCreateTables}
+          onShowDdl={(ddl) => setDdlModalText(ddl)}
+          onInsertParamFromCatalog={insertParamFromCatalog}
+          onSave={saveWizard}
+          onBack={() => setWizardOpen(false)}
+          onOpenOps={
+            editingTask
+              ? () => {
+                  const tid = editingTask.id;
+                  setWizardOpen(false);
+                  setOpsTaskId(tid);
+                  setOpsOpen(true);
+                }
+              : undefined
+          }
+        />
+      </Drawer>
 
       {/* DDL Preview Modal */}
       <Modal
@@ -2240,564 +1581,44 @@ export const RealtimePage: React.FC = () => {
         </Form>
       </Modal>
 
-      {/* Realtime Ops Drawer */}
+      {/* Realtime Ops Drawer (DDP Replica Layout & Interactions, 50vw Half-Screen) */}
       <Drawer
-        title={`实时同步运维台 - ${opsTask?.name || ""}`}
+        title={null}
+        closable={false}
         open={opsOpen}
-        onClose={() => {
-          stopLogStream();
-          setLiveTail(false);
-          setOpsOpen(false);
+        onClose={() => setOpsOpen(false)}
+        width="50vw"
+        styles={{
+          header: { display: "none" },
+          body: {
+            padding: 0,
+            display: "flex",
+            flexDirection: "column",
+            height: "100%",
+            overflow: "hidden",
+          },
         }}
-        width={1040}
-        extra={
-          opsTask && (
-            <Space>
-              <Button size="small" onClick={() => setAddTablesOpen(true)}>
-                在线动态加表
-              </Button>
-              <Select
-                size="small"
-                style={{ width: 120 }}
-                value={reconcileMode}
-                onChange={setReconcileMode}
-                options={[
-                  { value: "row_count", label: "行数对账" },
-                  { value: "checksum", label: "校验和对账" },
-                  { value: "sample_row_diff", label: "抽样主键差异" },
-                ]}
-              />
-              <Button
-                size="small"
-                icon={<SyncOutlined />}
-                onClick={() =>
-                  taskAction(opsTask, "reconcile", "发起数据对账", { mode: reconcileMode })
-                }
-              >
-                立即对账
-              </Button>
-              <Button size="small" icon={<ReloadOutlined />} onClick={() => loadOpsData(opsTask)}>
-                刷新
-              </Button>
-            </Space>
-          )
-        }
       >
-        <Tabs
-          activeKey={opsTab}
-          onChange={setOpsTab}
-          items={[
-            {
-              key: "metrics",
-              label: "监控趋势",
-              children: (() => {
-                const latestRun = runs[0] || opsTask?.latest_run;
-                const telem = latestRun?.telemetry || {};
-                const lagTrend = String(telem.lag_trend || "caught_up");
-                const trendColor =
-                  lagTrend === "caught_up"
-                    ? "green"
-                    : lagTrend === "draining"
-                    ? "cyan"
-                    : lagTrend === "growing"
-                    ? "red"
-                    : "orange";
-                const etaSecs = telem.catchup_eta_secs;
-                const backlogBytes = Number(telem.backlog_bytes || 0);
-                const backlogText =
-                  backlogBytes >= 1024 * 1024
-                    ? `${(backlogBytes / (1024 * 1024)).toFixed(2)} MB`
-                    : backlogBytes >= 1024
-                    ? `${(backlogBytes / 1024).toFixed(1)} KB`
-                    : `${backlogBytes} B`;
-                return (
-                  <Space direction="vertical" size={16} style={{ width: "100%" }}>
-                    <Row gutter={12}>
-                      <Col span={6}>
-                        <Card size="small">
-                          <Statistic
-                            title="延迟收敛趋势"
-                            value={lagTrend}
-                            valueRender={() => <Tag color={trendColor}>{lagTrend.toUpperCase()}</Tag>}
-                          />
-                        </Card>
-                      </Col>
-                      <Col span={6}>
-                        <Card size="small">
-                          <Statistic
-                            title="预计追平 ETA"
-                            value={etaSecs != null ? `${etaSecs}s` : "已追平"}
-                          />
-                        </Card>
-                      </Col>
-                      <Col span={6}>
-                        <Card size="small">
-                          <Statistic title="Binlog 积压字节" value={backlogText} />
-                        </Card>
-                      </Col>
-                      <Col span={6}>
-                        <Card size="small">
-                          <Statistic
-                            title="Worker RSS 内存"
-                            value={(latestRun?.rss_mb || 0).toFixed(1)}
-                            suffix="MB"
-                          />
-                        </Card>
-                      </Col>
-                    </Row>
-                    <Card size="small" title="吞吐速率趋势 (RPS & KB/s)">
-                      <MetricsChart
-                        height={220}
-                        timestamps={taskMetrics.map((m) => m.ts)}
-                        leftAxisName="RPS"
-                        rightAxisName="KB/s"
-                        series={[
-                          {
-                            name: "吞吐行数",
-                            unit: "行/s",
-                            data: taskMetrics.map((m) => Number((m.rps || 0).toFixed(1))),
-                            color: "#1677ff",
-                            area: true,
-                            yAxisIndex: 0,
-                          },
-                          {
-                            name: "写入带宽",
-                            unit: "KB/s",
-                            data: taskMetrics.map((m) => Number(((m.bps || 0) / 1024).toFixed(1))),
-                            color: "#52c41a",
-                            yAxisIndex: 1,
-                          },
-                        ]}
-                      />
-                    </Card>
-                    <Card size="small" title="延迟与背压趋势 (秒 & %)">
-                      <MetricsChart
-                        height={220}
-                        timestamps={taskMetrics.map((m) => m.ts)}
-                        leftAxisName="延迟(s)"
-                        rightAxisName="背压(%)"
-                        series={[
-                          {
-                            name: "业务延迟",
-                            unit: "s",
-                            data: taskMetrics.map((m) =>
-                              Number(((m.business_lag_ms || 0) / 1000).toFixed(1)),
-                            ),
-                            color: "#faad14",
-                            yAxisIndex: 0,
-                          },
-                          {
-                            name: "传输延迟",
-                            unit: "s",
-                            data: taskMetrics.map((m) =>
-                              Number(((m.transport_lag_ms || 0) / 1000).toFixed(1)),
-                            ),
-                            color: "#722ed1",
-                            yAxisIndex: 0,
-                          },
-                          {
-                            name: "背压比例",
-                            unit: "%",
-                            data: taskMetrics.map((m) => Number((m.backpressure_pct || 0).toFixed(1))),
-                            color: "#ff4d4f",
-                            area: true,
-                            yAxisIndex: 1,
-                          },
-                        ]}
-                      />
-                    </Card>
-                  </Space>
-                );
-              })(),
-            },
-            {
-              key: "tables",
-              label: `表级状态 (${tableStatuses.length})`,
-              children: (
-                <Table
-                  rowKey="id"
-                  size="small"
-                  dataSource={tableStatuses}
-                  columns={[
-                    { title: "源表", render: (_: any, r: any) => `${r.source_db}.${r.source_table}` },
-                    { title: "目标表", render: (_: any, r: any) => `${r.target_db}.${r.target_table}` },
-                    { title: "阶段", dataIndex: "stage", render: (s: string) => <Tag color="blue">{s}</Tag> },
-                    {
-                      title: "全量进度",
-                      render: (_: any, r: any) => {
-                        const pct = r.snapshot_total_rows
-                          ? Math.min(100, Math.round((r.snapshot_done_rows * 100) / r.snapshot_total_rows))
-                          : r.stage === "streaming"
-                          ? 100
-                          : 0;
-                        return <Progress percent={pct} size="small" />;
-                      },
-                    },
-                    { title: "增量行数", dataIndex: "inc_rows" },
-                    {
-                      title: "单表操作",
-                      render: (_: any, r: any) => (
-                        <Space size={4}>
-                          <Button
-                            size="small"
-                            onClick={() =>
-                              taskAction(opsTask, "tables/recover", "单表恢复", {
-                                source_db: r.source_db,
-                                source_table: r.source_table,
-                              })
-                            }
-                          >
-                            恢复
-                          </Button>
-                          <Button
-                            size="small"
-                            onClick={() =>
-                              taskAction(opsTask, "tables/resnapshot", "单表重刷快照", {
-                                source_db: r.source_db,
-                                source_table: r.source_table,
-                              })
-                            }
-                          >
-                            重刷全量
-                          </Button>
-                        </Space>
-                      ),
-                    },
-                  ]}
-                />
-              ),
-            },
-            {
-              key: "checkpoint",
-              label: "断点 Checkpoint",
-              children: (
-                <Space direction="vertical" style={{ width: "100%" }}>
-                  <Descriptions bordered size="small" column={2}>
-                    <Descriptions.Item label="阶段">{checkpoint?.phase || "-"}</Descriptions.Item>
-                    <Descriptions.Item label="Fencing Token">
-                      {checkpoint?.fencing_token ?? "-"}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="Binlog File">
-                      {checkpoint?.binlog_file || "-"}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="Binlog Pos">
-                      {checkpoint?.binlog_pos ?? "-"}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="GTID Set" span={2}>
-                      {checkpoint?.gtid_set || "-"}
-                    </Descriptions.Item>
-                  </Descriptions>
-                  <Space>
-                    <Button
-                      size="small"
-                      icon={<EditOutlined />}
-                      onClick={() => {
-                        cpForm.setFieldsValue({
-                          phase: "incremental",
-                          binlog_file: checkpoint?.binlog_file || "",
-                          binlog_pos: checkpoint?.binlog_pos ?? undefined,
-                          gtid_set: checkpoint?.gtid_set || "",
-                        });
-                        setCpResetOpen(true);
-                      }}
-                    >
-                      编辑 / 定点重置位点
-                    </Button>
-                    <Popconfirm
-                      title="彻底清空断点后下次启动将重新从头同步，确认重置？"
-                      onConfirm={() =>
-                        taskAction(opsTask, "reset-checkpoint", "清空重置断点", { phase: "reset" })
-                      }
-                    >
-                      <Button danger size="small">
-                        清空断点位点
-                      </Button>
-                    </Popconfirm>
-                  </Space>
-                  <div className="code-block">
-                    {JSON.stringify(checkpoint?.checkpoint || {}, null, 2)}
-                  </div>
-                </Space>
-              ),
-            },
-            {
-              key: "logs",
-              label: `运行日志 (${runLogs.length})`,
-              children: (
-                <Space direction="vertical" style={{ width: "100%" }}>
-                  <Space wrap>
-                    <Select
-                      size="small"
-                      style={{ width: 220 }}
-                      placeholder="选择运行实例"
-                      value={activeRunId}
-                      onChange={(rid) => {
-                        setLiveTail(false);
-                        setActiveRunId(rid);
-                        fetchRunLogs(rid, logLevel, logKeyword);
-                      }}
-                      options={runs.map((r) => ({
-                        value: r.id,
-                        label: `Run #${r.id} [${r.status}]`,
-                      }))}
-                    />
-                    <Select
-                      size="small"
-                      allowClear
-                      placeholder="级别"
-                      style={{ width: 110 }}
-                      value={logLevel || undefined}
-                      onChange={(v) => {
-                        const next = v || "";
-                        setLogLevel(next);
-                        if (activeRunId) fetchRunLogs(activeRunId, next, logKeyword);
-                      }}
-                      options={[
-                        { value: "INFO", label: "INFO" },
-                        { value: "WARN", label: "WARN" },
-                        { value: "ERROR", label: "ERROR" },
-                      ]}
-                    />
-                    <Input.Search
-                      size="small"
-                      placeholder="关键字过滤"
-                      style={{ width: 200 }}
-                      value={logKeyword}
-                      onChange={(e) => setLogKeyword(e.target.value)}
-                      onSearch={() => activeRunId && fetchRunLogs(activeRunId, logLevel, logKeyword)}
-                    />
-                    <Space size={6}>
-                      <Switch
-                        size="small"
-                        checked={liveTail}
-                        disabled={!activeRunId}
-                        onChange={(checked) => setLiveTail(checked)}
-                      />
-                      <Typography.Text style={{ fontSize: 12 }}>
-                        SSE 实时追踪 {liveTail && <Tag color="processing">LIVE</Tag>}
-                      </Typography.Text>
-                    </Space>
-                  </Space>
-                  <div
-                    ref={logBoxRef}
-                    className="code-block"
-                    style={{ maxHeight: 460, overflowY: "auto" }}
-                  >
-                    {runLogs.length === 0
-                      ? "暂无运行日志"
-                      : runLogs
-                          .map((l) => `[${l.logged_at}] [${l.level}] ${l.message}`)
-                          .join("\n")}
-                  </div>
-                </Space>
-              ),
-            },
-            {
-              key: "ddl",
-              label: `DDL 审计 (${ddlLogs.length})`,
-              children: (
-                <Table
-                  rowKey="id"
-                  size="small"
-                  dataSource={ddlLogs}
-                  columns={[
-                    { title: "时间", dataIndex: "created_at", width: 180 },
-                    { title: "表", render: (_: any, r: any) => `${r.source_db}.${r.source_table}` },
-                    { title: "类型", dataIndex: "ddl_type" },
-                    { title: "状态", dataIndex: "status", render: (s: string) => <Tag>{s}</Tag> },
-                    { title: "源 DDL", dataIndex: "source_ddl", ellipsis: true },
-                  ]}
-                />
-              ),
-            },
-            {
-              key: "dirty",
-              label: `脏数据 (${dirtyRecords.length})`,
-              children: (
-                <Table
-                  rowKey="id"
-                  size="small"
-                  dataSource={dirtyRecords}
-                  columns={[
-                    { title: "时间", dataIndex: "created_at", width: 170 },
-                    { title: "表", render: (_: any, r: any) => `${r.source_db}.${r.source_table}` },
-                    { title: "原因", dataIndex: "reason", ellipsis: true },
-                    {
-                      title: "原始样本",
-                      dataIndex: "raw_sample",
-                      render: (v: any) => <code>{JSON.stringify(v || {}).slice(0, 120)}</code>,
-                    },
-                  ]}
-                />
-              ),
-            },
-            {
-              key: "reconcile",
-              label: `数据对账 (${reconcileJobs.length})`,
-              children: (
-                <Table
-                  rowKey="id"
-                  size="small"
-                  dataSource={reconcileJobs}
-                  expandable={{
-                    expandedRowRender: (job: any) => {
-                      const details = Array.isArray(job.details)
-                        ? job.details
-                        : Array.isArray(job.details?.tables)
-                        ? job.details.tables
-                        : [];
-                      if (details.length === 0) {
-                        return <Typography.Text type="secondary">暂无表级对账明细</Typography.Text>;
-                      }
-                      return (
-                        <Table
-                          rowKey={(d: any, idx?: number) =>
-                            `${d.source_db}.${d.source_table}.${idx ?? 0}`
-                          }
-                          size="small"
-                          pagination={false}
-                          dataSource={details}
-                          columns={[
-                            {
-                              title: "表名",
-                              render: (_: any, d: any) => `${d.source_db}.${d.source_table}`,
-                            },
-                            { title: "源行数", dataIndex: "source_count" },
-                            { title: "目标行数", dataIndex: "target_count" },
-                            {
-                              title: "结果",
-                              dataIndex: "matched",
-                              render: (ok: boolean) => (
-                                <Tag color={ok ? "green" : "red"}>{ok ? "一致" : "存在差异"}</Tag>
-                              ),
-                            },
-                            {
-                              title: "差异主键样本",
-                              dataIndex: "diff_keys",
-                              render: (keys: any[]) =>
-                                Array.isArray(keys) && keys.length > 0
-                                  ? `${keys.slice(0, 5).join(", ")} (共${keys.length}条)`
-                                  : "-",
-                            },
-                            {
-                              title: "修复",
-                              render: (_: any, d: any) =>
-                                Array.isArray(d.diff_keys) && d.diff_keys.length > 0 ? (
-                                  <Popconfirm
-                                    title={`确认按源库最新数据修复 ${d.diff_keys.length} 条差异主键？`}
-                                    onConfirm={() => handleRepairDiff(d)}
-                                  >
-                                    <Button size="small" type="primary" icon={<ToolOutlined />}>
-                                      一键修复差异
-                                    </Button>
-                                  </Popconfirm>
-                                ) : (
-                                  "-"
-                                ),
-                            },
-                          ]}
-                        />
-                      );
-                    },
-                  }}
-                  columns={[
-                    { title: "开始时间", dataIndex: "started_at" },
-                    { title: "触发方式", dataIndex: "trigger_type" },
-                    { title: "模式", dataIndex: "mode" },
-                    { title: "状态", dataIndex: "status", render: (s: string) => <Tag>{s}</Tag> },
-                    { title: "总表数", dataIndex: "total_tables" },
-                    { title: "一致", dataIndex: "matched_tables" },
-                    {
-                      title: "差异表",
-                      dataIndex: "diff_tables",
-                      render: (n: number) => <Tag color={n > 0 ? "red" : "green"}>{n}</Tag>,
-                    },
-                  ]}
-                />
-              ),
-            },
-            {
-              key: "versions",
-              label: `版本历史 (${versions.length})`,
-              children: (
-                <Space direction="vertical" style={{ width: "100%" }}>
-                  {versions.length >= 2 && (
-                    <Space>
-                      <Typography.Text type="secondary">任意两版对比：</Typography.Text>
-                      <Select
-                        size="small"
-                        style={{ width: 95 }}
-                        placeholder="源版本"
-                        value={diffFrom}
-                        onChange={setDiffFrom}
-                        options={versions.map((v) => ({ value: v.version, label: `v${v.version}` }))}
-                      />
-                      <span>→</span>
-                      <Select
-                        size="small"
-                        style={{ width: 95 }}
-                        placeholder="目标版本"
-                        value={diffTo}
-                        onChange={setDiffTo}
-                        options={versions.map((v) => ({ value: v.version, label: `v${v.version}` }))}
-                      />
-                      <Button
-                        size="small"
-                        icon={<DiffOutlined />}
-                        disabled={!diffFrom || !diffTo}
-                        onClick={() => diffFrom && diffTo && openVersionDiff(diffFrom, diffTo)}
-                      >
-                        执行 Diff
-                      </Button>
-                    </Space>
-                  )}
-                  <Table
-                    rowKey="id"
-                    size="small"
-                    dataSource={versions}
-                    columns={[
-                      { title: "版本", dataIndex: "version", render: (v: number) => `v${v}` },
-                      {
-                        title: "状态",
-                        dataIndex: "is_submitted",
-                        render: (s: boolean) => (
-                          <Tag color={s ? "green" : "default"}>{s ? "已发布" : "草稿"}</Tag>
-                        ),
-                      },
-                      { title: "提交说明", dataIndex: "commit_message" },
-                      { title: "操作人", dataIndex: "created_by_name" },
-                      { title: "时间", dataIndex: "created_at" },
-                      {
-                        title: "操作",
-                        width: 190,
-                        render: (_: any, r: any) => (
-                          <Space size={4}>
-                            {opsTask && r.version !== opsTask.current_version && (
-                              <Button
-                                size="small"
-                                icon={<DiffOutlined />}
-                                onClick={() => openVersionDiff(r.version, opsTask.current_version)}
-                              >
-                                与当前 Diff
-                              </Button>
-                            )}
-                            <Popconfirm
-                              title={`确认基于 v${r.version} 回滚生成新版本？`}
-                              onConfirm={() =>
-                                taskAction(opsTask, `versions/${r.version}/rollback`, "版本回滚")
-                              }
-                            >
-                              <Button size="small">回滚此版</Button>
-                            </Popconfirm>
-                          </Space>
-                        ),
-                      },
-                    ]}
-                  />
-                </Space>
-              ),
-            },
-          ]}
+        <RealtimeOpsDrawer
+          projectId={currentProjectId}
+          taskId={opsTaskId}
+          open={opsOpen}
+          onClose={() => setOpsOpen(false)}
+          onChanged={loadAll}
+          onOpenEdit={(target) => {
+            const matched = tasks.find((x) => x.id === target.id);
+            if (matched) {
+              openEditWizard(matched, ACTIVE_LIST_STATUSES.has(matched.status) ? 5 : 0);
+            } else if (currentProjectId) {
+              api
+                .get(`/api/v1/projects/${currentProjectId}/tasks/${target.id}`)
+                .then((res) => {
+                  openEditWizard(res, ACTIVE_LIST_STATUSES.has(res.status) ? 5 : 0);
+                })
+                .catch((e: any) => message.error(e?.message || "加载任务详情失败"));
+            }
+          }}
+          onOpenVersionDiff={openVersionDiff}
         />
       </Drawer>
 
@@ -2839,81 +1660,6 @@ export const RealtimePage: React.FC = () => {
           ]}
         />
       </Modal>
-
-      <Modal
-        title="运行中在线动态加表"
-        open={addTablesOpen}
-        onCancel={() => setAddTablesOpen(false)}
-        onOk={async () => {
-          const lines = addTablesText
-            .split("\n")
-            .map((s) => s.trim())
-            .filter(Boolean);
-          const tables = lines.map((line) => {
-            const [database, table] = line.split(".");
-            return { database, table };
-          });
-          if (tables.some((t) => !t.database || !t.table)) {
-            message.error("每行请按 db.table 格式输入");
-            return;
-          }
-          await taskAction(opsTask, "add-tables", "动态加表", { tables });
-          setAddTablesOpen(false);
-          setAddTablesText("");
-        }}
-      >
-        <Typography.Paragraph type="secondary">
-          每行输入一张待新增的源表（格式：<code>database.table</code>），老表实时增量流零中断，新表后台自动全量快照并无缝追平。
-        </Typography.Paragraph>
-        <Input.TextArea
-          rows={5}
-          placeholder={"orders.t_order_item\norders.t_payment"}
-          value={addTablesText}
-          onChange={(e) => setAddTablesText(e.target.value)}
-        />
-      </Modal>
-
-      <Modal
-        title="手动编辑 / 定点重置断点位点（任务需处于停止状态）"
-        open={cpResetOpen}
-        onCancel={() => setCpResetOpen(false)}
-        onOk={async () => {
-          const v = await cpForm.validateFields();
-          await taskAction(opsTask, "reset-checkpoint", "定点重置断点", {
-            phase: v.phase || "incremental",
-            binlog_file: v.binlog_file?.trim() || null,
-            binlog_pos: v.binlog_pos ?? null,
-            gtid_set: v.gtid_set?.trim() || null,
-          });
-          setCpResetOpen(false);
-        }}
-      >
-        <Form form={cpForm} layout="vertical">
-          <Form.Item name="phase" label="目标阶段">
-            <Select
-              options={[
-                { value: "incremental", label: "incremental (直接从指定位点增量续传)" },
-                { value: "reset", label: "reset (清空从头重新全量+增量)" },
-              ]}
-            />
-          </Form.Item>
-          <Row gutter={12}>
-            <Col span={14}>
-              <Form.Item name="binlog_file" label="Binlog 文件名（可选）">
-                <Input placeholder="mysql-bin.000018" />
-              </Form.Item>
-            </Col>
-            <Col span={10}>
-              <Form.Item name="binlog_pos" label="Binlog Position（可选）">
-                <InputNumber style={{ width: "100%" }} min={4} />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Form.Item name="gtid_set" label="GTID Set（可选，优先生效）">
-            <Input.TextArea rows={2} placeholder="uuid:1-2048" />
-          </Form.Item>
-        </Form>
-      </Modal>
-    </Space>
+    </div>
   );
 };

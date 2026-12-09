@@ -33,9 +33,11 @@ import {
 } from "antd";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { useI18n } from "../i18n";
 
 export const IamPage: React.FC = () => {
   const { currentProjectId, refreshAuth } = useAuth();
+  const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [users, setUsers] = useState<any[]>([]);
   const [roles, setRoles] = useState<any[]>([]);
@@ -48,6 +50,16 @@ export const IamPage: React.FC = () => {
   const [projDataSources, setProjDataSources] = useState<any[]>([]);
   const [projTasks, setProjTasks] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState<string>("users");
+
+  useEffect(() => {
+    const onSwitchTab = (e: Event) => {
+      const target = (e as CustomEvent<string>).detail;
+      if (target) setActiveTab(target);
+    };
+    window.addEventListener("rustcdc:iam-tab", onSwitchTab);
+    return () => window.removeEventListener("rustcdc:iam-tab", onSwitchTab);
+  }, []);
 
   // Modals
   const [userOpen, setUserOpen] = useState(false);
@@ -207,23 +219,25 @@ export const IamPage: React.FC = () => {
 
   return (
     <Card
-      title="用户、角色权限、细粒度 ACL 与企业 SSO (IAM)"
+      title={t("nav.iam")}
       extra={
         <Button icon={<ReloadOutlined />} onClick={load}>
-          刷新
+          {t("common.refresh")}
         </Button>
       }
     >
       <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
         items={[
           {
             key: "users",
-            label: `系统用户 (${users.length})`,
+            label: t("iam.tabUsers", { count: users.length }),
             children: (
               <Space direction="vertical" style={{ width: "100%" }}>
                 <div style={{ textAlign: "right" }}>
                   <Button type="primary" icon={<UserAddOutlined />} onClick={() => openUserModal()}>
-                    新建用户
+                    {t("iam.createUser")}
                   </Button>
                 </div>
                 <Table
@@ -231,14 +245,14 @@ export const IamPage: React.FC = () => {
                   loading={loading}
                   dataSource={users}
                   columns={[
-                    { title: "用户名", dataIndex: "username", render: (v: string) => <strong>{v}</strong> },
-                    { title: "显示名称", dataIndex: "display_name" },
-                    { title: "邮箱", dataIndex: "email", render: (v: string) => v || "-" },
+                    { title: t("iam.colUsername"), dataIndex: "username", render: (v: string) => <strong>{v}</strong> },
+                    { title: t("iam.colDisplayName"), dataIndex: "display_name" },
+                    { title: t("iam.colEmail"), dataIndex: "email", render: (v: string) => v || "-" },
                     {
-                      title: "系统身份",
+                      title: t("iam.colIdentity"),
                       render: (_: any, r: any) =>
                         r.is_super_admin ? (
-                          <Tag color="gold">超级管理员</Tag>
+                          <Tag color="gold">{t("header.superAdmin")}</Tag>
                         ) : (
                           <Space wrap>
                             {(r.system_roles || []).map((sr: any) => (
@@ -250,7 +264,7 @@ export const IamPage: React.FC = () => {
                         ),
                     },
                     {
-                      title: "状态 / 风控",
+                      title: t("iam.colRiskStatus"),
                       render: (_: any, r: any) => {
                         const isLocked = r.locked_until && r.locked_until > new Date().toISOString();
                         return (
@@ -258,23 +272,23 @@ export const IamPage: React.FC = () => {
                             <Tag color={r.status === "active" ? "green" : "red"}>{r.status}</Tag>
                             {isLocked && (
                               <Tag color="orange" icon={<LockOutlined />}>
-                                失败锁定中
+                                {t("iam.lockedTag")}
                               </Tag>
                             )}
                           </Space>
                         );
                       },
                     },
-                    { title: "最近登录", dataIndex: "last_login_at", render: (v: string) => v || "-" },
+                    { title: t("iam.colLastLogin"), dataIndex: "last_login_at", render: (v: string) => v || "-" },
                     {
-                      title: "操作",
+                      title: t("common.actions"),
                       width: 280,
                       render: (_: any, r: any) => {
                         const isLocked = r.locked_until && r.locked_until > new Date().toISOString();
                         return (
                           <Space size={4} wrap>
                             <Button size="small" icon={<EditOutlined />} onClick={() => openUserModal(r)}>
-                              编辑
+                              {t("common.edit")}
                             </Button>
                             <Button
                               size="small"
@@ -285,7 +299,7 @@ export const IamPage: React.FC = () => {
                                 setResetPwdOpen(true);
                               }}
                             >
-                              重设密码
+                              {t("iam.resetPwd")}
                             </Button>
                             {isLocked && (
                               <Button
@@ -293,19 +307,19 @@ export const IamPage: React.FC = () => {
                                 icon={<UnlockOutlined />}
                                 onClick={async () => {
                                   await api.put(`/api/v1/users/${r.id}`, { unlock: true });
-                                  message.success("已解除登录锁定");
+                                  message.success(t("iam.unlockedMsg"));
                                   load();
                                 }}
                               >
-                                解锁
+                                {t("iam.unlock")}
                               </Button>
                             )}
                             <Popconfirm
-                              title="确认删除该用户？"
+                              title={t("iam.deleteUserConfirm")}
                               onConfirm={async () => {
                                 try {
                                   await api.delete(`/api/v1/users/${r.id}`);
-                                  message.success("已删除");
+                                  message.success(t("cluster.deleted"));
                                   load();
                                 } catch (e: any) {
                                   message.error(e.message);
@@ -325,13 +339,13 @@ export const IamPage: React.FC = () => {
           },
           {
             key: "projects",
-            label: `工作空间与成员 (${projects.length})`,
+            label: t("iam.tabProjects", { count: projects.length }),
             children: (
               <Space direction="vertical" size={16} style={{ width: "100%" }}>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <Typography.Text strong>全部工作空间</Typography.Text>
+                  <Typography.Text strong>{t("iam.allProjects")}</Typography.Text>
                   <Button type="primary" icon={<PlusOutlined />} onClick={() => openProjectModal()}>
-                    新建工作空间
+                    {t("iam.createProject")}
                   </Button>
                 </div>
                 <Table
@@ -340,28 +354,28 @@ export const IamPage: React.FC = () => {
                   pagination={false}
                   dataSource={projects}
                   columns={[
-                    { title: "名称", dataIndex: "name" },
-                    { title: "标识 Code", dataIndex: "code", render: (v: string) => <Tag>{v}</Tag> },
-                    { title: "数据源", dataIndex: "datasource_count" },
-                    { title: "同步任务", dataIndex: "task_count" },
-                    { title: "成员数", dataIndex: "member_count" },
-                    { title: "描述", dataIndex: "description" },
+                    { title: t("common.name"), dataIndex: "name" },
+                    { title: t("iam.colCode"), dataIndex: "code", render: (v: string) => <Tag>{v}</Tag> },
+                    { title: t("iam.colDatasources"), dataIndex: "datasource_count" },
+                    { title: t("iam.colTasks"), dataIndex: "task_count" },
+                    { title: t("iam.colMembers"), dataIndex: "member_count" },
+                    { title: t("common.description"), dataIndex: "description" },
                     {
-                      title: "操作",
+                      title: t("common.actions"),
                       width: 130,
                       render: (_: any, r: any) => (
                         <Space size={4}>
                           <Button size="small" icon={<EditOutlined />} onClick={() => openProjectModal(r)} />
                           <Popconfirm
-                            title="确认删除该工作空间？（存在关联任务/数据源时将拒绝）"
+                            title={t("iam.deleteProjectConfirm")}
                             onConfirm={async () => {
                               try {
                                 await api.delete(`/api/v1/projects/${r.id}`);
-                                message.success("工作空间已删除");
+                                message.success(t("iam.projectDeleted"));
                                 await refreshAuth();
                                 load();
                               } catch (e: any) {
-                                message.error(e.message || "删除失败");
+                                message.error(e.message || t("common.failed"));
                               }
                             }}
                           >
@@ -373,9 +387,9 @@ export const IamPage: React.FC = () => {
                   ]}
                 />
                 <div style={{ display: "flex", justifyContent: "space-between", marginTop: 12 }}>
-                  <Typography.Text strong>当前工作空间成员角色授权</Typography.Text>
+                  <Typography.Text strong>{t("iam.currentProjectMembers")}</Typography.Text>
                   <Button icon={<UserAddOutlined />} onClick={() => setMemberOpen(true)}>
-                    添加 / 修改成员角色
+                    {t("iam.addMember")}
                   </Button>
                 </div>
                 <Table
@@ -384,19 +398,19 @@ export const IamPage: React.FC = () => {
                   pagination={false}
                   dataSource={members}
                   columns={[
-                    { title: "用户名", dataIndex: "username" },
-                    { title: "显示名称", dataIndex: "display_name" },
+                    { title: t("iam.colUsername"), dataIndex: "username" },
+                    { title: t("iam.colDisplayName"), dataIndex: "display_name" },
                     {
-                      title: "项目角色",
+                      title: t("iam.colProjectRole"),
                       dataIndex: "role_name",
                       render: (v: string) => <Tag color="blue">{v}</Tag>,
                     },
                     {
-                      title: "操作",
+                      title: t("common.actions"),
                       width: 100,
                       render: (_: any, r: any) => (
                         <Popconfirm
-                          title="确认移除该成员？"
+                          title={t("iam.removeMemberConfirm")}
                           onConfirm={async () => {
                             await api.delete(`/api/v1/projects/${currentProjectId}/members/${r.user_id}`);
                             load();
@@ -413,12 +427,12 @@ export const IamPage: React.FC = () => {
           },
           {
             key: "roles",
-            label: `角色与权限矩阵 (${roles.length})`,
+            label: t("iam.tabRoles", { count: roles.length }),
             children: (
               <Space direction="vertical" style={{ width: "100%" }}>
                 <div style={{ textAlign: "right" }}>
                   <Button type="primary" icon={<PlusOutlined />} onClick={() => openRoleModal()}>
-                    新建自定义角色
+                    {t("iam.createRole")}
                   </Button>
                 </div>
                 <Table
@@ -426,18 +440,18 @@ export const IamPage: React.FC = () => {
                   dataSource={roles}
                   columns={[
                     {
-                      title: "角色名称",
+                      title: t("iam.colRoleName"),
                       render: (_: any, r: any) => (
                         <Space>
                           <strong>{r.name}</strong>
-                          {r.is_builtin && <Tag color="blue">内置</Tag>}
+                          {r.is_builtin && <Tag color="blue">{t("iam.builtinTag")}</Tag>}
                         </Space>
                       ),
                     },
-                    { title: "编码", dataIndex: "code" },
-                    { title: "层级", dataIndex: "scope", render: (s: string) => <Tag>{s}</Tag> },
+                    { title: t("iam.colRoleCode"), dataIndex: "code" },
+                    { title: t("iam.colScope"), dataIndex: "scope", render: (s: string) => <Tag>{s}</Tag> },
                     {
-                      title: "权限点",
+                      title: t("iam.colPermissions"),
                       dataIndex: "permissions",
                       render: (ps: string[]) => (
                         <Space wrap size={4}>
@@ -448,21 +462,21 @@ export const IamPage: React.FC = () => {
                       ),
                     },
                     {
-                      title: "操作",
+                      title: t("common.actions"),
                       width: 130,
                       render: (_: any, r: any) =>
                         !r.is_builtin ? (
                           <Space size={4}>
                             <Button size="small" icon={<EditOutlined />} onClick={() => openRoleModal(r)} />
                             <Popconfirm
-                              title="确认删除该自定义角色？"
+                              title={t("iam.deleteRoleConfirm")}
                               onConfirm={async () => {
                                 try {
                                   await api.delete(`/api/v1/roles/${r.id}`);
-                                  message.success("已删除");
+                                  message.success(t("cluster.deleted"));
                                   load();
                                 } catch (e: any) {
-                                  message.error(e.message || "删除失败");
+                                  message.error(e.message || t("common.failed"));
                                 }
                               }}
                             >
@@ -470,7 +484,7 @@ export const IamPage: React.FC = () => {
                             </Popconfirm>
                           </Space>
                         ) : (
-                          <Typography.Text type="secondary">只读</Typography.Text>
+                          <Typography.Text type="secondary">{t("iam.readOnly")}</Typography.Text>
                         ),
                     },
                   ]}
@@ -480,13 +494,13 @@ export const IamPage: React.FC = () => {
           },
           {
             key: "acls",
-            label: `资源级细粒度 ACL (${acls.length})`,
+            label: t("iam.tabAcls", { count: acls.length }),
             children: (
               <Space direction="vertical" style={{ width: "100%" }}>
                 <Alert
                   type="info"
                   showIcon
-                  message="细粒度 ACL 叠加在项目 RBAC 之上：显式 DENY 优先拒绝，显式 ALLOW 可跨角色单独放行某张数据源或同步任务。"
+                  message={t("iam.aclHint")}
                 />
                 <div style={{ textAlign: "right" }}>
                   <Button
@@ -502,7 +516,7 @@ export const IamPage: React.FC = () => {
                       setAclOpen(true);
                     }}
                   >
-                    新增资源级 ACL 规则
+                    {t("iam.createAcl")}
                   </Button>
                 </div>
                 <Table
@@ -511,25 +525,25 @@ export const IamPage: React.FC = () => {
                   dataSource={acls}
                   columns={[
                     {
-                      title: "资源类型",
+                      title: t("iam.colResType"),
                       dataIndex: "resource_type",
                       width: 110,
-                      render: (t: string) => (
-                        <Tag color={t === "datasource" ? "purple" : "geekblue"}>
-                          {t === "datasource" ? "数据源" : "同步任务"}
+                      render: (resType: string) => (
+                        <Tag color={resType === "datasource" ? "purple" : "geekblue"}>
+                          {resType === "datasource" ? t("iam.resDatasource") : t("iam.resTask")}
                         </Tag>
                       ),
                     },
                     {
-                      title: "目标资源",
+                      title: t("iam.colTargetRes"),
                       render: (_: any, r: any) => resolveResourceLabel(r.resource_type, r.resource_id),
                     },
                     {
-                      title: "授权对象",
+                      title: t("iam.colSubject"),
                       render: (_: any, r: any) => `${r.display_name} (${r.username})`,
                     },
                     {
-                      title: "策略效果",
+                      title: t("iam.colEffect"),
                       dataIndex: "effect",
                       width: 90,
                       render: (e: string) => (
@@ -537,7 +551,7 @@ export const IamPage: React.FC = () => {
                       ),
                     },
                     {
-                      title: "作用动作",
+                      title: t("iam.colActions"),
                       dataIndex: "actions",
                       render: (arr: string[]) => (
                         <Space size={4}>
@@ -548,14 +562,14 @@ export const IamPage: React.FC = () => {
                       ),
                     },
                     {
-                      title: "操作",
+                      title: t("common.actions"),
                       width: 90,
                       render: (_: any, r: any) => (
                         <Popconfirm
-                          title="确认删除该 ACL 规则？"
+                          title={t("iam.deleteAclConfirm")}
                           onConfirm={async () => {
                             await api.delete(`/api/v1/projects/${currentProjectId}/acls/${r.id}`);
-                            message.success("已删除");
+                            message.success(t("cluster.deleted"));
                             load();
                           }}
                         >
@@ -570,15 +584,15 @@ export const IamPage: React.FC = () => {
           },
           {
             key: "sso",
-            label: `企业 SSO (${ssoProviders.length})`,
+            label: t("iam.tabSso", { count: ssoProviders.length }),
             children: (
               <Space direction="vertical" style={{ width: "100%" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <Typography.Text type="secondary">
-                    支持标准 OIDC / OAuth2（Keycloak、Okta、飞书、钉钉、Azure AD、GitHub），启用后登录页自动展示单点登录按钮。
+                    {t("iam.ssoHint")}
                   </Typography.Text>
                   <Button type="primary" icon={<SafetyOutlined />} onClick={() => openSsoModal()}>
-                    新增 SSO 提供商
+                    {t("iam.createSso")}
                   </Button>
                 </div>
                 <Table
@@ -586,36 +600,38 @@ export const IamPage: React.FC = () => {
                   size="small"
                   dataSource={ssoProviders}
                   columns={[
-                    { title: "提供商名称", dataIndex: "name", render: (v: string) => <strong>{v}</strong> },
-                    { title: "协议", dataIndex: "provider_type", render: (v: string) => <Tag>{v.toUpperCase()}</Tag> },
+                    { title: t("iam.colProviderName"), dataIndex: "name", render: (v: string) => <strong>{v}</strong> },
+                    { title: t("iam.colProtocol"), dataIndex: "provider_type", render: (v: string) => <Tag>{v.toUpperCase()}</Tag> },
                     { title: "Client ID", dataIndex: "client_id", render: (v: string) => <code>{v}</code> },
                     {
-                      title: "回调地址 (Redirect URI)",
+                      title: t("iam.colRedirectUri"),
                       render: (_: any, r: any) => (
                         <code>{`${origin}/api/v1/auth/sso/${r.id}/callback`}</code>
                       ),
                     },
                     {
-                      title: "自动开户",
+                      title: t("iam.colAutoCreate"),
                       dataIndex: "auto_create_user",
-                      render: (v: boolean) => (v ? <Tag color="cyan">JIT 开户</Tag> : <Tag>仅存量</Tag>),
+                      render: (v: boolean) =>
+                        v ? <Tag color="cyan">{t("iam.jitCreate")}</Tag> : <Tag>{t("iam.existingOnly")}</Tag>,
                     },
                     {
-                      title: "状态",
+                      title: t("common.status"),
                       dataIndex: "enabled",
-                      render: (v: boolean) => (v ? <Tag color="green">启用</Tag> : <Tag>停用</Tag>),
+                      render: (v: boolean) =>
+                        v ? <Tag color="green">{t("common.enable")}</Tag> : <Tag>{t("common.disable")}</Tag>,
                     },
                     {
-                      title: "操作",
+                      title: t("common.actions"),
                       width: 130,
                       render: (_: any, r: any) => (
                         <Space size={4}>
                           <Button size="small" icon={<EditOutlined />} onClick={() => openSsoModal(r)} />
                           <Popconfirm
-                            title="确认删除该 SSO 提供商？"
+                            title={t("iam.deleteSsoConfirm")}
                             onConfirm={async () => {
                               await api.delete(`/api/v1/sso-providers/${r.id}`);
-                              message.success("已删除");
+                              message.success(t("cluster.deleted"));
                               load();
                             }}
                           >
@@ -631,41 +647,45 @@ export const IamPage: React.FC = () => {
           },
           {
             key: "tokens",
-            label: `OpenAPI 令牌 (${tokens.length})`,
+            label: t("iam.tabTokens", { count: tokens.length }),
             children: (
               <Space direction="vertical" style={{ width: "100%" }}>
                 <div style={{ textAlign: "right" }}>
                   <Button type="primary" icon={<KeyOutlined />} onClick={() => setTokOpen(true)}>
-                    签发 API Token
+                    {t("iam.issueToken")}
                   </Button>
                 </div>
                 <Table
                   rowKey="id"
                   dataSource={tokens}
                   columns={[
-                    { title: "名称", dataIndex: "name" },
-                    { title: "前缀", dataIndex: "token_prefix", render: (v: string) => <code>{v}...</code> },
-                    { title: "过期时间", dataIndex: "expires_at", render: (v: string) => v || "永不过期" },
-                    { title: "最近使用", dataIndex: "last_used_at", render: (v: string) => v || "-" },
+                    { title: t("common.name"), dataIndex: "name" },
+                    { title: t("iam.colPrefix"), dataIndex: "token_prefix", render: (v: string) => <code>{v}...</code> },
+                    { title: t("iam.colExpiresAt"), dataIndex: "expires_at", render: (v: string) => v || t("iam.neverExpires") },
+                    { title: t("iam.colLastUsed"), dataIndex: "last_used_at", render: (v: string) => v || "-" },
                     {
-                      title: "状态",
+                      title: t("common.status"),
                       render: (_: any, r: any) =>
-                        r.revoked_at ? <Tag color="red">已吊销</Tag> : <Tag color="green">有效</Tag>,
+                        r.revoked_at ? (
+                          <Tag color="red">{t("iam.tokenRevoked")}</Tag>
+                        ) : (
+                          <Tag color="green">{t("iam.tokenActive")}</Tag>
+                        ),
                     },
                     {
-                      title: "操作",
+                      title: t("common.actions"),
                       width: 100,
                       render: (_: any, r: any) =>
                         !r.revoked_at && (
                           <Popconfirm
-                            title="确认吊销该 API Token？"
+                            title={t("iam.revokeTokenConfirm")}
                             onConfirm={async () => {
                               await api.delete(`/api/v1/api-tokens/${r.id}`);
                               load();
                             }}
                           >
                             <Button size="small" danger>
-                              吊销
+                              {t("iam.revokeToken")}
                             </Button>
                           </Popconfirm>
                         ),

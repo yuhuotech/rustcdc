@@ -1,33 +1,40 @@
 import React, { useEffect, useState, useCallback } from "react";
 import {
   AlertOutlined,
+  ArrowRightOutlined,
   ClusterOutlined,
   DatabaseOutlined,
+  PlusOutlined,
   ReloadOutlined,
   SyncOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
-import { Button, Card, Col, Row, Space, Statistic, Table, Tag, Typography } from "antd";
+import { Button, Card, Col, Row, Space, Table, Tag, Typography } from "antd";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { MetricsChart } from "../components/MetricsChart";
 import { useAuth } from "../context/AuthContext";
+import { useTabActive, useTabs } from "../context/TabsContext";
+import { useI18n, type MessageKey } from "../i18n";
 
-const STATUS_COLORS: Record<string, string> = {
-  running_incremental: "green",
-  running_snapshot: "processing",
-  running: "green",
-  starting: "blue",
-  paused: "default",
-  stopped: "default",
-  failed: "red",
-  recovering: "orange",
-  draft: "default",
-  submitted: "cyan",
+const STATUS_META: Record<string, { color: string; labelKey: MessageKey }> = {
+  running_incremental: { color: "green", labelKey: "overview.status.running_incremental" },
+  running_snapshot: { color: "processing", labelKey: "overview.status.running_snapshot" },
+  running: { color: "green", labelKey: "overview.status.running" },
+  starting: { color: "blue", labelKey: "overview.status.starting" },
+  paused: { color: "default", labelKey: "overview.status.paused" },
+  stopped: { color: "default", labelKey: "overview.status.stopped" },
+  failed: { color: "red", labelKey: "overview.status.failed" },
+  recovering: { color: "orange", labelKey: "overview.status.recovering" },
+  draft: { color: "default", labelKey: "overview.status.draft" },
+  submitted: { color: "cyan", labelKey: "overview.status.submitted" },
 };
 
 export const OverviewPage: React.FC = () => {
   const { currentProjectId } = useAuth();
+  const { openRealtimeCreateTab } = useTabs();
+  const { t } = useI18n();
+  const isTabActive = useTabActive();
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<any>(null);
@@ -49,10 +56,11 @@ export const OverviewPage: React.FC = () => {
   }, [currentProjectId]);
 
   useEffect(() => {
+    if (!isTabActive) return;
     load();
     const t = setInterval(load, 10000);
     return () => clearInterval(t);
-  }, [load]);
+  }, [isTabActive, load]);
 
   const formatBps = (bps: number) => {
     if (!bps) return "0 B/s";
@@ -61,99 +69,190 @@ export const OverviewPage: React.FC = () => {
     return `${bps.toFixed(0)} B/s`;
   };
 
+  const firingAlerts = data?.firing_alerts ?? 0;
+
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <div>
-          <Typography.Title level={4} style={{ margin: 0 }}>
-            数据集成全景概览
-          </Typography.Title>
-          <Typography.Text type="secondary">
-            实时监控异构同步作业吞吐、延迟、执行节点健康与活跃告警状态
+    <div className="rustcdc-page">
+      <div className="rustcdc-page-header" style={{ marginBottom: -4 }}>
+        <Space size={8} align="center">
+          <span className="rustcdc-header-db-dot" />
+          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+            {t("overview.liveHint")}
           </Typography.Text>
-        </div>
-        <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
-          刷新数据
-        </Button>
+        </Space>
+        <Space size={8}>
+          <Button icon={<DatabaseOutlined />} onClick={() => navigate("/datasources")}>
+            {t("nav.datasources")}
+          </Button>
+          <Button type="primary" icon={<PlusOutlined />} onClick={openRealtimeCreateTab}>
+            {t("realtime.createBtn")}
+          </Button>
+          <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
+            {t("common.refresh")}
+          </Button>
+        </Space>
       </div>
 
-      <Row gutter={[16, 16]}>
+      <Row gutter={[14, 14]}>
         <Col xs={24} sm={12} lg={6}>
-          <Card hoverable onClick={() => navigate("/realtime")}>
-            <Statistic
-              title="实时同步作业 (运行中 / 总计)"
-              value={data?.realtime_running ?? 0}
-              suffix={`/ ${data?.realtime_total ?? 0}`}
-              prefix={<SyncOutlined style={{ color: "#1677ff" }} />}
-            />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              异常作业：{data?.realtime_failed ?? 0} · 离线作业：{data?.offline_total ?? 0}
-            </Typography.Text>
+          <Card
+            className="rustcdc-kpi-card"
+            styles={{ body: { padding: "16px 18px" } }}
+            style={{ cursor: "pointer" }}
+            onClick={() => navigate("/realtime")}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+              <div>
+                <div style={{ fontSize: 12.5, color: "#64748b", fontWeight: 500 }}>
+                  {t("overview.realtimeTasks")}
+                </div>
+                <div style={{ marginTop: 6, display: "flex", alignItems: "baseline", gap: 6 }}>
+                  <span style={{ fontSize: 26, fontWeight: 700, color: "var(--rcdc-text)", lineHeight: 1.1 }}>
+                    {data?.realtime_running ?? 0}
+                  </span>
+                  <span style={{ fontSize: 13, color: "#94a3b8" }}>
+                    {t("overview.runningOf", { total: data?.realtime_total ?? 0 })}
+                  </span>
+                </div>
+              </div>
+              <div className="rustcdc-kpi-icon" style={{ background: "var(--rcdc-kpi-blue-bg)", color: "#3b82f6" }}>
+                <SyncOutlined />
+              </div>
+            </div>
+            <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--rcdc-divider)", fontSize: 12, color: "var(--rcdc-text-muted)", display: "flex", justifyContent: "space-between" }}>
+              <span>{t("overview.failedTasks", { count: data?.realtime_failed ?? 0 })}</span>
+              <span>{t("overview.offlineTasks", { count: data?.offline_total ?? 0 })}</span>
+            </div>
           </Card>
         </Col>
+
         <Col xs={24} sm={12} lg={6}>
-          <Card>
-            <Statistic
-              title="平台实时总吞吐 (RPS)"
-              value={Math.round(data?.total_rps ?? 0)}
-              suffix="行/秒"
-              prefix={<ThunderboltOutlined style={{ color: "#13c2c2" }} />}
-            />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              实时字节带宽：{formatBps(data?.total_bps ?? 0)}
-            </Typography.Text>
+          <Card className="rustcdc-kpi-card" styles={{ body: { padding: "16px 18px" } }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+              <div>
+                <div style={{ fontSize: 12.5, color: "#64748b", fontWeight: 500 }}>
+                  {t("overview.totalThroughput")}
+                </div>
+                <div style={{ marginTop: 6, display: "flex", alignItems: "baseline", gap: 6 }}>
+                  <span style={{ fontSize: 26, fontWeight: 700, color: "var(--rcdc-text)", lineHeight: 1.1 }}>
+                    {Math.round(data?.total_rps ?? 0).toLocaleString()}
+                  </span>
+                  <span style={{ fontSize: 13, color: "#94a3b8" }}>{t("overview.rowsPerSec")}</span>
+                </div>
+              </div>
+              <div className="rustcdc-kpi-icon" style={{ background: "var(--rcdc-kpi-cyan-bg)", color: "#06b6d4" }}>
+                <ThunderboltOutlined />
+              </div>
+            </div>
+            <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--rcdc-divider)", fontSize: 12, color: "var(--rcdc-text-muted)", display: "flex", justifyContent: "space-between" }}>
+              <span>{t("overview.byteBandwidth")}</span>
+              <span style={{ fontWeight: 600, color: "var(--rcdc-text-strong)" }}>{formatBps(data?.total_bps ?? 0)}</span>
+            </div>
           </Card>
         </Col>
+
         <Col xs={24} sm={12} lg={6}>
-          <Card hoverable onClick={() => navigate("/cluster")}>
-            <Statistic
-              title="执行节点 (在线 / 总注册)"
-              value={data?.nodes_online ?? 0}
-              suffix={`/ ${data?.nodes_total ?? 0}`}
-              prefix={<ClusterOutlined style={{ color: "#52c41a" }} />}
-            />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              已纳管数据源：{data?.datasource_total ?? 0} 个
-            </Typography.Text>
+          <Card
+            className="rustcdc-kpi-card"
+            styles={{ body: { padding: "16px 18px" } }}
+            style={{ cursor: "pointer" }}
+            onClick={() => navigate("/cluster")}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+              <div>
+                <div style={{ fontSize: 12.5, color: "#64748b", fontWeight: 500 }}>
+                  {t("overview.clusterNodes")}
+                </div>
+                <div style={{ marginTop: 6, display: "flex", alignItems: "baseline", gap: 6 }}>
+                  <span style={{ fontSize: 26, fontWeight: 700, color: "var(--rcdc-text)", lineHeight: 1.1 }}>
+                    {data?.nodes_online ?? 0}
+                  </span>
+                  <span style={{ fontSize: 13, color: "#94a3b8" }}>
+                    {t("overview.onlineOf", { total: data?.nodes_total ?? 0 })}
+                  </span>
+                </div>
+              </div>
+              <div className="rustcdc-kpi-icon" style={{ background: "var(--rcdc-kpi-green-bg)", color: "#16a34a" }}>
+                <ClusterOutlined />
+              </div>
+            </div>
+            <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--rcdc-divider)", fontSize: 12, color: "var(--rcdc-text-muted)", display: "flex", justifyContent: "space-between" }}>
+              <span>{t("overview.managedDatasources")}</span>
+              <span style={{ fontWeight: 600, color: "var(--rcdc-text-strong)" }}>
+                {t("overview.countUnit", { count: data?.datasource_total ?? 0 })}
+              </span>
+            </div>
           </Card>
         </Col>
+
         <Col xs={24} sm={12} lg={6}>
-          <Card hoverable onClick={() => navigate("/alerts")}>
-            <Statistic
-              title="活跃触发告警"
-              value={data?.firing_alerts ?? 0}
-              valueStyle={{ color: (data?.firing_alerts ?? 0) > 0 ? "#cf1322" : "#3f8600" }}
-              prefix={<AlertOutlined />}
-            />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              点击进入独立告警中心处理
-            </Typography.Text>
+          <Card
+            className="rustcdc-kpi-card"
+            styles={{ body: { padding: "16px 18px" } }}
+            style={{ cursor: "pointer" }}
+            onClick={() => navigate("/alerts")}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+              <div>
+                <div style={{ fontSize: 12.5, color: "#64748b", fontWeight: 500 }}>
+                  {t("overview.firingAlerts")}
+                </div>
+                <div style={{ marginTop: 6, display: "flex", alignItems: "baseline", gap: 6 }}>
+                  <span
+                    style={{
+                      fontSize: 26,
+                      fontWeight: 700,
+                      color: firingAlerts > 0 ? "#dc2626" : "#16a34a",
+                      lineHeight: 1.1,
+                    }}
+                  >
+                    {firingAlerts}
+                  </span>
+                  <span style={{ fontSize: 13, color: "#94a3b8" }}>
+                    {firingAlerts > 0 ? t("overview.pendingAlerts") : t("overview.healthyStatus")}
+                  </span>
+                </div>
+              </div>
+              <div
+                className="rustcdc-kpi-icon"
+                style={{
+                  background: firingAlerts > 0 ? "var(--rcdc-kpi-red-bg)" : "var(--rcdc-kpi-green-bg)",
+                  color: firingAlerts > 0 ? "#ef4444" : "#16a34a",
+                }}
+              >
+                <AlertOutlined />
+              </div>
+            </div>
+            <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--rcdc-divider)", fontSize: 12, color: "var(--rcdc-text-muted)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span>{t("overview.goAlertCenter")}</span>
+              <ArrowRightOutlined style={{ fontSize: 11 }} />
+            </div>
           </Card>
         </Col>
       </Row>
 
-      <Row gutter={[16, 16]}>
+      <Row gutter={[14, 14]}>
         <Col xs={24} lg={12}>
-          <Card size="small" title="项目吞吐速率趋势 (RPS & KB/s)">
+          <Card size="small" title={t("overview.throughputChartTitle")}>
             <MetricsChart
-              height={230}
+              height={224}
               timestamps={series.map((s) => s.ts)}
               leftAxisName="RPS"
               rightAxisName="KB/s"
               series={[
                 {
-                  name: "实时吞吐",
-                  unit: "行/s",
+                  name: t("overview.seriesRps"),
+                  unit: t("overview.seriesRpsUnit"),
                   data: series.map((s) => Number((s.rps || 0).toFixed(1))),
-                  color: "#1677ff",
+                  color: "#2563eb",
                   area: true,
                   yAxisIndex: 0,
                 },
                 {
-                  name: "字节带宽",
+                  name: t("overview.seriesBandwidth"),
                   unit: "KB/s",
                   data: series.map((s) => Number(((s.bps || 0) / 1024).toFixed(1))),
-                  color: "#52c41a",
+                  color: "#16a34a",
                   yAxisIndex: 1,
                 },
               ]}
@@ -161,32 +260,32 @@ export const OverviewPage: React.FC = () => {
           </Card>
         </Col>
         <Col xs={24} lg={12}>
-          <Card size="small" title="项目同步延迟与背压趋势">
+          <Card size="small" title={t("overview.lagChartTitle")}>
             <MetricsChart
-              height={230}
+              height={224}
               timestamps={series.map((s) => s.ts)}
-              leftAxisName="延迟(s)"
-              rightAxisName="背压(%)"
+              leftAxisName={t("overview.lagLeftAxis")}
+              rightAxisName={t("overview.lagRightAxis")}
               series={[
                 {
-                  name: "业务延迟",
+                  name: t("overview.seriesBizLag"),
                   unit: "s",
                   data: series.map((s) => Number(((s.business_lag_ms || 0) / 1000).toFixed(1))),
-                  color: "#faad14",
+                  color: "#d97706",
                   yAxisIndex: 0,
                 },
                 {
-                  name: "传输延迟",
+                  name: t("overview.seriesTransportLag"),
                   unit: "s",
                   data: series.map((s) => Number(((s.transport_lag_ms || 0) / 1000).toFixed(1))),
-                  color: "#722ed1",
+                  color: "#7c3aed",
                   yAxisIndex: 0,
                 },
                 {
-                  name: "Worker 背压",
+                  name: t("overview.seriesBackpressure"),
                   unit: "%",
                   data: series.map((s) => Number((s.backpressure_pct || 0).toFixed(1))),
-                  color: "#ff4d4f",
+                  color: "#dc2626",
                   area: true,
                   yAxisIndex: 1,
                 },
@@ -197,16 +296,12 @@ export const OverviewPage: React.FC = () => {
       </Row>
 
       <Card
-        title="实时同步作业健康看板"
+        size="small"
+        title={t("overview.healthBoardTitle")}
         extra={
-          <Space>
-            <Button size="small" icon={<DatabaseOutlined />} onClick={() => navigate("/datasources")}>
-              管理数据源
-            </Button>
-            <Button size="small" type="primary" onClick={() => navigate("/realtime")}>
-              进入实时同步中心
-            </Button>
-          </Space>
+          <Button size="small" type="primary" onClick={() => navigate("/realtime")}>
+            {t("overview.enterRealtime")}
+          </Button>
         }
       >
         <Table
@@ -216,30 +311,41 @@ export const OverviewPage: React.FC = () => {
           dataSource={data?.realtime_tasks || []}
           pagination={false}
           columns={[
-            { title: "任务名称", dataIndex: "name", key: "name" },
             {
-              title: "同步链路",
+              title: t("overview.colTaskName"),
+              dataIndex: "name",
+              key: "name",
+              render: (v: string) => <Typography.Text strong>{v}</Typography.Text>,
+            },
+            {
+              title: t("overview.colPipeline"),
               dataIndex: "direction",
               render: (v: string) => <Tag color="geekblue">{v.toUpperCase()}</Tag>,
             },
             {
-              title: "状态",
+              title: t("overview.colStatus"),
               dataIndex: "status",
-              render: (s: string) => <Tag color={STATUS_COLORS[s] || "default"}>{s}</Tag>,
+              render: (s: string) => {
+                const meta = STATUS_META[s];
+                return <Tag color={meta?.color || "default"}>{meta ? t(meta.labelKey) : s}</Tag>;
+              },
             },
             {
-              title: "实时吞吐 (RPS)",
+              title: t("overview.colRps"),
               dataIndex: "rps",
-              render: (v: number) => `${Math.round(v || 0)} 行/秒`,
+              align: "right",
+              render: (v: number) => `${Math.round(v || 0).toLocaleString()} ${t("overview.rowsPerSec")}`,
             },
             {
-              title: "带宽",
+              title: t("overview.colBandwidth"),
               dataIndex: "bps",
+              align: "right",
               render: (v: number) => formatBps(v || 0),
             },
             {
-              title: "业务延迟",
+              title: t("overview.colBizLag"),
               dataIndex: "business_lag_ms",
+              align: "right",
               render: (ms: number) => {
                 const secs = Math.round((ms || 0) / 1000);
                 return (
@@ -252,6 +358,6 @@ export const OverviewPage: React.FC = () => {
           ]}
         />
       </Card>
-    </Space>
+    </div>
   );
 };

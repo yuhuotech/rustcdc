@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="rustFlow" x1="12" y1="16" x2="52" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="50%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="cdcFlow" x1="52" y1="48" x2="12" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded dark slate container with crisp rim -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#334155" stroke-opacity="0.7" stroke-width="1.5"/>
+
+  <!-- Subtle hexagonal precision ring -->
+  <path d="M32 9.5L51 20.5V43.5L32 54.5L13 43.5V20.5L32 9.5Z" stroke="#38BDF8" stroke-opacity="0.16" stroke-width="1.2"/>
+
+  <!-- Upper Rust-orange real-time ingest stream -->
+  <path
+    d="M15 27.5C16.8 19.6 23.8 14.5 32.2 14.5C39.2 14.5 45.2 18.2 48.2 24"
+    stroke="url(#rustFlow)"
+    stroke-width="4.5"
+    stroke-linecap="round"
+  />
+  <path
+    d="M42.5 23.8L49.2 25.2L48.4 18.3"
+    stroke="url(#rustFlow)"
+    stroke-width="4.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Lower Cyan-blue CDC sink stream -->
+  <path
+    d="M49 36.5C47.2 44.4 40.2 49.5 31.8 49.5C24.8 49.5 18.8 45.8 15.8 40"
+    stroke="url(#cdcFlow)"
+    stroke-width="4.5"
+    stroke-linecap="round"
+  />
+  <path
+    d="M21.5 40.2L14.8 38.8L15.6 45.7"
+    stroke="url(#cdcFlow)"
+    stroke-width="4.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Central high-speed pipeline bridge & data nodes -->
+  <path
+    d="M23 32H41"
+    stroke="#E2E8F0"
+    stroke-width="3.2"
+    stroke-linecap="round"
+    stroke-opacity="0.9"
+  />
+  <circle cx="22.5" cy="32" r="4" fill="#F97316" stroke="#0F172A" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="3" fill="#F8FAFC"/>
+  <circle cx="41.5" cy="32" r="4" fill="#38BDF8" stroke="#0F172A" stroke-width="1.5"/>
+</svg>

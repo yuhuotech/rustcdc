@@ -358,6 +358,8 @@ async fn resnapshot_table(
 
 #[derive(Deserialize, Default)]
 struct ResetCheckpointIn {
+    mode: Option<String>,
+    timestamp_ms: Option<i64>,
     binlog_file: Option<String>,
     binlog_pos: Option<i64>,
     gtid_set: Option<String>,
@@ -374,22 +376,127 @@ async fn reset_checkpoint(
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let st = task.get_str("status")?;
-    if crate::services::orchestrator::is_active_realtime_status(&st) {
-        return Err(ApiError::conflict("请先停止实时任务再重置断点位点"));
+    if crate::services::orchestrator::is_active_realtime_status(&st)
+        || st == "pausing"
+        || st == "recovering"
+    {
+        return Err(ApiError::conflict("请先暂停或停止实时任务再重置断点位点"));
     }
     let body = body.unwrap_or_default();
+    let src_engine = task.get_str("source_engine").unwrap_or_default();
+
+    let (mode, phase, binlog_file, binlog_pos, gtid_set, timestamp_ms) =
+        if let Some(m) = body.mode.as_deref() {
+            match m {
+                "initial" => ("initial".to_string(), "reset".to_string(), None, None, None, None),
+                "latest_offset" => (
+                    "latest_offset".to_string(),
+                    "incremental".to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                "timestamp" => {
+                    let ts = body.timestamp_ms.filter(|v| *v > 0).ok_or_else(|| {
+                        ApiError::unprocessable("请输入有效的毫秒时间戳（> 0 的整数）")
+                    })?;
+                    (
+                        "timestamp".to_string(),
+                        "incremental".to_string(),
+                        None,
+                        None,
+                        None,
+                        Some(ts),
+                    )
+                }
+                "specific_offset" => {
+                    if src_engine != "mysql" {
+                        return Err(ApiError::unprocessable(
+                            "仅 MySQL 源引擎支持按 Binlog File + Position 重置位点",
+                        ));
+                    }
+                    let file = body
+                        .binlog_file
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| ApiError::unprocessable("请输入 Binlog 文件名"))?;
+                    let pos = body.binlog_pos.filter(|v| *v >= 4).ok_or_else(|| {
+                        ApiError::unprocessable("请输入有效的 Binlog Position（>= 4 的整数）")
+                    })?;
+                    (
+                        "specific_offset".to_string(),
+                        "incremental".to_string(),
+                        Some(file),
+                        Some(pos),
+                        None,
+                        None,
+                    )
+                }
+                "gtid" => {
+                    if src_engine != "mysql" {
+                        return Err(ApiError::unprocessable(
+                            "仅 MySQL 源引擎支持按 GTID 集合重置位点",
+                        ));
+                    }
+                    let gtid = body
+                        .gtid_set
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| ApiError::unprocessable("请输入 GTID 集合"))?;
+                    (
+                        "gtid".to_string(),
+                        "incremental".to_string(),
+                        None,
+                        None,
+                        Some(gtid),
+                        None,
+                    )
+                }
+                other => {
+                    return Err(ApiError::unprocessable(format!(
+                        "不支持的位点重置模式: {}",
+                        other
+                    )));
+                }
+            }
+        } else {
+            let phase = body.phase.unwrap_or_else(|| "reset".into());
+            let inferred_mode = if phase == "reset" {
+                "initial"
+            } else if body.gtid_set.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                "gtid"
+            } else if body.binlog_file.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                "specific_offset"
+            } else if body.timestamp_ms.is_some_and(|v| v > 0) {
+                "timestamp"
+            } else {
+                "latest_offset"
+            };
+            (
+                inferred_mode.to_string(),
+                phase,
+                body.binlog_file,
+                body.binlog_pos,
+                body.gtid_set,
+                body.timestamp_ms,
+            )
+        };
+
     let new_tok = task.get_i64("fencing_token")? + 1;
     let now = now_iso();
-    let phase = body.phase.unwrap_or_else(|| "reset".into());
     let cp_json = json!({
         "task_id": id,
         "fencing_token": new_tok,
+        "mode": mode,
         "phase": phase,
         "reset": phase == "reset",
+        "reset_at": now,
+        "timestamp_ms": timestamp_ms,
         "binlog": {
-            "file": body.binlog_file,
-            "pos": body.binlog_pos,
-            "gtid_set": body.gtid_set,
+            "file": binlog_file,
+            "pos": binlog_pos,
+            "gtid_set": gtid_set,
         },
         "tables": {},
         "updated_at": now,
@@ -418,9 +525,9 @@ async fn reset_checkpoint(
                 vec![
                     new_tok.into(),
                     phase.clone().into(),
-                    body.binlog_file.into(),
-                    body.binlog_pos.into(),
-                    body.gtid_set.into(),
+                    binlog_file.into(),
+                    binlog_pos.into(),
+                    gtid_set.into(),
                     serde_json::to_string(&cp_json)?.into(),
                     now.into(),
                     id.into(),
@@ -436,9 +543,9 @@ async fn reset_checkpoint(
                     id.into(),
                     new_tok.into(),
                     phase.clone().into(),
-                    body.binlog_file.into(),
-                    body.binlog_pos.into(),
-                    body.gtid_set.into(),
+                    binlog_file.into(),
+                    binlog_pos.into(),
+                    gtid_set.into(),
                     serde_json::to_string(&cp_json)?.into(),
                     now.into(),
                 ],
@@ -463,11 +570,11 @@ async fn reset_checkpoint(
         "task.reset_checkpoint",
         "task",
         Some(id),
-        json!({ "phase": phase }),
+        json!({ "mode": mode, "phase": phase }),
     )
     .await;
 
-    Ok(Json(json!({ "ok": true, "fencing_token": new_tok })))
+    Ok(Json(json!({ "ok": true, "fencing_token": new_tok, "mode": mode })))
 }
 
 #[derive(Deserialize, Default)]

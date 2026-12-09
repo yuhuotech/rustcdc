@@ -1,3 +1,5 @@
+import { getActiveLocale } from "../i18n/registry";
+
 const ACCESS_KEY = "rustcdc_access_token";
 const REFRESH_KEY = "rustcdc_refresh_token";
 const PROJECT_KEY = "rustcdc_current_project_id";
@@ -77,6 +79,9 @@ export async function apiFetch<T = any>(
   retryOn401 = true,
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
+  if (!headers.has("Accept-Language")) {
+    headers.set("Accept-Language", getActiveLocale());
+  }
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }

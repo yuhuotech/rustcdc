@@ -4,6 +4,7 @@ pub mod auth;
 pub mod cluster;
 pub mod datasources;
 pub mod iam;
+pub mod install;
 pub mod middleware;
 pub mod runs_and_obs;
 pub mod sso;
@@ -35,6 +36,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/grafana-dashboard.json", get(grafana_dashboard))
         .nest("/auth", auth::router())
         .nest("/agent", agent::router())
+        .merge(install::installed_router())
         .merge(iam::router())
         .merge(sso::router())
         .merge(datasources::router())
@@ -74,6 +76,8 @@ async fn openapi_spec() -> impl IntoResponse {
         ("/healthz", json!({ "get": { "summary": "Service health check" } })),
         ("/metrics", json!({ "get": { "summary": "Prometheus granular metrics scrape endpoint (optional Bearer token)" } })),
         ("/api/v1/grafana-dashboard.json", json!({ "get": { "summary": "Download official Grafana dashboard template" } })),
+        ("/api/v1/install/status", json!({ "get": { "summary": "First-boot installation & schema version status" } })),
+        ("/api/v1/system/migrations", json!({ "get": { "summary": "Inspect database dialect, config path, and applied schema migrations" } })),
         ("/api/v1/auth/status", json!({ "get": { "summary": "Initialization status" } })),
         ("/api/v1/auth/login", json!({ "post": { "summary": "Login and issue JWT + Refresh token" } })),
         ("/api/v1/auth/me", json!({ "get": { "summary": "Current user profile and workspace roles" } })),
@@ -317,7 +321,7 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
         .into_response()
 }
 
-async fn serve_embedded_spa(uri: Uri) -> Response {
+pub(crate) async fn serve_embedded_spa(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with("api/") {
         return (

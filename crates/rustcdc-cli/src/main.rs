@@ -4,9 +4,12 @@ use rustcdc_agent::{manager, resolve_runtime_worker_threads, worker};
 use rustcdc_engine::ControlPlaneClient;
 use rustcdc_protocol::NodeMaintenanceRequest;
 use rustcdc_server::{
-    ensure_embedded_agent_credentials, init_app_state, run_server_with_state, ServerConfig,
+    bootstrap::{load_persisted_config, DEFAULT_CONFIG_PATH},
+    ensure_embedded_agent_credentials, init_app_state_with_meta, run_server_with_bootstrap,
+    run_server_with_state, AppState, BootstrapOptions, OnInstalledHook, ServerConfig,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -23,25 +26,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the RustCDC control plane server (with embedded Ant Design web console).
+    /// Start the RustCDC server (auto-enters visual setup wizard on first launch when unconfigured).
     Server {
         #[arg(long, env = "RUSTCDC_LISTEN", default_value = "0.0.0.0:8080")]
         listen: String,
+        /// Path to persisted runtime config file created by the visual installation wizard.
+        #[arg(long, env = "RUSTCDC_CONFIG_PATH", default_value = DEFAULT_CONFIG_PATH)]
+        config: PathBuf,
         /// Metadata database URL: sqlite://..., postgres://..., or mysql://...
-        #[arg(long, env = "RUSTCDC_DATABASE_URL", default_value = "sqlite://./rustcdc.db")]
-        db: String,
+        /// When omitted and `--config` does not exist yet, starts in first-boot visual installer mode.
+        #[arg(long, env = "RUSTCDC_DATABASE_URL")]
+        db: Option<String>,
         /// Master key for AES-256-GCM secret encryption & JWT signing (change in production!)
-        #[arg(
-            long,
-            env = "RUSTCDC_MASTER_KEY",
-            default_value = "rustcdc-dev-master-key-change-me-in-production"
-        )]
-        master_key: String,
+        #[arg(long, env = "RUSTCDC_MASTER_KEY")]
+        master_key: Option<String>,
         /// Public base URL agents use to call back into this server.
-        #[arg(long, env = "RUSTCDC_PUBLIC_URL", default_value = "http://127.0.0.1:8080")]
-        public_url: String,
-        #[arg(long, env = "RUSTCDC_WAL_DIR", default_value = "./wal")]
-        wal_dir: PathBuf,
+        #[arg(long, env = "RUSTCDC_PUBLIC_URL")]
+        public_url: Option<String>,
+        #[arg(long, env = "RUSTCDC_WAL_DIR")]
+        wal_dir: Option<PathBuf>,
         /// Also start an embedded local agent daemon for single-binary All-in-One mode.
         #[arg(long, env = "RUSTCDC_EMBEDDED_AGENT", default_value_t = false)]
         embedded_agent: bool,
@@ -55,8 +58,10 @@ enum Commands {
     },
     /// Run metadata database migrations and exit.
     Migrate {
-        #[arg(long, env = "RUSTCDC_DATABASE_URL", default_value = "sqlite://./rustcdc.db")]
-        db: String,
+        #[arg(long, env = "RUSTCDC_CONFIG_PATH", default_value = DEFAULT_CONFIG_PATH)]
+        config: PathBuf,
+        #[arg(long, env = "RUSTCDC_DATABASE_URL")]
+        db: Option<String>,
     },
     /// Safely re-encrypt all stored datasource/node/alert/SSO credentials under a new master key.
     RotateMasterKey {
@@ -141,6 +146,7 @@ fn main() -> Result<()> {
         match cli.command {
             Commands::Server {
                 listen,
+                config,
                 db,
                 master_key,
                 public_url,
@@ -156,57 +162,131 @@ fn main() -> Result<()> {
                     let _ = shutdown_tx.send(true);
                 });
 
-                let cfg = ServerConfig {
-                    listen_addr: listen.clone(),
-                    database_url: db,
-                    master_key,
-                    public_api_url: public_url.clone(),
-                    wal_dir: wal_dir.to_string_lossy().to_string(),
-                    bootstrap_admin_user: admin_user,
-                    bootstrap_admin_pass: admin_pass,
-                    metrics_token,
-                };
-                let state = init_app_state(&cfg).await?;
-
-                if embedded_agent {
-                    let (node_key, node_secret) = ensure_embedded_agent_credentials(&state).await?;
-                    let local_url = normalize_local_agent_url(&listen, &public_url);
-                    let agent_shutdown = shutdown_rx.clone();
-                    let agent_wal = wal_dir.clone();
-                    tokio::spawn(async move {
-                        // Brief delay so listener binds before first heartbeat
-                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                        tracing::info!(
-                            "Starting embedded local agent (node_key={}, api={})",
-                            node_key,
-                            local_url
-                        );
-                        if let Err(e) = manager::run_manager_with_shutdown(
-                            manager::ManagerConfig {
-                                api_url: local_url,
-                                node_key,
-                                node_secret,
-                                max_slots: 16,
-                                wal_dir: agent_wal,
-                                heartbeat_interval_secs: 5,
-                            },
-                            agent_shutdown,
-                        )
-                        .await
-                        {
-                            tracing::error!("Embedded agent exited with error: {}", e);
-                        }
+                // Priority 1: explicit --db / RUSTCDC_DATABASE_URL
+                // Priority 2: existing persisted config file (--config / RUSTCDC_CONFIG_PATH) -> auto-migrates on upgrade
+                // Priority 3: first-boot visual installation wizard mode -> hot-switches live after completion
+                if let Some(explicit_db) = db.filter(|s| !s.trim().is_empty()) {
+                    let resolved_public_url =
+                        public_url.unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+                    let resolved_wal = wal_dir.unwrap_or_else(|| PathBuf::from("./wal"));
+                    let resolved_key = master_key.unwrap_or_else(|| {
+                        "rustcdc-dev-master-key-change-me-in-production".to_string()
                     });
+                    let cfg = ServerConfig {
+                        listen_addr: listen.clone(),
+                        database_url: explicit_db,
+                        master_key: resolved_key,
+                        public_api_url: resolved_public_url.clone(),
+                        wal_dir: resolved_wal.to_string_lossy().to_string(),
+                        bootstrap_admin_user: admin_user,
+                        bootstrap_admin_pass: admin_pass,
+                        metrics_token,
+                    };
+                    let state = init_app_state_with_meta(&cfg, None, embedded_agent).await?;
+                    if embedded_agent {
+                        spawn_embedded_agent(
+                            state.clone(),
+                            listen.clone(),
+                            resolved_public_url,
+                            resolved_wal,
+                            shutdown_rx.clone(),
+                        )
+                        .await?;
+                    }
+                    return run_server_with_state(state, &listen, shutdown_rx).await;
                 }
 
-                run_server_with_state(state, &listen, shutdown_rx).await
+                if let Some(saved) = load_persisted_config(&config)? {
+                    tracing::info!(
+                        "Loaded persisted configuration from {} (dialect={})",
+                        config.display(),
+                        saved.db_dialect
+                    );
+                    let resolved_public_url = public_url.unwrap_or(saved.public_url);
+                    let resolved_wal = wal_dir.unwrap_or_else(|| PathBuf::from(saved.wal_dir));
+                    let resolved_key = master_key.unwrap_or(saved.master_key);
+                    let effective_embedded = embedded_agent || saved.embedded_agent;
+                    let effective_metrics_token = metrics_token.or(saved.metrics_token);
+                    let cfg = ServerConfig {
+                        listen_addr: listen.clone(),
+                        database_url: saved.database_url,
+                        master_key: resolved_key,
+                        public_api_url: resolved_public_url.clone(),
+                        wal_dir: resolved_wal.to_string_lossy().to_string(),
+                        bootstrap_admin_user: admin_user,
+                        bootstrap_admin_pass: admin_pass,
+                        metrics_token: effective_metrics_token,
+                    };
+                    let state =
+                        init_app_state_with_meta(&cfg, Some(config), effective_embedded).await?;
+                    if effective_embedded {
+                        spawn_embedded_agent(
+                            state.clone(),
+                            listen.clone(),
+                            resolved_public_url,
+                            resolved_wal,
+                            shutdown_rx.clone(),
+                        )
+                        .await?;
+                    }
+                    return run_server_with_state(state, &listen, shutdown_rx).await;
+                }
+
+                // First launch detected: start visual installation wizard and hot-switch once complete
+                let default_public =
+                    public_url.unwrap_or_else(|| format!("http://{}", listen.replace("0.0.0.0", "127.0.0.1")));
+                let default_wal = wal_dir
+                    .unwrap_or_else(|| PathBuf::from("./wal"))
+                    .to_string_lossy()
+                    .to_string();
+                let listen_for_hook = listen.clone();
+                let on_installed: OnInstalledHook = Arc::new(move |state, persisted, rx| {
+                    let listen_addr = listen_for_hook.clone();
+                    Box::pin(async move {
+                        if persisted.embedded_agent {
+                            if let Err(e) = spawn_embedded_agent(
+                                state,
+                                listen_addr,
+                                persisted.public_url,
+                                PathBuf::from(persisted.wal_dir),
+                                rx,
+                            )
+                            .await
+                            {
+                                tracing::error!("Failed to launch embedded agent after installation: {}", e);
+                            }
+                        }
+                    })
+                });
+
+                run_server_with_bootstrap(
+                    BootstrapOptions {
+                        listen_addr: listen,
+                        config_path: config,
+                        default_public_url: default_public,
+                        default_wal_dir: default_wal,
+                        default_embedded_agent: true,
+                    },
+                    shutdown_rx,
+                    Some(on_installed),
+                )
+                .await
             }
-            Commands::Migrate { db } => {
-                let meta = rustcdc_server::db::MetaDb::connect(&db).await?;
-                meta.run_migrations().await?;
+            Commands::Migrate { config, db } => {
+                let db_url = if let Some(explicit) = db.filter(|s| !s.trim().is_empty()) {
+                    explicit
+                } else if let Some(saved) = load_persisted_config(&config)? {
+                    saved.database_url
+                } else {
+                    "sqlite://./rustcdc.db".to_string()
+                };
+                let meta = rustcdc_server::db::MetaDb::connect(&db_url).await?;
+                let report = meta.run_migrations().await?;
                 println!(
-                    "OK: migrations applied cleanly (dialect={})",
-                    meta.dialect().as_str()
+                    "OK: migrations complete (dialect={}, newly_applied={:?}, current_version={})",
+                    report.dialect,
+                    report.newly_applied,
+                    report.current_version.as_deref().unwrap_or("none")
                 );
                 Ok(())
             }
@@ -365,6 +445,41 @@ fn validate_task_file(path: &PathBuf) -> Result<()> {
     }
 
     println!("OK: {} 校验通过 [{}]", path.display(), checks.join("; "));
+    Ok(())
+}
+
+async fn spawn_embedded_agent(
+    state: AppState,
+    listen: String,
+    public_url: String,
+    wal_dir: PathBuf,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let (node_key, node_secret) = ensure_embedded_agent_credentials(&state).await?;
+    let local_url = normalize_local_agent_url(&listen, &public_url);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        tracing::info!(
+            "Starting embedded local agent (node_key={}, api={})",
+            node_key,
+            local_url
+        );
+        if let Err(e) = manager::run_manager_with_shutdown(
+            manager::ManagerConfig {
+                api_url: local_url,
+                node_key,
+                node_secret,
+                max_slots: 16,
+                wal_dir,
+                heartbeat_interval_secs: 5,
+            },
+            shutdown_rx,
+        )
+        .await
+        {
+            tracing::error!("Embedded agent exited with error: {}", e);
+        }
+    });
     Ok(())
 }
 

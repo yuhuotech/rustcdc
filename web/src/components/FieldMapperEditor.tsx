@@ -809,8 +809,8 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
             flexWrap: "wrap",
             gap: 8,
             padding: "6px 10px",
-            background: "#fafafa",
-            border: "1px solid #f0f0f0",
+            background: "var(--rcdc-surface-muted)",
+            border: "1px solid var(--rcdc-border)",
             borderRadius: 6,
             fontSize: 12,
           }}

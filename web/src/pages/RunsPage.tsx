@@ -21,10 +21,12 @@ import {
 } from "antd";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { useI18n } from "../i18n";
 import { subscribeRunLogsStream, type StreamLogItem } from "../utils/sseLogs";
 
 export const RunsPage: React.FC = () => {
   const { currentProjectId } = useAuth();
+  const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [runs, setRuns] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
@@ -60,11 +62,11 @@ export const RunsPage: React.FC = () => {
       const res = await api.get(`/api/v1/projects/${currentProjectId}/runs?${qs.toString()}`);
       setRuns(res.items || []);
     } catch (e: any) {
-      message.error(e.message || "加载运行记录失败");
+      message.error(e.message || t("runs.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, [currentProjectId, statusFilter, message]);
+  }, [currentProjectId, statusFilter, message, t]);
 
   useEffect(() => {
     load();
@@ -115,7 +117,7 @@ export const RunsPage: React.FC = () => {
         }, 30);
       },
       onError: (err) => {
-        message.warning(`SSE 日志流已断开: ${err.message}`);
+        message.warning(t("runs.sseDisconnected", { msg: err.message }));
         setLiveTail(false);
       },
       onEnd: () => setLiveTail(false),
@@ -125,45 +127,43 @@ export const RunsPage: React.FC = () => {
   }, [logOpen, liveTail, curRun?.id, currentProjectId, logLevel, logKw]);
 
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Card>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <Space>
-            <Typography.Title level={4} style={{ margin: 0 }}>
-              运行实例与日志中心
-            </Typography.Title>
+    <div className="rustcdc-page">
+      <Card styles={{ body: { padding: "14px 18px" } }}>
+        <div className="rustcdc-toolbar">
+          <Space size={8}>
             <Select
               allowClear
-              placeholder="按状态筛选"
-              style={{ width: 160 }}
+              placeholder={t("runs.filterStatus")}
+              style={{ width: 175 }}
               value={statusFilter || undefined}
               onChange={(v) => setStatusFilter(v || "")}
               options={[
-                { value: "running_incremental", label: "实时增量中" },
-                { value: "running_snapshot", label: "全量快照中" },
-                { value: "starting", label: "启动中" },
-                { value: "success", label: "成功" },
-                { value: "failed", label: "失败" },
-                { value: "retry_waiting", label: "等待重试" },
-                { value: "stopped", label: "已停止" },
+                { value: "running_incremental", label: t("runs.statusIncremental") },
+                { value: "running_snapshot", label: t("runs.statusSnapshot") },
+                { value: "starting", label: t("runs.statusStarting") },
+                { value: "success", label: t("runs.statusSuccess") },
+                { value: "failed", label: t("runs.statusFailed") },
+                { value: "retry_waiting", label: t("runs.statusRetryWaiting") },
+                { value: "stopped", label: t("runs.statusStopped") },
               ]}
             />
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {t("runs.totalCount", { count: runs.length })}
+            </Typography.Text>
           </Space>
-          <Button icon={<ReloadOutlined />} onClick={load}>
-            刷新
+          <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
+            {t("common.refresh")}
           </Button>
         </div>
-      </Card>
 
-      <Card>
         <Table
           rowKey="id"
           loading={loading}
           dataSource={runs}
           columns={[
-            { title: "Run ID", dataIndex: "id", width: 80 },
+            { title: t("runs.colRunId"), dataIndex: "id", width: 80 },
             {
-              title: "所属任务",
+              title: t("runs.colTask"),
               render: (_: any, r: any) => (
                 <Space>
                   <Tag color={r.sync_mode === "realtime" ? "blue" : "purple"}>{r.sync_mode}</Tag>
@@ -171,10 +171,10 @@ export const RunsPage: React.FC = () => {
                 </Space>
               ),
             },
-            { title: "触发类型", dataIndex: "run_type" },
-            { title: "业务日期", dataIndex: "biz_date", render: (v: string) => v || "-" },
+            { title: t("runs.colTriggerType"), dataIndex: "run_type" },
+            { title: t("runs.colBizDate"), dataIndex: "biz_date", render: (v: string) => v || "-" },
             {
-              title: "状态",
+              title: t("common.status"),
               dataIndex: "status",
               render: (s: string) => (
                 <Tag
@@ -191,16 +191,20 @@ export const RunsPage: React.FC = () => {
               ),
             },
             {
-              title: "读写统计",
+              title: t("runs.colStats"),
               render: (_: any, r: any) => (
                 <span>
-                  读 {r.rows_read} / 写 {r.rows_written} / 脏 {r.dirty_rows}
+                  {t("runs.statsFormat", {
+                    read: r.rows_read,
+                    written: r.rows_written,
+                    dirty: r.dirty_rows,
+                  })}
                 </span>
               ),
             },
-            { title: "开始时间", dataIndex: "started_at", width: 185 },
+            { title: t("runs.colStartedAt"), dataIndex: "started_at", width: 185 },
             {
-              title: "操作",
+              title: t("common.actions"),
               width: 220,
               render: (_: any, r: any) => (
                 <Space size={4}>
@@ -213,7 +217,7 @@ export const RunsPage: React.FC = () => {
                       setLogOpen(true);
                     }}
                   >
-                    日志
+                    {t("common.logs")}
                   </Button>
                   {["pending", "starting", "running", "running_snapshot", "running_incremental"].includes(
                     r.status,
@@ -224,11 +228,11 @@ export const RunsPage: React.FC = () => {
                       icon={<StopOutlined />}
                       onClick={async () => {
                         await api.post(`/api/v1/projects/${currentProjectId}/runs/${r.id}/stop`);
-                        message.success("已下发终止指令");
+                        message.success(t("runs.stopSuccess"));
                         load();
                       }}
                     >
-                      终止
+                      {t("runs.stopBtn")}
                     </Button>
                   )}
                   {r.sync_mode === "offline" && (
@@ -238,14 +242,14 @@ export const RunsPage: React.FC = () => {
                       onClick={async () => {
                         try {
                           await api.post(`/api/v1/projects/${currentProjectId}/runs/${r.id}/retry`);
-                          message.success("已发起重跑");
+                          message.success(t("runs.retrySuccess"));
                           load();
                         } catch (e: any) {
                           message.error(e.message);
                         }
                       }}
                     >
-                      重跑
+                      {t("runs.retryBtn")}
                     </Button>
                   )}
                 </Space>
@@ -256,26 +260,26 @@ export const RunsPage: React.FC = () => {
       </Card>
 
       <Drawer
-        title={`运行日志 - Run #${curRun?.id || ""} (${curRun?.task_name || ""})`}
+        title={t("runs.drawerTitle", { id: curRun?.id || "", name: curRun?.task_name || "" })}
         open={logOpen}
         onClose={() => {
           stopStream();
           setLiveTail(false);
           setLogOpen(false);
         }}
-        width={920}
+        width="50vw"
       >
         <Space style={{ marginBottom: 12 }} wrap>
           <Select
             allowClear
-            placeholder="日志级别"
+            placeholder={t("runs.logLevelPlaceholder")}
             style={{ width: 130 }}
             value={logLevel || undefined}
             onChange={(v) => setLogLevel(v || "")}
             options={["DEBUG", "INFO", "WARN", "ERROR"].map((l) => ({ value: l, label: l }))}
           />
           <Input.Search
-            placeholder="关键字检索"
+            placeholder={t("runs.logSearchPlaceholder")}
             style={{ width: 240 }}
             value={logKw}
             onChange={(e) => setLogKw(e.target.value)}
@@ -283,7 +287,7 @@ export const RunsPage: React.FC = () => {
             allowClear
           />
           <Button icon={<ReloadOutlined />} onClick={() => curRun && loadLogs(curRun)}>
-            刷新日志
+            {t("runs.refreshLogs")}
           </Button>
           <Button
             icon={<DownloadOutlined />}
@@ -301,26 +305,35 @@ export const RunsPage: React.FC = () => {
               URL.revokeObjectURL(url);
             }}
           >
-            下载日志
+            {t("runs.downloadLogs")}
           </Button>
           <Space size={6}>
             <Switch checked={liveTail} onChange={(c) => setLiveTail(c)} />
             <Typography.Text>
-              SSE 实时追踪 {liveTail && <Tag color="processing">LIVE</Tag>}
+              {t("runs.sseLiveTail")} {liveTail && <Tag color="processing">LIVE</Tag>}
             </Typography.Text>
           </Space>
         </Space>
         {curRun?.error_summary && (
-          <Card size="small" style={{ marginBottom: 12, borderColor: "#ffccc7", background: "#fff2f0" }}>
-            <Typography.Text type="danger">错误摘要：{curRun.error_summary}</Typography.Text>
+          <Card
+            size="small"
+            style={{
+              marginBottom: 12,
+              borderColor: "var(--rcdc-danger-border)",
+              background: "var(--rcdc-danger-bg)",
+            }}
+          >
+            <Typography.Text type="danger">
+              {t("runs.errorSummary", { msg: curRun.error_summary })}
+            </Typography.Text>
           </Card>
         )}
         <div ref={logBoxRef} className="code-block" style={{ maxHeight: "70vh", overflowY: "auto" }}>
           {logs.length === 0
-            ? "暂无日志记录"
+            ? t("runs.emptyLogs")
             : logs.map((l) => `[${l.logged_at}] [${l.level}] ${l.message}`).join("\n")}
         </div>
       </Drawer>
-    </Space>
+    </div>
   );
 };

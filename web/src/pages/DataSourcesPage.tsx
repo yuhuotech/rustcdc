@@ -6,13 +6,14 @@ import {
   Card,
   Col,
   Collapse,
+  Divider,
   Drawer,
+  Dropdown,
   Form,
   Input,
   InputNumber,
   List,
   Modal,
-  Popconfirm,
   Row,
   Select,
   Space,
@@ -24,14 +25,12 @@ import {
   Typography,
 } from "antd";
 import {
-  ApiOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
   CloudServerOutlined,
   DeleteOutlined,
   DownloadOutlined,
-  EditOutlined,
-  EyeOutlined,
+  EllipsisOutlined,
   PlusOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
@@ -40,6 +39,8 @@ import {
 } from "@ant-design/icons";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { useTabs } from "../context/TabsContext";
+import { useI18n } from "../i18n";
 
 const ENGINE_OPTIONS = [
   { value: "mysql", label: "MySQL / MariaDB / TiDB", defaultPort: 3306 },
@@ -94,7 +95,9 @@ function buildExtraConfigFromForm(engine: string, vals: any, baseExtra: Record<s
 
 export const DataSourcesPage: React.FC = () => {
   const { currentProjectId } = useAuth();
-  const { message } = AntdApp.useApp();
+  const { notifyDataChanged } = useTabs();
+  const { t } = useI18n();
+  const { message, modal } = AntdApp.useApp();
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [engineFilter, setEngineFilter] = useState<string>("");
@@ -259,6 +262,7 @@ export const DataSourcesPage: React.FC = () => {
         message.success("数据源已创建");
       }
       setModalOpen(false);
+      notifyDataChanged("datasources");
       load();
     } catch (e: any) {
       message.error(e.message || "保存失败");
@@ -389,6 +393,7 @@ export const DataSourcesPage: React.FC = () => {
       );
       setImportOpen(false);
       setImportText("");
+      notifyDataChanged("datasources");
       load();
     } catch (e: any) {
       message.error(e.message || "导入失败");
@@ -475,7 +480,10 @@ export const DataSourcesPage: React.FC = () => {
     switch (selectedEngine) {
       case "mysql":
         return (
-          <Card size="small" title="MySQL / MariaDB / TiDB 专属参数" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">MySQL / MariaDB / TiDB 专属参数</span>
+            </div>
             <Row gutter={12}>
               <Col span={12}>
                 <Form.Item name="ex_charset" label="连接字符集">
@@ -483,16 +491,19 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item name="ex_server_id" label="默认 Binlog server_id（可选）">
+                <Form.Item name="ex_server_id" label="默认 Binlog server_id" tooltip="留空时系统自动分配">
                   <InputNumber style={{ width: "100%" }} placeholder="留空自动分配" />
                 </Form.Item>
               </Col>
             </Row>
-          </Card>
+          </div>
         );
       case "doris":
         return (
-          <Card size="small" title="Apache Doris / StarRocks 专属参数" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">Apache Doris / StarRocks 专属参数</span>
+            </div>
             <Row gutter={12}>
               <Col span={10}>
                 <Form.Item name="ex_stream_load_format" label="Stream Load 格式">
@@ -505,16 +516,19 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
               <Col span={14}>
-                <Form.Item name="ex_be_http_hosts" label="BE HTTP 直连地址（可选，逗号分隔）">
+                <Form.Item name="ex_be_http_hosts" label="BE HTTP 直连地址" tooltip="多个节点逗号分隔，可选">
                   <Input placeholder="例如：10.0.0.11:8040,10.0.0.12:8040" />
                 </Form.Item>
               </Col>
             </Row>
-          </Card>
+          </div>
         );
       case "postgres":
         return (
-          <Card size="small" title="PostgreSQL 逻辑复制与增量参数" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">PostgreSQL 逻辑复制与增量参数</span>
+            </div>
             <Row gutter={12}>
               <Col span={12}>
                 <Form.Item name="ex_cdc_mode" label="实时 CDC 模式">
@@ -532,24 +546,27 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item name="ex_publication_name" label="发布名称 (publication_name)">
-                  <Input placeholder="例如：rustcdc_pub_all（留空自动创建）" />
+                <Form.Item name="ex_publication_name" label="发布名称 (publication_name)" tooltip="留空时由系统自动创建">
+                  <Input placeholder="例如：rustcdc_pub_all" />
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item name="ex_watermark_column" label="水位线列名（仅轮询模式）">
+                <Form.Item name="ex_watermark_column" label="水位线列名" tooltip="仅在游标轮询模式下生效">
                   <Input placeholder="例如：updated_at" />
                 </Form.Item>
               </Col>
             </Row>
-          </Card>
+          </div>
         );
       case "elasticsearch":
         return (
-          <Card size="small" title="Elasticsearch / OpenSearch 专属参数" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">Elasticsearch / OpenSearch 专属参数</span>
+            </div>
             <Row gutter={12}>
               <Col span={8}>
-                <Form.Item name="protocol" label="协议">
+                <Form.Item name="protocol" label="通信协议">
                   <Select
                     allowClear
                     options={[
@@ -565,30 +582,45 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
               <Col span={8}>
-                <Form.Item name="ex_api_key" label="API Key（可选）">
+                <Form.Item name="ex_api_key" label="API Key" tooltip="可选，使用 AES-256-GCM 加密存储">
                   <Input.Password placeholder="加密存储" />
                 </Form.Item>
               </Col>
-              <Col span={24}>
-                <Form.Item
-                  name="ex_partial_update"
-                  label="UPDATE 事件使用 ES 局部更新（update + doc_as_upsert，避免覆盖未同步字段）"
-                  valuePropName="checked"
-                  style={{ marginBottom: 0 }}
-                >
-                  <Switch />
-                </Form.Item>
-              </Col>
             </Row>
-          </Card>
+            <div className="rustcdc-switch-row">
+              <div>
+                <Typography.Text strong style={{ fontSize: 12.5 }}>启用 ES 局部更新 (Partial Update)</Typography.Text>
+                <div style={{ fontSize: 12, color: "#64748b" }}>UPDATE 事件走 update + doc_as_upsert，避免覆盖未同步字段</div>
+              </div>
+              <Form.Item name="ex_partial_update" valuePropName="checked" noStyle>
+                <Switch size="small" />
+              </Form.Item>
+            </div>
+          </div>
         );
       case "kafka":
         return (
-          <Card size="small" title="Kafka / Redpanda / CKafka 专属参数" style={{ marginBottom: 16 }}>
-            <Form.Item name="ex_brokers" label="Bootstrap Brokers（多节点逗号分隔，留空使用上方主机:端口）">
-              <Input placeholder="10.0.0.1:9092,10.0.0.2:9092,10.0.0.3:9092" />
-            </Form.Item>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">Kafka / Redpanda / CKafka 专属参数</span>
+            </div>
             <Row gutter={12}>
+              <Col span={15}>
+                <Form.Item name="ex_brokers" label="Bootstrap Brokers" tooltip="多节点逗号分隔，留空时复用上方主机:端口">
+                  <Input placeholder="10.0.0.1:9092,10.0.0.2:9092" />
+                </Form.Item>
+              </Col>
+              <Col span={9}>
+                <Form.Item name="ex_codec" label="消息序列化格式 (Codec)">
+                  <Select
+                    options={[
+                      { value: "json", label: "Flat JSON" },
+                      { value: "debezium_json", label: "Debezium Envelope JSON" },
+                      { value: "canal_json", label: "Canal JSON" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
               <Col span={8}>
                 <Form.Item name="ex_sasl_mechanism" label="SASL 认证机制">
                   <Select
@@ -613,27 +645,21 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
             </Row>
-            <Form.Item name="ex_codec" label="消息序列化协议 (Codec)">
-              <Select
-                options={[
-                  { value: "json", label: "Flat JSON" },
-                  { value: "debezium_json", label: "Debezium CDC Envelope JSON" },
-                  { value: "canal_json", label: "Canal JSON" },
-                ]}
-              />
-            </Form.Item>
-          </Card>
+          </div>
         );
       case "mongodb":
         return (
-          <Card size="small" title="MongoDB 专属参数" style={{ marginBottom: 16 }}>
-            <Form.Item name="ex_mongo_uri" label="完整 Connection URI（可选，填写后优先于 Host/Port）">
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">MongoDB 专属参数</span>
+            </div>
+            <Form.Item name="ex_mongo_uri" label="完整 Connection URI" tooltip="可选，填写后优先于 Host/Port 配置">
               <Input placeholder="mongodb://user:pass@host1:27017,host2:27017/?replicaSet=rs0" />
             </Form.Item>
             <Row gutter={12}>
               <Col span={12}>
-                <Form.Item name="ex_replica_set" label="副本集名称 (replicaSet)">
-                  <Input placeholder="rs0（开启 Change Streams 必需）" />
+                <Form.Item name="ex_replica_set" label="副本集名称 (replicaSet)" tooltip="开启 Change Streams 实时同步必需">
+                  <Input placeholder="例如：rs0" />
                 </Form.Item>
               </Col>
               <Col span={12}>
@@ -642,15 +668,18 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
             </Row>
-          </Card>
+          </div>
         );
       case "cos":
         return (
-          <Card size="small" title="S3 / 腾讯云 COS / MinIO 专属参数" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">S3 / 腾讯云 COS / MinIO 专属参数</span>
+            </div>
             <Row gutter={12}>
               <Col span={8}>
                 <Form.Item name="ex_region" label="Region 区域">
-                  <Input placeholder="ap-guangzhou / us-east-1" />
+                  <Input placeholder="ap-guangzhou" />
                 </Form.Item>
               </Col>
               <Col span={8}>
@@ -670,14 +699,23 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
             </Row>
-            <Form.Item name="ex_path_style" label="强制 Path-Style 访问（MinIO 推荐开启）" valuePropName="checked">
-              <Switch />
-            </Form.Item>
-          </Card>
+            <div className="rustcdc-switch-row">
+              <div>
+                <Typography.Text strong style={{ fontSize: 12.5 }}>强制 Path-Style 访问</Typography.Text>
+                <div style={{ fontSize: 12, color: "#64748b" }}>对接私有 MinIO 或无泛域名解析的对象存储时建议开启</div>
+              </div>
+              <Form.Item name="ex_path_style" valuePropName="checked" noStyle>
+                <Switch size="small" />
+              </Form.Item>
+            </div>
+          </div>
         );
       case "redis":
         return (
-          <Card size="small" title="Redis 写入模板与数据结构" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">Redis 写入模板与数据结构</span>
+            </div>
             <Row gutter={12}>
               <Col span={6}>
                 <Form.Item name="ex_db" label="逻辑库 DB">
@@ -706,11 +744,14 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
             </Row>
-          </Card>
+          </div>
         );
       case "clickhouse":
         return (
-          <Card size="small" title="ClickHouse HTTP 数仓参数" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">ClickHouse HTTP 数仓参数</span>
+            </div>
             <Row gutter={12}>
               <Col span={8}>
                 <Form.Item name="protocol" label="HTTP 协议">
@@ -728,46 +769,53 @@ export const DataSourcesPage: React.FC = () => {
                 <Form.Item name="ex_table_engine" label="自动建表引擎">
                   <Select
                     options={[
-                      { value: "ReplacingMergeTree", label: "ReplacingMergeTree (推荐 CDC)" },
-                      { value: "MergeTree", label: "MergeTree (追加分析)" },
+                      { value: "ReplacingMergeTree", label: "ReplacingMergeTree (推荐)" },
+                      { value: "MergeTree", label: "MergeTree (追加)" },
                     ]}
                   />
                 </Form.Item>
               </Col>
               <Col span={8}>
-                <Form.Item name="ex_compress" label="GZIP 压缩写入" valuePropName="checked">
-                  <Switch />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="ex_cluster_name" label="分布式集群名 (ON CLUSTER，可选)">
+                <Form.Item name="ex_cluster_name" label="集群名 (ON CLUSTER)" tooltip="分布式表 DDL 时填写，可选">
                   <Input placeholder="例如：default_cluster" />
                 </Form.Item>
               </Col>
-              <Col span={8}>
-                <Form.Item name="ex_soft_delete_column" label="软删标记列（可选，如 _is_deleted）">
-                  <Input placeholder="DELETE 走高频追加写" />
+              <Col span={12}>
+                <Form.Item name="ex_soft_delete_column" label="软删标记列" tooltip="例如 _is_deleted，开启后 DELETE 走高频追加写">
+                  <Input placeholder="例如：_is_deleted" />
                 </Form.Item>
               </Col>
-              <Col span={8}>
-                <Form.Item name="ex_watermark_column" label="增量水位线列（作为源端时）">
+              <Col span={12}>
+                <Form.Item name="ex_watermark_column" label="增量水位线列" tooltip="作为源端增量拉取时使用">
                   <Input placeholder="例如：updated_at" />
                 </Form.Item>
               </Col>
             </Row>
-          </Card>
+            <div className="rustcdc-switch-row">
+              <div>
+                <Typography.Text strong style={{ fontSize: 12.5 }}>启用 GZIP 压缩写入</Typography.Text>
+                <div style={{ fontSize: 12, color: "#64748b" }}>大批量导入时显著降低网络带宽占用</div>
+              </div>
+              <Form.Item name="ex_compress" valuePropName="checked" noStyle>
+                <Switch size="small" />
+              </Form.Item>
+            </div>
+          </div>
         );
       case "hdfs":
         return (
-          <Card size="small" title="Apache HDFS / Hive (WebHDFS / HttpFS) 参数" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">Apache HDFS / Hive (WebHDFS / HttpFS) 参数</span>
+            </div>
             <Row gutter={12}>
               <Col span={8}>
-                <Form.Item name="protocol" label="协议">
+                <Form.Item name="protocol" label="通信协议">
                   <Select
                     allowClear
                     placeholder="http"
                     options={[
-                      { value: "http", label: "HTTP (WebHDFS 9870)" },
+                      { value: "http", label: "HTTP (9870)" },
                       { value: "https", label: "HTTPS (SWebHDFS)" },
                     ]}
                   />
@@ -790,7 +838,7 @@ export const DataSourcesPage: React.FC = () => {
                   <Select
                     options={[
                       { value: "simple", label: "Simple (user.name)" },
-                      { value: "token", label: "Bearer Token (密码框填 Token)" },
+                      { value: "token", label: "Bearer Token" },
                     ]}
                   />
                 </Form.Item>
@@ -801,43 +849,50 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item name="ex_namenode_ha_hosts" label="备用 NameNode HA 地址（可选，逗号分隔）">
+                <Form.Item name="ex_namenode_ha_hosts" label="备用 NameNode HA" tooltip="多个地址逗号分隔">
                   <Input placeholder="nn2.internal:9870" />
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item name="ex_partition_path" label="写入分区子路径模板（可选）">
+                <Form.Item name="ex_partition_path" label="写入分区子路径模板">
                   <Input placeholder="例如：dt={{date}}" />
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item name="ex_datanode_host_override" label="DataNode 跳转地址覆写（跨网段可选）">
+                <Form.Item name="ex_datanode_host_override" label="DataNode 跳转覆写" tooltip="跨网段访问时可覆写 DataNode 地址">
                   <Input placeholder="例如：10.0.0.20:9864" />
                 </Form.Item>
               </Col>
+            </Row>
+            <Row gutter={12}>
               <Col span={12}>
-                <Form.Item name="ex_hive_style" label="Hive 目录风格 (*.db)" valuePropName="checked">
-                  <Switch />
-                </Form.Item>
+                <div className="rustcdc-switch-row">
+                  <Typography.Text style={{ fontSize: 12.5, fontWeight: 500 }}>Hive 目录风格 (*.db)</Typography.Text>
+                  <Form.Item name="ex_hive_style" valuePropName="checked" noStyle>
+                    <Switch size="small" />
+                  </Form.Item>
+                </div>
               </Col>
               <Col span={12}>
-                <Form.Item
-                  name="ex_parse_hive_partitions"
-                  label="自动解析 Hive 分区列 (k=v)"
-                  valuePropName="checked"
-                >
-                  <Switch />
-                </Form.Item>
+                <div className="rustcdc-switch-row">
+                  <Typography.Text style={{ fontSize: 12.5, fontWeight: 500 }}>自动解析 Hive 分区列</Typography.Text>
+                  <Form.Item name="ex_parse_hive_partitions" valuePropName="checked" noStyle>
+                    <Switch size="small" />
+                  </Form.Item>
+                </div>
               </Col>
             </Row>
-          </Card>
+          </div>
         );
       case "snowflake":
         return (
-          <Card size="small" title="Snowflake SQL REST API v2 参数" style={{ marginBottom: 16 }}>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">Snowflake SQL REST API v2 参数</span>
+            </div>
             <Row gutter={12}>
               <Col span={12}>
-                <Form.Item name="ex_account" label="Account 标识符（Host 留空时自动拼接）">
+                <Form.Item name="ex_account" label="Account 标识符" tooltip="Host 留空时自动按 Account 拼接域名">
                   <Input placeholder="例如：xy12345.ap-southeast-1" />
                 </Form.Item>
               </Col>
@@ -857,7 +912,7 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
               <Col span={8}>
-                <Form.Item name="ex_token_type" label="Token 类型（密码框填 Token）">
+                <Form.Item name="ex_token_type" label="Token 类型" tooltip="请在上方密码框填写对应 Token">
                   <Select
                     options={[
                       { value: "PROGRAMMATIC_ACCESS_TOKEN", label: "PAT (推荐)" },
@@ -868,7 +923,7 @@ export const DataSourcesPage: React.FC = () => {
                 </Form.Item>
               </Col>
             </Row>
-          </Card>
+          </div>
         );
       default:
         return null;
@@ -876,127 +931,169 @@ export const DataSourcesPage: React.FC = () => {
   };
 
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Card>
-        <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-          <Space wrap>
+    <div className="rustcdc-page">
+      <Card styles={{ body: { padding: "14px 18px" } }}>
+        <div className="rustcdc-toolbar">
+          <Space wrap size={8}>
             <Select
               allowClear
-              placeholder="按引擎筛选"
-              style={{ width: 200 }}
+              placeholder={t("datasources.enginePlaceholder")}
+              style={{ width: 190 }}
               value={engineFilter || undefined}
               onChange={(v) => setEngineFilter(v || "")}
               options={ENGINE_OPTIONS}
             />
             <Input.Search
-              placeholder="搜索名称 / 主机 / 库名"
-              style={{ width: 240 }}
+              placeholder={t("datasources.searchPlaceholder")}
+              style={{ width: 230 }}
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
               onSearch={load}
               allowClear
             />
-            <Button icon={<ReloadOutlined />} onClick={load}>
-              刷新
+            <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
+              {t("common.refresh")}
             </Button>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {t("datasources.totalCount", { count: items.length })}
+            </Typography.Text>
           </Space>
-          <Space wrap>
+          <Space wrap size={8}>
             <Button icon={<DownloadOutlined />} onClick={handleExportAll}>
-              导出模板
+              {t("datasources.exportTemplate")}
             </Button>
             <Button icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>
-              批量导入
+              {t("datasources.batchImport")}
             </Button>
             <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-              新建数据源
+              {t("datasources.createBtn")}
             </Button>
           </Space>
         </div>
-      </Card>
 
-      <Card>
         <Table
           rowKey="id"
           loading={loading}
           dataSource={items}
+          pagination={{
+            pageSize: 12,
+            showSizeChanger: true,
+            showTotal: (total) => t("datasources.paginationTotal", { total }),
+          }}
           columns={[
             {
-              title: "数据源名称",
+              title: t("datasources.colName"),
               dataIndex: "name",
               render: (v: string, r: any) => (
-                <Space>
+                <Space size={8}>
                   <Typography.Text strong>{v}</Typography.Text>
-                  <Tag color={r.env_tag === "prod" ? "red" : "blue"}>{r.env_tag}</Tag>
+                  <Tag color={r.env_tag === "prod" ? "red" : r.env_tag === "staging" ? "orange" : "blue"}>
+                    {r.env_tag}
+                  </Tag>
                 </Space>
               ),
             },
             {
-              title: "引擎类型",
+              title: t("datasources.colEngine"),
               dataIndex: "engine_type",
+              width: 140,
               render: (v: string) => <Tag color="geekblue">{v.toUpperCase()}</Tag>,
             },
             {
-              title: "连接地址",
+              title: t("datasources.colEndpoint"),
               render: (_: any, r: any) => (
-                <span>
+                <code style={{ fontSize: 12 }}>
                   {r.host}:{r.port}
                   {r.http_port ? ` (HTTP:${r.http_port})` : ""}
-                </span>
+                </code>
               ),
             },
-            { title: "默认库/Bucket", dataIndex: "database_name" },
             {
-              title: "连通状态",
+              title: t("datasources.colDefaultDb"),
+              dataIndex: "database_name",
+              render: (v: string) => v || <Typography.Text type="secondary">-</Typography.Text>,
+            },
+            {
+              title: t("datasources.colStatus"),
               dataIndex: "connection_status",
+              width: 110,
               render: (st: string, r: any) => (
-                <Tooltip title={r.last_test_message || "尚未测试"}>
+                <Tooltip title={r.last_test_message || t("datasources.untestedTip")}>
                   <Tag color={st === "connected" ? "green" : st === "failed" ? "red" : "default"}>
-                    {st === "connected" ? "已连通" : st === "failed" ? "异常" : "未测试"}
+                    {st === "connected"
+                      ? t("datasources.statusConnected")
+                      : st === "failed"
+                      ? t("datasources.statusFailed")
+                      : t("datasources.statusUntested")}
                   </Tag>
                 </Tooltip>
               ),
             },
             {
-              title: "操作",
-              width: 410,
+              title: t("common.actions"),
+              width: 220,
+              align: "right",
               render: (_: any, r: any) => (
-                <Space size={4} wrap>
-                  <Button size="small" icon={<ApiOutlined />} onClick={() => handleTest(r)}>
-                    直连测通
+                <div className="rustcdc-row-actions">
+                  <Button type="link" size="small" onClick={() => handleTest(r)}>
+                    {t("datasources.testBtn")}
                   </Button>
-                  <Button
-                    size="small"
-                    icon={<CloudServerOutlined />}
-                    onClick={() => openNodeTestModal(r)}
-                  >
-                    节点测通
+                  <Divider type="vertical" style={{ margin: "0 2px" }} />
+                  <Button type="link" size="small" onClick={() => openExplorer(r)}>
+                    {t("datasources.catalogBtn")}
                   </Button>
-                  <Button
-                    size="small"
-                    icon={<SafetyCertificateOutlined />}
-                    onClick={() => handlePreflight(r)}
-                  >
-                    体检
+                  <Divider type="vertical" style={{ margin: "0 2px" }} />
+                  <Button type="link" size="small" onClick={() => openEdit(r)}>
+                    {t("common.edit")}
                   </Button>
-                  <Button size="small" icon={<EyeOutlined />} onClick={() => openExplorer(r)}>
-                    元数据
-                  </Button>
-                  <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r)} />
-                  <Popconfirm
-                    title="确认删除该数据源？"
-                    onConfirm={async () => {
-                      try {
-                        await api.delete(`/api/v1/projects/${currentProjectId}/data-sources/${r.id}`);
-                        message.success("已删除");
-                        load();
-                      } catch (e: any) {
-                        message.error(e.message || "删除失败");
-                      }
+                  <Divider type="vertical" style={{ margin: "0 2px" }} />
+                  <Dropdown
+                    placement="bottomRight"
+                    menu={{
+                      items: [
+                        {
+                          key: "node-test",
+                          icon: <CloudServerOutlined />,
+                          label: t("datasources.nodeTest"),
+                          onClick: () => openNodeTestModal(r),
+                        },
+                        {
+                          key: "preflight",
+                          icon: <SafetyCertificateOutlined />,
+                          label: t("datasources.preflight"),
+                          onClick: () => handlePreflight(r),
+                        },
+                        { type: "divider" },
+                        {
+                          key: "delete",
+                          icon: <DeleteOutlined />,
+                          label: t("datasources.deleteItem"),
+                          danger: true,
+                          onClick: () => {
+                            modal.confirm({
+                              title: t("datasources.deleteConfirmTitle", { name: r.name }),
+                              content: t("datasources.deleteConfirmContent"),
+                              okText: t("datasources.confirmDelete"),
+                              okButtonProps: { danger: true },
+                              onOk: async () => {
+                                try {
+                                  await api.delete(`/api/v1/projects/${currentProjectId}/data-sources/${r.id}`);
+                                  message.success("已删除");
+                                  notifyDataChanged("datasources");
+                                  load();
+                                } catch (e: any) {
+                                  message.error(e.message || "删除失败");
+                                }
+                              },
+                            });
+                          },
+                        },
+                      ],
                     }}
                   >
-                    <Button size="small" danger icon={<DeleteOutlined />} />
-                  </Popconfirm>
-                </Space>
+                    <Button type="text" size="small" icon={<EllipsisOutlined />} />
+                  </Dropdown>
+                </div>
               ),
             },
           ]}
@@ -1004,98 +1101,113 @@ export const DataSourcesPage: React.FC = () => {
       </Card>
 
       <Modal
-        title={editing ? `编辑数据源 - ${editing.name}` : "新建异构数据源"}
+        title={editing ? `编辑数据源 · ${editing.name}` : "新建异构数据源"}
         open={modalOpen}
-        width={720}
+        width={760}
         onCancel={() => setModalOpen(false)}
         onOk={handleSave}
+        okText={editing ? "保存修改" : "创建数据源"}
         confirmLoading={saving}
       >
-        <Form form={form} layout="vertical">
-          <Row gutter={12}>
-            <Col span={16}>
-              <Form.Item name="name" label="数据源名称" rules={[{ required: true }]}>
-                <Input placeholder="例如：prod-mysql-orders" />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item name="env_tag" label="环境标签">
-                <Select
-                  options={[
-                    { value: "prod", label: "生产" },
-                    { value: "staging", label: "预发" },
-                    { value: "dev", label: "开发" },
-                  ]}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Form.Item name="engine_type" label="引擎类型" rules={[{ required: true }]}>
-            <Select
-              options={ENGINE_OPTIONS}
-              onChange={(val) => {
-                const opt = ENGINE_OPTIONS.find((o) => o.value === val);
-                if (opt && !editing) {
-                  form.setFieldValue("port", opt.defaultPort);
-                  if (val === "doris") form.setFieldValue("http_port", 8030);
-                }
-              }}
-            />
-          </Form.Item>
-
-          <Row gutter={12}>
-            <Col span={selectedEngine === "doris" ? 12 : 16}>
-              <Form.Item name="host" label="主机 / Endpoint" rules={[{ required: true }]}>
-                <Input placeholder="10.0.0.10 或 cos.ap-guangzhou.myqcloud.com" />
-              </Form.Item>
-            </Col>
-            <Col span={selectedEngine === "doris" ? 6 : 8}>
-              <Form.Item name="port" label="端口" rules={[{ required: true }]}>
-                <InputNumber style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            {selectedEngine === "doris" && (
-              <Col span={6}>
-                <Form.Item name="http_port" label="FE HTTP 端口">
-                  <InputNumber placeholder="8030" style={{ width: "100%" }} />
+        <Form form={form} layout="vertical" requiredMark="optional">
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">基础信息与连接地址</span>
+            </div>
+            <Row gutter={12}>
+              <Col span={11}>
+                <Form.Item name="name" label="数据源名称" rules={[{ required: true, message: "请输入数据源名称" }]}>
+                  <Input placeholder="例如：prod-mysql-orders" />
                 </Form.Item>
               </Col>
-            )}
-          </Row>
+              <Col span={8}>
+                <Form.Item name="engine_type" label="引擎类型" rules={[{ required: true, message: "请选择引擎" }]}>
+                  <Select
+                    options={ENGINE_OPTIONS}
+                    onChange={(val) => {
+                      const opt = ENGINE_OPTIONS.find((o) => o.value === val);
+                      if (opt && !editing) {
+                        form.setFieldValue("port", opt.defaultPort);
+                        if (val === "doris") form.setFieldValue("http_port", 8030);
+                      }
+                    }}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={5}>
+                <Form.Item name="env_tag" label="环境标签">
+                  <Select
+                    options={[
+                      { value: "prod", label: "生产" },
+                      { value: "staging", label: "预发" },
+                      { value: "dev", label: "开发" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
 
-          <Row gutter={12}>
-            <Col span={8}>
-              <Form.Item name="database_name" label="默认库 / Bucket / DB">
-                <Input placeholder="可选" />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item name="username" label="用户名 / AccessKey">
-                <Input />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item name="password" label="密码 / SecretKey">
-                <Input.Password placeholder={editing ? "保持 ******** 不变" : "AES-256-GCM 加密存储"} />
-              </Form.Item>
-            </Col>
-          </Row>
+            <Row gutter={12}>
+              <Col span={selectedEngine === "doris" ? 12 : 16}>
+                <Form.Item name="host" label="主机 / Endpoint" rules={[{ required: true, message: "请输入主机地址" }]}>
+                  <Input placeholder="10.0.0.10 或 cos.ap-guangzhou.myqcloud.com" />
+                </Form.Item>
+              </Col>
+              <Col span={selectedEngine === "doris" ? 6 : 8}>
+                <Form.Item name="port" label="端口" rules={[{ required: true, message: "必填" }]}>
+                  <InputNumber min={1} max={65535} style={{ width: "100%" }} />
+                </Form.Item>
+              </Col>
+              {selectedEngine === "doris" && (
+                <Col span={6}>
+                  <Form.Item name="http_port" label="FE HTTP 端口">
+                    <InputNumber placeholder="8030" style={{ width: "100%" }} />
+                  </Form.Item>
+                </Col>
+              )}
+            </Row>
+
+            <Row gutter={12}>
+              <Col span={8}>
+                <Form.Item name="database_name" label="默认库 / Bucket">
+                  <Input placeholder="可选" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="username" label="用户名 / AccessKey">
+                  <Input placeholder="请输入账号" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="password" label="密码 / SecretKey">
+                  <Input.Password placeholder={editing ? "留空保持原密码不变" : "AES-256-GCM 加密存储"} />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
 
           {renderEngineSpecificFields()}
 
-          <Row gutter={12} align="middle">
-            <Col span={8}>
-              <Form.Item name="verify_ssl" label="启用 TLS 证书校验" valuePropName="checked">
-                <Switch />
-              </Form.Item>
-            </Col>
-            <Col span={16}>
-              <Form.Item name="description" label="备注">
-                <Input placeholder="数据源用途说明" />
-              </Form.Item>
-            </Col>
-          </Row>
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">安全校验与备注</span>
+            </div>
+            <Row gutter={12} align="middle">
+              <Col span={10}>
+                <div className="rustcdc-switch-row">
+                  <Typography.Text style={{ fontSize: 12.5, fontWeight: 500 }}>启用 TLS 证书校验</Typography.Text>
+                  <Form.Item name="verify_ssl" valuePropName="checked" noStyle>
+                    <Switch size="small" />
+                  </Form.Item>
+                </div>
+              </Col>
+              <Col span={14}>
+                <Form.Item name="description" label="用途备注">
+                  <Input placeholder="数据源所属业务域与用途说明" />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
 
           <Collapse
             size="small"
@@ -1105,7 +1217,7 @@ export const DataSourcesPage: React.FC = () => {
                 label: "高级自定义扩展参数 (JSON)",
                 children: (
                   <Form.Item name="extra_config_text" style={{ marginBottom: 0 }}>
-                    <Input.TextArea rows={3} style={{ fontFamily: "monospace" }} />
+                    <Input.TextArea rows={3} style={{ fontFamily: "monospace", fontSize: 12 }} />
                   </Form.Item>
                 ),
               },
@@ -1230,7 +1342,7 @@ export const DataSourcesPage: React.FC = () => {
         title={`统一元数据目录 - ${explorerDs?.name || ""}`}
         open={explorerOpen}
         onClose={() => setExplorerOpen(false)}
-        width={780}
+        width="50vw"
       >
         <Space direction="vertical" size={16} style={{ width: "100%" }}>
           <Space wrap>
@@ -1301,6 +1413,6 @@ export const DataSourcesPage: React.FC = () => {
           />
         </Space>
       </Modal>
-    </Space>
+    </div>
   );
 };

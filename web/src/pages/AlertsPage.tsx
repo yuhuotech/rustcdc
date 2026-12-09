@@ -26,6 +26,7 @@ import {
 } from "antd";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { useI18n } from "../i18n";
 
 const CHANNEL_TYPES = [
   { value: "feishu", label: "飞书机器人 (Feishu Webhook)" },
@@ -80,6 +81,7 @@ function getDefaultMetricsForScope(scope: string): MetricThresholdRow[] {
 
 export const AlertsPage: React.FC = () => {
   const { currentProjectId } = useAuth();
+  const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [incidents, setIncidents] = useState<any[]>([]);
   const [rules, setRules] = useState<any[]>([]);
@@ -240,10 +242,10 @@ export const AlertsPage: React.FC = () => {
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <Card
-        title="独立告警中心"
+        title={t("alerts.cardTitle")}
         extra={
           <Button icon={<ReloadOutlined />} onClick={load}>
-            刷新
+            {t("common.refresh")}
           </Button>
         }
       >
@@ -251,7 +253,9 @@ export const AlertsPage: React.FC = () => {
           items={[
             {
               key: "incidents",
-              label: `告警事件 (${incidents.filter((i) => i.status === "firing").length} 触发中)`,
+              label: t("alerts.tabIncidents", {
+                count: incidents.filter((i) => i.status === "firing").length,
+              }),
               children: (
                 <Table
                   rowKey="id"
@@ -259,7 +263,7 @@ export const AlertsPage: React.FC = () => {
                   dataSource={incidents}
                   columns={[
                     {
-                      title: "级别",
+                      title: t("alerts.colSeverity"),
                       dataIndex: "severity",
                       width: 90,
                       render: (s: string) => (
@@ -269,7 +273,7 @@ export const AlertsPage: React.FC = () => {
                       ),
                     },
                     {
-                      title: "状态",
+                      title: t("common.status"),
                       dataIndex: "status",
                       width: 100,
                       render: (s: string) => (
@@ -278,11 +282,11 @@ export const AlertsPage: React.FC = () => {
                         </Tag>
                       ),
                     },
-                    { title: "告警标题", dataIndex: "title" },
-                    { title: "告警详情", dataIndex: "message", ellipsis: true },
-                    { title: "触发时间", dataIndex: "fired_at", width: 180 },
+                    { title: t("alerts.colTitle"), dataIndex: "title" },
+                    { title: t("alerts.colDetail"), dataIndex: "message", ellipsis: true },
+                    { title: t("alerts.colFiredAt"), dataIndex: "fired_at", width: 180 },
                     {
-                      title: "处置",
+                      title: t("alerts.colAction"),
                       width: 180,
                       render: (_: any, r: any) =>
                         r.status === "firing" ? (
@@ -294,11 +298,11 @@ export const AlertsPage: React.FC = () => {
                                   `/api/v1/projects/${currentProjectId}/alert-incidents/${r.id}/silence`,
                                   { minutes: 60 },
                                 );
-                                message.success("已静默 60 分钟");
+                                message.success(t("alerts.silencedMsg"));
                                 load();
                               }}
                             >
-                              静默1h
+                              {t("alerts.silence1h")}
                             </Button>
                             <Button
                               size="small"
@@ -309,11 +313,11 @@ export const AlertsPage: React.FC = () => {
                                 await api.post(
                                   `/api/v1/projects/${currentProjectId}/alert-incidents/${r.id}/resolve`,
                                 );
-                                message.success("已标记解决");
+                                message.success(t("alerts.resolvedMsg"));
                                 load();
                               }}
                             >
-                              解决
+                              {t("alerts.resolveBtn")}
                             </Button>
                           </Space>
                         ) : (
@@ -326,12 +330,12 @@ export const AlertsPage: React.FC = () => {
             },
             {
               key: "rules",
-              label: `告警规则 (${rules.length})`,
+              label: t("alerts.tabRules", { count: rules.length }),
               children: (
                 <Space direction="vertical" style={{ width: "100%" }}>
                   <div style={{ textAlign: "right" }}>
                     <Button type="primary" icon={<PlusOutlined />} onClick={() => openRuleModal()}>
-                      新建告警规则
+                      {t("alerts.newRule")}
                     </Button>
                   </div>
                   <Table
@@ -340,51 +344,53 @@ export const AlertsPage: React.FC = () => {
                     dataSource={rules}
                     columns={[
                       {
-                        title: "规则名称",
+                        title: t("alerts.colRuleName"),
                         render: (_: any, r: any) => (
                           <Space>
                             <strong>{r.name}</strong>
-                            {r.is_default && <Tag color="blue">默认预置</Tag>}
+                            {r.is_default && <Tag color="blue">{t("alerts.defaultPreset")}</Tag>}
                           </Space>
                         ),
                       },
-                      { title: "作用域", dataIndex: "scope", render: (s: string) => <Tag>{s}</Tag> },
+                      { title: t("alerts.colScope"), dataIndex: "scope", render: (s: string) => <Tag>{s}</Tag> },
                       {
-                        title: "启用指标项",
+                        title: t("alerts.colEnabledMetrics"),
                         dataIndex: "metrics_config",
                         render: (arr: any[]) => {
                           const list = Array.isArray(arr) ? arr : [];
                           const on = list.filter((x) => x.enabled !== false).length;
-                          return `${on} / ${list.length} 项`;
+                          return t("alerts.metricsRatio", { on, total: list.length });
                         },
                       },
                       {
-                        title: "绑定渠道数",
+                        title: t("alerts.colBoundChannels"),
                         dataIndex: "channel_ids",
-                        render: (ids: number[]) => `${(ids || []).length} 个渠道`,
+                        render: (ids: number[]) => t("alerts.channelsCount", { count: (ids || []).length }),
                       },
-                      { title: "冷却时间", dataIndex: "cooldown_secs", render: (s: number) => `${s}s` },
+                      { title: t("alerts.colCooldown"), dataIndex: "cooldown_secs", render: (s: number) => `${s}s` },
                       {
-                        title: "恢复通知",
+                        title: t("alerts.colRecoveryNotify"),
                         dataIndex: "notify_on_recovery",
-                        render: (v: boolean) => (v ? <Tag color="green">开启</Tag> : <Tag>关闭</Tag>),
+                        render: (v: boolean) =>
+                          v ? <Tag color="green">{t("alerts.on")}</Tag> : <Tag>{t("alerts.off")}</Tag>,
                       },
                       {
-                        title: "状态",
+                        title: t("common.status"),
                         dataIndex: "enabled",
-                        render: (v: boolean) => (v ? <Tag color="green">启用</Tag> : <Tag>停用</Tag>),
+                        render: (v: boolean) =>
+                          v ? <Tag color="green">{t("common.enable")}</Tag> : <Tag>{t("common.disable")}</Tag>,
                       },
                       {
-                        title: "操作",
+                        title: t("common.actions"),
                         width: 140,
                         render: (_: any, r: any) => (
                           <Space size={4}>
                             <Button size="small" icon={<EditOutlined />} onClick={() => openRuleModal(r)}>
-                              配置
+                              {t("alerts.configBtn")}
                             </Button>
                             {!r.is_default && (
                               <Popconfirm
-                                title="确认删除该规则？"
+                                title={t("alerts.deleteRuleConfirm")}
                                 onConfirm={async () => {
                                   await api.delete(`/api/v1/projects/${currentProjectId}/alert-rules/${r.id}`);
                                   load();
@@ -403,12 +409,12 @@ export const AlertsPage: React.FC = () => {
             },
             {
               key: "channels",
-              label: `通知渠道 (${channels.length})`,
+              label: t("alerts.tabChannels", { count: channels.length }),
               children: (
                 <Space direction="vertical" style={{ width: "100%" }}>
                   <div style={{ textAlign: "right" }}>
                     <Button type="primary" icon={<PlusOutlined />} onClick={() => openChannelModal()}>
-                      新增通知渠道
+                      {t("alerts.newChannel")}
                     </Button>
                   </div>
                   <Table
@@ -416,20 +422,21 @@ export const AlertsPage: React.FC = () => {
                     loading={loading}
                     dataSource={channels}
                     columns={[
-                      { title: "渠道名称", dataIndex: "name", render: (v: string) => <strong>{v}</strong> },
+                      { title: t("alerts.colChannelName"), dataIndex: "name", render: (v: string) => <strong>{v}</strong> },
                       {
-                        title: "渠道类型",
+                        title: t("alerts.colChannelType"),
                         dataIndex: "channel_type",
-                        render: (t: string) => <Tag color="geekblue">{t.toUpperCase()}</Tag>,
+                        render: (chTypeVal: string) => <Tag color="geekblue">{chTypeVal.toUpperCase()}</Tag>,
                       },
                       {
-                        title: "状态",
+                        title: t("common.status"),
                         dataIndex: "enabled",
-                        render: (v: boolean) => (v ? <Tag color="green">启用</Tag> : <Tag>停用</Tag>),
+                        render: (v: boolean) =>
+                          v ? <Tag color="green">{t("common.enable")}</Tag> : <Tag>{t("common.disable")}</Tag>,
                       },
-                      { title: "创建时间", dataIndex: "created_at" },
+                      { title: t("common.createdAt"), dataIndex: "created_at" },
                       {
-                        title: "操作",
+                        title: t("common.actions"),
                         width: 220,
                         render: (_: any, r: any) => (
                           <Space size={4}>
@@ -444,11 +451,11 @@ export const AlertsPage: React.FC = () => {
                                 else message.error(res.message);
                               }}
                             >
-                              发送测试
+                              {t("alerts.testSend")}
                             </Button>
                             <Button size="small" icon={<EditOutlined />} onClick={() => openChannelModal(r)} />
                             <Popconfirm
-                              title="确认删除该渠道？"
+                              title={t("alerts.deleteChannelConfirm")}
                               onConfirm={async () => {
                                 await api.delete(`/api/v1/projects/${currentProjectId}/alert-channels/${r.id}`);
                                 load();

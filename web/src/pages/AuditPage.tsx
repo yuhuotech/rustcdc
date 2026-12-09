@@ -3,6 +3,7 @@ import { DownloadOutlined, ReloadOutlined } from "@ant-design/icons";
 import { App as AntdApp, Button, Card, Input, Space, Table, Tag, Typography } from "antd";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { useI18n } from "../i18n";
 
 function csvEscape(v: any): string {
   const s = String(v ?? "");
@@ -14,6 +15,7 @@ function csvEscape(v: any): string {
 
 export const AuditPage: React.FC = () => {
   const { currentProjectId, user } = useAuth();
+  const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
@@ -31,11 +33,11 @@ export const AuditPage: React.FC = () => {
       const res = await api.get(`/api/v1/audit-logs?${qs.toString()}`);
       setItems(res.items || []);
     } catch (e: any) {
-      message.error(e.message || "加载审计日志失败");
+      message.error(e.message || t("audit.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, [currentProjectId, user, actionFilter, message]);
+  }, [currentProjectId, user, actionFilter, message, t]);
 
   useEffect(() => {
     load();
@@ -77,7 +79,7 @@ export const AuditPage: React.FC = () => {
     a.download = `rustcdc-audit-logs-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    message.success(`已导出 ${filteredItems.length} 条审计记录 (CSV)`);
+    message.success(t("audit.exportCsvSuccess", { count: filteredItems.length }));
   };
 
   const exportJson = () => {
@@ -88,64 +90,69 @@ export const AuditPage: React.FC = () => {
     a.download = `rustcdc-audit-logs-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    message.success(`已导出 ${filteredItems.length} 条审计记录 (JSON)`);
+    message.success(t("audit.exportJsonSuccess", { count: filteredItems.length }));
   };
 
   return (
-    <Card
-      title="平台安全操作审计日志"
-      extra={
-        <Space wrap>
-          <Input
-            placeholder="过滤操作人 / IP"
-            style={{ width: 170 }}
-            value={actorFilter}
-            onChange={(e) => setActorFilter(e.target.value)}
-            allowClear
-          />
-          <Input.Search
-            placeholder="按动作过滤（如 task.start）"
-            style={{ width: 220 }}
-            value={actionFilter}
-            onChange={(e) => setActionFilter(e.target.value)}
-            onSearch={load}
-            allowClear
-          />
-          <Button icon={<DownloadOutlined />} onClick={exportCsv} disabled={filteredItems.length === 0}>
-            导出 CSV
-          </Button>
-          <Button icon={<DownloadOutlined />} onClick={exportJson} disabled={filteredItems.length === 0}>
-            导出 JSON
-          </Button>
-          <Button icon={<ReloadOutlined />} onClick={load}>
-            刷新
-          </Button>
-        </Space>
-      }
-    >
-      <Table
+    <div className="rustcdc-page">
+      <Card styles={{ body: { padding: "14px 18px" } }}>
+        <div className="rustcdc-toolbar">
+          <Space wrap size={8}>
+            <Input
+              placeholder={t("audit.actorPlaceholder")}
+              style={{ width: 180 }}
+              value={actorFilter}
+              onChange={(e) => setActorFilter(e.target.value)}
+              allowClear
+            />
+            <Input.Search
+              placeholder={t("audit.actionPlaceholder")}
+              style={{ width: 225 }}
+              value={actionFilter}
+              onChange={(e) => setActionFilter(e.target.value)}
+              onSearch={load}
+              allowClear
+            />
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {t("audit.totalCount", { count: filteredItems.length })}
+            </Typography.Text>
+          </Space>
+          <Space wrap size={8}>
+            <Button icon={<DownloadOutlined />} onClick={exportCsv} disabled={filteredItems.length === 0}>
+              {t("audit.exportCsv")}
+            </Button>
+            <Button icon={<DownloadOutlined />} onClick={exportJson} disabled={filteredItems.length === 0}>
+              {t("audit.exportJson")}
+            </Button>
+            <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
+              {t("common.refresh")}
+            </Button>
+          </Space>
+        </div>
+
+        <Table
         rowKey="id"
         size="middle"
         loading={loading}
         dataSource={filteredItems}
         columns={[
-          { title: "操作时间", dataIndex: "created_at", width: 190 },
-          { title: "操作人", dataIndex: "actor_name", width: 130 },
-          { title: "来源 IP", dataIndex: "actor_ip", width: 130, render: (v: string) => v || "-" },
+          { title: t("audit.colTime"), dataIndex: "created_at", width: 190 },
+          { title: t("audit.colActor"), dataIndex: "actor_name", width: 130 },
+          { title: t("audit.colIp"), dataIndex: "actor_ip", width: 130, render: (v: string) => v || "-" },
           {
-            title: "动作",
+            title: t("audit.colAction"),
             dataIndex: "action",
             width: 190,
             render: (a: string) => <Tag color="blue">{a}</Tag>,
           },
           {
-            title: "资源对象",
+            title: t("audit.colResource"),
             width: 160,
             render: (_: any, r: any) =>
               `${r.resource_type}${r.resource_id ? ` #${r.resource_id}` : ""}`,
           },
           {
-            title: "变更明细",
+            title: t("audit.colDetail"),
             dataIndex: "detail",
             render: (d: any) => (
               <Typography.Text code style={{ fontSize: 12 }}>
@@ -155,6 +162,7 @@ export const AuditPage: React.FC = () => {
           },
         ]}
       />
-    </Card>
+      </Card>
+    </div>
   );
 };

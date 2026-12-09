@@ -20,6 +20,7 @@ import {
 } from "antd";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { useI18n } from "../i18n";
 
 interface OpenApiEndpointRow {
   key: string;
@@ -29,12 +30,14 @@ interface OpenApiEndpointRow {
 }
 
 export const SettingsOpenApiPage: React.FC = () => {
-  const { currentProjectId, dbDialect, version } = useAuth();
+  const { currentProjectId, dbDialect, schemaVersion, version } = useAuth();
+  const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [engines, setEngines] = useState<any[]>([]);
   const [openapiRaw, setOpenapiRaw] = useState<any | null>(null);
   const [endpoints, setEndpoints] = useState<OpenApiEndpointRow[]>([]);
   const [metricsText, setMetricsText] = useState<string>("");
+  const [migrationInfo, setMigrationInfo] = useState<any | null>(null);
   const [loading, setLoading] = useState(false);
 
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
@@ -42,13 +45,15 @@ export const SettingsOpenApiPage: React.FC = () => {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [engRes, oasRes, promResp] = await Promise.all([
+      const [engRes, oasRes, migRes, promResp] = await Promise.all([
         api.get("/api/v1/engines"),
         api.get("/api/v1/openapi.json"),
+        api.get("/api/v1/system/migrations").catch(() => null),
         fetch("/metrics").then((r) => r.text()).catch(() => ""),
       ]);
       setEngines(engRes.items || []);
       setOpenapiRaw(oasRes);
+      setMigrationInfo(migRes);
       setMetricsText(promResp);
 
       const rows: OpenApiEndpointRow[] = [];
@@ -65,11 +70,11 @@ export const SettingsOpenApiPage: React.FC = () => {
       }
       setEndpoints(rows);
     } catch (e: any) {
-      message.error(e.message || "加载平台开放能力信息失败");
+      message.error(e.message || t("settings.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, [message]);
+  }, [message, t]);
 
   useEffect(() => {
     load();
@@ -108,9 +113,9 @@ rustcdc maintenance --api-url "${origin}" --node-key "$NODE_KEY" --node-secret "
       a.download = "rustcdc-grafana-dashboard.json";
       a.click();
       URL.revokeObjectURL(url);
-      message.success("已下载官方 Grafana Dashboard JSON 模板");
+      message.success(t("settings.grafanaDownloaded"));
     } catch (e: any) {
-      message.error(e.message || "下载失败");
+      message.error(e.message || t("settings.downloadFailed"));
     }
   };
 
@@ -141,28 +146,31 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <Card
-        title="系统设置、可观测性与 OpenAPI 3.1 开放平台"
+        title={t("settings.overviewTitle")}
         extra={
           <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
-            刷新
+            {t("common.refresh")}
           </Button>
         }
       >
         <Descriptions bordered size="small" column={3}>
-          <Descriptions.Item label="平台版本">RustCDC v{version}</Descriptions.Item>
-          <Descriptions.Item label="开源协议">
+          <Descriptions.Item label={t("settings.platformVersion")}>RustCDC v{version}</Descriptions.Item>
+          <Descriptions.Item label={t("settings.license")}>
             <Tag color="green">Apache-2.0</Tag>
           </Descriptions.Item>
-          <Descriptions.Item label="控制面元数据库">
-            <Tag color="blue">{dbDialect.toUpperCase()} (原生支持 SQLite / PostgreSQL / MySQL 8.0)</Tag>
+          <Descriptions.Item label={t("settings.metaDb")}>
+            <Space size={6}>
+              <Tag color="blue">{dbDialect.toUpperCase()}</Tag>
+              {schemaVersion && <Tag color="cyan">Schema: {schemaVersion}</Tag>}
+            </Space>
           </Descriptions.Item>
-          <Descriptions.Item label="OpenAPI 3.1 规范地址">
+          <Descriptions.Item label={t("settings.openapiUrl")}>
             <code>{origin}/api/v1/openapi.json</code>
           </Descriptions.Item>
-          <Descriptions.Item label="Prometheus 抓取端点">
+          <Descriptions.Item label={t("settings.prometheusUrl")}>
             <code>{origin}/metrics</code>
           </Descriptions.Item>
-          <Descriptions.Item label="健康检查端点">
+          <Descriptions.Item label={t("settings.healthzUrl")}>
             <code>{origin}/healthz</code>
           </Descriptions.Item>
         </Descriptions>
@@ -172,13 +180,87 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
         <Tabs
           items={[
             {
+              key: "migrations",
+              label: t("settings.tabMigrations", {
+                applied: migrationInfo?.migrations?.applied_count ?? 0,
+                total: migrationInfo?.migrations?.total_count ?? 0,
+              }),
+              children: (
+                <Space direction="vertical" size={14} style={{ width: "100%" }}>
+                  <Descriptions bordered size="small" column={{ xs: 1, sm: 2 }}>
+                    <Descriptions.Item label={t("settings.dbType")}>
+                      <Tag color="blue">{(migrationInfo?.db_dialect || dbDialect).toUpperCase()}</Tag>
+                    </Descriptions.Item>
+                    <Descriptions.Item label={t("settings.migrationStatus")}>
+                      {migrationInfo?.migrations?.up_to_date ? (
+                        <Tag color="success">{t("settings.upToDate")}</Tag>
+                      ) : (
+                        <Tag color="warning">{t("settings.pendingMigrations")}</Tag>
+                      )}
+                    </Descriptions.Item>
+                    <Descriptions.Item label={t("settings.maskedDbUrl")} span={2}>
+                      <code>{migrationInfo?.masked_database_url || "-"}</code>
+                    </Descriptions.Item>
+                    <Descriptions.Item label={t("settings.configPath")}>
+                      <code>{migrationInfo?.config_path || t("settings.configPathFallback")}</code>
+                    </Descriptions.Item>
+                    <Descriptions.Item label={t("settings.embeddedAgent")}>
+                      {migrationInfo?.embedded_agent ? (
+                        <Tag color="green">{t("common.enabled")}</Tag>
+                      ) : (
+                        <Tag>{t("common.disabled")}</Tag>
+                      )}
+                    </Descriptions.Item>
+                  </Descriptions>
+                  <Table
+                    rowKey="version"
+                    size="small"
+                    pagination={false}
+                    dataSource={migrationInfo?.migrations?.items || []}
+                    columns={[
+                      {
+                        title: t("settings.colMigVersion"),
+                        dataIndex: "version",
+                        width: 190,
+                        render: (v: string) => <Tag color="cyan">{v}</Tag>,
+                      },
+                      { title: t("settings.colMigDesc"), dataIndex: "description" },
+                      {
+                        title: t("settings.colMigChecksum"),
+                        dataIndex: "checksum",
+                        width: 170,
+                        render: (c: string) => <code>{c}</code>,
+                      },
+                      {
+                        title: t("common.status"),
+                        dataIndex: "applied",
+                        width: 100,
+                        render: (ok: boolean) =>
+                          ok ? (
+                            <Tag color="green">{t("settings.migApplied")}</Tag>
+                          ) : (
+                            <Tag color="orange">{t("settings.migPending")}</Tag>
+                          ),
+                      },
+                      {
+                        title: t("settings.colMigTime"),
+                        dataIndex: "applied_at",
+                        width: 210,
+                        render: (ts?: string | null) => ts || "-",
+                      },
+                    ]}
+                  />
+                </Space>
+              ),
+            },
+            {
               key: "openapi",
-              label: `OpenAPI 3.1 接口目录 (${endpoints.length})`,
+              label: t("settings.tabOpenApi", { count: endpoints.length }),
               children: (
                 <Space direction="vertical" style={{ width: "100%" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <Typography.Text type="secondary">
-                      所有管理端接口均支持 JWT 及无状态个人令牌 <code>Authorization: Bearer rcdc_pat_*</code> 鉴权。
+                      {t("settings.openApiHint")} <code>Authorization: Bearer rcdc_pat_*</code>
                     </Typography.Text>
                     <Button
                       icon={<DownloadOutlined />}
@@ -195,7 +277,7 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
                         URL.revokeObjectURL(url);
                       }}
                     >
-                      下载 OpenAPI 3.1 JSON
+                      {t("settings.downloadOpenApi")}
                     </Button>
                   </div>
                   <Table
@@ -229,7 +311,7 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
                         dataIndex: "path",
                         render: (p: string) => <code>{p}</code>,
                       },
-                      { title: "接口说明", dataIndex: "summary" },
+                      { title: t("settings.colEndpointSummary"), dataIndex: "summary" },
                     ]}
                   />
                 </Space>
@@ -237,7 +319,7 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
             },
             {
               key: "engines",
-              label: `8 大纯 Rust 连接器能力矩阵 (${engines.length})`,
+              label: t("settings.tabEngines", { count: engines.length }),
               children: (
                 <Table
                   rowKey="engine"
@@ -246,7 +328,7 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
                   dataSource={engines}
                   columns={[
                     {
-                      title: "引擎",
+                      title: t("settings.colEngine"),
                       render: (_: any, r: any) => (
                         <Space>
                           <Tag color="geekblue">{r.engine.toUpperCase()}</Tag>
@@ -254,50 +336,50 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
                         </Space>
                       ),
                     },
-                    { title: "分类", dataIndex: "category", width: 95 },
-                    { title: "实时读", dataIndex: "realtime_source", align: "center", render: boolIcon },
-                    { title: "实时写", dataIndex: "realtime_target", align: "center", render: boolIcon },
-                    { title: "离线读", dataIndex: "offline_source", align: "center", render: boolIcon },
-                    { title: "离线写", dataIndex: "offline_target", align: "center", render: boolIcon },
-                    { title: "DDL 演进", dataIndex: "supports_ddl", align: "center", render: boolIcon },
-                    { title: "数据对账", dataIndex: "supports_reconcile", align: "center", render: boolIcon },
-                    { title: "2PC EOS", dataIndex: "supports_exactly_once", align: "center", render: boolIcon },
-                    { title: "实时模式", dataIndex: "realtime_mode" },
+                    { title: t("settings.colCategory"), dataIndex: "category", width: 95 },
+                    { title: t("settings.colRtSrc"), dataIndex: "realtime_source", align: "center", render: boolIcon },
+                    { title: t("settings.colRtTgt"), dataIndex: "realtime_target", align: "center", render: boolIcon },
+                    { title: t("settings.colOffSrc"), dataIndex: "offline_source", align: "center", render: boolIcon },
+                    { title: t("settings.colOffTgt"), dataIndex: "offline_target", align: "center", render: boolIcon },
+                    { title: t("settings.colDdl"), dataIndex: "supports_ddl", align: "center", render: boolIcon },
+                    { title: t("settings.colReconcile"), dataIndex: "supports_reconcile", align: "center", render: boolIcon },
+                    { title: t("settings.colEos"), dataIndex: "supports_exactly_once", align: "center", render: boolIcon },
+                    { title: t("settings.colRtMode"), dataIndex: "realtime_mode" },
                   ]}
                 />
               ),
             },
             {
               key: "prometheus",
-              label: "Prometheus /metrics 接入",
+              label: t("settings.tabPrometheus"),
               children: (
                 <Space direction="vertical" size={14} style={{ width: "100%" }}>
                   <Card
                     size="small"
-                    title="Prometheus scrape_configs 与官方 Grafana Dashboard 模板"
+                    title={t("settings.promCardTitle")}
                     extra={
                       <Space>
                         <Button size="small" icon={<DownloadOutlined />} onClick={downloadGrafanaDashboard}>
-                          下载 Grafana 看板 JSON
+                          {t("settings.downloadGrafana")}
                         </Button>
                         <Button
                           size="small"
                           icon={<CopyOutlined />}
                           onClick={() => {
                             navigator.clipboard?.writeText(promScrapeYaml);
-                            message.success("已复制配置");
+                            message.success(t("settings.copiedConfig"));
                           }}
                         >
-                          复制
+                          {t("common.copy")}
                         </Button>
                       </Space>
                     }
                   >
                     <div className="code-block">{promScrapeYaml}</div>
                   </Card>
-                  <Card size="small" title="当前 /metrics 实时抓取快照">
+                  <Card size="small" title={t("settings.metricsSnapshotTitle")}>
                     <div className="code-block" style={{ maxHeight: 300, overflowY: "auto" }}>
-                      {metricsText || "暂无指标输出"}
+                      {metricsText || t("settings.noMetrics")}
                     </div>
                   </Card>
                 </Space>
@@ -305,28 +387,28 @@ curl -sS -X POST "$RUSTCDC_URL/api/v1/projects/$PROJECT_ID/tasks/1/backfill" \\
             },
             {
               key: "scheduler",
-              label: "外部调度器集成 (PAT + API)",
+              label: t("settings.tabScheduler"),
               children: (
                 <Space direction="vertical" size={14} style={{ width: "100%" }}>
                   <Card
                     size="small"
-                    title="Airflow / DolphinScheduler / CI 调用示例"
+                    title={t("settings.schedulerCardTitle")}
                     extra={
                       <Button
                         size="small"
                         icon={<ApiOutlined />}
                         onClick={() => {
                           navigator.clipboard?.writeText(curlExample);
-                          message.success("已复制示例命令");
+                          message.success(t("settings.copiedCommand"));
                         }}
                       >
-                        复制命令
+                        {t("settings.copyCommand")}
                       </Button>
                     }
                   >
                     <div className="code-block">{curlExample}</div>
                   </Card>
-                  <Card size="small" title="CLI 生产运维工具速查（主密钥轮换 / GitOps 校验 / 滚动维护）">
+                  <Card size="small" title={t("settings.cliOpsTitle")}>
                     <div className="code-block">{cliOpsSnippet}</div>
                   </Card>
                 </Space>

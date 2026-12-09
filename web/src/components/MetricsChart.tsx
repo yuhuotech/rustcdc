@@ -9,6 +9,8 @@ import {
 } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 import type { EChartsCoreOption } from "echarts/core";
+import { useTheme } from "../context/ThemeContext";
+import { useI18n } from "../i18n";
 
 echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
 
@@ -46,8 +48,12 @@ export const MetricsChart: React.FC<MetricsChartProps> = ({
   height = 240,
   leftAxisName,
   rightAxisName,
-  emptyText = "暂无监控采样数据（任务或节点运行后将自动上报趋势）",
+  emptyText,
 }) => {
+  const { resolvedTheme } = useTheme();
+  const { t } = useI18n();
+  const isDark = resolvedTheme === "dark";
+  const resolvedEmptyText = emptyText ?? t("chart.empty");
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
 
@@ -68,6 +74,11 @@ export const MetricsChart: React.FC<MetricsChartProps> = ({
     }
     const chart = chartRef.current;
 
+    const legendColor = isDark ? "#cbd5e1" : "#475569";
+    const axisLineColor = isDark ? "#26354d" : "#e2e8f0";
+    const axisLabelColor = isDark ? "#94a3b8" : "#64748b";
+    const splitLineColor = isDark ? "#1c2940" : "#f1f5f9";
+
     const option: EChartsCoreOption = {
       animation: false,
       grid: {
@@ -78,8 +89,9 @@ export const MetricsChart: React.FC<MetricsChartProps> = ({
       },
       tooltip: {
         trigger: "axis",
-        backgroundColor: "rgba(15, 23, 42, 0.92)",
-        borderWidth: 0,
+        backgroundColor: isDark ? "rgba(15, 23, 42, 0.96)" : "rgba(15, 23, 42, 0.92)",
+        borderColor: isDark ? "#334155" : "transparent",
+        borderWidth: isDark ? 1 : 0,
         textStyle: { color: "#f8fafc", fontSize: 12 },
       },
       legend: {
@@ -88,39 +100,39 @@ export const MetricsChart: React.FC<MetricsChartProps> = ({
         icon: "circle",
         itemWidth: 8,
         itemHeight: 8,
-        textStyle: { fontSize: 12, color: "#475569" },
+        textStyle: { fontSize: 12, color: legendColor },
       },
       xAxis: {
         type: "category",
         boundaryGap: false,
         data: timestamps.map(formatShortTime),
-        axisLine: { lineStyle: { color: "#e2e8f0" } },
-        axisLabel: { color: "#64748b", fontSize: 11 },
+        axisLine: { lineStyle: { color: axisLineColor } },
+        axisLabel: { color: axisLabelColor, fontSize: 11 },
       },
       yAxis: hasRightAxis
         ? [
             {
               type: "value",
               name: leftAxisName || "",
-              nameTextStyle: { color: "#64748b", fontSize: 11 },
-              splitLine: { lineStyle: { color: "#f1f5f9", type: "dashed" } },
-              axisLabel: { color: "#64748b", fontSize: 11 },
+              nameTextStyle: { color: axisLabelColor, fontSize: 11 },
+              splitLine: { lineStyle: { color: splitLineColor, type: "dashed" } },
+              axisLabel: { color: axisLabelColor, fontSize: 11 },
             },
             {
               type: "value",
               name: rightAxisName || "",
-              nameTextStyle: { color: "#64748b", fontSize: 11 },
+              nameTextStyle: { color: axisLabelColor, fontSize: 11 },
               splitLine: { show: false },
-              axisLabel: { color: "#64748b", fontSize: 11 },
+              axisLabel: { color: axisLabelColor, fontSize: 11 },
             },
           ]
         : [
             {
               type: "value",
               name: leftAxisName || "",
-              nameTextStyle: { color: "#64748b", fontSize: 11 },
-              splitLine: { lineStyle: { color: "#f1f5f9", type: "dashed" } },
-              axisLabel: { color: "#64748b", fontSize: 11 },
+              nameTextStyle: { color: axisLabelColor, fontSize: 11 },
+              splitLine: { lineStyle: { color: splitLineColor, type: "dashed" } },
+              axisLabel: { color: axisLabelColor, fontSize: 11 },
             },
           ],
       series: series.map((s) => ({
@@ -152,7 +164,7 @@ export const MetricsChart: React.FC<MetricsChartProps> = ({
     return () => {
       observer.disconnect();
     };
-  }, [hasData, hasRightAxis, leftAxisName, rightAxisName, series, timestamps]);
+  }, [hasData, hasRightAxis, isDark, leftAxisName, rightAxisName, series, timestamps]);
 
   useEffect(() => {
     return () => {
@@ -171,12 +183,12 @@ export const MetricsChart: React.FC<MetricsChartProps> = ({
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
-          background: "#fafafa",
+          background: "var(--rcdc-surface-muted)",
           borderRadius: 6,
-          border: "1px dashed #e5e7eb",
+          border: "1px dashed var(--rcdc-border)",
         }}
       >
-        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyText} />
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={resolvedEmptyText} />
       </div>
     );
   }
