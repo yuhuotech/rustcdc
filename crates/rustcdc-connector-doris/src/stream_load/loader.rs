@@ -374,9 +374,13 @@ impl DorisStreamLoader {
         let use_gzip = rows.len() >= 100 || est_bytes >= 64 * 1024;
 
         let (raw_body, columns) = if use_gzip {
-            Self::encode_json_lines_gzip_refs(rows, use_delete_sign)?
+            Self::encode_json_lines_gzip_refs_with_options(
+                rows,
+                use_delete_sign,
+                self.omit_null_fields,
+            )?
         } else {
-            Self::encode_json_lines_refs(rows, use_delete_sign)?
+            Self::encode_json_lines_refs_with_options(rows, use_delete_sign, self.omit_null_fields)?
         };
         let bytes_sent = raw_body.len() as u64;
         let body = Bytes::from(raw_body);

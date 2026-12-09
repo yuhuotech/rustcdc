@@ -345,7 +345,7 @@ fn decodes_jsonb_opaque_types_and_time2_negative_fractional_and_over_256h() {
     assert_eq!(
         binlog_value_to_cell(&BinlogValue::Value(v_neg_t1), Some(&time_col), "Asia/Shanghai")
             .unwrap(),
-        CellValue::String("-00:00:00.100000".into())
+        CellValue::String("-00:00:00.1".into())
     );
 
     // -00:00:01.10 in TIME(2): intpart_raw = 0x7FFFFE (-2), frac = 246
@@ -353,7 +353,7 @@ fn decodes_jsonb_opaque_types_and_time2_negative_fractional_and_over_256h() {
     assert_eq!(
         binlog_value_to_cell(&BinlogValue::Value(v_neg_t2), Some(&time_col), "Asia/Shanghai")
             .unwrap(),
-        CellValue::String("-00:00:01.100000".into())
+        CellValue::String("-00:00:01.1".into())
     );
 
     // +838:59:59 in TIME(0): hms = (838 << 12) | (59 << 6) | 59 = 0x346EFB; + 0x800000 = 0xB46EFB
@@ -382,7 +382,31 @@ fn decodes_jsonb_opaque_types_and_time2_negative_fractional_and_over_256h() {
     assert_eq!(
         binlog_value_to_cell(&BinlogValue::Value(v_300), Some(&time_col), "Asia/Shanghai")
             .unwrap(),
-        CellValue::String("300:15:20.500000".into())
+        CellValue::String("300:15:20.5".into())
+    );
+
+    // Binlog zero TIMESTAMP & zero DATETIME follow nullable -> Null, NOT NULL / PK -> 1970-01-01
+    let ts_nullable = ColumnSchema::from_raw_type("ts_opt", "timestamp");
+    let mut ts_not_null = ColumnSchema::from_raw_type("ts_req", "timestamp");
+    ts_not_null.nullable = false;
+    assert_eq!(
+        binlog_value_to_cell(&BinlogValue::Value(Value::Int(0)), Some(&ts_nullable), "Asia/Shanghai")
+            .unwrap(),
+        CellValue::Null
+    );
+    assert_eq!(
+        binlog_value_to_cell(
+            &BinlogValue::Value(Value::Bytes(b"0.000000".to_vec())),
+            Some(&ts_nullable),
+            "Asia/Shanghai"
+        )
+        .unwrap(),
+        CellValue::Null
+    );
+    assert_eq!(
+        binlog_value_to_cell(&BinlogValue::Value(Value::Int(0)), Some(&ts_not_null), "Asia/Shanghai")
+            .unwrap(),
+        CellValue::String("1970-01-01 00:00:00".into())
     );
 
     // 3. Raw TIME v1 (>256h and negative) and raw JSONB bytes with Opaque DATE

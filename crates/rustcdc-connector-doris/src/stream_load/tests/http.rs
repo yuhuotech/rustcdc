@@ -586,3 +586,126 @@ async fn replace_mode_sends_delete_sign_and_2pc_label_uses_table_endpoint_and_de
         .unwrap_err();
     assert!(hetero_err.to_string().contains("partial_columns=true"));
 }
+
+#[tokio::test]
+async fn stream_load_respects_omit_null_fields_default_true_and_false_override() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut captured: Vec<(String, String)> = Vec::new();
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                        for line in hdrs.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if hdrs.to_ascii_lowercase().contains("expect: 100-continue") {
+                            let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                        }
+                    }
+                }
+                if let Some(hend) = header_end {
+                    if req_buf.len() >= hend + content_len {
+                        break;
+                    }
+                }
+            }
+            let hend = header_end.unwrap();
+            let hdrs = String::from_utf8_lossy(&req_buf[..hend]).to_string();
+            let body = String::from_utf8_lossy(&req_buf[hend..hend + content_len]).to_string();
+            if !body.is_empty() {
+                let cols_hdr = hdrs
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("columns").then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                captured.push((cols_hdr, body));
+            }
+
+            let resp_body = if content_len == 0 {
+                r#"{"Status":"Success","Label":"probe","NumberLoadedRows":0}"#
+            } else {
+                r#"{"Status":"Success","Message":"OK","NumberTotalRows":1,"NumberLoadedRows":1,"NumberFilteredRows":0}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+        captured
+    });
+
+    let ds = DataSourceSpec {
+        id: 100,
+        name: "doris_omit_test".into(),
+        engine_type: rustcdc_protocol::EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let rows = vec![DorisBatchRow {
+        columns: vec!["id".into(), "status".into(), "remark".into()],
+        values: vec![CellValue::Int(1), CellValue::Null, CellValue::String("a".into())],
+        op: DmlOp::Insert,
+    }];
+
+    let loader_default =
+        DorisStreamLoader::new(ds.clone(), &EffectiveAdvancedParams::default()).unwrap();
+    loader_default
+        .load_batch("ods", "t1", "lbl_omit_1", &rows, WriteMode::Upsert, true, false)
+        .await
+        .unwrap();
+
+    let adv_keep = EffectiveAdvancedParams::from_maps(&[&BTreeMap::from([(
+        "doris.stream_load.omit_null_fields".to_string(),
+        "false".to_string(),
+    )])]);
+    let loader_keep = DorisStreamLoader::new(ds, &adv_keep).unwrap();
+    loader_keep
+        .load_batch("ods", "t1", "lbl_omit_2", &rows, WriteMode::Upsert, true, false)
+        .await
+        .unwrap();
+
+    let captured = server.await.unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(captured[0].0.contains("`status`"));
+    let v0: serde_json::Value = serde_json::from_str(captured[0].1.trim()).unwrap();
+    assert!(!v0.as_object().unwrap().contains_key("status"));
+    assert_eq!(v0["remark"], "a");
+    assert!(captured[1].0.contains("`status`"));
+    let v1: serde_json::Value = serde_json::from_str(captured[1].1.trim()).unwrap();
+    assert!(v1.as_object().unwrap().contains_key("status"));
+    assert!(v1["status"].is_null());
+}

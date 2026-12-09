@@ -56,6 +56,7 @@ impl DorisStreamLoader {
         writer: &mut W,
         rows: &[DorisBatchRowRef<'_>],
         include_delete_sign: bool,
+        omit_null_fields: bool,
     ) -> Result<Vec<String>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -94,14 +95,20 @@ impl DorisStreamLoader {
             let same_cols = row.columns.len() == first_cols.len()
                 && row.columns.iter().zip(first_cols.iter()).all(|(a, b)| a == b);
             let mut row_has_delete_sign = false;
+            let mut written_any = false;
 
             for (idx, (col, val)) in row.columns.iter().zip(row.values.iter()).enumerate() {
-                if col.eq_ignore_ascii_case("__DORIS_DELETE_SIGN__") {
+                let is_del_sign = col.eq_ignore_ascii_case("__DORIS_DELETE_SIGN__");
+                if is_del_sign {
                     row_has_delete_sign = true;
                 }
-                if idx > 0 {
+                if omit_null_fields && !is_del_sign && is_json_null(val) {
+                    continue;
+                }
+                if written_any {
                     writer.write_all(b",")?;
                 }
+                written_any = true;
                 if same_cols {
                     writer.write_all(&pre_keys[idx])?;
                 } else {
@@ -110,8 +117,23 @@ impl DorisStreamLoader {
                 }
                 write_cell_json(&mut *writer, val)?;
             }
-            if include_delete_sign && !row_has_delete_sign {
-                if !row.columns.is_empty() {
+            let will_emit_delete_sign = include_delete_sign && !row_has_delete_sign;
+            // Doris NDJSON Stream Load rejects `{}` with DATA_QUALITY_ERROR on DUPLICATE tables
+            // where every column in a row is NULL and no __DORIS_DELETE_SIGN__ is appended.
+            if !written_any && !will_emit_delete_sign {
+                if let Some(first_col) = row.columns.first() {
+                    if same_cols {
+                        writer.write_all(&pre_keys[0])?;
+                    } else {
+                        serde_json::to_writer(&mut *writer, first_col)?;
+                        writer.write_all(b":")?;
+                    }
+                    writer.write_all(b"null")?;
+                    written_any = true;
+                }
+            }
+            if will_emit_delete_sign {
+                if written_any {
                     writer.write_all(b",")?;
                 }
                 if row.op == DmlOp::Delete {
@@ -125,31 +147,51 @@ impl DorisStreamLoader {
         Ok(columns)
     }
 
-    /// Encodes borrowed row views as UTF-8 JSON Lines (NDJSON) with zero row cloning.
-    pub fn encode_json_lines_refs(
+    /// Encodes borrowed row views as UTF-8 JSON Lines (NDJSON) with explicit `omit_null_fields`.
+    pub fn encode_json_lines_refs_with_options(
         rows: &[DorisBatchRowRef<'_>],
         include_delete_sign: bool,
+        omit_null_fields: bool,
     ) -> Result<(Vec<u8>, Vec<String>)> {
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut buf = Vec::with_capacity(rows.len() * 128);
-        let columns = Self::write_json_lines_refs(&mut buf, rows, include_delete_sign)?;
+        let columns =
+            Self::write_json_lines_refs(&mut buf, rows, include_delete_sign, omit_null_fields)?;
         Ok((buf, columns))
     }
 
-    /// Streams NDJSON from borrowed row views directly into a fast GZIP encoder.
-    pub fn encode_json_lines_gzip_refs(
+    /// Streams NDJSON from borrowed row views directly into a fast GZIP encoder with explicit `omit_null_fields`.
+    pub fn encode_json_lines_gzip_refs_with_options(
         rows: &[DorisBatchRowRef<'_>],
         include_delete_sign: bool,
+        omit_null_fields: bool,
     ) -> Result<(Vec<u8>, Vec<String>)> {
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut gz = GzEncoder::new(Vec::with_capacity(rows.len() * 24), Compression::fast());
-        let columns = Self::write_json_lines_refs(&mut gz, rows, include_delete_sign)?;
+        let columns =
+            Self::write_json_lines_refs(&mut gz, rows, include_delete_sign, omit_null_fields)?;
         let compressed = gz.finish()?;
         Ok((compressed, columns))
+    }
+
+    /// Encodes borrowed row views as UTF-8 JSON Lines (NDJSON) with zero row cloning (explicit `null`).
+    pub fn encode_json_lines_refs(
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        Self::encode_json_lines_refs_with_options(rows, include_delete_sign, false)
+    }
+
+    /// Streams NDJSON from borrowed row views directly into a fast GZIP encoder (explicit `null`).
+    pub fn encode_json_lines_gzip_refs(
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        Self::encode_json_lines_gzip_refs_with_options(rows, include_delete_sign, false)
     }
 
     /// Encodes rows as UTF-8 JSON Lines (NDJSON). For Doris Unique tables in `upsert` mode,
@@ -170,6 +212,10 @@ impl DorisStreamLoader {
         let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
         Self::encode_json_lines_gzip_refs(&refs, include_delete_sign)
     }
+}
+
+fn is_json_null(val: &CellValue) -> bool {
+    matches!(val, CellValue::Null) || matches!(val, CellValue::Float(f) if !f.is_finite())
 }
 
 pub(super) fn write_cell_json<W: Write>(writer: &mut W, val: &CellValue) -> Result<()> {

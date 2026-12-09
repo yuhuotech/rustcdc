@@ -984,26 +984,47 @@ pub fn row_opt_u8(row: &Row, idx: usize) -> Option<u8> {
     row_opt_u64(row, idx).and_then(|v| u8::try_from(v).ok())
 }
 
-fn sanitize_zero_date_str(s: &str, data_type: &str) -> Option<String> {
+fn zero_date_cell(col_schema: Option<&ColumnSchema>, is_date_only: bool) -> CellValue {
+    // Align with WeData/JDBC convertToNull: nullable non-PK zero-dates become SQL NULL,
+    // while NOT NULL or PK columns fall back to 1970-01-01 so Doris accepts the row.
+    if col_schema.is_some_and(|c| c.nullable && !c.is_primary_key) {
+        return CellValue::Null;
+    }
+    if is_date_only {
+        CellValue::String("1970-01-01".to_string())
+    } else {
+        CellValue::String("1970-01-01 00:00:00".to_string())
+    }
+}
+
+fn is_zero_date_str(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.len() < 10 {
-        return None;
+        return false;
     }
     let date_part = &trimmed[..10];
     let bytes = date_part.as_bytes();
     if bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
+        return false;
     }
-    let year_zero = &date_part[0..4] == "0000";
-    let month_zero = &date_part[5..7] == "00";
-    let day_zero = &date_part[8..10] == "00";
-    if year_zero || month_zero || day_zero {
-        if data_type == "date" {
-            return Some("1970-01-01".to_string());
+    &date_part[0..4] == "0000" || &date_part[5..7] == "00" || &date_part[8..10] == "00"
+}
+
+/// Normalizes MySQL TIME strings across text protocol (`Value::Bytes`) and binary/binlog protocol
+/// (`Value::Time`) by stripping redundant trailing fractional zeros (`00:00:00.000000` -> `00:00:00`,
+/// `00:01:01.560000` -> `00:01:01.56`), matching WeData/InLong output.
+fn normalize_mysql_time_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((base, frac)) = trimmed.split_once('.') {
+        let stripped = frac.trim_end_matches('0');
+        if stripped.is_empty() {
+            base.to_string()
+        } else {
+            format!("{}.{}", base, stripped)
         }
-        return Some("1970-01-01 00:00:00".to_string());
+    } else {
+        trimmed.to_string()
     }
-    None
 }
 
 pub fn mysql_value_to_cell(v: Option<&Value>, col_schema: Option<&ColumnSchema>) -> CellValue {
@@ -1082,10 +1103,15 @@ pub fn mysql_value_to_cell(v: Option<&Value>, col_schema: Option<&ColumnSchema>)
                     }
                     "date" | "datetime" | "timestamp" => {
                         if let Ok(s) = std::str::from_utf8(b) {
-                            if let Some(safe) = sanitize_zero_date_str(s, cs.data_type.as_str()) {
-                                return CellValue::String(safe);
+                            if is_zero_date_str(s) {
+                                return zero_date_cell(col_schema, cs.data_type == "date");
                             }
                             return CellValue::String(s.to_string());
+                        }
+                    }
+                    "time" => {
+                        if let Ok(s) = std::str::from_utf8(b) {
+                            return CellValue::String(normalize_mysql_time_str(s));
                         }
                     }
                     _ => {}
@@ -1102,11 +1128,7 @@ pub fn mysql_value_to_cell(v: Option<&Value>, col_schema: Option<&ColumnSchema>)
                 .unwrap_or(*hh == 0 && *mm == 0 && *ss == 0 && *us == 0);
             // Handle MySQL zero-date and partial zero-date (e.g. 2020-00-00) safely
             if *y == 0 || *m == 0 || *d == 0 {
-                return if is_date_only {
-                    CellValue::String("1970-01-01".to_string())
-                } else {
-                    CellValue::String("1970-01-01 00:00:00".to_string())
-                };
+                return zero_date_cell(col_schema, is_date_only);
             }
             if is_date_only {
                 CellValue::String(format!("{:04}-{:02}-{:02}", y, m, d))
@@ -1129,9 +1151,11 @@ pub fn mysql_value_to_cell(v: Option<&Value>, col_schema: Option<&ColumnSchema>)
             if clamped_us == 0 {
                 CellValue::String(format!("{}{:02}:{:02}:{:02}", sign, total_h, mm, ss))
             } else {
+                let raw_frac = format!("{:06}", clamped_us);
+                let trimmed_frac = raw_frac.trim_end_matches('0');
                 CellValue::String(format!(
-                    "{}{:02}:{:02}:{:02}.{:06}",
-                    sign, total_h, mm, ss, clamped_us
+                    "{}{:02}:{:02}:{:02}.{}",
+                    sign, total_h, mm, ss, trimmed_frac
                 ))
             }
         }
@@ -1224,18 +1248,69 @@ mod tests {
         assert!(stmts[0].contains("'a;b'"));
         assert!(stmts[1].contains("\"c;d\""));
 
-        let date_col = ColumnSchema::from_raw_type("d", "date");
-        let dt_col = ColumnSchema::from_raw_type("dt", "datetime");
+        // Nullable non-PK zero-dates -> CellValue::Null (WeData convertToNull behavior)
+        let date_col_null = ColumnSchema::from_raw_type("d", "date");
+        let dt_col_null = ColumnSchema::from_raw_type("dt", "datetime");
         assert_eq!(
-            mysql_value_to_cell(Some(&Value::Bytes(b"0000-00-00".to_vec())), Some(&date_col)),
+            mysql_value_to_cell(Some(&Value::Bytes(b"0000-00-00".to_vec())), Some(&date_col_null)),
+            CellValue::Null
+        );
+        assert_eq!(
+            mysql_value_to_cell(
+                Some(&Value::Bytes(b"2020-00-00 00:00:00".to_vec())),
+                Some(&dt_col_null)
+            ),
+            CellValue::Null
+        );
+        assert_eq!(
+            mysql_value_to_cell(Some(&Value::Date(0, 0, 0, 0, 0, 0, 0)), Some(&dt_col_null)),
+            CellValue::Null
+        );
+
+        // NOT NULL or PK zero-dates -> 1970-01-01 fallback so Doris accepts the row
+        let mut date_col_nn = ColumnSchema::from_raw_type("d", "date");
+        date_col_nn.nullable = false;
+        let mut dt_col_pk = ColumnSchema::from_raw_type("dt", "datetime");
+        dt_col_pk.is_primary_key = true;
+        assert_eq!(
+            mysql_value_to_cell(Some(&Value::Bytes(b"0000-00-00".to_vec())), Some(&date_col_nn)),
             CellValue::String("1970-01-01".into())
         );
         assert_eq!(
             mysql_value_to_cell(
                 Some(&Value::Bytes(b"2020-00-00 00:00:00".to_vec())),
-                Some(&dt_col)
+                Some(&dt_col_pk)
             ),
             CellValue::String("1970-01-01 00:00:00".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell(Some(&Value::Date(0, 0, 0, 0, 0, 0, 0)), Some(&date_col_nn)),
+            CellValue::String("1970-01-01".into())
+        );
+
+        // TIME normalization aligns text protocol (Value::Bytes) and binary/binlog (Value::Time)
+        let time_col = ColumnSchema::from_raw_type("CallDuration", "time(6)");
+        assert_eq!(
+            mysql_value_to_cell(
+                Some(&Value::Bytes(b"00:00:00.000000".to_vec())),
+                Some(&time_col)
+            ),
+            CellValue::String("00:00:00".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell(
+                Some(&Value::Bytes(b"00:01:01.560000".to_vec())),
+                Some(&time_col)
+            ),
+            CellValue::String("00:01:01.56".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell(Some(&Value::Time(false, 0, 0, 1, 1, 560_000)), Some(&time_col)),
+            CellValue::String("00:01:01.56".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell(Some(&Value::Time(false, 0, 0, 0, 0, 0)), Some(&time_col)),
+            CellValue::String("00:00:00".into())
         );
     }
 

@@ -272,6 +272,7 @@ pub fn advanced_param_catalog() -> Vec<AdvancedParamDoc> {
         AdvancedParamDoc { key: "sink.enable-2pc", scope: "target", default_value: "false", description: "Doris Stream Load 开启两阶段提交实现 Exactly-Once" },
         AdvancedParamDoc { key: "sink.properties.group_commit", scope: "target", default_value: "", description: "Doris Group Commit 模式（async_mode / sync_mode，不可与 2PC 共用）" },
         AdvancedParamDoc { key: "table.replication_num", scope: "target", default_value: "", description: "Doris 自动建表副本数（留空使用集群默认）" },
+        AdvancedParamDoc { key: "doris.stream_load.omit_null_fields", scope: "target", default_value: "true", description: "Doris 写入省略 NULL 键触发列默认值（true=对齐 WeData 默认策略，false=显式写入真实 NULL）" },
         AdvancedParamDoc { key: "sink.atomic-swap", scope: "target", default_value: "false", description: "离线同步启用临时表原子换表（支持 MySQL / Doris / PostgreSQL / ClickHouse，失败自动回切）" },
         AdvancedParamDoc { key: "sink.foreign_key_checks", scope: "target", default_value: "1", description: "MySQL 目标端写入时是否检查外键（0=关闭）" },
         AdvancedParamDoc { key: "rate-limit.rows-per-sec", scope: "runtime", default_value: "-1", description: "实时/离线令牌桶限流（行/秒，-1 不限）" },

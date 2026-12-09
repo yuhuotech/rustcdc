@@ -438,3 +438,72 @@ fn direct_probe_detection_and_deadline_and_cell_json_encoding() {
     assert_eq!(parsed["json"]["k"], 1);
     assert_eq!(parsed["arr"], serde_json::json!([null, -7]));
 }
+
+#[test]
+fn omit_null_fields_skips_nulls_for_doris_defaults_and_guards_empty_duplicate_rows() {
+    let rows = vec![
+        DorisBatchRow {
+            columns: vec!["id".into(), "status".into(), "amt".into(), "remark".into()],
+            values: vec![
+                CellValue::Int(1),
+                CellValue::Null,
+                CellValue::Float(f64::NAN),
+                CellValue::String("ok".into()),
+            ],
+            op: DmlOp::Insert,
+        },
+        DorisBatchRow {
+            columns: vec!["id".into(), "status".into(), "amt".into(), "remark".into()],
+            values: vec![
+                CellValue::Int(2),
+                CellValue::Int(5),
+                CellValue::Float(1.5),
+                CellValue::Null,
+            ],
+            op: DmlOp::Update,
+        },
+    ];
+    let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
+
+    let (bytes_omit, cols_omit) =
+        DorisStreamLoader::encode_json_lines_refs_with_options(&refs, true, true).unwrap();
+    assert_eq!(
+        cols_omit,
+        vec!["id", "status", "amt", "remark", "__DORIS_DELETE_SIGN__"]
+    );
+    let txt_omit = String::from_utf8(bytes_omit).unwrap();
+    let lines_omit: Vec<&str> = txt_omit.lines().collect();
+    let v0: JsonValue = serde_json::from_str(lines_omit[0]).unwrap();
+    let v1: JsonValue = serde_json::from_str(lines_omit[1]).unwrap();
+    let obj0 = v0.as_object().unwrap();
+    let obj1 = v1.as_object().unwrap();
+    assert_eq!(obj0.get("id"), Some(&serde_json::json!(1)));
+    assert!(!obj0.contains_key("status"));
+    assert!(!obj0.contains_key("amt"));
+    assert_eq!(obj0.get("remark"), Some(&serde_json::json!("ok")));
+    assert_eq!(obj0.get("__DORIS_DELETE_SIGN__"), Some(&serde_json::json!(0)));
+    assert_eq!(obj1.get("status"), Some(&serde_json::json!(5)));
+    assert!(!obj1.contains_key("remark"));
+
+    let (bytes_keep, _) =
+        DorisStreamLoader::encode_json_lines_refs_with_options(&refs, true, false).unwrap();
+    let txt_keep = String::from_utf8(bytes_keep).unwrap();
+    let k0: JsonValue = serde_json::from_str(txt_keep.lines().next().unwrap()).unwrap();
+    let kobj0 = k0.as_object().unwrap();
+    assert!(kobj0.contains_key("status") && kobj0["status"].is_null());
+    assert!(kobj0.contains_key("amt") && kobj0["amt"].is_null());
+
+    let all_null = vec![DorisBatchRow {
+        columns: vec!["a".into(), "b".into()],
+        values: vec![CellValue::Null, CellValue::Null],
+        op: DmlOp::Insert,
+    }];
+    let all_null_refs: Vec<DorisBatchRowRef<'_>> =
+        all_null.iter().map(DorisBatchRow::as_ref).collect();
+    let (bytes_dup, cols_dup) =
+        DorisStreamLoader::encode_json_lines_refs_with_options(&all_null_refs, false, true)
+            .unwrap();
+    assert_eq!(cols_dup, vec!["a", "b"]);
+    let dup_line = String::from_utf8(bytes_dup).unwrap();
+    assert_eq!(dup_line.trim(), r#"{"a":null}"#);
+}

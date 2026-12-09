@@ -37,6 +37,7 @@ pub struct DorisStreamLoader {
     ds: DataSourceSpec,
     redirect_host_override: Option<String>,
     extra_props: BTreeMap<String, String>,
+    omit_null_fields: bool,
     timeout_secs: u64,
     /// Automatically flips true if the configured endpoint does not issue 307 redirects (e.g.
     /// direct BE or proxy forwarding 307s), so future batches upload directly without an empty probe.
@@ -64,6 +65,7 @@ impl DorisStreamLoader {
             ds,
             redirect_host_override: adv.doris_redirect_host_override.clone(),
             extra_props: adv.doris_stream_load_props.clone(),
+            omit_null_fields: adv.doris_omit_null_fields,
             timeout_secs,
             direct_mode: Arc::new(AtomicBool::new(false)),
         })

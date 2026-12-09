@@ -844,6 +844,9 @@ pub struct EffectiveAdvancedParams {
     pub sink_max_bytes: usize,
     pub sink_flush_interval_ms: u64,
     pub doris_stream_load_props: BTreeMap<String, String>,
+    /// When true (default, matching WeData/InLong), omit JSON fields whose value is NULL so Doris
+    /// applies column DEFAULT values; set `doris.stream_load.omit_null_fields=false` to emit explicit JSON `null`.
+    pub doris_omit_null_fields: bool,
     pub doris_buckets: String,
     pub doris_replication_num: Option<u32>,
     pub doris_redirect_host_override: Option<String>,
@@ -875,6 +878,7 @@ impl Default for EffectiveAdvancedParams {
             sink_max_bytes: 64 * 1024 * 1024,
             sink_flush_interval_ms: 3_000,
             doris_stream_load_props: BTreeMap::new(),
+            doris_omit_null_fields: true,
             doris_buckets: "10".to_string(),
             doris_replication_num: None,
             doris_redirect_host_override: None,
@@ -1042,6 +1046,14 @@ impl EffectiveAdvancedParams {
                     "doris.redirect.host" => {
                         if !v.is_empty() {
                             eff.doris_redirect_host_override = Some(v.to_string());
+                        }
+                    }
+                    "doris.stream_load.omit_null_fields" => {
+                        let lv = v.to_ascii_lowercase();
+                        if matches!(lv.as_str(), "0" | "false" | "off" | "no") {
+                            eff.doris_omit_null_fields = false;
+                        } else if matches!(lv.as_str(), "1" | "true" | "on" | "yes") {
+                            eff.doris_omit_null_fields = true;
                         }
                     }
                     "queryTimeout" | "query_timeout" => {
@@ -1223,5 +1235,23 @@ mod tests {
         });
         let custom: RealtimeSourceConfig = serde_json::from_value(custom_json).unwrap();
         assert_eq!(custom.snapshot_fetch_size, 5_000);
+    }
+
+    #[test]
+    fn doris_omit_null_fields_defaults_true_and_supports_override() {
+        let def = EffectiveAdvancedParams::default();
+        assert!(def.doris_omit_null_fields);
+
+        let disable_map = parse_kv_lines("doris.stream_load.omit_null_fields=false");
+        let eff_false = EffectiveAdvancedParams::from_maps(&[&disable_map]);
+        assert!(!eff_false.doris_omit_null_fields);
+
+        let enable_map = parse_kv_lines("doris.stream_load.omit_null_fields=true");
+        let eff_true = EffectiveAdvancedParams::from_maps(&[&disable_map, &enable_map]);
+        assert!(eff_true.doris_omit_null_fields);
+
+        let bad_map = parse_kv_lines("doris.stream_load.omit_null_fields=maybe");
+        let eff_bad = EffectiveAdvancedParams::from_maps(&[&bad_map]);
+        assert!(eff_bad.doris_omit_null_fields);
     }
 }

@@ -266,13 +266,20 @@ pub fn binlog_value_to_cell(
                     }
                     "timestamp" => {
                         let prec = cs.datetime_precision.unwrap_or(0);
+                        let is_nullable_non_pk = cs.nullable && !cs.is_primary_key;
                         match v {
                             Value::Int(secs) => {
+                                if *secs == 0 && is_nullable_non_pk {
+                                    return Ok(CellValue::Null);
+                                }
                                 return Ok(CellValue::String(format_unix_timestamp_in_tz(
                                     *secs, 0, prec, tz_str,
                                 )));
                             }
                             Value::UInt(secs) => {
+                                if *secs == 0 && is_nullable_non_pk {
+                                    return Ok(CellValue::Null);
+                                }
                                 return Ok(CellValue::String(format_unix_timestamp_in_tz(
                                     *secs as i64,
                                     0,
@@ -282,6 +289,9 @@ pub fn binlog_value_to_cell(
                             }
                             Value::Bytes(b) => {
                                 if let Some((secs, micros)) = parse_epoch_bytes(b) {
+                                    if secs == 0 && micros == 0 && is_nullable_non_pk {
+                                        return Ok(CellValue::Null);
+                                    }
                                     return Ok(CellValue::String(format_unix_timestamp_in_tz(
                                         secs, micros, prec, tz_str,
                                     )));
