@@ -20,6 +20,7 @@ import {
 import { api } from "../api/client";
 import { subscribeRunLogsStream } from "../utils/sseLogs";
 import { MetricsChart } from "./MetricsChart";
+import { DateTimeSecondPicker, normalizeTimestampToSecondMs } from "./DateTimeSecondPicker";
 import {
   DynamicAddTablesDialog,
   type EngineCapabilityLite,
@@ -256,7 +257,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
   // Reset checkpoint 5-mode modal (matching DDP)
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [resetMode, setResetMode] = useState<ResetCheckpointMode>("initial");
-  const [resetTimestampMs, setResetTimestampMs] = useState("");
+  const [resetTimestampMs, setResetTimestampMs] = useState<number | null>(null);
   const [resetBinlogFile, setResetBinlogFile] = useState("");
   const [resetBinlogPos, setResetBinlogPos] = useState("");
   const [resetGtid, setResetGtid] = useState("");
@@ -659,12 +660,12 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
         return;
       }
     } else if (resetMode === "timestamp") {
-      const parsedTs = Number(resetTimestampMs);
-      if (!resetTimestampMs.trim() || !Number.isInteger(parsedTs) || parsedTs <= 0) {
-        message.error("请输入有效的毫秒时间戳");
+      const normalizedTs = normalizeTimestampToSecondMs(resetTimestampMs);
+      if (normalizedTs === null) {
+        message.error("请选择有效的起始日期时间");
         return;
       }
-      timestampMs = parsedTs;
+      timestampMs = normalizedTs;
     }
 
     const ok = await doAction("重置位点", () =>
@@ -1995,7 +1996,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
       {/* 5-Mode Reset Checkpoint Modal (Exact DDP interaction) */}
       <Modal
         open={resetModalOpen}
-        width={440}
+        width={500}
         closable={!acting}
         maskClosable={!acting}
         onCancel={() => {
@@ -2023,38 +2024,49 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
           <div className="ddp-ops-reset-desc">
             请确保任务已处于暂停或停止状态后再重置位点，重置后任务累计行数将归零重新统计。
           </div>
-          <Select
-            size="small"
-            style={{ width: "100%" }}
-            value={
-              !supportsBinlogReset && (resetMode === "specific_offset" || resetMode === "gtid")
-                ? "initial"
-                : resetMode
-            }
-            onChange={(val) => setResetMode(val as ResetCheckpointMode)}
-            options={[
-              { value: "initial", label: "重新全量 + 增量 (initial)" },
-              { value: "latest_offset", label: "从最新位点继续增量 (latest_offset)" },
-              { value: "timestamp", label: "指定时间戳 (timestamp)" },
-              ...(supportsBinlogReset
-                ? [
-                    { value: "specific_offset", label: "指定 Binlog File + Position" },
-                    { value: "gtid", label: "指定 GTID 集合" },
-                  ]
-                : []),
-            ]}
-          />
-          {resetMode === "timestamp" && (
-            <Input
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "nowrap",
+            }}
+          >
+            <Select
               size="small"
-              type="number"
-              min={1}
-              value={resetTimestampMs}
-              onChange={(e) => setResetTimestampMs(e.target.value)}
-              placeholder="毫秒时间戳 (如 1733400000000)"
-              style={{ fontFamily: "var(--rcdc-mono)" }}
+              style={
+                resetMode === "timestamp"
+                  ? { width: 140, flexShrink: 0 }
+                  : { width: "100%" }
+              }
+              value={
+                !supportsBinlogReset && (resetMode === "specific_offset" || resetMode === "gtid")
+                  ? "initial"
+                  : resetMode
+              }
+              onChange={(val) => setResetMode(val as ResetCheckpointMode)}
+              options={[
+                { value: "initial", label: "重新全量 + 增量 (initial)" },
+                { value: "latest_offset", label: "从最新位点继续增量 (latest_offset)" },
+                { value: "timestamp", label: "指定时间" },
+                ...(supportsBinlogReset
+                  ? [
+                      { value: "specific_offset", label: "指定 Binlog File + Position" },
+                      { value: "gtid", label: "指定 GTID 集合" },
+                    ]
+                  : []),
+              ]}
             />
-          )}
+            {resetMode === "timestamp" && (
+              <DateTimeSecondPicker
+                size="small"
+                value={resetTimestampMs}
+                onChange={setResetTimestampMs}
+                placeholder="选择日期时间"
+                style={{ flex: 1, minWidth: 0 }}
+              />
+            )}
+          </div>
           {supportsBinlogReset && resetMode === "specific_offset" && (
             <div className="ddp-ops-reset-grid">
               <Input

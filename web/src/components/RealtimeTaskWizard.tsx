@@ -32,6 +32,7 @@ import type { FormInstance } from "antd";
 import { useNavigate } from "react-router-dom";
 import { useI18n, type MessageKey } from "../i18n";
 import { FieldMapperEditor, type FieldMappingRow } from "./FieldMapperEditor";
+import { DateTimeSecondPicker } from "./DateTimeSecondPicker";
 import { SourceTablePicker } from "./SourceTablePicker";
 
 export interface WizardTableOverrideRow {
@@ -833,23 +834,39 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                 <div className="ddp-row">
                   <label className="ddp-label">起始位点</label>
                   <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 520 }}>
-                    <Form.Item name="startup_mode" style={{ marginBottom: 0 }}>
-                      <Select
-                        style={{ width: 240 }}
-                        options={[
-                          { value: "initial", label: "初始位点" },
-                          { value: "latest_offset", label: "从最新位点开始" },
-                          { value: "timestamp", label: "指定毫秒时间戳 (ms)" },
-                          { value: "specific_offset", label: "指定 Binlog File + Pos" },
-                          { value: "gtid", label: "指定 GTID 集合" },
-                        ]}
-                      />
-                    </Form.Item>
-                    {watchStartupMode === "timestamp" && (
-                      <Form.Item name="startup_timestamp_ms" style={{ marginBottom: 0 }}>
-                        <InputNumber style={{ width: 260 }} placeholder="毫秒时间戳，如 1735689600000" />
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "nowrap",
+                      }}
+                    >
+                      <Form.Item name="startup_mode" style={{ marginBottom: 0, flexShrink: 0 }}>
+                        <Select
+                          style={{ width: watchStartupMode === "timestamp" ? 140 : 240 }}
+                          options={[
+                            { value: "initial", label: "初始位点" },
+                            { value: "latest_offset", label: "从最新位点开始" },
+                            { value: "timestamp", label: "指定时间" },
+                            { value: "specific_offset", label: "指定 Binlog File + Pos" },
+                            { value: "gtid", label: "指定 GTID 集合" },
+                          ]}
+                        />
                       </Form.Item>
-                    )}
+                      {watchStartupMode === "timestamp" && (
+                        <Form.Item
+                          name="startup_timestamp_ms"
+                          style={{ marginBottom: 0, flexShrink: 0 }}
+                          rules={[{ required: true, message: "请选择起始日期时间" }]}
+                        >
+                          <DateTimeSecondPicker
+                            style={{ width: 220 }}
+                            placeholder="选择起始日期时间"
+                          />
+                        </Form.Item>
+                      )}
+                    </div>
                     {watchStartupMode === "specific_offset" && (
                       <Space size={8}>
                         <Form.Item name="startup_binlog_file" style={{ marginBottom: 0 }}>

@@ -1087,6 +1087,74 @@ fn partition_startup_snapshot_tables_resumes_dynamic_snapshots_in_phase2_without
 }
 
 #[test]
+fn resumed_incremental_only_task_schedules_newly_added_tables_for_background_full_snapshot() {
+    // 1. Cold start of IncrementalOnly (default TaskPhase::Snapshot or TaskPhase::Reset): initial tables skip snapshot.
+    let mut cold_cp = CheckpointState::new(705, 1);
+    cold_cp.phase = TaskPhase::Snapshot;
+    cold_cp.binlog = Some(BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 4,
+        gtid_set: None,
+    });
+    assert!(!is_resumed_incremental_checkpoint(&cold_cp));
+    assert_eq!(
+        initial_stage_for_new_table(
+            ReadMode::IncrementalOnly,
+            is_resumed_incremental_checkpoint(&cold_cp)
+        ),
+        TableStage::Streaming
+    );
+
+    cold_cp.phase = TaskPhase::Reset;
+    assert!(!is_resumed_incremental_checkpoint(&cold_cp));
+
+    // 2. Cold start interrupted mid-init (tables partially populated, still TaskPhase::Snapshot):
+    // remaining initial tables must STILL stay Streaming.
+    cold_cp.phase = TaskPhase::Snapshot;
+    cold_cp.tables.insert(
+        "app.old_tbl".into(),
+        TableCheckpointState {
+            source_db: "app".into(),
+            source_table: "old_tbl".into(),
+            stage: TableStage::Streaming,
+            ..Default::default()
+        },
+    );
+    assert!(!is_resumed_incremental_checkpoint(&cold_cp));
+    assert_eq!(
+        initial_stage_for_new_table(
+            ReadMode::IncrementalOnly,
+            is_resumed_incremental_checkpoint(&cold_cp)
+        ),
+        TableStage::Streaming
+    );
+
+    // 3. Resumed IncrementalOnly task (already reached TaskPhase::Incremental with tracked tables):
+    // a newly added table (e.g. added while paused/stopped) defaults to PendingSnapshot and routes
+    // to Phase 2 background full snapshot + catch-up without blocking existing Streaming tables.
+    cold_cp.phase = TaskPhase::Incremental;
+    assert!(is_resumed_incremental_checkpoint(&cold_cp));
+    let added_stage = initial_stage_for_new_table(
+        ReadMode::IncrementalOnly,
+        is_resumed_incremental_checkpoint(&cold_cp),
+    );
+    assert_eq!(added_stage, TableStage::PendingSnapshot);
+
+    cold_cp.tables.insert(
+        "app.new_tbl".into(),
+        TableCheckpointState {
+            source_db: "app".into(),
+            source_table: "new_tbl".into(),
+            stage: added_stage,
+            ..Default::default()
+        },
+    );
+    let (p1, p2) = partition_startup_snapshot_tables(&cold_cp);
+    assert!(p1.is_empty());
+    assert_eq!(p2, vec!["app.new_tbl"]);
+}
+
+#[test]
 fn sync_row_skip_skips_snapshotting_and_pin_pos_prefers_comparable_snap_low_wm() {
     let mut cp = CheckpointState::new(704, 1);
     cp.tables.insert(

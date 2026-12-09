@@ -32,6 +32,7 @@ import {
   Tooltip,
 } from "antd";
 import { api } from "../api/client";
+import { normalizeTimestampToSecondMs } from "../components/DateTimeSecondPicker";
 import { type FieldMappingRow } from "../components/FieldMapperEditor";
 import { RealtimeOpsDrawer } from "../components/RealtimeOpsDrawer";
 import { RealtimeTaskWizard } from "../components/RealtimeTaskWizard";
@@ -621,7 +622,9 @@ export const RealtimePage: React.FC = () => {
       filtered_ops: c.source?.filtered_ops || [],
       read_mode: c.source?.read_mode || "full_and_incremental",
       startup_mode: c.source?.startup_position?.mode || "initial",
-      startup_timestamp_ms: c.source?.startup_position?.timestamp_ms,
+      startup_timestamp_ms: normalizeTimestampToSecondMs(
+        c.source?.startup_position?.timestamp_ms,
+      ),
       startup_binlog_file: c.source?.startup_position?.binlog_file,
       startup_binlog_pos: c.source?.startup_position?.binlog_pos,
       startup_gtid_set: c.source?.startup_position?.gtid_set,
@@ -708,7 +711,10 @@ export const RealtimePage: React.FC = () => {
         read_mode: vals.read_mode,
         startup_position: {
           mode: vals.startup_mode,
-          timestamp_ms: vals.startup_mode === "timestamp" ? vals.startup_timestamp_ms || null : null,
+          timestamp_ms:
+            vals.startup_mode === "timestamp"
+              ? normalizeTimestampToSecondMs(vals.startup_timestamp_ms)
+              : null,
           binlog_file:
             vals.startup_mode === "specific_offset" ? vals.startup_binlog_file || null : null,
           binlog_pos:

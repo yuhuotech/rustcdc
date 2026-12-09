@@ -208,6 +208,27 @@ pub(crate) fn reconcile_interrupted_recovering_tables(
     auto_recover
 }
 
+pub(crate) fn is_resumed_incremental_checkpoint(cp: &CheckpointState) -> bool {
+    cp.phase == TaskPhase::Incremental && cp.binlog.is_some() && !cp.tables.is_empty()
+}
+
+/// Determines the initial `TableStage` for a newly-discovered table not yet in `cp.tables`.
+/// On initial cold start (or after checkpoint reset) of an `IncrementalOnly` task, tables start
+/// directly in `Streaming`. Once the task has already entered `TaskPhase::Incremental` with tracked
+/// tables, any table added later (e.g. while paused/stopped or before an in-flight `AddTables`
+/// command persisted) defaults to `PendingSnapshot` so it runs full snapshot + incremental catch-up
+/// in Phase 2 background without dropping its historical data or blocking existing `Streaming` tables.
+pub(crate) fn initial_stage_for_new_table(
+    read_mode: ReadMode,
+    resumed_incremental: bool,
+) -> TableStage {
+    match read_mode {
+        ReadMode::FullAndIncremental => TableStage::PendingSnapshot,
+        ReadMode::IncrementalOnly if resumed_incremental => TableStage::PendingSnapshot,
+        ReadMode::IncrementalOnly => TableStage::Streaming,
+    }
+}
+
 /// Partitions incomplete snapshot tables (`PendingSnapshot` / `Snapshotting`) on startup into
 /// `(phase1_blocking_keys, phase2_background_keys)`.
 /// When the task is already in `TaskPhase::Incremental`, has an anchored `cp.binlog`, and already

@@ -316,9 +316,10 @@ pub(super) async fn run_mysql_realtime_pipeline(
         Option<BinlogPosition>,
     )> = Vec::with_capacity(total_matched);
     let mut has_legacy_missing_schema = false;
-    let global_binlog_pos = {
+    let (global_binlog_pos, is_resumed_incremental) = {
         let cp = checkpoint.lock().await;
         let has_global_offset = cp.binlog.is_some();
+        let resumed_inc = is_resumed_incremental_checkpoint(&cp);
         for (sdb, stbl) in &matched_tables {
             let key = CheckpointState::table_key(sdb, stbl);
             let lkey = table_lookup_key(sdb, stbl);
@@ -352,7 +353,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
                 table_pos,
             ));
         }
-        cp.binlog.clone()
+        (cp.binlog.clone(), resumed_inc)
     };
     let live_master_pos_for_repair =
         if has_legacy_missing_schema && !adv.allow_legacy_schema_fallback {
@@ -544,23 +545,30 @@ pub(super) async fn run_mysql_realtime_pipeline(
             .unwrap_or_default();
         let (saved_cols, saved_pks) = table_schema_to_saved_cols(&meta.source_schema);
         ready_count += 1;
+        let new_table_stage =
+            initial_stage_for_new_table(config.source.read_mode, is_resumed_incremental);
+        let mut newly_scheduled_full_on_inc = false;
         let cp_snap = {
             let mut cp = checkpoint.lock().await;
-            let entry = cp.tables.entry(key).or_insert_with(|| TableCheckpointState {
-                source_db: sdb.clone(),
-                source_table: stbl.clone(),
-                target_db: meta.target_db.clone(),
-                target_table: meta.target_table.clone(),
-                stage: match config.source.read_mode {
-                    ReadMode::FullAndIncremental => TableStage::PendingSnapshot,
-                    ReadMode::IncrementalOnly => TableStage::Streaming,
-                },
-                snapshot_total_rows: est.estimated_rows,
-                snapshot_total_bytes: est.data_bytes,
-                schema_version: 1,
-                source_columns: saved_cols.clone(),
-                source_primary_keys: saved_pks.clone(),
-                ..Default::default()
+            let entry = cp.tables.entry(key).or_insert_with(|| {
+                if config.source.read_mode == ReadMode::IncrementalOnly
+                    && new_table_stage == TableStage::PendingSnapshot
+                {
+                    newly_scheduled_full_on_inc = true;
+                }
+                TableCheckpointState {
+                    source_db: sdb.clone(),
+                    source_table: stbl.clone(),
+                    target_db: meta.target_db.clone(),
+                    target_table: meta.target_table.clone(),
+                    stage: new_table_stage,
+                    snapshot_total_rows: est.estimated_rows,
+                    snapshot_total_bytes: est.data_bytes,
+                    schema_version: 1,
+                    source_columns: saved_cols.clone(),
+                    source_primary_keys: saved_pks.clone(),
+                    ..Default::default()
+                }
             });
             if entry.source_columns.is_empty() {
                 entry.source_columns = saved_cols;
@@ -585,6 +593,12 @@ pub(super) async fn run_mysql_realtime_pipeline(
                 None
             }
         };
+        if newly_scheduled_full_on_inc {
+            info!(
+                "Resumed IncrementalOnly task={} detected newly added table {}.{}; scheduling background full snapshot + incremental catch-up",
+                task_id, sdb, stbl
+            );
+        }
         if let Some(cp_snap) = cp_snap {
             last_init_report = Instant::now();
             // Persist initialized source_columns into WAL before streaming begins so restarts
