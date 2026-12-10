@@ -3500,3 +3500,207 @@ async fn crit4_stopped_offline_task_blocks_backfill_and_recovers_on_resubmit() {
     .await;
     assert_eq!(st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn high_sec1a_iam_manage_cannot_escalate_privileges_and_custom_project_manage_lists_users() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    let (_, roles) = send_json(&app, Method::GET, "/api/v1/roles", Some(&admin_tok), None).await;
+    let super_role_id = roles["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"].as_str() == Some("super_admin"))
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let ops_role_id = roles["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"].as_str() == Some("ops_admin"))
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Super-admin creates a delegated system role with ONLY iam:manage
+    let (st, iam_only_role) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "code": "iam_delegate",
+            "name": "IAM Delegate",
+            "scope": "system",
+            "permissions": ["iam:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let iam_only_role_id = iam_only_role["id"].as_i64().unwrap();
+
+    let (st, iam_u) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "iam_delegate_u",
+            "password": "Password123!",
+            "display_name": "IAM Delegate",
+            "system_role_ids": [iam_only_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let iam_uid = iam_u["id"].as_i64().unwrap();
+
+    // Super-admin also creates a user with is_super_admin=false but holding built-in super_admin role ("*")
+    let (st, role_super_u) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "role_super_u",
+            "password": "Password123!",
+            "display_name": "Role Super",
+            "is_super_admin": false,
+            "system_role_ids": [super_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let role_super_uid = role_super_u["id"].as_i64().unwrap();
+
+    let (st, iam_login) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "iam_delegate_u", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let iam_tok = iam_login["access_token"].as_str().unwrap().to_string();
+
+    // 1. iam_delegate MUST NOT create a system role granting cluster:manage / task:write
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(&iam_tok),
+        Some(json!({
+            "code": "escalated_sys",
+            "name": "Escalated",
+            "scope": "system",
+            "permissions": ["iam:manage", "cluster:manage", "task:write"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. iam_delegate MUST NOT assign ops_admin (which has cluster:manage) to self
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/users/{}", iam_uid),
+        Some(&iam_tok),
+        Some(json!({ "system_role_ids": [iam_only_role_id, ops_role_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. iam_delegate MUST NOT reset password of, update, or delete a user holding super_admin system role
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/users/{}/reset-password", role_super_uid),
+        Some(&iam_tok),
+        Some(json!({ "new_password": "HijackedPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/users/{}", role_super_uid),
+        Some(&iam_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Custom project role with project:manage (code != 'project_admin') MUST be able to list users
+    let (st, custom_pm_role) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "code": "custom_proj_mgr",
+            "name": "Custom Project Manager",
+            "scope": "project",
+            "permissions": ["project:read", "project:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let custom_pm_role_id = custom_pm_role["id"].as_i64().unwrap();
+
+    let (st, pm_u) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "custom_pm_u",
+            "password": "Password123!",
+            "display_name": "Custom PM",
+            "system_role_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pm_uid = pm_u["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/members", pid),
+        Some(&admin_tok),
+        Some(json!({ "user_id": pm_uid, "role_id": custom_pm_role_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pm_login) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "custom_pm_u", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pm_tok = pm_login["access_token"].as_str().unwrap().to_string();
+
+    let (st, users_resp) = send_json(&app, Method::GET, "/api/v1/users", Some(&pm_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "custom project:manage role must be allowed to list users: {:?}", users_resp);
+}

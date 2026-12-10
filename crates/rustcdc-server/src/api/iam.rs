@@ -82,6 +82,64 @@ struct RoleUpsertIn {
     permissions: Vec<String>,
 }
 
+fn ensure_actor_can_grant_role_perms(
+    actor: &AuthUser,
+    scope: &str,
+    perms: &[String],
+) -> ApiResult<()> {
+    if actor.is_super_admin {
+        return Ok(());
+    }
+    if perms.iter().any(|p| p.trim() == "*") {
+        return Err(ApiError::forbidden("仅超级管理员可创建或授予通配符 (*) 权限"));
+    }
+    if scope == "system" {
+        for p in perms {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !actor.has_system_perm(trimmed) {
+                return Err(ApiError::forbidden(format!(
+                    "权限不足：不能创建或授予超出自身权限范围的系统权限 '{}'",
+                    trimmed
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_actor_can_manage_target_user(
+    db: &crate::db::MetaDb,
+    actor: &AuthUser,
+    target_id: i64,
+    target_is_super_admin: bool,
+) -> ApiResult<()> {
+    if actor.is_super_admin {
+        return Ok(());
+    }
+    if target_is_super_admin {
+        return Err(ApiError::forbidden("仅超级管理员可管理超级管理员账号"));
+    }
+    let rows = db
+        .fetch_all(
+            "SELECT r.permissions_json FROM user_system_roles usr JOIN roles r ON r.id = usr.role_id WHERE usr.user_id = ?",
+            vec![target_id.into()],
+        )
+        .await?;
+    for row in rows {
+        let perms: Vec<String> =
+            serde_json::from_str(&row.get_str("permissions_json")?).unwrap_or_default();
+        for p in perms {
+            let trimmed = p.trim();
+            if trimmed == "*" || (!trimmed.is_empty() && !actor.has_system_perm(trimmed)) {
+                return Err(ApiError::forbidden(
+                    "权限不足：不能修改、重置密码或删除拥有更高系统权限的账号",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn create_role(
     State(state): State<AppState>,
     user: AuthUser,
@@ -99,9 +157,7 @@ async fn create_role(
     if scope != "system" && scope != "project" {
         return Err(ApiError::bad_request("scope 仅支持 system 或 project"));
     }
-    if !user.is_super_admin && body.permissions.iter().any(|p| p.trim() == "*") {
-        return Err(ApiError::forbidden("仅超级管理员可创建包含通配符 (*) 的角色"));
-    }
+    ensure_actor_can_grant_role_perms(&user, scope, &body.permissions)?;
     let now = now_iso();
     let perms_json = serde_json::to_string(&body.permissions)?;
     let id = state
@@ -145,15 +201,20 @@ async fn update_role(
     require_system_perm(&user, "iam:manage")?;
     let row = state
         .db
-        .fetch_optional("SELECT is_builtin FROM roles WHERE id = ?", vec![role_id.into()])
+        .fetch_optional(
+            "SELECT is_builtin, scope, permissions_json FROM roles WHERE id = ?",
+            vec![role_id.into()],
+        )
         .await?
         .ok_or_else(|| ApiError::not_found("角色不存在"))?;
     if row.get_bool("is_builtin")? {
         return Err(ApiError::bad_request("系统预置角色不可修改"));
     }
-    if !user.is_super_admin && body.permissions.iter().any(|p| p.trim() == "*") {
-        return Err(ApiError::forbidden("仅超级管理员可授予通配符 (*) 权限"));
-    }
+    let role_scope = row.get_str("scope")?;
+    let existing_perms: Vec<String> =
+        serde_json::from_str(&row.get_str("permissions_json")?).unwrap_or_default();
+    ensure_actor_can_grant_role_perms(&user, &role_scope, &existing_perms)?;
+    ensure_actor_can_grant_role_perms(&user, &role_scope, &body.permissions)?;
     let perms_json = serde_json::to_string(&body.permissions)?;
     state
         .db
@@ -223,17 +284,27 @@ async fn list_users(State(state): State<AppState>, user: AuthUser) -> ApiResult<
                     || s.contains("project:manage")
                     || s.contains("member:manage")
             });
-        // Allow project admins (via non-restricted session/token) to list user directory for adding project members
+        // Allow project managers (any project role granting project:manage / member:manage / *)
+        // to list the user directory for adding project members or resource ACLs.
         let is_any_proj_admin = if pat_allows_dir {
-            state
+            let prows = state
                 .db
-                .fetch_count(
-                    "SELECT COUNT(*) AS cnt FROM project_members pm JOIN roles r ON r.id = pm.role_id \
-                     WHERE pm.user_id = ? AND r.code = 'project_admin'",
+                .fetch_all(
+                    "SELECT r.permissions_json FROM project_members pm JOIN roles r ON r.id = pm.role_id \
+                     WHERE pm.user_id = ?",
                     vec![user.id.into()],
                 )
-                .await?
-                > 0
+                .await?;
+            prows.into_iter().any(|pr| {
+                let perms: Vec<String> = pr
+                    .get_str("permissions_json")
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                perms.iter().any(|p| {
+                    matches!(p.trim(), "*" | "project:manage" | "member:manage")
+                })
+            })
         } else {
             false
         };
@@ -312,9 +383,7 @@ async fn validate_system_role_ids(
         }
         let perms: Vec<String> =
             serde_json::from_str(&rrow.get_str("permissions_json")?).unwrap_or_default();
-        if !actor.is_super_admin && perms.iter().any(|p| p.trim() == "*") {
-            return Err(ApiError::forbidden("仅超级管理员可分配通配符 (*) 系统角色"));
-        }
+        ensure_actor_can_grant_role_perms(actor, "system", &perms)?;
     }
     Ok(())
 }
@@ -425,6 +494,7 @@ async fn update_user(
             "仅超级管理员可修改超级管理员账号或授予超级管理员权限",
         ));
     }
+    ensure_actor_can_manage_target_user(&state.db, &user, target_id, was_super).await?;
     if let Some(ref rids) = body.system_role_ids {
         validate_system_role_ids(&state.db, &user, rids).await?;
     }
@@ -520,9 +590,13 @@ async fn reset_user_password(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    if target.get_bool("is_super_admin")? && !user.is_super_admin {
-        return Err(ApiError::forbidden("仅超级管理员可重置超级管理员密码"));
-    }
+    ensure_actor_can_manage_target_user(
+        &state.db,
+        &user,
+        target_id,
+        target.get_bool("is_super_admin")?,
+    )
+    .await?;
     let hash = state.crypto.hash_password(&body.new_password)?;
     let now = now_iso();
     let affected = state
@@ -574,9 +648,13 @@ async fn delete_user(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    if target.get_bool("is_super_admin")? && !user.is_super_admin {
-        return Err(ApiError::forbidden("仅超级管理员可删除超级管理员账号"));
-    }
+    ensure_actor_can_manage_target_user(
+        &state.db,
+        &user,
+        target_id,
+        target.get_bool("is_super_admin")?,
+    )
+    .await?;
     state
         .db
         .execute("DELETE FROM users WHERE id = ?", vec![target_id.into()])
