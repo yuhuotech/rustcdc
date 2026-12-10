@@ -994,7 +994,8 @@ async fn submit_task(
     };
 
     let cur_status = row.get_str("status")?;
-    let new_status = if cur_status == "draft" {
+    let new_status = if cur_status == "draft" || (sync_mode == "offline" && cur_status == "stopped")
+    {
         "submitted"
     } else {
         &cur_status

@@ -3346,3 +3346,157 @@ async fn crit3_fast_boot_restart_and_expired_lease_recover_tasks() {
         "expired lease_expires_at on online node must trigger failover/restart with bumped fencing_token"
     );
 }
+
+#[tokio::test]
+async fn crit4_stopped_offline_task_blocks_backfill_and_recovers_on_resubmit() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = setup["access_token"].as_str().unwrap().to_string();
+
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&token), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+    let (_, rgs) = send_json(&app, Method::GET, "/api/v1/resource-groups", Some(&token), None).await;
+    let rg_id = rgs["items"][0]["id"].as_i64().unwrap();
+
+    let (st, reg_node) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&token),
+        Some(json!({ "resource_group_id": rg_id, "name": "off-node-1", "max_slots": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let nk = reg_node["node_key"].as_str().unwrap().to_string();
+    let ns = reg_node["node_secret"].as_str().unwrap().to_string();
+    let hb_body = serde_json::to_vec(&json!({
+        "hostname": "off-host",
+        "host_ip": "10.9.0.11",
+        "version": "0.1.0",
+        "max_slots": 4,
+        "used_slots": 0,
+        "cpu_usage": 2.0,
+        "mem_usage_mb": 64,
+        "mem_total_mb": 2048,
+        "boot_id": "boot-off-1",
+        "workers": []
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/heartbeat", &nk, &ns, hb_body, false).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, src_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&token),
+        Some(json!({ "name": "src", "engine_type": "mysql", "host": "127.0.0.1", "port": 3306, "database_name": "app", "username": "u", "password": "p" })),
+    )
+    .await;
+    let (_, tgt_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&token),
+        Some(json!({ "name": "tgt", "engine_type": "doris", "host": "127.0.0.1", "port": 9030, "http_port": 8030, "database_name": "dw", "username": "u", "password": "p" })),
+    )
+    .await;
+    let src_id = src_ds["id"].as_i64().unwrap();
+    let tgt_id = tgt_ds["id"].as_i64().unwrap();
+
+    let (st, off_task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&token),
+        Some(json!({
+            "name": "off-stop-recover",
+            "sync_mode": "offline",
+            "source_ds_id": src_id,
+            "target_ds_id": tgt_id,
+            "resource_group_id": rg_id,
+            "schedule": { "schedule_type": "periodic", "cron_expression": "0 0 2 * * *" },
+            "config": {
+                "source": { "engine_type": "mysql", "data_source_id": src_id, "database": "app", "table": "orders" },
+                "target": { "engine_type": "doris", "data_source_id": tgt_id, "database": "dw", "table": "orders" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tid = off_task["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/submit", pid, tid),
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Stop the offline task
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/stop", pid, tid),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Backfill on stopped offline task MUST be rejected with 409 Conflict (instead of freezing runs #2..N)
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/backfill", pid, tid),
+        Some(&token),
+        Some(json!({ "start_date": "2026-12-01", "end_date": "2026-12-03" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Re-submitting MUST transition offline task out of 'stopped' back to 'submitted' with next_run_at populated
+    let (st, sub_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/submit", pid, tid),
+        Some(&token),
+        Some(json!({ "commit_message": "re-enable offline schedule" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sub_resp["next_run_at"].as_str().is_some());
+
+    let row = state
+        .db
+        .fetch_optional("SELECT status, next_run_at FROM sync_tasks WHERE id = ?", vec![tid.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("status").unwrap(), "submitted");
+    assert!(row.get_opt_str("next_run_at").unwrap().is_some());
+
+    // Now backfill succeeds cleanly
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/backfill", pid, tid),
+        Some(&token),
+        Some(json!({ "start_date": "2026-12-01", "end_date": "2026-12-02" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}

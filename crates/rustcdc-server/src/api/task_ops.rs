@@ -496,7 +496,7 @@ async fn stop_task(
     state
         .db
         .execute(
-            "UPDATE sync_tasks SET status = 'stopped', fencing_token = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE sync_tasks SET status = 'stopped', fencing_token = ?, lease_expires_at = NULL, next_run_at = NULL, updated_at = ? WHERE id = ?",
             vec![new_tok.into(), now.into(), id.into()],
         )
         .await?;
@@ -1651,6 +1651,11 @@ async fn backfill_offline(
     }
     if !task.get_bool("is_submitted")? {
         return Err(ApiError::bad_request("任务尚未提交发布"));
+    }
+    if task.get_str("status")? == "stopped" {
+        return Err(ApiError::conflict(
+            "离线任务当前已停止，请先重新提交发布后再执行回填",
+        ));
     }
     let sched = effective_task_schedule_json(&task);
     let occurrences = expand_backfill_occurrences(&sched, &body.start_date, &body.end_date, 200)
