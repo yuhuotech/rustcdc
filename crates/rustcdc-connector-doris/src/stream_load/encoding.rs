@@ -1,9 +1,11 @@
 use super::{DorisBatchRow, DorisBatchRowRef, DorisStreamLoader};
 use anyhow::{anyhow, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::io::Write;
-use rustcdc_protocol::{CellValue, DmlOp};
+use rustcdc_protocol::{BinaryHandlingMode, CellValue, DecimalHandlingMode, DmlOp};
 
 /// Validates that all rows in a `partial_columns=true` Stream Load batch carry identical column
 /// sets (case-insensitive) so Doris never fills missing columns on heterogeneous rows with NULL.
@@ -57,6 +59,8 @@ impl DorisStreamLoader {
         rows: &[DorisBatchRowRef<'_>],
         include_delete_sign: bool,
         omit_null_fields: bool,
+        binary_mode: BinaryHandlingMode,
+        decimal_mode: DecimalHandlingMode,
     ) -> Result<Vec<String>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -115,7 +119,7 @@ impl DorisStreamLoader {
                     serde_json::to_writer(&mut *writer, col)?;
                     writer.write_all(b":")?;
                 }
-                write_cell_json(&mut *writer, val)?;
+                write_cell_json_with_modes(&mut *writer, val, binary_mode, decimal_mode)?;
             }
             let will_emit_delete_sign = include_delete_sign && !row_has_delete_sign;
             // Doris NDJSON Stream Load rejects `{}` with DATA_QUALITY_ERROR on DUPLICATE tables
@@ -147,19 +151,66 @@ impl DorisStreamLoader {
         Ok(columns)
     }
 
+    /// Encodes borrowed row views as UTF-8 JSON Lines (NDJSON) with explicit options & modes.
+    pub fn encode_json_lines_refs_with_modes(
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+        omit_null_fields: bool,
+        binary_mode: BinaryHandlingMode,
+        decimal_mode: DecimalHandlingMode,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        if rows.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut buf = Vec::with_capacity(rows.len() * 128);
+        let columns = Self::write_json_lines_refs(
+            &mut buf,
+            rows,
+            include_delete_sign,
+            omit_null_fields,
+            binary_mode,
+            decimal_mode,
+        )?;
+        Ok((buf, columns))
+    }
+
+    /// Streams NDJSON from borrowed row views directly into a fast GZIP encoder with explicit options & modes.
+    pub fn encode_json_lines_gzip_refs_with_modes(
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+        omit_null_fields: bool,
+        binary_mode: BinaryHandlingMode,
+        decimal_mode: DecimalHandlingMode,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        if rows.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut gz = GzEncoder::new(Vec::with_capacity(rows.len() * 24), Compression::fast());
+        let columns = Self::write_json_lines_refs(
+            &mut gz,
+            rows,
+            include_delete_sign,
+            omit_null_fields,
+            binary_mode,
+            decimal_mode,
+        )?;
+        let compressed = gz.finish()?;
+        Ok((compressed, columns))
+    }
+
     /// Encodes borrowed row views as UTF-8 JSON Lines (NDJSON) with explicit `omit_null_fields`.
     pub fn encode_json_lines_refs_with_options(
         rows: &[DorisBatchRowRef<'_>],
         include_delete_sign: bool,
         omit_null_fields: bool,
     ) -> Result<(Vec<u8>, Vec<String>)> {
-        if rows.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let mut buf = Vec::with_capacity(rows.len() * 128);
-        let columns =
-            Self::write_json_lines_refs(&mut buf, rows, include_delete_sign, omit_null_fields)?;
-        Ok((buf, columns))
+        Self::encode_json_lines_refs_with_modes(
+            rows,
+            include_delete_sign,
+            omit_null_fields,
+            BinaryHandlingMode::Hex,
+            DecimalHandlingMode::String,
+        )
     }
 
     /// Streams NDJSON from borrowed row views directly into a fast GZIP encoder with explicit `omit_null_fields`.
@@ -168,12 +219,143 @@ impl DorisStreamLoader {
         include_delete_sign: bool,
         omit_null_fields: bool,
     ) -> Result<(Vec<u8>, Vec<String>)> {
+        Self::encode_json_lines_gzip_refs_with_modes(
+            rows,
+            include_delete_sign,
+            omit_null_fields,
+            BinaryHandlingMode::Hex,
+            DecimalHandlingMode::String,
+        )
+    }
+
+    fn write_csv_lines_refs<W: Write>(
+        writer: &mut W,
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+        col_sep: &[u8],
+        row_delim: &[u8],
+        binary_mode: BinaryHandlingMode,
+        decimal_mode: DecimalHandlingMode,
+    ) -> Result<Vec<String>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut columns: Vec<String> = rows[0].columns.to_vec();
+        for row in &rows[1..] {
+            if row.columns != rows[0].columns {
+                for c in row.columns {
+                    if !columns.iter().any(|existing| existing.eq_ignore_ascii_case(c)) {
+                        columns.push(c.clone());
+                    }
+                }
+            }
+        }
+        let append_del_sign = include_delete_sign
+            && !columns
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("__DORIS_DELETE_SIGN__"));
+        if append_del_sign {
+            columns.push("__DORIS_DELETE_SIGN__".to_string());
+        }
+
+        let first_cols = rows[0].columns;
+        let data_col_count = if append_del_sign {
+            columns.len() - 1
+        } else {
+            columns.len()
+        };
+
+        for row in rows {
+            let same_cols = row.columns.len() == first_cols.len()
+                && data_col_count == first_cols.len()
+                && row.columns.iter().zip(first_cols.iter()).all(|(a, b)| a == b);
+
+            for (col_idx, col_name) in columns[..data_col_count].iter().enumerate() {
+                if col_idx > 0 {
+                    writer.write_all(col_sep)?;
+                }
+                let val_opt = if same_cols {
+                    row.values.get(col_idx)
+                } else {
+                    row.columns
+                        .iter()
+                        .position(|rc| rc.eq_ignore_ascii_case(col_name))
+                        .and_then(|pos| row.values.get(pos))
+                };
+                match val_opt {
+                    Some(v) => write_cell_csv(
+                        &mut *writer,
+                        v,
+                        col_sep,
+                        row_delim,
+                        binary_mode,
+                        decimal_mode,
+                    )?,
+                    None => writer.write_all(b"\\N")?,
+                }
+            }
+            if append_del_sign {
+                if data_col_count > 0 {
+                    writer.write_all(col_sep)?;
+                }
+                if row.op == DmlOp::Delete {
+                    writer.write_all(b"1")?;
+                } else {
+                    writer.write_all(b"0")?;
+                }
+            }
+            writer.write_all(row_delim)?;
+        }
+        Ok(columns)
+    }
+
+    /// Encodes borrowed row views as Doris CSV Stream Load payload.
+    pub fn encode_csv_lines_refs_with_modes(
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+        col_sep: &[u8],
+        row_delim: &[u8],
+        binary_mode: BinaryHandlingMode,
+        decimal_mode: DecimalHandlingMode,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        if rows.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut buf = Vec::with_capacity(rows.len() * 96);
+        let columns = Self::write_csv_lines_refs(
+            &mut buf,
+            rows,
+            include_delete_sign,
+            col_sep,
+            row_delim,
+            binary_mode,
+            decimal_mode,
+        )?;
+        Ok((buf, columns))
+    }
+
+    /// Streams Doris CSV Stream Load payload directly into a fast GZIP encoder.
+    pub fn encode_csv_lines_gzip_refs_with_modes(
+        rows: &[DorisBatchRowRef<'_>],
+        include_delete_sign: bool,
+        col_sep: &[u8],
+        row_delim: &[u8],
+        binary_mode: BinaryHandlingMode,
+        decimal_mode: DecimalHandlingMode,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut gz = GzEncoder::new(Vec::with_capacity(rows.len() * 24), Compression::fast());
-        let columns =
-            Self::write_json_lines_refs(&mut gz, rows, include_delete_sign, omit_null_fields)?;
+        let columns = Self::write_csv_lines_refs(
+            &mut gz,
+            rows,
+            include_delete_sign,
+            col_sep,
+            row_delim,
+            binary_mode,
+            decimal_mode,
+        )?;
         let compressed = gz.finish()?;
         Ok((compressed, columns))
     }
@@ -228,11 +410,32 @@ fn is_json_null(val: &CellValue) -> bool {
 /// - Bare `"hello"` strips quotes on `STRING` cols and fails JSON parsing (`NULL`) on `JSON` cols.
 /// `Object`, `Array`, and `Number` preserve identical semantics in compact raw JSON across Doris
 /// `STRING`, `JSON`, and `VARIANT` columns while avoiding double-escaping large documents.
+#[cfg(test)]
 pub(super) fn write_cell_json<W: Write>(writer: &mut W, val: &CellValue) -> Result<()> {
-    write_cell_json_inner(writer, val, true)
+    write_cell_json_with_modes(
+        writer,
+        val,
+        BinaryHandlingMode::Hex,
+        DecimalHandlingMode::String,
+    )
 }
 
-fn write_cell_json_inner<W: Write>(writer: &mut W, val: &CellValue, top_level: bool) -> Result<()> {
+pub(super) fn write_cell_json_with_modes<W: Write>(
+    writer: &mut W,
+    val: &CellValue,
+    binary_mode: BinaryHandlingMode,
+    decimal_mode: DecimalHandlingMode,
+) -> Result<()> {
+    write_cell_json_inner(writer, val, true, binary_mode, decimal_mode)
+}
+
+fn write_cell_json_inner<W: Write>(
+    writer: &mut W,
+    val: &CellValue,
+    top_level: bool,
+    binary_mode: BinaryHandlingMode,
+    decimal_mode: DecimalHandlingMode,
+) -> Result<()> {
     match val {
         CellValue::Null => writer.write_all(b"null")?,
         CellValue::Bool(true) => writer.write_all(b"true")?,
@@ -246,13 +449,35 @@ fn write_cell_json_inner<W: Write>(writer: &mut W, val: &CellValue, top_level: b
                 writer.write_all(b"null")?;
             }
         }
-        CellValue::Decimal(s) | CellValue::String(s) => serde_json::to_writer(&mut *writer, s)?,
-        CellValue::Bytes(bytes) => {
-            // CONN-P1-2: Always encode binary bytes deterministically as hex so valid-UTF-8
-            // binary values never collide with hex-encoded non-UTF-8 binary values.
-            let hex_str = hex::encode(bytes);
-            serde_json::to_writer(&mut *writer, &hex_str)?;
-        }
+        CellValue::Decimal(s) => match decimal_mode {
+            DecimalHandlingMode::Double => {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() {
+                        serde_json::to_writer(&mut *writer, &f)?;
+                    } else {
+                        serde_json::to_writer(&mut *writer, s)?;
+                    }
+                } else {
+                    serde_json::to_writer(&mut *writer, s)?;
+                }
+            }
+            DecimalHandlingMode::String => serde_json::to_writer(&mut *writer, s)?,
+        },
+        CellValue::String(s) => serde_json::to_writer(&mut *writer, s)?,
+        CellValue::Bytes(bytes) => match binary_mode {
+            BinaryHandlingMode::Hex => {
+                let hex_str = hex::encode(bytes);
+                serde_json::to_writer(&mut *writer, &hex_str)?;
+            }
+            BinaryHandlingMode::Base64 => {
+                let b64 = BASE64.encode(bytes);
+                serde_json::to_writer(&mut *writer, &b64)?;
+            }
+            BinaryHandlingMode::Bytes => {
+                let lossy = String::from_utf8_lossy(bytes);
+                serde_json::to_writer(&mut *writer, lossy.as_ref())?;
+            }
+        },
         CellValue::Json(v) => {
             if top_level {
                 match v {
@@ -277,7 +502,7 @@ fn write_cell_json_inner<W: Write>(writer: &mut W, val: &CellValue, top_level: b
                 if idx > 0 {
                     writer.write_all(b",")?;
                 }
-                write_cell_json_inner(writer, item, false)?;
+                write_cell_json_inner(writer, item, false, binary_mode, decimal_mode)?;
             }
             writer.write_all(b"]")?;
         }
@@ -289,9 +514,157 @@ fn write_cell_json_inner<W: Write>(writer: &mut W, val: &CellValue, top_level: b
                 }
                 serde_json::to_writer(&mut *writer, k)?;
                 writer.write_all(b":")?;
-                write_cell_json_inner(writer, v, false)?;
+                write_cell_json_inner(writer, v, false, binary_mode, decimal_mode)?;
             }
             writer.write_all(b"}")?;
+        }
+    }
+    Ok(())
+}
+
+/// Unescapes Doris Stream Load delimiter notation (`\x01`, `\x02`, `\t`, `\n`, `\r`, `\\`) into raw bytes.
+pub(crate) fn unescape_doris_delimiter(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'x' | b'X' if i + 3 < bytes.len() => {
+                    if let (Some(hi), Some(lo)) = (
+                        (bytes[i + 2] as char).to_digit(16),
+                        (bytes[i + 3] as char).to_digit(16),
+                    ) {
+                        out.push(((hi << 4) | lo) as u8);
+                        i += 4;
+                        continue;
+                    }
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                    continue;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn write_csv_sanitized_bytes<W: Write>(
+    writer: &mut W,
+    data: &[u8],
+    col_sep: &[u8],
+    row_delim: &[u8],
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    // Fast path when neither separator occurs in the payload
+    let has_col = !col_sep.is_empty()
+        && data.windows(col_sep.len()).any(|w| w == col_sep);
+    let has_row = !row_delim.is_empty()
+        && data.windows(row_delim.len()).any(|w| w == row_delim);
+    if !has_col && !has_row {
+        writer.write_all(data)?;
+        return Ok(());
+    }
+    let mut i = 0;
+    while i < data.len() {
+        if !col_sep.is_empty() && data[i..].starts_with(col_sep) {
+            writer.write_all(b" ")?;
+            i += col_sep.len();
+        } else if !row_delim.is_empty() && data[i..].starts_with(row_delim) {
+            writer.write_all(b" ")?;
+            i += row_delim.len();
+        } else {
+            writer.write_all(&data[i..i + 1])?;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn write_cell_csv<W: Write>(
+    writer: &mut W,
+    val: &CellValue,
+    col_sep: &[u8],
+    row_delim: &[u8],
+    binary_mode: BinaryHandlingMode,
+    decimal_mode: DecimalHandlingMode,
+) -> Result<()> {
+    match val {
+        CellValue::Null => writer.write_all(b"\\N")?,
+        CellValue::Bool(true) => writer.write_all(b"true")?,
+        CellValue::Bool(false) => writer.write_all(b"false")?,
+        CellValue::Int(i) => write!(writer, "{}", i)?,
+        CellValue::UInt(u) => write!(writer, "{}", u)?,
+        CellValue::Float(f) => {
+            if f.is_finite() {
+                write!(writer, "{}", f)?;
+            } else {
+                writer.write_all(b"\\N")?;
+            }
+        }
+        CellValue::Decimal(s) => match decimal_mode {
+            DecimalHandlingMode::Double => {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() {
+                        write!(writer, "{}", f)?;
+                    } else {
+                        write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+                    }
+                } else {
+                    write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+                }
+            }
+            DecimalHandlingMode::String => {
+                write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+            }
+        },
+        CellValue::String(s) => {
+            write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+        }
+        CellValue::Bytes(bytes) => match binary_mode {
+            BinaryHandlingMode::Hex => {
+                let hex_str = hex::encode(bytes);
+                writer.write_all(hex_str.as_bytes())?;
+            }
+            BinaryHandlingMode::Base64 => {
+                let b64 = BASE64.encode(bytes);
+                writer.write_all(b64.as_bytes())?;
+            }
+            BinaryHandlingMode::Bytes => {
+                let lossy = String::from_utf8_lossy(bytes);
+                write_csv_sanitized_bytes(writer, lossy.as_bytes(), col_sep, row_delim)?;
+            }
+        },
+        CellValue::Json(v) => {
+            let s = serde_json::to_string(v)?;
+            write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+        }
+        CellValue::Array(_) | CellValue::Map(_) => {
+            let mut tmp = Vec::new();
+            write_cell_json_inner(&mut tmp, val, false, binary_mode, decimal_mode)?;
+            write_csv_sanitized_bytes(writer, &tmp, col_sep, row_delim)?;
         }
     }
     Ok(())

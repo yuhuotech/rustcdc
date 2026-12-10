@@ -36,6 +36,7 @@ import {
   type ReconcileDetailItem,
 } from "./ReconcileDiffModals";
 import { TaskPrecheckModal } from "./TaskPrecheckModal";
+import { CheckpointViewer } from "./CheckpointViewer";
 
 export type OpsTabKey =
   | "tables"
@@ -283,6 +284,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
   const [expandedReconcileId, setExpandedReconcileId] = useState<number | null>(null);
   const [progressDetailTableId, setProgressDetailTableId] = useState<number | null>(null);
   const [checkpoint, setCheckpoint] = useState<any>(null);
+  const [checkpointLoading, setCheckpointLoading] = useState(false);
   const [taskMetrics, setTaskMetrics] = useState<any[]>([]);
   const [versions, setVersions] = useState<any[]>([]);
   const [diffFrom, setDiffFrom] = useState<number | undefined>(undefined);
@@ -413,13 +415,16 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
       const seq = ++requestSeqRef.current;
       if (!silent) setLoading(true);
       try {
+        const needCp = activeTabRef.current === "checkpoint";
         const [taskR, tsR, ddlR, dirtyR, recR, cpR, mR, vR, runsR] = await Promise.all([
           api.get(`/api/v1/projects/${projectId}/tasks/${tid}`),
           api.get(`/api/v1/projects/${projectId}/tasks/${tid}/table-statuses`),
           api.get(`/api/v1/projects/${projectId}/tasks/${tid}/ddl-logs`),
           api.get(`/api/v1/projects/${projectId}/tasks/${tid}/dirty-records`),
           api.get(`/api/v1/projects/${projectId}/tasks/${tid}/reconcile-jobs`),
-          api.get(`/api/v1/projects/${projectId}/tasks/${tid}/checkpoint`),
+          needCp
+            ? api.get(`/api/v1/projects/${projectId}/tasks/${tid}/checkpoint`)
+            : Promise.resolve(undefined),
           api.get(`/api/v1/projects/${projectId}/tasks/${tid}/metrics`),
           api.get(`/api/v1/projects/${projectId}/tasks/${tid}/versions`),
           api.get(`/api/v1/projects/${projectId}/runs?task_id=${tid}&limit=15`),
@@ -432,7 +437,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
         setDdlLogs(ddlR?.items || []);
         setDirtyRecords(dirtyR?.items || []);
         setReconcileJobs(recR?.items || []);
-        setCheckpoint(cpR);
+        if (cpR !== undefined) setCheckpoint(cpR);
         setTaskMetrics(mR?.items || []);
         setVersions(vR?.items || []);
         const runList: any[] = runsR?.items || [];
@@ -486,8 +491,13 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
           const recR = await api.get(`/api/v1/projects/${projectId}/tasks/${tid}/reconcile-jobs`);
           if (isStillCurrent()) setReconcileJobs(recR?.items || []);
         } else if (tab === "checkpoint") {
-          const cpR = await api.get(`/api/v1/projects/${projectId}/tasks/${tid}/checkpoint`);
-          if (isStillCurrent()) setCheckpoint(cpR);
+          setCheckpointLoading(true);
+          try {
+            const cpR = await api.get(`/api/v1/projects/${projectId}/tasks/${tid}/checkpoint`);
+            if (isStillCurrent()) setCheckpoint(cpR);
+          } finally {
+            if (isStillCurrent()) setCheckpointLoading(false);
+          }
         } else if (tab === "metrics") {
           const mR = await api.get(`/api/v1/projects/${projectId}/tasks/${tid}/metrics`);
           if (isStillCurrent()) setTaskMetrics(mR?.items || []);
@@ -535,8 +545,13 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
           const recR = await api.get(`/api/v1/projects/${projectId}/tasks/${tid}/reconcile-jobs`);
           if (isStillCurrent()) setReconcileJobs(recR?.items || []);
         } else if (tab === "checkpoint") {
-          const cpR = await api.get(`/api/v1/projects/${projectId}/tasks/${tid}/checkpoint`);
-          if (isStillCurrent()) setCheckpoint(cpR);
+          setCheckpointLoading(true);
+          try {
+            const cpR = await api.get(`/api/v1/projects/${projectId}/tasks/${tid}/checkpoint`);
+            if (isStillCurrent()) setCheckpoint(cpR);
+          } finally {
+            if (isStillCurrent()) setCheckpointLoading(false);
+          }
         } else if (tab === "metrics") {
           const mR = await api.get(`/api/v1/projects/${projectId}/tasks/${tid}/metrics`);
           if (isStillCurrent()) setTaskMetrics(mR?.items || []);
@@ -578,6 +593,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
       setDirtyRecords([]);
       setReconcileJobs([]);
       setCheckpoint(null);
+      setCheckpointLoading(false);
       setTaskMetrics([]);
       setVersions([]);
       setActiveTab("tables");
@@ -752,13 +768,22 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
   const supportsBinlogReset =
     task?.source_engine === "mysql" || task?.source_engine === "oceanbase";
 
-  const openResetModal = () => {
+  const openResetModal = async () => {
     if (!supportsBinlogReset && (resetMode === "specific_offset" || resetMode === "gtid")) {
       setResetMode("initial");
     }
-    setResetBinlogFile(checkpoint?.binlog_file || "");
-    setResetBinlogPos(checkpoint?.binlog_pos != null ? String(checkpoint.binlog_pos) : "");
-    setResetGtid(checkpoint?.gtid_set || "");
+    let cp = checkpoint;
+    if (!cp && projectId && taskId) {
+      try {
+        cp = await api.get(`/api/v1/projects/${projectId}/tasks/${taskId}/checkpoint`);
+        setCheckpoint(cp);
+      } catch {
+        // fallback to empty prefill
+      }
+    }
+    setResetBinlogFile(cp?.binlog_file || "");
+    setResetBinlogPos(cp?.binlog_pos != null ? String(cp.binlog_pos) : "");
+    setResetGtid(cp?.gtid_set || "");
     setResetModalOpen(true);
   };
 
@@ -1900,9 +1925,14 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                           </Button>
                         </div>
                       )}
-                      <pre className="ddp-ops-checkpoint-pre">
-                        {JSON.stringify(checkpoint, null, 2)}
-                      </pre>
+                      {projectId && taskId && (
+                        <CheckpointViewer
+                          projectId={projectId}
+                          taskId={taskId}
+                          checkpoint={checkpoint}
+                          loading={checkpointLoading}
+                        />
+                      )}
                     </div>
                   )}
 

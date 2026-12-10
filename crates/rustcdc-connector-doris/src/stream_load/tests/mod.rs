@@ -579,3 +579,67 @@ fn json_scalars_preserve_source_semantics_distinct_from_sql_null() {
     assert_eq!(nested_val["inner_bool"], serde_json::json!(true));
     assert_eq!(nested_val["inner_obj"], serde_json::json!({"a": 2}));
 }
+
+#[test]
+fn binary_decimal_modes_and_csv_stream_load_encoding() {
+    use rustcdc_protocol::{BinaryHandlingMode, DecimalHandlingMode};
+
+    let rows = vec![
+        DorisBatchRow {
+            columns: vec!["id".into(), "amt".into(), "raw".into(), "note".into()],
+            values: vec![
+                CellValue::Int(1),
+                CellValue::Decimal("123.45".into()),
+                CellValue::Bytes(vec![0x41, 0x42, 0x43]), // "ABC" -> hex 414243, b64 QUJD
+                CellValue::String("a\x01b\x02c".into()),
+            ],
+            op: DmlOp::Insert,
+        },
+        DorisBatchRow {
+            columns: vec!["id".into(), "amt".into(), "raw".into(), "note".into()],
+            values: vec![
+                CellValue::Int(2),
+                CellValue::Null,
+                CellValue::Bytes(vec![0xde, 0xad]),
+                CellValue::Null,
+            ],
+            op: DmlOp::Delete,
+        },
+    ];
+    let refs: Vec<DorisBatchRowRef<'_>> = rows.iter().map(DorisBatchRow::as_ref).collect();
+
+    // Base64 + Double mode in NDJSON
+    let (ndjson, _) = DorisStreamLoader::encode_json_lines_refs_with_modes(
+        &refs[..1],
+        false,
+        false,
+        BinaryHandlingMode::Base64,
+        DecimalHandlingMode::Double,
+    )
+    .unwrap();
+    let parsed: JsonValue =
+        serde_json::from_str(std::str::from_utf8(&ndjson).unwrap().trim()).unwrap();
+    assert_eq!(parsed["amt"], serde_json::json!(123.45));
+    assert_eq!(parsed["raw"], serde_json::json!("QUJD"));
+
+    // CSV mode with \x01 column separator, \x02 line delimiter, delete sign & delimiter sanitization
+    let col_sep = super::encoding::unescape_doris_delimiter("\\x01");
+    let row_delim = super::encoding::unescape_doris_delimiter("\\x02");
+    assert_eq!(col_sep, vec![0x01]);
+    assert_eq!(row_delim, vec![0x02]);
+    let (csv_bytes, cols) = DorisStreamLoader::encode_csv_lines_refs_with_modes(
+        &refs,
+        true,
+        &col_sep,
+        &row_delim,
+        BinaryHandlingMode::Base64,
+        DecimalHandlingMode::String,
+    )
+    .unwrap();
+    assert_eq!(
+        cols,
+        vec!["id", "amt", "raw", "note", "__DORIS_DELETE_SIGN__"]
+    );
+    let expected = b"1\x01123.45\x01QUJD\x01a b c\x010\x022\x01\\N\x013q0=\x01\\N\x011\x02";
+    assert_eq!(csv_bytes, expected);
+}

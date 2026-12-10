@@ -436,7 +436,8 @@ async fn full_control_plane_and_agent_protocol_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cp_resp2["schema_resync_required"], false);
 
-    let (st, cp_get) = send_json(
+    // Default summary omits bulky source_columns and reports source_columns_count
+    let (st, cp_sum) = send_json(
         &app,
         Method::GET,
         &format!("/api/v1/projects/{}/tasks/{}/checkpoint", pid, task_id),
@@ -445,6 +446,39 @@ async fn full_control_plane_and_agent_protocol_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp_sum["detail_mode"], "summary");
+    assert_eq!(
+        cp_sum["checkpoint"]["tables"]["orders.t_order"]["source_columns_count"],
+        1
+    );
+    assert!(cp_sum["checkpoint"]["tables"]["orders.t_order"]["source_columns"].is_null());
+
+    // Per-table drilldown returns full merged source_columns
+    let (st, cp_tbl) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/projects/{}/tasks/{}/checkpoint?table_key=orders.t_order",
+            pid, task_id
+        ),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp_tbl["table_checkpoint"]["source_columns"][0]["name"], "id");
+
+    // Full mode returns entire checkpoint with merged source_columns intact
+    let (st, cp_get) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks/{}/checkpoint?detail=full", pid, task_id),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp_get["detail_mode"], "full");
     assert_eq!(
         cp_get["checkpoint"]["tables"]["orders.t_order"]["source_columns"][0]["name"],
         "id"

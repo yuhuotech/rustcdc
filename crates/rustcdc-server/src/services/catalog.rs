@@ -2,12 +2,15 @@ use crate::crypto::CryptoService;
 use crate::db::MetaDb;
 use crate::domain::engines::parse_engine_type;
 use crate::error::{ApiError, ApiResult};
+use rustcdc_connector_mysql::MysqlClient;
 use rustcdc_engine::build_default_registry;
 use rustcdc_protocol::{
-    DataSourceSpec, EffectiveAdvancedParams, EngineType, RealtimeTargetConfig, ResourceId,
+    DataSourceSpec, DatabaseTableRule, EffectiveAdvancedParams, EngineType, RealtimeTargetConfig,
+    ResourceId, SelectedTableRef,
 };
 use rustcdc_schema::{
-    build_create_table_ddl, resolve_target_names, ColumnSchema, CreateTableOptions, TableSchema,
+    build_create_table_ddl, is_ghost_or_osc_temp_table, resolve_target_names, ColumnSchema,
+    CreateTableOptions, TableSchema,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -775,4 +778,391 @@ pub async fn preflight_check_data_source(spec: &DataSourceSpec) -> Vec<Preflight
     }
 
     checks
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceRulePreviewTableItem {
+    pub database: String,
+    pub table: String,
+    pub estimated_rows: u64,
+    pub has_primary_key: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matched_rules: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_by_rules: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceRulePreviewResult {
+    pub source_data_source_name: String,
+    pub source_host: String,
+    pub source_port: u16,
+    pub scope_mode: String,
+    pub matched_databases: Vec<String>,
+    pub included_count: usize,
+    pub excluded_by_rule_count: usize,
+    pub unmatched_count: usize,
+    pub total_estimated_rows: u64,
+    pub non_empty_table_count: usize,
+    pub included_tables: Vec<SourceRulePreviewTableItem>,
+    pub excluded_by_rule_tables: Vec<SourceRulePreviewTableItem>,
+    pub unmatched_tables: Vec<SourceRulePreviewTableItem>,
+    pub included_truncated: bool,
+    pub excluded_truncated: bool,
+    pub unmatched_truncated: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Evaluates source table scope rules with exact `CompiledScopeMatcher` (`^(?:pattern)$`) semantics,
+/// returning included/excluded/unmatched tables, per-rule hit attributions, estimated row counts
+/// (when available on MySQL), and misconfiguration/empty-DB warnings.
+pub async fn preview_source_scope_rules(
+    spec: &DataSourceSpec,
+    scope_mode: &str,
+    database_rules: &[DatabaseTableRule],
+    selected_tables: &[SelectedTableRef],
+    sync_ghost_temp_tables: bool,
+) -> ApiResult<SourceRulePreviewResult> {
+    const MAX_PER_BUCKET: usize = 1000;
+    let reg = build_default_registry();
+    let adv = EffectiveAdvancedParams::default();
+    let catalog = reg.get(spec.engine_type)?.create_catalog(spec, &adv)?;
+
+    struct CompiledRule {
+        idx: usize,
+        db_pat: String,
+        db_re: Option<regex::Regex>,
+        tbl_re: regex::Regex,
+        excl_re: Option<regex::Regex>,
+    }
+
+    let mut compiled_rules: Vec<CompiledRule> = Vec::new();
+    if scope_mode == "selected_databases" {
+        for (idx0, r) in database_rules.iter().enumerate() {
+            let idx = idx0 + 1;
+            let db_pat = r.database.trim().to_string();
+            if db_pat.is_empty() {
+                continue;
+            }
+            let tbl_pat = if r.table_regex.trim().is_empty() {
+                ".*"
+            } else {
+                r.table_regex.trim()
+            };
+            let excl_pat = r
+                .exclude_table_regex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let db_re = if db_pat == "*" || db_pat == ".*" {
+                None
+            } else {
+                Some(
+                    regex::Regex::new(&format!("^(?i:{})$", db_pat)).map_err(|e| {
+                        ApiError::bad_request(format!("第 {} 条规则库名正则 `{}` 无效: {}", idx, db_pat, e))
+                    })?,
+                )
+            };
+            let tbl_re = regex::Regex::new(&format!("^(?:{})$", tbl_pat)).map_err(|e| {
+                ApiError::bad_request(format!("第 {} 条规则表名匹配正则 `{}` 无效: {}", idx, tbl_pat, e))
+            })?;
+            let excl_re = if let Some(ep) = excl_pat {
+                Some(
+                    regex::Regex::new(&format!("^(?:{})$", ep)).map_err(|e| {
+                        ApiError::bad_request(format!("第 {} 条规则排除正则 `{}` 无效: {}", idx, ep, e))
+                    })?,
+                )
+            } else {
+                None
+            };
+            compiled_rules.push(CompiledRule {
+                idx,
+                db_pat,
+                db_re,
+                tbl_re,
+                excl_re,
+            });
+        }
+    }
+
+    let all_dbs: Vec<String> = {
+        let mut raw = catalog
+            .list_namespaces()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("扫描源库列表失败: {}", e)))?;
+        raw.retain(|ns| !is_system_namespace(spec.engine_type, ns));
+        raw.sort();
+        raw
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut matched_dbs: Vec<String> = Vec::new();
+    let mut included_tables: Vec<SourceRulePreviewTableItem> = Vec::new();
+    let mut excluded_tables: Vec<SourceRulePreviewTableItem> = Vec::new();
+    let mut unmatched_tables: Vec<SourceRulePreviewTableItem> = Vec::new();
+
+    let mysql_estimates = |dbs: &[String]| {
+        let spec_c = spec.clone();
+        let adv_c = adv.clone();
+        let dbs_c = dbs.to_vec();
+        async move {
+            if spec_c.engine_type != EngineType::Mysql || dbs_c.is_empty() {
+                return std::collections::HashMap::new();
+            }
+            match MysqlClient::connect(&spec_c, &adv_c, "Asia/Shanghai") {
+                Ok(mc) => mc.fetch_table_estimates_batch(&dbs_c).await.unwrap_or_default(),
+                Err(_) => std::collections::HashMap::new(),
+            }
+        }
+    };
+
+    if scope_mode == "selected_tables" {
+        let mut by_db: BTreeMap<String, std::collections::HashSet<String>> = BTreeMap::new();
+        for rf in selected_tables {
+            let db_n = rf.database.trim();
+            let tbl_n = rf.table.trim();
+            if !db_n.is_empty() && !tbl_n.is_empty() {
+                by_db
+                    .entry(db_n.to_string())
+                    .or_default()
+                    .insert(tbl_n.to_ascii_lowercase());
+            }
+        }
+        let all_db_map: std::collections::HashMap<String, String> = all_dbs
+            .iter()
+            .map(|d| (d.to_ascii_lowercase(), d.clone()))
+            .collect();
+        for req_db in by_db.keys() {
+            if let Some(actual) = all_db_map.get(&req_db.to_ascii_lowercase()) {
+                matched_dbs.push(actual.clone());
+            } else {
+                warnings.push(format!(
+                    "源实例 ({}:{}) 上不存在数据库 `{}`，请核对是否选错数据源",
+                    spec.host, spec.port, req_db
+                ));
+            }
+        }
+        let est_map = mysql_estimates(&matched_dbs).await;
+        for (req_db, wanted) in &by_db {
+            let Some(actual_db) = all_db_map.get(&req_db.to_ascii_lowercase()) else {
+                continue;
+            };
+            let mut tbls = catalog.list_resources(actual_db).await.unwrap_or_default();
+            tbls.sort();
+            let mut found = std::collections::HashSet::new();
+            for tname in tbls {
+                if !sync_ghost_temp_tables && is_ghost_or_osc_temp_table(&tname) {
+                    continue;
+                }
+                let tl = tname.to_ascii_lowercase();
+                let est = est_map
+                    .get(&(actual_db.to_ascii_lowercase(), tl.clone()))
+                    .map(|e| e.estimated_rows)
+                    .unwrap_or(0);
+                if wanted.contains(&tl) {
+                    found.insert(tl);
+                    included_tables.push(SourceRulePreviewTableItem {
+                        database: actual_db.clone(),
+                        table: tname,
+                        estimated_rows: est,
+                        has_primary_key: true,
+                        matched_rules: vec![],
+                        excluded_by_rules: vec![],
+                    });
+                } else {
+                    unmatched_tables.push(SourceRulePreviewTableItem {
+                        database: actual_db.clone(),
+                        table: tname,
+                        estimated_rows: est,
+                        has_primary_key: true,
+                        matched_rules: vec![],
+                        excluded_by_rules: vec![],
+                    });
+                }
+            }
+            let missing: Vec<&String> = wanted.difference(&found).collect();
+            if !missing.is_empty() {
+                let sample: Vec<&str> = missing.iter().take(5).map(|s| s.as_str()).collect();
+                let suffix = if missing.len() > 5 {
+                    format!(" 等 {} 张", missing.len())
+                } else {
+                    String::new()
+                };
+                warnings.push(format!("库 `{}` 中未找到指定表：{}{}", actual_db, sample.join(", "), suffix));
+            }
+        }
+    } else if scope_mode == "selected_databases" {
+        if compiled_rules.is_empty() {
+            warnings.push("尚未配置有效的库名匹配规则".to_string());
+        } else {
+            let mut rule_dbs: std::collections::HashMap<usize, Vec<String>> =
+                std::collections::HashMap::new();
+            let mut matched_set: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for cr in &compiled_rules {
+                let hits: Vec<String> = all_dbs
+                    .iter()
+                    .filter(|d| {
+                        cr.db_re.is_none()
+                            || d.eq_ignore_ascii_case(&cr.db_pat)
+                            || cr.db_re.as_ref().is_some_and(|re| re.is_match(d))
+                    })
+                    .cloned()
+                    .collect();
+                if hits.is_empty() {
+                    warnings.push(format!(
+                        "第 {} 条规则库名 `{}` 在源实例 ({}:{}) 上未匹配到任何库，请核对是否选错数据源或库名拼写",
+                        cr.idx, cr.db_pat, spec.host, spec.port
+                    ));
+                } else {
+                    for h in &hits {
+                        matched_set.insert(h.clone());
+                    }
+                }
+                rule_dbs.insert(cr.idx, hits);
+            }
+            matched_dbs = matched_set.into_iter().collect();
+            let est_map = mysql_estimates(&matched_dbs).await;
+            let mut rule_hits: std::collections::HashMap<usize, usize> =
+                compiled_rules.iter().map(|r| (r.idx, 0)).collect();
+            for db_name in &matched_dbs {
+                let mut tbls = catalog.list_resources(db_name).await.unwrap_or_default();
+                tbls.sort();
+                let applicable: Vec<&CompiledRule> = compiled_rules
+                    .iter()
+                    .filter(|cr| {
+                        rule_dbs
+                            .get(&cr.idx)
+                            .is_some_and(|v| v.iter().any(|x| x == db_name))
+                    })
+                    .collect();
+                for tname in tbls {
+                    if !sync_ghost_temp_tables && is_ghost_or_osc_temp_table(&tname) {
+                        continue;
+                    }
+                    let mut inc_rules = Vec::new();
+                    let mut exc_rules = Vec::new();
+                    for cr in &applicable {
+                        if cr.tbl_re.is_match(&tname) {
+                            if cr.excl_re.as_ref().is_some_and(|ex| ex.is_match(&tname)) {
+                                exc_rules.push(cr.idx);
+                            } else {
+                                inc_rules.push(cr.idx);
+                            }
+                        }
+                    }
+                    let est = est_map
+                        .get(&(db_name.to_ascii_lowercase(), tname.to_ascii_lowercase()))
+                        .map(|e| e.estimated_rows)
+                        .unwrap_or(0);
+                    if !inc_rules.is_empty() {
+                        for &r_i in &inc_rules {
+                            *rule_hits.entry(r_i).or_insert(0) += 1;
+                        }
+                        included_tables.push(SourceRulePreviewTableItem {
+                            database: db_name.clone(),
+                            table: tname,
+                            estimated_rows: est,
+                            has_primary_key: true,
+                            matched_rules: inc_rules,
+                            excluded_by_rules: vec![],
+                        });
+                    } else if !exc_rules.is_empty() {
+                        excluded_tables.push(SourceRulePreviewTableItem {
+                            database: db_name.clone(),
+                            table: tname,
+                            estimated_rows: est,
+                            has_primary_key: true,
+                            matched_rules: vec![],
+                            excluded_by_rules: exc_rules,
+                        });
+                    } else {
+                        unmatched_tables.push(SourceRulePreviewTableItem {
+                            database: db_name.clone(),
+                            table: tname,
+                            estimated_rows: est,
+                            has_primary_key: true,
+                            matched_rules: vec![],
+                            excluded_by_rules: vec![],
+                        });
+                    }
+                }
+            }
+            for cr in &compiled_rules {
+                if rule_dbs.get(&cr.idx).is_some_and(|v| !v.is_empty())
+                    && *rule_hits.get(&cr.idx).unwrap_or(&0) == 0
+                {
+                    warnings.push(format!(
+                        "第 {} 条规则（库 `{}`）未匹配到任何表，请检查表名正则或排除规则",
+                        cr.idx, cr.db_pat
+                    ));
+                }
+            }
+        }
+    } else {
+        matched_dbs = all_dbs.clone();
+        let est_map = mysql_estimates(&matched_dbs).await;
+        for db_name in &matched_dbs {
+            let mut tbls = catalog.list_resources(db_name).await.unwrap_or_default();
+            tbls.sort();
+            for tname in tbls {
+                if !sync_ghost_temp_tables && is_ghost_or_osc_temp_table(&tname) {
+                    continue;
+                }
+                let est = est_map
+                    .get(&(db_name.to_ascii_lowercase(), tname.to_ascii_lowercase()))
+                    .map(|e| e.estimated_rows)
+                    .unwrap_or(0);
+                included_tables.push(SourceRulePreviewTableItem {
+                    database: db_name.clone(),
+                    table: tname,
+                    estimated_rows: est,
+                    has_primary_key: true,
+                    matched_rules: vec![],
+                    excluded_by_rules: vec![],
+                });
+            }
+        }
+    }
+
+    let total_estimated_rows: u64 = included_tables.iter().map(|t| t.estimated_rows).sum();
+    let non_empty_table_count = included_tables.iter().filter(|t| t.estimated_rows > 0).count();
+    if spec.engine_type == EngineType::Mysql && !included_tables.is_empty() && total_estimated_rows == 0 {
+        warnings.push(format!(
+            "当前匹配到的 {} 张源表在源实例 ({}:{}) 上估算总行数为 0（全为空表），请重点核对「数据来源」是否选错了库实例！",
+            included_tables.len(),
+            spec.host,
+            spec.port
+        ));
+    }
+
+    let included_count = included_tables.len();
+    let excluded_by_rule_count = excluded_tables.len();
+    let unmatched_count = unmatched_tables.len();
+    let included_truncated = included_count > MAX_PER_BUCKET;
+    let excluded_truncated = excluded_by_rule_count > MAX_PER_BUCKET;
+    let unmatched_truncated = unmatched_count > MAX_PER_BUCKET;
+    included_tables.truncate(MAX_PER_BUCKET);
+    excluded_tables.truncate(MAX_PER_BUCKET);
+    unmatched_tables.truncate(MAX_PER_BUCKET);
+
+    Ok(SourceRulePreviewResult {
+        source_data_source_name: spec.name.clone(),
+        source_host: spec.host.clone(),
+        source_port: spec.port,
+        scope_mode: scope_mode.to_string(),
+        matched_databases: matched_dbs,
+        included_count,
+        excluded_by_rule_count,
+        unmatched_count,
+        total_estimated_rows,
+        non_empty_table_count,
+        included_tables,
+        excluded_by_rule_tables: excluded_tables,
+        unmatched_tables,
+        included_truncated,
+        excluded_truncated,
+        unmatched_truncated,
+        warnings,
+    })
 }

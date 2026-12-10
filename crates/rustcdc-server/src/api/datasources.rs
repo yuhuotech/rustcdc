@@ -7,7 +7,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::services::audit::record_audit;
 use crate::services::catalog::{
     execute_batch_create_tables, introspect_schema, list_namespaces_filtered, list_resources,
-    load_data_source_spec, ping_data_source, preflight_check_data_source, preview_table_mappings,
+    load_data_source_spec, ping_data_source, preflight_check_data_source,
+    preview_source_scope_rules, preview_table_mappings,
 };
 use crate::AppState;
 use axum::{
@@ -16,7 +17,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use rustcdc_protocol::{DataSourceRole, RealtimeTargetConfig};
+use rustcdc_protocol::{DataSourceRole, DatabaseTableRule, RealtimeTargetConfig, SelectedTableRef};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -65,6 +66,10 @@ pub fn router() -> Router<AppState> {
             get(get_resource_schema),
         )
         .route("/projects/{pid}/preview-mapping", post(preview_mapping))
+        .route(
+            "/projects/{pid}/preview-source-rules",
+            post(preview_source_rules),
+        )
         .route(
             "/projects/{pid}/batch-create-tables",
             post(batch_create_tables),
@@ -685,6 +690,44 @@ async fn preview_mapping(
     let items =
         preview_table_mappings(&src_spec, &tgt_spec, &body.tables, &body.target_config).await?;
     Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct SourceRulePreviewReq {
+    source_data_source_id: i64,
+    #[serde(default = "default_scope_mode_str")]
+    scope_mode: String,
+    #[serde(default)]
+    database_rules: Vec<DatabaseTableRule>,
+    #[serde(default)]
+    selected_tables: Vec<SelectedTableRef>,
+    #[serde(default)]
+    sync_ghost_temp_tables: bool,
+}
+
+fn default_scope_mode_str() -> String {
+    "selected_databases".to_string()
+}
+
+async fn preview_source_rules(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+    Json(body): Json<SourceRulePreviewReq>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let (src_spec, _) =
+        load_data_source_spec(&state.db, &state.crypto, body.source_data_source_id, Some(pid))
+            .await?;
+    let res = preview_source_scope_rules(
+        &src_spec,
+        &body.scope_mode,
+        &body.database_rules,
+        &body.selected_tables,
+        body.sync_ghost_temp_tables,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(res)?))
 }
 
 async fn batch_create_tables(

@@ -125,9 +125,9 @@ pub(super) fn compute_missing_target_columns(
     let sys = &config.target.system_metadata;
     if sys.enabled {
         let ts_ty = if matches!(target_engine, EngineType::Postgres | EngineType::Kingbase) {
-            "TIMESTAMP(6)"
+            "TIMESTAMP(3)"
         } else {
-            "DATETIME(6)"
+            "DATETIME(3)"
         };
         let mut push_sys = |raw_name: &str, sql_type: &str, cmt: &str| {
             let tcol = apply_case(raw_name, config.target.case_strategy);
@@ -249,8 +249,18 @@ pub(super) async fn reconcile_existing_target_columns(
 
     let missing_names: Vec<&str> = missing.iter().map(|c| c.target_column.as_str()).collect();
     if config.runtime.ddl_policy.add_column != DdlAction::AutoApply {
+        if config.runtime.column_not_match_policy == ColumnNotMatchPolicy::Ignore {
+            warn!(
+                "Startup schema alignment (column_not_match_policy=ignore): target {}.{} is missing {} mapped column(s) {:?}; will drop those columns on write without failing",
+                target_schema.database,
+                target_schema.table,
+                missing_names.len(),
+                missing_names
+            );
+            return Ok(target_schema);
+        }
         return Err(anyhow!(
-            "{} 字段映射校验失败：目标表 {}.{} 缺少 {} 个映射字段 {:?}（请在「字段映射」中移除/修改映射，或开启 DDL「新增列 → 自动同步」自动补齐）",
+            "{} 字段映射校验失败：目标表 {}.{} 缺少 {} 个映射字段 {:?}（请在「字段映射」中移除/修改映射、开启 DDL「新增列 → 自动同步」自动补齐，或在运行设置中将「列不匹配策略」改为忽略多余源列）",
             FATAL_POLICY_PREFIX,
             target_schema.database,
             target_schema.table,

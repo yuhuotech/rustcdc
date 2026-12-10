@@ -276,7 +276,14 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
                             })
                             .await;
                     }
-                    match config.runtime.write_error_policy {
+                    let effective_policy = if config.runtime.write_error_policy == WriteErrorPolicy::Restart
+                        && config.runtime.max_dirty_rows > 0
+                    {
+                        WriteErrorPolicy::Ignore
+                    } else {
+                        config.runtime.write_error_policy
+                    };
+                    match effective_policy {
                         WriteErrorPolicy::Restart => {
                             failed_restore.push((key, events));
                             if first_restart_err.is_none() {
@@ -302,10 +309,28 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
                             }
                         }
                         WriteErrorPolicy::Ignore => {
-                            metrics
+                            let new_dirty = metrics
                                 .dirty_rows
-                                .fetch_add(events.len() as u64, Ordering::Relaxed);
-                            committed_tables.push(key);
+                                .fetch_add(events.len() as u64, Ordering::Relaxed)
+                                + events.len() as u64;
+                            if config.runtime.max_dirty_rows > 0
+                                && new_dirty > config.runtime.max_dirty_rows
+                            {
+                                failed_restore.push((key, events));
+                                if first_restart_err.is_none() {
+                                    first_restart_err = Some(anyhow!(
+                                        "{} 实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（表 {}.{}：{}）；请在「运维监控 → 脏数据」排查异常行",
+                                        FATAL_POLICY_PREFIX,
+                                        new_dirty,
+                                        config.runtime.max_dirty_rows,
+                                        meta.source_db,
+                                        meta.source_table,
+                                        err_msg
+                                    ));
+                                }
+                            } else {
+                                committed_tables.push(key);
+                            }
                         }
                     }
                 }
@@ -444,6 +469,10 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
                     }
                     let effective_policy = if non_ignorable {
                         WriteErrorPolicy::Restart
+                    } else if config.runtime.write_error_policy == WriteErrorPolicy::Restart
+                        && config.runtime.max_dirty_rows > 0
+                    {
+                        WriteErrorPolicy::Ignore
                     } else {
                         config.runtime.write_error_policy
                     };
@@ -497,9 +526,39 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
                                 "Ignoring write error on {}.{} per policy: {}",
                                 meta.source_db, meta.source_table, err_msg
                             );
-                            metrics
+                            let new_dirty = metrics
                                 .dirty_rows
-                                .fetch_add(events.len() as u64, Ordering::Relaxed);
+                                .fetch_add(events.len() as u64, Ordering::Relaxed)
+                                + events.len() as u64;
+                            if config.runtime.max_dirty_rows > 0
+                                && new_dirty > config.runtime.max_dirty_rows
+                            {
+                                if !precommitted_2pc.is_empty() {
+                                    if let RealtimeSinkClient::Doris { loader, .. } = sink {
+                                        abort_precommitted_2pc_concurrent(loader, &precommitted_2pc)
+                                            .await;
+                                    }
+                                    for item in precommitted_2pc.drain(..) {
+                                        failed_restore.push((item.key, item.events));
+                                    }
+                                }
+                                failed_restore.push((key, events));
+                                while let Some((rem_k, rem_evs)) = queue.pop_front() {
+                                    if !rem_evs.is_empty() {
+                                        failed_restore.push((rem_k, rem_evs));
+                                    }
+                                }
+                                first_restart_err = Some(anyhow!(
+                                    "{} 实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（表 {}.{}：{}）；请在「运维监控 → 脏数据」排查异常行",
+                                    FATAL_POLICY_PREFIX,
+                                    new_dirty,
+                                    config.runtime.max_dirty_rows,
+                                    meta.source_db,
+                                    meta.source_table,
+                                    err_msg
+                                ));
+                                break;
+                            }
                             committed_tables.push(key);
                         }
                     }
@@ -900,6 +959,52 @@ async fn write_events_to_target_inner(
         }
     }
 
+    // When `column_not_match_policy == Ignore`, prune any source columns absent from target schema
+    // so target writes never fail due to extra unmapped source columns.
+    let pruned_events_owned: Option<Vec<(DmlOp, RowRecord)>> = if config
+        .runtime
+        .column_not_match_policy
+        == ColumnNotMatchPolicy::Ignore
+        && !meta.target_schema.columns.is_empty()
+    {
+        let mut needs_prune = false;
+        'outer: for (_, r) in events {
+            for col in &r.columns {
+                if !col.eq_ignore_ascii_case("__DORIS_DELETE_SIGN__")
+                    && meta.target_schema.column(col).is_none()
+                {
+                    needs_prune = true;
+                    break 'outer;
+                }
+            }
+        }
+        if needs_prune {
+            Some(
+                events
+                    .iter()
+                    .map(|(op, r)| {
+                        let mut cols = Vec::with_capacity(r.columns.len());
+                        let mut vals = Vec::with_capacity(r.values.len());
+                        for (c, v) in r.columns.iter().zip(r.values.iter()) {
+                            if c.eq_ignore_ascii_case("__DORIS_DELETE_SIGN__")
+                                || meta.target_schema.column(c).is_some()
+                            {
+                                cols.push(c.clone());
+                                vals.push(v.clone());
+                            }
+                        }
+                        (*op, RowRecord { columns: cols, values: vals })
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let events: &[(DmlOp, RowRecord)] = pruned_events_owned.as_deref().unwrap_or(events);
+
     match sink {
         RealtimeSinkClient::Doris { loader, .. } => {
             // WeData rule: if target Doris table is DUPLICATE, automatically downgrade upsert -> append
@@ -1035,9 +1140,13 @@ async fn write_events_to_target_inner(
                     .bytes_written
                     .fetch_add(outcome.bytes_sent, Ordering::Relaxed);
                 if outcome.response.number_filtered_rows > 0 {
-                    metrics
+                    let new_dirty = metrics
                         .dirty_rows
-                        .fetch_add(outcome.response.number_filtered_rows, Ordering::Relaxed);
+                        .fetch_add(outcome.response.number_filtered_rows, Ordering::Relaxed)
+                        + outcome.response.number_filtered_rows;
+                    let reason_text = outcome
+                        .error_detail
+                        .unwrap_or_else(|| "Doris Stream Load filtered rows".to_string());
                     if let Some(api) = control_plane {
                         let _ = api
                             .report_dirty_record(&DirtyRecordReport {
@@ -1046,13 +1155,24 @@ async fn write_events_to_target_inner(
                                 fencing_token,
                                 source_db: meta.source_db.clone(),
                                 source_table: meta.source_table.clone(),
-                                reason: outcome
-                                    .error_detail
-                                    .unwrap_or_else(|| "Doris Stream Load filtered rows".to_string()),
+                                reason: reason_text.clone(),
                                 raw_sample: None,
                                 doris_error_url: outcome.response.error_url,
                             })
                             .await;
+                    }
+                    if config.runtime.max_dirty_rows > 0
+                        && new_dirty > config.runtime.max_dirty_rows
+                    {
+                        return Err(anyhow!(
+                            "{} 实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（Doris 过滤表 {}.{}：{}）；请在「运维监控 → 脏数据」排查异常行",
+                            FATAL_POLICY_PREFIX,
+                            new_dirty,
+                            config.runtime.max_dirty_rows,
+                            meta.source_db,
+                            meta.source_table,
+                            reason_text
+                        ));
                     }
                 }
                 if use_2pc {
@@ -1084,7 +1204,8 @@ async fn write_events_to_target_inner(
                 .iter()
                 .map(|(_, r)| estimate_row_bytes(r) as u64)
                 .sum();
-            let isolate = config.runtime.write_error_policy == WriteErrorPolicy::Ignore;
+            let isolate = config.runtime.write_error_policy == WriteErrorPolicy::Ignore
+                || config.runtime.max_dirty_rows > 0;
             let lease_deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
             let rep = write_mysql_batch_with_schema_and_deadline(
                 mc,
@@ -1104,9 +1225,11 @@ async fn write_events_to_target_inner(
             metrics
                 .bytes_written
                 .fetch_add(approx_bytes, Ordering::Relaxed);
-            metrics
+            let mysql_dirty_cnt = rep.dirty_rows.len() as u64;
+            let new_dirty = metrics
                 .dirty_rows
-                .fetch_add(rep.dirty_rows.len() as u64, Ordering::Relaxed);
+                .fetch_add(mysql_dirty_cnt, Ordering::Relaxed)
+                + mysql_dirty_cnt;
             if !rep.dirty_rows.is_empty() {
                 if let Some(api) = control_plane {
                     for dr in rep.dirty_rows.iter().take(5) {
@@ -1124,6 +1247,17 @@ async fn write_events_to_target_inner(
                             .await;
                     }
                 }
+                if config.runtime.max_dirty_rows > 0 && new_dirty > config.runtime.max_dirty_rows {
+                    return Err(anyhow!(
+                        "{} 实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（MySQL 写入表 {}.{}：{}）；请在「运维监控 → 脏数据」排查异常行",
+                        FATAL_POLICY_PREFIX,
+                        new_dirty,
+                        config.runtime.max_dirty_rows,
+                        meta.source_db,
+                        meta.source_table,
+                        rep.dirty_rows[0].error
+                    ));
+                }
             }
             Ok(Vec::new())
         }
@@ -1132,7 +1266,8 @@ async fn write_events_to_target_inner(
                 .iter()
                 .map(|(_, r)| estimate_row_bytes(r) as u64)
                 .sum();
-            let isolate = config.runtime.write_error_policy == WriteErrorPolicy::Ignore;
+            let isolate = config.runtime.write_error_policy == WriteErrorPolicy::Ignore
+                || config.runtime.max_dirty_rows > 0;
             let res = rustcdc_protocol::ResourceId::new(&meta.target_db, &meta.target_table);
             let outcome = gs
                 .write_batch(
@@ -1155,9 +1290,11 @@ async fn write_events_to_target_inner(
                 .bytes_written
                 .fetch_add(eff_bytes, Ordering::Relaxed);
             if !outcome.dirty_rows.is_empty() {
-                metrics
+                let gen_dirty_cnt = outcome.dirty_rows.len() as u64;
+                let new_dirty = metrics
                     .dirty_rows
-                    .fetch_add(outcome.dirty_rows.len() as u64, Ordering::Relaxed);
+                    .fetch_add(gen_dirty_cnt, Ordering::Relaxed)
+                    + gen_dirty_cnt;
                 if let Some(api) = control_plane {
                     for (row, err) in outcome.dirty_rows.iter().take(5) {
                         let _ = api
@@ -1173,6 +1310,17 @@ async fn write_events_to_target_inner(
                             })
                             .await;
                     }
+                }
+                if config.runtime.max_dirty_rows > 0 && new_dirty > config.runtime.max_dirty_rows {
+                    return Err(anyhow!(
+                        "{} 实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（目标写入表 {}.{}：{}）；请在「运维监控 → 脏数据」排查异常行",
+                        FATAL_POLICY_PREFIX,
+                        new_dirty,
+                        config.runtime.max_dirty_rows,
+                        meta.source_db,
+                        meta.source_table,
+                        outcome.dirty_rows[0].1
+                    ));
                 }
             }
             Ok(Vec::new())

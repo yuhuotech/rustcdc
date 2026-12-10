@@ -575,10 +575,160 @@ async fn retry_run(
     Ok(Json(json!({ "ok": true, "run_id": new_rid, "command_id": cmd_id })))
 }
 
+#[derive(Deserialize, Default)]
+struct CheckpointQuery {
+    detail: Option<String>,
+    table_key: Option<String>,
+    shard_id: Option<String>,
+}
+
+fn compact_table_checkpoint_val(tbl: &Value) -> Value {
+    let Some(obj) = tbl.as_object() else {
+        return tbl.clone();
+    };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "source_columns" {
+            let cnt = v.as_array().map(|a| a.len()).unwrap_or(0);
+            out.insert("source_columns_count".to_string(), json!(cnt));
+        } else if k == "completed_chunks" {
+            let cnt = v.as_array().map(|a| a.len()).unwrap_or(0);
+            out.insert("completed_chunks_count".to_string(), json!(cnt));
+        } else if k == "snapshot_plan" {
+            if let Some(plan) = v.as_object() {
+                let mut pout = serde_json::Map::with_capacity(plan.len());
+                for (pk, pv) in plan {
+                    if pk == "split_points" {
+                        pout.insert(
+                            "split_points_count".to_string(),
+                            json!(pv.as_array().map(|a| a.len()).unwrap_or(0)),
+                        );
+                    } else if pk == "keyset_split_points" {
+                        pout.insert(
+                            "keyset_split_points_count".to_string(),
+                            json!(pv.as_array().map(|a| a.len()).unwrap_or(0)),
+                        );
+                    } else {
+                        pout.insert(pk.clone(), pv.clone());
+                    }
+                }
+                out.insert(k.clone(), Value::Object(pout));
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn compact_checkpoint_json(raw: &Value) -> (Value, Value) {
+    let mut stage_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut total_tables = 0usize;
+    let mut total_columns_omitted = 0usize;
+    let mut total_chunks_omitted = 0usize;
+    let mut shard_count = 0usize;
+    let mut pending_2pc_count = 0usize;
+
+    fn compact_node(
+        node: &Value,
+        stage_counts: &mut std::collections::BTreeMap<String, usize>,
+        total_tables: &mut usize,
+        total_columns_omitted: &mut usize,
+        total_chunks_omitted: &mut usize,
+        shard_count: &mut usize,
+        pending_2pc_count: &mut usize,
+    ) -> Value {
+        let Some(obj) = node.as_object() else {
+            return node.clone();
+        };
+        let mut out = serde_json::Map::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == "tables" {
+                if let Some(tmap) = v.as_object() {
+                    let mut compact_tables = serde_json::Map::with_capacity(tmap.len());
+                    for (tkey, tval) in tmap {
+                        *total_tables += 1;
+                        if let Some(tobj) = tval.as_object() {
+                            let st = tobj
+                                .get("stage")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("unknown")
+                                .to_string();
+                            *stage_counts.entry(st).or_insert(0) += 1;
+                            if let Some(cols) = tobj.get("source_columns").and_then(|c| c.as_array()) {
+                                *total_columns_omitted += cols.len();
+                            }
+                            if let Some(chunks) = tobj.get("completed_chunks").and_then(|c| c.as_array()) {
+                                *total_chunks_omitted += chunks.len();
+                            }
+                        }
+                        compact_tables.insert(tkey.clone(), compact_table_checkpoint_val(tval));
+                    }
+                    out.insert("tables".to_string(), Value::Object(compact_tables));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            } else if k == "shards" {
+                if let Some(smap) = v.as_object() {
+                    *shard_count += smap.len();
+                    let mut compact_shards = serde_json::Map::with_capacity(smap.len());
+                    for (skey, sval) in smap {
+                        compact_shards.insert(
+                            skey.clone(),
+                            compact_node(
+                                sval,
+                                stage_counts,
+                                total_tables,
+                                total_columns_omitted,
+                                total_chunks_omitted,
+                                shard_count,
+                                pending_2pc_count,
+                            ),
+                        );
+                    }
+                    out.insert("shards".to_string(), Value::Object(compact_shards));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            } else if k == "pending_2pc_txns" {
+                if let Some(arr) = v.as_array() {
+                    *pending_2pc_count += arr.len();
+                }
+                out.insert(k.clone(), v.clone());
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(out)
+    }
+
+    let compacted = compact_node(
+        raw,
+        &mut stage_counts,
+        &mut total_tables,
+        &mut total_columns_omitted,
+        &mut total_chunks_omitted,
+        &mut shard_count,
+        &mut pending_2pc_count,
+    );
+    let summary = json!({
+        "total_tables": total_tables,
+        "stage_counts": stage_counts,
+        "shard_count": shard_count,
+        "pending_2pc_count": pending_2pc_count,
+        "omitted_columns_total": total_columns_omitted,
+        "omitted_chunks_total": total_chunks_omitted,
+    });
+    (compacted, summary)
+}
+
 async fn get_task_checkpoint(
     State(state): State<AppState>,
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
+    Query(q): Query<CheckpointQuery>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "task:read").await?;
     let row = state
@@ -589,16 +739,62 @@ async fn get_task_checkpoint(
         )
         .await?;
     match row {
-        Some(r) => Ok(Json(json!({
-            "exists": true,
-            "fencing_token": r.get_i64("fencing_token")?,
-            "phase": r.get_str("phase")?,
-            "binlog_file": r.get_opt_str("binlog_file")?,
-            "binlog_pos": r.get_opt_i64("binlog_pos")?,
-            "gtid_set": r.get_opt_str("gtid_set")?,
-            "checkpoint": r.get_json("checkpoint_json"),
-            "updated_at": r.get_str("updated_at")?,
-        }))),
+        Some(r) => {
+            let raw_cp = r.get_json("checkpoint_json");
+            let updated_at = r.get_str("updated_at")?;
+            if let Some(tkey) = q.table_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let target_node = if let Some(sid) = q.shard_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    raw_cp.get("shards").and_then(|s| s.get(sid))
+                } else {
+                    Some(&raw_cp)
+                };
+                let tbl_state = target_node
+                    .and_then(|n| n.get("tables"))
+                    .and_then(|t| t.get(tkey));
+                let Some(ts) = tbl_state else {
+                    return Err(ApiError::not_found(format!("未在 Checkpoint 中找到表 `{}`", tkey)));
+                };
+                return Ok(Json(json!({
+                    "exists": true,
+                    "task_id": id,
+                    "table_key": tkey,
+                    "shard_id": q.shard_id,
+                    "table_checkpoint": ts,
+                    "updated_at": updated_at,
+                })));
+            }
+
+            let detail_mode = q.detail.as_deref().unwrap_or("summary");
+            if detail_mode.eq_ignore_ascii_case("full") {
+                return Ok(Json(json!({
+                    "exists": true,
+                    "task_id": id,
+                    "fencing_token": r.get_i64("fencing_token")?,
+                    "phase": r.get_str("phase")?,
+                    "binlog_file": r.get_opt_str("binlog_file")?,
+                    "binlog_pos": r.get_opt_i64("binlog_pos")?,
+                    "gtid_set": r.get_opt_str("gtid_set")?,
+                    "detail_mode": "full",
+                    "checkpoint": raw_cp,
+                    "updated_at": updated_at,
+                })));
+            }
+
+            let (compact_cp, summary) = compact_checkpoint_json(&raw_cp);
+            Ok(Json(json!({
+                "exists": true,
+                "task_id": id,
+                "fencing_token": r.get_i64("fencing_token")?,
+                "phase": r.get_str("phase")?,
+                "binlog_file": r.get_opt_str("binlog_file")?,
+                "binlog_pos": r.get_opt_i64("binlog_pos")?,
+                "gtid_set": r.get_opt_str("gtid_set")?,
+                "detail_mode": "summary",
+                "summary": summary,
+                "checkpoint": compact_cp,
+                "updated_at": updated_at,
+            })))
+        }
         None => Ok(Json(json!({ "exists": false }))),
     }
 }

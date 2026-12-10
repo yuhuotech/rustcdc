@@ -1,4 +1,4 @@
-use super::value_decode::binlog_value_to_cell;
+use super::value_decode::binlog_value_to_cell_with_opts;
 use anyhow::{anyhow, Result};
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
@@ -116,6 +116,33 @@ pub fn binlog_rows_to_events_with_tz_opts(
     tz_str: &str,
     retain_before_row: bool,
 ) -> Result<Vec<(DmlOp, RowRecord, Option<RowRecord>)>> {
+    binlog_rows_to_events_with_tz_and_adjuster(
+        before,
+        before_ordinals,
+        after,
+        after_ordinals,
+        num_table_cols,
+        op,
+        schema,
+        tz_str,
+        retain_before_row,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn binlog_rows_to_events_with_tz_and_adjuster(
+    before: Option<&BinlogRow>,
+    before_ordinals: Option<&[usize]>,
+    after: Option<&BinlogRow>,
+    after_ordinals: Option<&[usize]>,
+    num_table_cols: usize,
+    op: DmlOp,
+    schema: Option<&TableSchema>,
+    tz_str: &str,
+    retain_before_row: bool,
+    enable_time_adjuster: bool,
+) -> Result<Vec<(DmlOp, RowRecord, Option<RowRecord>)>> {
     let total_cols = num_table_cols
         .max(schema.map(|s| s.columns.len()).unwrap_or(0))
         .max(before.map(|r| r.len()).unwrap_or(0))
@@ -162,7 +189,12 @@ pub fn binlog_rows_to_events_with_tz_opts(
             let col_name = col_schema
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| format!("col_{}", ord));
-            let cell = binlog_value_to_cell(bv, col_schema, tz_str)?;
+            let cell = binlog_value_to_cell_with_opts(
+                bv,
+                col_schema,
+                tz_str,
+                enable_time_adjuster,
+            )?;
             columns.push(col_name);
             values.push(cell);
         }
@@ -202,7 +234,12 @@ pub fn binlog_rows_to_events_with_tz_opts(
                             all_pk_present = false;
                             break;
                         }
-                        let cell = binlog_value_to_cell(bv, sc.columns.get(ord), tz_str)?;
+                        let cell = binlog_value_to_cell_with_opts(
+                            bv,
+                            sc.columns.get(ord),
+                            tz_str,
+                            enable_time_adjuster,
+                        )?;
                         before_pk_vals.push(cell.to_display_string());
                     }
                     if all_pk_present

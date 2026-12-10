@@ -1105,7 +1105,7 @@ pub fn prepare_realtime_target_row_with_ds(
         if sys_meta.include_processing_time {
             upsert_meta(
                 apply_case(&sys_meta.processing_time_column, case_strategy),
-                CellValue::String(now_tz.format("%Y-%m-%d %H:%M:%S%.6f").to_string()),
+                CellValue::String(now_tz.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
             );
         }
         if sys_meta.include_op_type {
@@ -1127,7 +1127,7 @@ pub fn prepare_realtime_target_row_with_ds(
                 .with_timezone(&tz);
             upsert_meta(
                 apply_case("__event_time__", case_strategy),
-                CellValue::String(ev_dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()),
+                CellValue::String(ev_dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
             );
         }
         if sys_meta.include_source_db {

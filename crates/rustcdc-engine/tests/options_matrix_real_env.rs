@@ -814,6 +814,7 @@ async fn opt4_realtime_mysql_to_doris_2pc_case_sysmeta_tz_filter_ops_reconcile_o
             max_restart_attempts: 0,
             lag_alert_threshold_secs: 600,
             advanced_params: rt_adv,
+            ..Default::default()
         },
         reconcile: ReconcileConfig {
             enabled: true,
@@ -828,6 +829,7 @@ async fn opt4_realtime_mysql_to_doris_2pc_case_sysmeta_tz_filter_ops_reconcile_o
                 sync_primary_keys: vec![],
                 mode: None,
             }],
+            ..Default::default()
         },
     };
 
@@ -1009,6 +1011,7 @@ async fn opt5_realtime_mysql_to_mysql_append_sysmeta_and_ddl_policies() {
             max_restart_attempts: 0,
             lag_alert_threshold_secs: 600,
             advanced_params: BTreeMap::new(),
+            ..Default::default()
         },
         reconcile: ReconcileConfig::default(),
     };
@@ -1177,6 +1180,7 @@ async fn opt6_realtime_mysql_to_doris_incremental_only_gtid_and_reset_checkpoint
             max_restart_attempts: 0,
             lag_alert_threshold_secs: 600,
             advanced_params: BTreeMap::new(),
+            ..Default::default()
         },
         reconcile: ReconcileConfig::default(),
     };
@@ -1397,6 +1401,7 @@ async fn opt7_realtime_doris_watermark_to_mysql_and_doris_full_and_incremental_o
             max_restart_attempts: 0,
             lag_alert_threshold_secs: 600,
             advanced_params: BTreeMap::new(),
+            ..Default::default()
         },
         reconcile: ReconcileConfig::default(),
     };
@@ -1491,6 +1496,7 @@ async fn opt7_realtime_doris_watermark_to_mysql_and_doris_full_and_incremental_o
             max_restart_attempts: 0,
             lag_alert_threshold_secs: 600,
             advanced_params: BTreeMap::new(),
+            ..Default::default()
         },
         reconcile: ReconcileConfig::default(),
     };

@@ -18,7 +18,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
-use rustcdc_protocol::{DataSourceSpec, EffectiveAdvancedParams};
+use rustcdc_protocol::{
+    BinaryHandlingMode, DataSourceSpec, DecimalHandlingMode, EffectiveAdvancedParams,
+};
 
 #[cfg(test)]
 pub(crate) use encoding::validate_partial_columns_homogeneous;
@@ -40,6 +42,9 @@ pub struct DorisStreamLoader {
     omit_null_fields: bool,
     use_copy_into: bool,
     timeout_secs: u64,
+    max_retries: u32,
+    binary_handling_mode: BinaryHandlingMode,
+    decimal_handling_mode: DecimalHandlingMode,
     /// Automatically flips true if the configured endpoint does not issue 307 redirects (e.g.
     /// direct BE or proxy forwarding 307s), so future batches upload directly without an empty probe.
     direct_mode: Arc<AtomicBool>,
@@ -63,11 +68,12 @@ impl DorisStreamLoader {
                         "copy_into" | "copy-into" | "copy"
                     )
                 });
+        let connect_timeout_secs = adv.connect_timeout_secs.clamp(1, 600);
         let http = Client::builder()
             .redirect(Policy::none())
             .pool_max_idle_per_host(6)
             .pool_idle_timeout(Duration::from_secs(90))
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(connect_timeout_secs))
             .timeout(Duration::from_secs(timeout_secs.max(30)))
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
@@ -80,6 +86,9 @@ impl DorisStreamLoader {
             omit_null_fields: adv.doris_omit_null_fields,
             use_copy_into,
             timeout_secs,
+            max_retries: adv.sink_max_retries.clamp(1, 20),
+            binary_handling_mode: adv.binary_handling_mode,
+            decimal_handling_mode: adv.decimal_handling_mode,
             direct_mode: Arc::new(AtomicBool::new(false)),
         })
     }

@@ -1,4 +1,4 @@
-use crate::client::{mysql_value_to_cell, MysqlClient};
+use crate::client::{mysql_value_to_cell, mysql_value_to_cell_with_opts, MysqlClient};
 use anyhow::{anyhow, Result};
 use mysql_async::prelude::*;
 use mysql_async::{Row, Value};
@@ -508,6 +508,30 @@ pub async fn plan_mysql_chunks_with_bounds(
     chunk_size: usize,
     existing_bounds: Option<&SnapshotPlanBounds>,
 ) -> Result<(Vec<SnapshotChunkPlan>, u64, Option<SnapshotPlanBounds>)> {
+    plan_mysql_chunks_with_options(
+        client,
+        schema,
+        split_pk_override,
+        where_clause,
+        chunk_size,
+        existing_bounds,
+        true,
+    )
+    .await
+}
+
+/// Plans lock-free snapshot chunks with explicit `use_default_chunk_strategy` toggle:
+/// - `true` (default): auto-scales chunk size down under a 64 MiB byte budget on wide LOB tables.
+/// - `false` (`use.default.chunk-strategy=false`): honors `chunk_size` verbatim for explicit JM/TM tuning.
+pub async fn plan_mysql_chunks_with_options(
+    client: &MysqlClient,
+    schema: &TableSchema,
+    split_pk_override: Option<&str>,
+    where_clause: Option<&str>,
+    chunk_size: usize,
+    existing_bounds: Option<&SnapshotPlanBounds>,
+    use_default_chunk_strategy: bool,
+) -> Result<(Vec<SnapshotChunkPlan>, u64, Option<SnapshotPlanBounds>)> {
     let base_where = where_clause
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -616,7 +640,11 @@ pub async fn plan_mysql_chunks_with_bounds(
         return Ok((Vec::new(), 0, None));
     }
 
-    let eff_chunk_size = compute_effective_chunk_size(chunk_size, avg_row_bytes);
+    let eff_chunk_size = if use_default_chunk_strategy {
+        compute_effective_chunk_size(chunk_size, avg_row_bytes)
+    } else {
+        chunk_size.max(1)
+    };
     let override_pk = split_pk_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -817,10 +845,11 @@ pub async fn plan_mysql_chunks_with_bounds(
             .primary_keys
             .get(prefix_eq.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(&pk_name));
+    let sparsity_ratio = (span as f64) / (est_rows as f64).max(1.0);
     if base_where.is_none()
         && is_pk_aligned
         && (100_000..=20_000_000).contains(&est_rows)
-        && span / (est_rows as i128).max(1) >= 10
+        && sparsity_ratio >= client.even_dist_upper_bound()
     {
         match sample_integer_pk_split_points(
             &mut conn,
@@ -1367,6 +1396,7 @@ async fn drain_mysql_page<P: Protocol>(
     cursor_col_indices: &[usize],
     row_fixed_heap_bytes: usize,
     init_cap: usize,
+    enable_time_adjuster: bool,
 ) -> Result<(Vec<(Vec<RowRecord>, usize)>, usize, Option<Vec<Value>>)> {
     let mut page_batches: Vec<(Vec<RowRecord>, usize)> = Vec::new();
     let mut buf: Vec<RowRecord> = Vec::with_capacity(init_cap);
@@ -1398,7 +1428,11 @@ async fn drain_mysql_page<P: Protocol>(
         let mut vals = Vec::with_capacity(target_cols.len());
         let mut row_bytes = row_fixed_heap_bytes;
         for (idx, cs) in col_schemas.iter().enumerate() {
-            let cell = mysql_value_to_cell(row.as_ref(idx), cs.as_ref());
+            let cell = mysql_value_to_cell_with_opts(
+                row.as_ref(idx),
+                cs.as_ref(),
+                enable_time_adjuster,
+            );
             row_bytes += estimate_snapshot_cell_bytes(&cell);
             vals.push(cell);
         }
@@ -1549,6 +1583,7 @@ async fn read_mysql_chunk_into_tx(
                             &[pk_idx],
                             row_fixed_heap_bytes,
                             init_cap,
+                            client.enable_time_adjuster(),
                         )
                         .await?
                     };
@@ -1648,6 +1683,7 @@ async fn read_mysql_chunk_into_tx(
                         &pk_indices,
                         row_fixed_heap_bytes,
                         init_cap,
+                        client.enable_time_adjuster(),
                     )
                     .await?
                 };
@@ -1765,6 +1801,7 @@ async fn read_mysql_chunk_into_tx(
                             &pk_indices,
                             row_fixed_heap_bytes,
                             init_cap,
+                            client.enable_time_adjuster(),
                         )
                         .await?
                     };
@@ -1863,7 +1900,11 @@ async fn read_mysql_chunk_into_tx(
         let mut vals = Vec::with_capacity(target_cols.len());
         let mut row_bytes = row_fixed_heap_bytes;
         for (idx, cs) in col_schemas.iter().enumerate() {
-            let cell = mysql_value_to_cell(row.as_ref(idx), cs.as_ref());
+            let cell = mysql_value_to_cell_with_opts(
+                row.as_ref(idx),
+                cs.as_ref(),
+                client.enable_time_adjuster(),
+            );
             row_bytes += estimate_snapshot_cell_bytes(&cell);
             vals.push(cell);
         }
@@ -2108,7 +2149,11 @@ where
         for row in rows {
             let mut vals = Vec::with_capacity(target_cols.len());
             for (idx, cs) in col_schemas.iter().enumerate() {
-                vals.push(mysql_value_to_cell(row.as_ref(idx), cs.as_ref()));
+                vals.push(mysql_value_to_cell_with_opts(
+                    row.as_ref(idx),
+                    cs.as_ref(),
+                    client.enable_time_adjuster(),
+                ));
             }
             let mut cur_tuple = Vec::with_capacity(pk_indices.len());
             let mut all_ok = true;

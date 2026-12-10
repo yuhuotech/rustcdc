@@ -260,6 +260,12 @@ export const OfflinePage: React.FC = () => {
     if (v.atomic_swap) {
       targetAdv["sink.atomic-swap"] = "true";
     }
+    if (v.doris_atomic_partition_overwrite) {
+      targetAdv["autoPartitionOverwriteMode"] = "atomic";
+      if (v.doris_overwrite_partitions?.trim()) {
+        targetAdv["doris.overwrite.partitions"] = v.doris_overwrite_partitions.trim();
+      }
+    }
     return {
       config: {
         source: {
@@ -330,6 +336,11 @@ export const OfflinePage: React.FC = () => {
       const atomicSwap =
         c.target?.advanced_params?.["sink.atomic-swap"] === "true" ||
         c.target?.advanced_params?.["sink.atomic-swap"] === true;
+      const dorisAtomicPart =
+        String(c.target?.advanced_params?.["autoPartitionOverwriteMode"] || "").toLowerCase() ===
+        "atomic";
+      const dorisOverwritePartitions =
+        c.target?.advanced_params?.["doris.overwrite.partitions"] || "";
       const vals = {
         name: task.name,
         description: task.description || "",
@@ -351,6 +362,8 @@ export const OfflinePage: React.FC = () => {
         auto_create_table: c.target?.auto_create_table ?? true,
         empty_as_null: Boolean(c.target?.empty_as_null),
         atomic_swap: atomicSwap,
+        doris_atomic_partition_overwrite: dorisAtomicPart,
+        doris_overwrite_partitions: dorisOverwritePartitions,
         pre_sql: c.target?.pre_sql,
         post_sql: c.target?.post_sql,
         concurrency: c.channel?.concurrency || 2,
@@ -387,6 +400,8 @@ export const OfflinePage: React.FC = () => {
         auto_create_table: true,
         empty_as_null: false,
         atomic_swap: false,
+        doris_atomic_partition_overwrite: false,
+        doris_overwrite_partitions: "",
         concurrency: 2,
         dirty_threshold: 0,
         rate_limit: -1,
@@ -442,6 +457,11 @@ export const OfflinePage: React.FC = () => {
           auto_create_table: c.target?.auto_create_table ?? true,
           empty_as_null: Boolean(c.target?.empty_as_null),
           atomic_swap: c.target?.advanced_params?.["sink.atomic-swap"] === "true",
+          doris_atomic_partition_overwrite:
+            String(c.target?.advanced_params?.["autoPartitionOverwriteMode"] || "").toLowerCase() ===
+            "atomic",
+          doris_overwrite_partitions:
+            c.target?.advanced_params?.["doris.overwrite.partitions"] || "",
           pre_sql: c.target?.pre_sql,
           post_sql: c.target?.post_sql,
           concurrency: c.channel?.concurrency || 2,
@@ -1499,6 +1519,18 @@ export const OfflinePage: React.FC = () => {
                               <Switch size="small" />
                             </Form.Item>
                           </label>
+                          <Tooltip title="Doris INSERT OVERWRITE 原子覆写分区（写临时分区后原子切换），不影响其他分区查询">
+                            <label className="off-switch-item">
+                              <span>原子覆写分区</span>
+                              <Form.Item
+                                name="doris_atomic_partition_overwrite"
+                                valuePropName="checked"
+                                noStyle
+                              >
+                                <Switch size="small" />
+                              </Form.Item>
+                            </label>
+                          </Tooltip>
                           <label className="off-switch-item">
                             <span>空串转NULL</span>
                             <Form.Item name="empty_as_null" valuePropName="checked" noStyle>
@@ -1508,6 +1540,18 @@ export const OfflinePage: React.FC = () => {
                         </div>
                       </div>
                     </div>
+
+                    {Boolean(allVals.doris_atomic_partition_overwrite) && (
+                      <div className="ddp-row">
+                        <label className="ddp-label">覆写分区名</label>
+                        <Form.Item name="doris_overwrite_partitions" style={{ marginBottom: 0 }}>
+                          <Input
+                            placeholder="选填，逗号分隔指定 Doris 分区名（如 p20261201,p20261202）；留空自动按写入数据动态覆写对应分区"
+                            style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }}
+                          />
+                        </Form.Item>
+                      </div>
+                    )}
 
                     <div className="ddp-row">
                       <label className="ddp-label">前置 SQL</label>

@@ -18,11 +18,12 @@ use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use rustcdc_protocol::{
-    CaseStrategy, ConsistencySemantics, DatabaseTableRule, DdlAction, DdlErrorPolicy,
-    DdlPolicyConfig, DmlOp, EngineType, FieldMappingItem, NameMatchStrategy, OfflineChannelConfig,
-    OfflineSourceConfig, OfflineTargetConfig, OfflineTaskConfig, RealtimeSourceConfig,
-    RealtimeTargetConfig, RealtimeTaskConfig, ReconcileConfig, SelectedTableRef,
-    SystemMetadataConfig, TableMappingOverride, TableScopeMode, TaskType, WriteMode,
+    CaseStrategy, ColumnNotMatchPolicy, ConsistencySemantics, DatabaseTableRule, DdlAction,
+    DdlErrorPolicy, DdlPolicyConfig, DmlOp, EngineType, FieldMappingItem, NameMatchStrategy,
+    OfflineChannelConfig, OfflineSourceConfig, OfflineTargetConfig, OfflineTaskConfig,
+    RealtimeSourceConfig, RealtimeTargetConfig, RealtimeTaskConfig, ReconcileConfig,
+    SelectedTableRef, SystemMetadataConfig, TableMappingOverride, TableScopeMode, TaskType,
+    WriteMode,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -300,6 +301,80 @@ fn parse_kv_list(items: Option<&Value>) -> HashMap<String, String> {
     map
 }
 
+fn has_top_level_pipe(pattern: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_char_class = false;
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_char_class {
+            if ch == b']' {
+                in_char_class = false;
+            }
+        } else if ch == b'[' {
+            in_char_class = true;
+        } else if ch == b'(' {
+            depth += 1;
+        } else if ch == b')' && depth > 0 {
+            depth -= 1;
+        } else if ch == b'|' && depth == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_single_target_truncate_sql_str(raw_sql: &str, target_db: &str, target_table: &str) -> bool {
+    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() || trimmed.contains(';') {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 2 || tokens.len() > 3 || !tokens[0].eq_ignore_ascii_case("truncate") {
+        return false;
+    }
+    let ident = if tokens.len() == 3 {
+        if !tokens[1].eq_ignore_ascii_case("table") {
+            return false;
+        }
+        tokens[2]
+    } else {
+        tokens[1]
+    };
+    fn clean(s: &str) -> &str {
+        s.trim().trim_matches('`').trim_matches('"')
+    }
+    if let Some((db_part, tbl_part)) = ident.split_once('.') {
+        clean(db_part).eq_ignore_ascii_case(target_db)
+            && clean(tbl_part).eq_ignore_ascii_case(target_table)
+    } else {
+        clean(ident).eq_ignore_ascii_case(target_table)
+    }
+}
+
+fn parse_properties_lines(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let ks = k.trim();
+            if !ks.is_empty() {
+                out.push((ks.to_string(), v.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
 fn parse_wedata_datasource(item: &Value) -> Option<ExternalDataSource> {
     let ext_id = val_as_string(item.get("ID").or_else(|| item.get("Id")).or_else(|| item.get("DatasourceId")))?;
     let name = str_field(item, &["Name", "DatasourceName"]).unwrap_or(&ext_id).to_string();
@@ -326,6 +401,7 @@ fn parse_wedata_datasource(item: &Value) -> Option<ExternalDataSource> {
                 port = pj
                     .get("port")
                     .or_else(|| pj.get("fePort"))
+                    .or_else(|| pj.get("vport"))
                     .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
             }
             if database.is_none() {
@@ -901,17 +977,60 @@ pub fn convert_wedata_task_detail(
         }
     }
 
-    // Fallback: parse `databaseName` / `tableName` from input_cfg
+    // Fallback: parse WeData `SourceRule=regexMatch` (`TableNames` = `db.expr,...`) or `databaseName` / `tableName`
+    if !parsed_from_mapping {
+        let source_rule = input_cfg
+            .get("SourceRule")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let raw_table_names = input_cfg
+            .get("TableNames")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if source_rule.eq_ignore_ascii_case("regexMatch") && !raw_table_names.is_empty() {
+            let fallback_db = input_cfg
+                .get("Database")
+                .or_else(|| input_cfg.get("databaseName"))
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".*");
+            for entry in raw_table_names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (db_name, tbl_expr) = match entry.split_once('.') {
+                    Some((d, t)) => (d.trim(), if t.trim().is_empty() { ".*" } else { t.trim() }),
+                    None => (fallback_db, entry),
+                };
+                let (inc, exc, mut w) = split_table_regex_safe(tbl_expr);
+                warnings.append(&mut w);
+                if has_top_level_pipe(&inc) {
+                    warnings.push(format!(
+                        "源规则 `{}.{}` 的表名正则含未加最外层括号的 `|`：WeData 侧拼接 `db.table` 可能意外扩大匹配（如跨前缀命中整库），而 RustCDC 按严格库内整表匹配解析；导入后请通过「映射预览」核对表数量，如需对齐 WeData 整库表可改为 `.*`",
+                        db_name, tbl_expr
+                    ));
+                }
+                database_rules.push(DatabaseTableRule {
+                    data_source_id: None,
+                    database: db_name.to_string(),
+                    table_regex: inc,
+                    exclude_table_regex: exc,
+                });
+            }
+            parsed_from_mapping = !database_rules.is_empty();
+        }
+    }
+
     if !parsed_from_mapping {
         let db_raw = input_cfg
             .get("databaseName")
             .or_else(|| input_cfg.get("dbName"))
             .or_else(|| input_cfg.get("database"))
+            .or_else(|| input_cfg.get("Database"))
             .map(String::as_str)
             .unwrap_or("");
         let tbl_raw = input_cfg
             .get("tableName")
             .or_else(|| input_cfg.get("table"))
+            .or_else(|| input_cfg.get("TableNames"))
             .map(String::as_str)
             .unwrap_or("");
 
@@ -924,6 +1043,12 @@ pub fn convert_wedata_task_detail(
             if tbl_raw.contains("(?!") || tbl_raw.contains(".*") || tbl_raw.is_empty() || tbl_raw == "*" {
                 let (inc, exc, mut w) = split_table_regex_safe(tbl_raw);
                 warnings.append(&mut w);
+                if has_top_level_pipe(&inc) {
+                    warnings.push(format!(
+                        "源表正则 `{}` 含未加最外层括号的 `|`，导入后请通过「映射预览」核对匹配表数量",
+                        tbl_raw
+                    ));
+                }
                 for db in dbs {
                     database_rules.push(DatabaseTableRule {
                         data_source_id: None,
@@ -938,13 +1063,21 @@ pub fn convert_wedata_task_detail(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
-                for db in &dbs {
-                    for tbl in &tbls {
+                for tbl in &tbls {
+                    if let Some((d, t)) = tbl.split_once('.') {
                         selected_tables.push(SelectedTableRef {
                             data_source_id: None,
-                            database: (*db).to_string(),
-                            table: (*tbl).to_string(),
+                            database: d.trim().to_string(),
+                            table: t.trim().to_string(),
                         });
+                    } else {
+                        for db in &dbs {
+                            selected_tables.push(SelectedTableRef {
+                                data_source_id: None,
+                                database: (*db).to_string(),
+                                table: (*tbl).to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -1030,42 +1163,135 @@ pub fn convert_wedata_task_detail(
         _ => (NameMatchStrategy::SameAsSource, None),
     };
 
-    // Advanced params: convert WeData `multi-table-key-columns` (`db.tbl#col` -> `db.tbl:col`)
+    // Advanced params: parse WeData multiline `Properties` & convert `multi-table-key-columns` (`db.tbl#col` -> `db.tbl:col`)
     let mut src_adv = BTreeMap::new();
     let mut tgt_adv = BTreeMap::new();
     let mut rt_adv = BTreeMap::new();
+    let mut absorb_prop = |k: &str, v: &str, default_bucket: &str| {
+        if k == "multi-table-key-columns"
+            || k == "scan.incremental.snapshot.chunk.multi-table-key-columns"
+        {
+            tgt_adv.insert(k.to_string(), v.replace('#', ":"));
+        } else if k.starts_with("scan.")
+            || k.starts_with("debezium.")
+            || k.starts_with("split-key.")
+            || k.starts_with("chunk-key.")
+            || k.starts_with("connect.")
+            || k == "use.default.chunk-strategy"
+            || k == "heartbeat.interval.ms"
+            || k == "server-id"
+        {
+            src_adv.insert(k.to_string(), v.to_string());
+        } else if k.starts_with("sink.") || k.starts_with("doris.") {
+            tgt_adv.insert(k.to_string(), v.to_string());
+        } else if k.starts_with("execution.") || k.starts_with("table.exec.") {
+            rt_adv.insert(k.to_string(), v.to_string());
+        } else if default_bucket == "source" {
+            src_adv.insert(k.to_string(), v.to_string());
+        } else if default_bucket == "target" {
+            tgt_adv.insert(k.to_string(), v.to_string());
+        }
+    };
+    if let Some(props) = input_cfg.get("Properties") {
+        for (k, v) in parse_properties_lines(props) {
+            absorb_prop(&k, &v, "source");
+        }
+    }
+    if let Some(props) = output_cfg.get("Properties") {
+        for (k, v) in parse_properties_lines(props) {
+            absorb_prop(&k, &v, "target");
+        }
+    }
+    if let Some(props) = task_cfg.get("Properties") {
+        for (k, v) in parse_properties_lines(props) {
+            absorb_prop(&k, &v, "runtime");
+        }
+    }
     for (k, v) in &input_cfg {
-        if k.starts_with("scan.") || k.starts_with("debezium.") || k == "heartbeat.interval.ms" {
-            src_adv.insert(k.clone(), v.clone());
+        if k.starts_with("scan.")
+            || k.starts_with("debezium.")
+            || k.starts_with("split-key.")
+            || k.starts_with("connect.")
+            || k == "heartbeat.interval.ms"
+            || k == "use.default.chunk-strategy"
+        {
+            absorb_prop(k, v, "source");
         }
     }
     for (k, v) in output_cfg.iter().chain(task_ext.iter()) {
-        if k == "multi-table-key-columns" {
-            let converted = v.replace('#', ":");
-            tgt_adv.insert(k.clone(), converted);
-        } else if k.starts_with("sink.") || k.starts_with("doris.") {
-            tgt_adv.insert(k.clone(), v.clone());
-        } else if k.starts_with("execution.") || k.starts_with("table.exec.") {
-            rt_adv.insert(k.clone(), v.clone());
+        if k == "multi-table-key-columns"
+            || k.starts_with("sink.")
+            || k.starts_with("doris.")
+            || k.starts_with("execution.")
+            || k.starts_with("table.exec.")
+        {
+            absorb_prop(k, v, "target");
         }
     }
 
-    // System metadata (`processing_time_wedata_di`)
+    // System metadata (`processing_time_wedata_di`): enabled by default unless explicitly turned off
     let enable_meta = output_cfg
-        .get("enableProcessingTime")
+        .get("TableMetaEnable")
+        .or_else(|| output_cfg.get("enableProcessingTime"))
         .or_else(|| task_cfg.get("enableProcessingTime"))
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        .unwrap_or(false);
+        .unwrap_or(true);
     let mut system_metadata = SystemMetadataConfig::default();
-    if enable_meta {
-        system_metadata.enabled = true;
-        system_metadata.include_processing_time = true;
-        system_metadata.processing_time_column = output_cfg
-            .get("processingTimeColumn")
-            .cloned()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "processing_time_wedata_di".to_string());
+    system_metadata.enabled = enable_meta;
+    system_metadata.include_processing_time = enable_meta;
+    if let Some(col_name) = output_cfg
+        .get("processingTimeColumn")
+        .filter(|s| !s.trim().is_empty())
+    {
+        system_metadata.processing_time_column = col_name.clone();
+    } else if let Some(meta_cols_raw) = output_cfg.get("TableMetaColumn") {
+        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(meta_cols_raw) {
+            if let Some(first_name) = arr.first().and_then(|v| v.get("name")).and_then(|n| n.as_str()) {
+                if !first_name.trim().is_empty() {
+                    system_metadata.processing_time_column = first_name.trim().to_string();
+                }
+            }
+        }
     }
+
+    // Reconcile config (ValidateSchedulePeriod / ValidateSourceFilter / ValidateSinkFilter)
+    let mut reconcile_cfg = ReconcileConfig::default();
+    if let Some(period_mins) = task_cfg
+        .get("ValidateSchedulePeriod")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&m| m >= 5)
+    {
+        reconcile_cfg.enabled = true;
+        reconcile_cfg.schedule_interval_mins = Some(period_mins.min(10_080));
+    }
+    if let Some(sf) = task_cfg
+        .get("ValidateSourceFilter")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        reconcile_cfg.source_filter = Some(sf);
+    }
+    if let Some(tf) = task_cfg
+        .get("ValidateSinkFilter")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        reconcile_cfg.target_filter = Some(tf);
+    }
+
+    // Runtime dirty limit & column mismatch policy
+    let max_dirty_rows = task_cfg
+        .get("TolerateDirtyData")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let col_not_match = match task_cfg
+        .get("ColumnNotMatch")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ignore") | Some("skip") => ColumnNotMatchPolicy::Ignore,
+        _ => ColumnNotMatchPolicy::Stop,
+    };
 
     // DDL policy
     let mut ddl_policy = DdlPolicyConfig::default();
@@ -1138,8 +1364,13 @@ pub fn convert_wedata_task_detail(
             field_mappings: Vec::new(),
             advanced_params: tgt_adv,
         },
-        reconcile: ReconcileConfig::default(),
-        runtime: build_default_realtime_runtime(parallelism, ddl_policy, rt_adv),
+        reconcile: reconcile_cfg,
+        runtime: {
+            let mut rt = build_default_realtime_runtime(parallelism, ddl_policy, rt_adv);
+            rt.max_dirty_rows = max_dirty_rows;
+            rt.column_not_match_policy = col_not_match;
+            rt
+        },
     };
 
     let table_count_hint = if !selected_tables.is_empty() {
@@ -1272,7 +1503,7 @@ fn build_wedata_offline_preview(
         .or_else(|| input_cfg.get("splitColumn"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let pre_sql = output_cfg
+    let mut pre_sql = output_cfg
         .get("preSql")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -1280,10 +1511,47 @@ fn build_wedata_offline_preview(
         .get("postSql")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let truncate_before_write = output_cfg
+    let swap_table_enabled = output_cfg
+        .get("swapTable")
+        .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+        .unwrap_or(false);
+    let mut tgt_adv = BTreeMap::new();
+    if swap_table_enabled {
+        tgt_adv.insert("sink.atomic-swap".to_string(), "true".to_string());
+    }
+    if let Some(hp) = output_cfg.get("highParam") {
+        for (k, v) in parse_properties_lines(hp) {
+            if k.eq_ignore_ascii_case("autoPartitionOverwriteMode") {
+                tgt_adv.insert("autoPartitionOverwriteMode".to_string(), v.to_ascii_lowercase());
+            } else {
+                tgt_adv.insert(k, v);
+            }
+        }
+    }
+    let mut truncate_before_write = output_cfg
         .get("writeMode")
         .map(|s| s.to_ascii_lowercase().contains("truncate") || s.eq_ignore_ascii_case("overwrite"))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || output_cfg
+            .get("overwriteMode")
+            .map(|s| s.eq_ignore_ascii_case("table"))
+            .unwrap_or(false);
+    let has_atomic_overwrite = swap_table_enabled
+        || tgt_adv
+            .get("autoPartitionOverwriteMode")
+            .is_some_and(|v| v.eq_ignore_ascii_case("atomic"));
+    if has_atomic_overwrite {
+        if let Some(ref pre) = pre_sql {
+            if is_single_target_truncate_sql_str(pre, &tgt_db, &tgt_tbl) {
+                warnings.push(format!(
+                    "已剥离与原子切换冲突的冗余 preSql（{}），改为启用原子切换覆写，防止同步期间清空线上原表",
+                    pre
+                ));
+                pre_sql = None;
+                truncate_before_write = true;
+            }
+        }
+    }
     let write_mode = match output_cfg
         .get("writeMode")
         .map(|s| s.to_ascii_lowercase())
@@ -1341,7 +1609,7 @@ fn build_wedata_offline_preview(
             post_sql,
             auto_create_table: false,
             empty_as_null: false,
-            advanced_params: BTreeMap::new(),
+            advanced_params: tgt_adv,
         },
         field_mappings: field_mappings.clone(),
         schedule_params: BTreeMap::new(),

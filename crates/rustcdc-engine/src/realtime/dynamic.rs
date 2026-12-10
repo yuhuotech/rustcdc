@@ -37,6 +37,9 @@ pub(super) async fn catchup_single_table_binlog(
     let mut consumer =
         MysqlBinlogConsumer::new(source_ds.clone(), catchup_server_id, start_pos, use_gtid)
             .with_heartbeat_interval_ms(adv.heartbeat_interval_ms.min(5_000))
+            .with_connect_timeout_secs(adv.connect_timeout_secs)
+            .with_connect_max_retries(adv.connect_max_retries)
+            .with_enable_time_adjuster(adv.enable_time_adjuster)
             .with_timezone(config.source.timezone.clone())
             .with_max_tx_buffer_bytes(adv.binlog_max_tx_bytes)
             .with_tx_spill_dir(catchup_spill_dir)
@@ -45,6 +48,9 @@ pub(super) async fn catchup_single_table_binlog(
             .with_table_filter(move |db, tbl| {
                 db.eq_ignore_ascii_case(&sdb_l) && tbl.eq_ignore_ascii_case(&stbl_l)
             });
+    if let Some(ka_ms) = adv.connect_keep_alive_interval_ms {
+        consumer = consumer.with_connect_keep_alive_interval_ms(ka_ms);
+    }
 
     let (local_stop_tx, local_stop_rx) = watch::channel(false);
     let mut ext_stop = stop_rx.clone();

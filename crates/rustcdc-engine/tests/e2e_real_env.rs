@@ -364,6 +364,7 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             max_restart_attempts: 3,
             lag_alert_threshold_secs: 600,
             advanced_params: rt_adv,
+            ..Default::default()
         },
     };
 
@@ -817,6 +818,7 @@ async fn e2e_writable_mysql_all_four_directions_live_cdc_ddl_and_dynamic_add_tab
             max_restart_attempts: 3,
             lag_alert_threshold_secs: 600,
             advanced_params: rt_adv.clone(),
+            ..Default::default()
         },
     };
 

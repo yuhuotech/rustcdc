@@ -3,16 +3,21 @@ import {
   ArrowLeftOutlined,
   CheckOutlined,
   CloseOutlined,
+  CopyOutlined,
   DatabaseOutlined,
   DeleteOutlined,
   EyeOutlined,
   PlusOutlined,
+  QuestionCircleOutlined,
   ReloadOutlined,
+  SearchOutlined,
   SendOutlined,
   SwapOutlined,
   ThunderboltOutlined,
+  WarningOutlined,
 } from "@ant-design/icons";
 import {
+  Alert,
   App as AntdApp,
   AutoComplete,
   Button,
@@ -21,21 +26,72 @@ import {
   Form,
   Input,
   InputNumber,
+  Popover,
   Radio,
   Select,
   Space,
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
 } from "antd";
 import type { FormInstance } from "antd";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { useI18n, type MessageKey } from "../i18n";
+import { AdvancedParamEditor } from "./AdvancedParamEditor";
 import { FieldMapperEditor, type FieldMappingRow } from "./FieldMapperEditor";
 import { DateTimeSecondPicker } from "./DateTimeSecondPicker";
 import { SourceTablePicker } from "./SourceTablePicker";
+
+export interface DatabaseRuleRow {
+  database: string;
+  table_regex: string;
+  exclude_table_regex?: string;
+}
+
+interface SourceRulePreviewItem {
+  database: string;
+  table: string;
+  estimated_rows: number;
+  has_primary_key: boolean;
+  matched_rules: number[];
+  excluded_by_rules: number[];
+}
+
+interface SourceRulePreviewData {
+  source_data_source_name: string;
+  source_host: string;
+  source_port: number;
+  scope_mode: string;
+  matched_databases: string[];
+  included_count: number;
+  excluded_by_rule_count: number;
+  unmatched_count: number;
+  total_estimated_rows: number;
+  non_empty_table_count: number;
+  included_tables: SourceRulePreviewItem[];
+  excluded_by_rule_tables: SourceRulePreviewItem[];
+  unmatched_tables: SourceRulePreviewItem[];
+  included_truncated: boolean;
+  excluded_truncated: boolean;
+  unmatched_truncated: boolean;
+  warnings: string[];
+}
+
+const REGEX_INCLUDE_EXAMPLES = [
+  { label: "单个库的所有表", expr: ".*" },
+  { label: "单个库的指定多张表", expr: "(table1|table2|table3)" },
+  { label: "多个前缀开头的表", expr: "(c.*|g.*|r.*)" },
+  { label: "按日期/年份通配的表", expr: "ord_202[4-6].*" },
+];
+
+const REGEX_EXCLUDE_EXAMPLES = [
+  { label: "排除 _bak 结尾的备份表", expr: ".*_bak$" },
+  { label: "排除备份表与临时表", expr: "(.*_bak|.*_tmp|tmp_.*)" },
+  { label: "排除指定的几张表", expr: "(exclude1|exclude2|exclude3)" },
+];
 
 export interface WizardTableOverrideRow {
   source_db: string;
@@ -178,7 +234,7 @@ export interface RealtimeTaskWizardProps {
   onPreviewMapping: () => void;
   onBatchCreateTables: () => void;
   onShowDdl: (ddl: string) => void;
-  onInsertParamFromCatalog: (doc: any) => void;
+  onInsertParamFromCatalog?: (doc: any) => void;
   onSave: (andSubmit: boolean) => void;
   onBack: () => void;
   onOpenOps?: () => void;
@@ -220,7 +276,6 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
   onPreviewMapping,
   onBatchCreateTables,
   onShowDdl,
-  onInsertParamFromCatalog,
   onSave,
   onBack,
   onOpenOps,
@@ -257,7 +312,20 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
   const watchReconcileEnabled = Boolean(allVals.reconcile_enabled);
   const watchDdlErrorPolicy = allVals.ddl_error_policy || "ignore_if_compatible";
   const watchWriteErrorPolicy = allVals.write_error_policy || "restart";
+  const watchColumnNotMatchPolicy = allVals.column_not_match_policy || "stop";
   const watchAlertRuleIds: number[] = allVals.alert_rule_ids || [];
+  const watchDbRules: DatabaseRuleRow[] = useMemo(() => {
+    if (Array.isArray(allVals.database_rules) && allVals.database_rules.length > 0) {
+      return allVals.database_rules;
+    }
+    return [
+      {
+        database: allVals.source_db || "",
+        table_regex: allVals.table_regex || ".*",
+        exclude_table_regex: allVals.exclude_table_regex || "",
+      },
+    ];
+  }, [allVals.database_rules, allVals.source_db, allVals.table_regex, allVals.exclude_table_regex]);
 
   // Preferred engine pair in Step 1 (helps filter DataSources in Steps 2 & 3 cleanly)
   const initialSrcEngine =
@@ -272,10 +340,19 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
   const [srcEngine, setSrcEngine] = useState<string>(initialSrcEngine);
   const [dstEngine, setDstEngine] = useState<string>(initialDstEngine);
   const [alertSearch, setAlertSearch] = useState("");
-  const [paramSearch, setParamSearch] = useState("");
   const [previewSearch, setPreviewSearch] = useState("");
   const [submitImmediately, setSubmitImmediately] = useState(true);
   const [nameErr, setNameErr] = useState(false);
+
+  // Step 2: Source rules mapping preview state
+  const [rulePreview, setRulePreview] = useState<SourceRulePreviewData | null>(null);
+  const [rulePreviewLoading, setRulePreviewLoading] = useState(false);
+  const [rulePreviewTab, setRulePreviewTab] = useState<"included" | "excluded" | "unmatched">("included");
+  const [rulePreviewDbFilter, setRulePreviewDbFilter] = useState<string>("ALL");
+  const [rulePreviewRuleFilter, setRulePreviewRuleFilter] = useState<number | "ALL">("ALL");
+  const [rulePreviewSearch, setRulePreviewSearch] = useState("");
+  const [rulePreviewSentRules, setRulePreviewSentRules] = useState<DatabaseRuleRow[]>([]);
+  const [rulePreviewOpen, setRulePreviewOpen] = useState(false);
 
   useEffect(() => {
     form.resetFields();
@@ -291,6 +368,11 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
     setSrcEngine(nextSrc);
     setDstEngine(nextDst);
     setNameErr(false);
+    setRulePreview(null);
+    setRulePreviewOpen(false);
+    setRulePreviewDbFilter("ALL");
+    setRulePreviewRuleFilter("ALL");
+    setRulePreviewSearch("");
   }, [form, initialValues, editingTask?.id, editingTask?.source_engine, editingTask?.target_engine, dataSources]);
 
   const srcDsObj = dataSources.find((d) => d.id === watchSourceDsId);
@@ -346,8 +428,11 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
       }
       form.setFieldsValue({
         scope_mode: "selected_databases",
-        source_db: bizDbs.join(","),
-        table_regex: form.getFieldValue("table_regex") || ".*",
+        database_rules: bizDbs.map((db) => ({
+          database: db,
+          table_regex: ".*",
+          exclude_table_regex: "",
+        })),
       });
       message.success(`已自动排除系统库并映射 ${bizDbs.length} 个业务库`);
     } catch (e: any) {
@@ -356,6 +441,224 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
       setMappingAllBizDbs(false);
     }
   };
+
+  const updateDbRules = (next: DatabaseRuleRow[]) => {
+    form.setFieldValue(
+      "database_rules",
+      next.length > 0 ? next : [{ database: "", table_regex: ".*", exclude_table_regex: "" }],
+    );
+  };
+
+  const handlePreviewSourceRules = async (focusUiRowIdx?: number) => {
+    if (!currentProjectId || !watchSourceDsId) {
+      message.warning("请先选择源数据源");
+      return;
+    }
+    const rawRules = watchDbRules;
+    let focusSentIdx: number | null = null;
+    const normalizedRules: DatabaseRuleRow[] = [];
+    if (watchScopeMode === "selected_databases") {
+      if (focusUiRowIdx != null) {
+        const targetRow = rawRules[focusUiRowIdx];
+        if (!targetRow || !String(targetRow.database || "").trim()) {
+          message.warning("请先填写该行的源库名称后再预览");
+          return;
+        }
+      }
+      rawRules.forEach((r, idx) => {
+        const dbs = String(r.database || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const db of dbs) {
+          normalizedRules.push({
+            database: db,
+            table_regex: String(r.table_regex || "").trim() || ".*",
+            exclude_table_regex: String(r.exclude_table_regex || "").trim() || undefined,
+          });
+          if (focusUiRowIdx === idx && focusSentIdx === null) {
+            focusSentIdx = normalizedRules.length;
+          }
+        }
+      });
+    }
+    setRulePreviewLoading(true);
+    setRulePreviewOpen(true);
+    try {
+      const res: SourceRulePreviewData = await api.post(
+        `/api/v1/projects/${currentProjectId}/preview-source-rules`,
+        {
+          source_data_source_id: watchSourceDsId,
+          scope_mode: watchScopeMode,
+          database_rules: normalizedRules.map((r) => ({
+            database: r.database,
+            table_regex: r.table_regex,
+            exclude_table_regex: r.exclude_table_regex || null,
+          })),
+          selected_tables:
+            watchScopeMode === "selected_tables"
+              ? selectedTables.map((t) => ({ database: t.database, table: t.table }))
+              : [],
+          sync_ghost_temp_tables: watchSyncGhost,
+        },
+      );
+      setRulePreview(res);
+      setRulePreviewSentRules(normalizedRules);
+      setRulePreviewTab("included");
+      setRulePreviewSearch("");
+      if (focusSentIdx !== null) {
+        setRulePreviewRuleFilter(focusSentIdx);
+        setRulePreviewDbFilter("ALL");
+      } else {
+        setRulePreviewRuleFilter("ALL");
+        setRulePreviewDbFilter("ALL");
+      }
+    } catch (e: any) {
+      message.error(e?.message || "规则映射预览失败");
+    } finally {
+      setRulePreviewLoading(false);
+    }
+  };
+
+  const renderRegexHelpPopover = (
+    kind: "include" | "exclude",
+    onApply?: (expr: string) => void,
+  ) => {
+    const examples = kind === "include" ? REGEX_INCLUDE_EXAMPLES : REGEX_EXCLUDE_EXAMPLES;
+    return (
+      <div style={{ width: 340, fontSize: 12 }}>
+        <div style={{ fontWeight: 600, marginBottom: 8, color: "var(--rcdc-text)" }}>
+          {kind === "include" ? "表名包含正则语法示例" : "表名排除正则语法示例"}
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+          {examples.map((ex) => (
+            <div
+              key={ex.expr}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "5px 8px",
+                borderRadius: 6,
+                background: "var(--rcdc-surface-subtle)",
+                border: "1px solid var(--rcdc-divider)",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 11.5, color: "var(--rcdc-text-secondary)" }}>
+                  {ex.label}
+                </div>
+                <code style={{ fontSize: 11.5, color: "#1677ff" }}>{ex.expr}</code>
+              </div>
+              <Space size={2}>
+                {onApply && (
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: "0 4px", fontSize: 11.5 }}
+                    onClick={() => onApply(ex.expr)}
+                  >
+                    填入
+                  </Button>
+                )}
+                <Tooltip title="复制表达式">
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<CopyOutlined style={{ fontSize: 12 }} />}
+                    onClick={() => {
+                      navigator.clipboard?.writeText(ex.expr);
+                      message.success(`已复制 ${ex.expr}`);
+                    }}
+                  />
+                </Tooltip>
+              </Space>
+            </div>
+          ))}
+        </div>
+        <div
+          style={{
+            padding: "7px 9px",
+            borderRadius: 6,
+            background: "rgba(250, 173, 20, 0.08)",
+            border: "1px solid rgba(250, 173, 20, 0.25)",
+            fontSize: 11.5,
+            lineHeight: 1.55,
+            color: "var(--rcdc-text-secondary)",
+          }}
+        >
+          <div style={{ fontWeight: 600, color: "#d48806", marginBottom: 3 }}>注意事项</div>
+          <div>• 引擎默认按整表名全匹配（自动包裹 <code>^(?:...)$</code>），使用 <code>|</code> 表示“或”时建议加括号如 <code>(a.*|b.*)</code>。</div>
+          <div>• 排除表请直接填写在「排除规则」列，请勿使用 <code>(?!)</code> 负向前瞻。</div>
+          <div>• 请勿使用逗号 <code>,</code> 分隔表名，多表请用 <code>|</code> 连接。</div>
+        </div>
+      </div>
+    );
+  };
+
+  // Per-rule hit counts from latest rulePreview (1-based index -> matched count)
+  const ruleHitCountMap = useMemo(() => {
+    const m = new Map<number, number>();
+    if (!rulePreview) return m;
+    for (const item of rulePreview.included_tables || []) {
+      for (const rIdx of item.matched_rules || []) {
+        m.set(rIdx, (m.get(rIdx) || 0) + 1);
+      }
+    }
+    return m;
+  }, [rulePreview]);
+
+  const rulePreviewHasFilter =
+    rulePreviewDbFilter !== "ALL" ||
+    rulePreviewRuleFilter !== "ALL" ||
+    Boolean(rulePreviewSearch.trim());
+
+  const filterPreviewBucket = (
+    list: SourceRulePreviewItem[],
+    bucket: "included" | "excluded" | "unmatched",
+  ) => {
+    const kw = rulePreviewSearch.trim().toLowerCase();
+    return list.filter((it) => {
+      if (rulePreviewDbFilter !== "ALL" && it.database !== rulePreviewDbFilter) return false;
+      if (rulePreviewRuleFilter !== "ALL") {
+        if (bucket === "included" && !(it.matched_rules || []).includes(rulePreviewRuleFilter)) {
+          return false;
+        }
+        if (bucket === "excluded" && !(it.excluded_by_rules || []).includes(rulePreviewRuleFilter)) {
+          return false;
+        }
+        if (bucket === "unmatched") {
+          const sent = rulePreviewSentRules[rulePreviewRuleFilter - 1];
+          if (sent && sent.database && sent.database !== "*" && it.database !== sent.database) {
+            return false;
+          }
+        }
+      }
+      if (kw && !`${it.database}.${it.table}`.toLowerCase().includes(kw)) return false;
+      return true;
+    });
+  };
+
+  const filteredRuleIncluded = useMemo(
+    () => (rulePreview ? filterPreviewBucket(rulePreview.included_tables || [], "included") : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rulePreview, rulePreviewDbFilter, rulePreviewRuleFilter, rulePreviewSearch, rulePreviewSentRules],
+  );
+  const filteredRuleExcluded = useMemo(
+    () =>
+      rulePreview
+        ? filterPreviewBucket(rulePreview.excluded_by_rule_tables || [], "excluded")
+        : [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rulePreview, rulePreviewDbFilter, rulePreviewRuleFilter, rulePreviewSearch, rulePreviewSentRules],
+  );
+  const filteredRuleUnmatched = useMemo(
+    () =>
+      rulePreview ? filterPreviewBucket(rulePreview.unmatched_tables || [], "unmatched") : [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rulePreview, rulePreviewDbFilter, rulePreviewRuleFilter, rulePreviewSearch, rulePreviewSentRules],
+  );
 
   const handleSwitchEngines = (nextSrc: string, nextDst: string) => {
     setSrcEngine(nextSrc);
@@ -390,16 +693,6 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
     );
   }, [previewItems, previewSearch]);
 
-  const filteredCatalog = useMemo(() => {
-    const kw = paramSearch.trim().toLowerCase();
-    if (!kw) return paramCatalog;
-    return paramCatalog.filter(
-      (d) =>
-        String(d.key || "").toLowerCase().includes(kw) ||
-        String(d.description || "").toLowerCase().includes(kw),
-    );
-  }, [paramCatalog, paramSearch]);
-
   const previewSections = [
     {
       title: "基本信息",
@@ -429,7 +722,10 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
             ? "所有库表"
             : watchScopeMode === "selected_tables"
             ? `显式指定 ${selectedTables.length} 张表`
-            : `${allVals.source_db || "*"} / ${allVals.table_regex || ".*"}`,
+            : watchDbRules
+                .filter((r) => r.database?.trim())
+                .map((r) => `${r.database}/${r.table_regex || ".*"}`)
+                .join(" ; ") || "（未配置）",
         ],
         ["读取模式", watchReadMode === "full_and_incremental" ? "全量 + 增量" : "仅增量"],
         ["一致性语义", watchConsistency === "exactly_once" ? "Exactly-Once (2PC)" : "At-Least-Once"],
@@ -462,12 +758,20 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
         [
           "定时对账",
           watchReconcileEnabled
-            ? `开启 (${allVals.reconcile_mode || "row_count"} · Cron: ${allVals.reconcile_schedule_cron || "仅手动"})`
+            ? `开启 (${allVals.reconcile_mode || "row_count"} · ${
+                allVals.reconcile_schedule_interval_mins
+                  ? `每 ${allVals.reconcile_schedule_interval_mins} 分钟`
+                  : allVals.reconcile_schedule_cron
+                    ? `Cron: ${allVals.reconcile_schedule_cron}`
+                    : "仅手动"
+              })`
             : "关闭",
         ],
         [
           "并发 / 延迟容忍",
-          `${allVals.reconcile_max_concurrency ?? 2} 表并发 · 容忍 ${allVals.reconcile_lag_tolerance_secs ?? 120}s`,
+          `${allVals.reconcile_max_concurrency ?? 2} 表并发 · 容忍 ${allVals.reconcile_lag_tolerance_secs ?? 120}s${
+            allVals.reconcile_source_filter || allVals.reconcile_target_filter ? " · 已配置 WHERE 过滤" : ""
+          }`,
         ],
       ],
     },
@@ -489,7 +793,9 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
         ],
         [
           "容错 / 告警",
-          `异常:${watchWriteErrorPolicy} · Checkpoint ${allVals.checkpoint_interval_secs ?? 10}s · 延迟阈值 ${allVals.lag_alert_threshold_secs ?? 600}s · 规则 ${watchAlertRuleIds.length} 条`,
+          `写入:${watchWriteErrorPolicy} · 列不匹配:${
+            watchColumnNotMatchPolicy === "ignore" ? "跳过多余列" : "报错停止"
+          } · 脏数据上限:${allVals.max_dirty_rows ?? 0} · Checkpoint ${allVals.checkpoint_interval_secs ?? 10}s · 规则 ${watchAlertRuleIds.length} 条`,
         ],
       ],
     },
@@ -806,76 +1112,242 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                   </Form.Item>
 
                   {watchScopeMode === "selected_databases" && (
-                    <div
-                      style={{
-                        border: "1px solid var(--rcdc-border-soft)",
-                        borderRadius: 8,
-                        overflow: "hidden",
-                      }}
-                    >
+                    <Form.Item name="database_rules" noStyle>
                       <div
                         style={{
-                          display: "grid",
-                          gridTemplateColumns: "1.2fr 1fr 1fr",
-                          gap: 10,
-                          padding: "7px 10px",
-                          background: "var(--rcdc-surface-muted)",
-                          borderBottom: "1px solid var(--rcdc-divider)",
-                          fontSize: 12,
-                          fontWeight: 600,
-                          color: "var(--rcdc-text-secondary)",
-                          alignItems: "center",
+                          border: "1px solid var(--rcdc-border-soft)",
+                          borderRadius: 8,
+                          overflow: "hidden",
                         }}
                       >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          <span>源库 / Schema</span>
-                          <button
-                            type="button"
-                            className="ddp-picker-refresh-btn"
-                            disabled={catalogLoading}
-                            onClick={onLoadSourceNamespaces}
-                            title="拉取源端库列表用于下方自动补全"
-                          >
-                            <ReloadOutlined spin={catalogLoading} />
-                            <span>探测</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="ddp-picker-refresh-btn"
-                            disabled={mappingAllBizDbs || !watchSourceDsId}
-                            onClick={() => void handleMapAllBusinessDbs()}
-                            title="自动排除系统库并将全部业务库一键填入同步范围（逗号分隔）"
-                          >
-                            <ThunderboltOutlined />
-                            <span>{mappingAllBizDbs ? "探测中..." : "一键映射全部业务库"}</span>
-                          </button>
-                        </span>
-                        <span>表名包含正则 (Regex)</span>
-                        <span>表名排除正则（选填）</span>
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "48px 1.1fr 1.15fr 1fr 122px",
+                            gap: 8,
+                            padding: "7px 10px",
+                            background: "var(--rcdc-surface-muted)",
+                            borderBottom: "1px solid var(--rcdc-divider)",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: "var(--rcdc-text-secondary)",
+                            alignItems: "center",
+                          }}
+                        >
+                          <span>#</span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span>库名 / Schema</span>
+                            <button
+                              type="button"
+                              className="ddp-picker-refresh-btn"
+                              disabled={catalogLoading}
+                              onClick={onLoadSourceNamespaces}
+                              title="拉取源端库列表用于下方自动补全"
+                            >
+                              <ReloadOutlined spin={catalogLoading} />
+                              <span>探测</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ddp-picker-refresh-btn"
+                              disabled={mappingAllBizDbs || !watchSourceDsId}
+                              onClick={() => void handleMapAllBusinessDbs()}
+                              title="自动排除系统库并将全部业务库一键填入同步范围"
+                            >
+                              <ThunderboltOutlined />
+                              <span>{mappingAllBizDbs ? "探测中..." : "全部业务库"}</span>
+                            </button>
+                          </span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            <span>表名匹配规则 (Regex)</span>
+                            <Popover
+                              trigger="click"
+                              placement="bottomLeft"
+                              content={renderRegexHelpPopover("include")}
+                            >
+                              <Button
+                                type="link"
+                                size="small"
+                                style={{ padding: 0, height: "auto", fontSize: 11.5 }}
+                                icon={<QuestionCircleOutlined />}
+                              >
+                                语法示例
+                              </Button>
+                            </Popover>
+                          </span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            <span>排除规则（选填）</span>
+                            <Popover
+                              trigger="click"
+                              placement="bottomLeft"
+                              content={renderRegexHelpPopover("exclude")}
+                            >
+                              <Button
+                                type="link"
+                                size="small"
+                                style={{ padding: 0, height: "auto", fontSize: 11.5 }}
+                                icon={<QuestionCircleOutlined />}
+                              >
+                                示例
+                              </Button>
+                            </Popover>
+                          </span>
+                          <span style={{ textAlign: "right" }}>操作</span>
+                        </div>
+
+                        {watchDbRules.map((rule, idx) => {
+                          const hitCnt = rulePreview ? ruleHitCountMap.get(idx + 1) : undefined;
+                          const isFocusedRule =
+                            rulePreviewOpen && rulePreviewRuleFilter === idx + 1;
+                          return (
+                            <div
+                              key={idx}
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "48px 1.1fr 1.15fr 1fr 122px",
+                                gap: 8,
+                                padding: "8px 10px",
+                                borderBottom:
+                                  idx < watchDbRules.length - 1
+                                    ? "1px solid var(--rcdc-divider)"
+                                    : "none",
+                                background: isFocusedRule
+                                  ? "rgba(22, 119, 255, 0.06)"
+                                  : undefined,
+                                alignItems: "center",
+                              }}
+                            >
+                              <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+                                <span style={{ fontSize: 11.5, color: "var(--rcdc-text-muted)", fontWeight: 500 }}>
+                                  #{idx + 1}
+                                </span>
+                                {hitCnt !== undefined && (
+                                  <Tag
+                                    color={isFocusedRule ? "blue" : hitCnt > 0 ? "green" : "orange"}
+                                    style={{ margin: 0, fontSize: 10.5, lineHeight: "16px", padding: "0 4px", cursor: "pointer" }}
+                                    onClick={() => {
+                                      setRulePreviewRuleFilter(isFocusedRule ? "ALL" : idx + 1);
+                                      setRulePreviewDbFilter("ALL");
+                                    }}
+                                  >
+                                    {hitCnt}张
+                                  </Tag>
+                                )}
+                              </div>
+                              <AutoComplete
+                                value={rule.database}
+                                options={srcNamespaces.map((n) => ({ value: n }))}
+                                filterOption={(input, opt) =>
+                                  String(opt?.value || "")
+                                    .toLowerCase()
+                                    .includes(input.toLowerCase())
+                                }
+                                onChange={(val) => {
+                                  const next = [...watchDbRules];
+                                  next[idx] = { ...next[idx], database: val };
+                                  updateDbRules(next);
+                                }}
+                                onSelect={(ns) => onLoadSourceTables(ns)}
+                                placeholder="选择或输入库名，如 orders"
+                                allowClear
+                              />
+                              <Input
+                                value={rule.table_regex}
+                                onChange={(e) => {
+                                  const next = [...watchDbRules];
+                                  next[idx] = { ...next[idx], table_regex: e.target.value };
+                                  updateDbRules(next);
+                                }}
+                                placeholder=".*"
+                                style={{ fontFamily: "monospace", fontSize: 12.5 }}
+                                suffix={
+                                  <Popover
+                                    trigger="click"
+                                    placement="bottomRight"
+                                    content={renderRegexHelpPopover("include", (expr) => {
+                                      const next = [...watchDbRules];
+                                      next[idx] = { ...next[idx], table_regex: expr };
+                                      updateDbRules(next);
+                                    })}
+                                  >
+                                    <QuestionCircleOutlined
+                                      style={{ color: "var(--rcdc-text-muted)", cursor: "pointer" }}
+                                    />
+                                  </Popover>
+                                }
+                              />
+                              <Input
+                                value={rule.exclude_table_regex || ""}
+                                onChange={(e) => {
+                                  const next = [...watchDbRules];
+                                  next[idx] = { ...next[idx], exclude_table_regex: e.target.value };
+                                  updateDbRules(next);
+                                }}
+                                placeholder="如 (.*_bak|tmp_.*)"
+                                style={{ fontFamily: "monospace", fontSize: 12.5 }}
+                                suffix={
+                                  <Popover
+                                    trigger="click"
+                                    placement="bottomRight"
+                                    content={renderRegexHelpPopover("exclude", (expr) => {
+                                      const next = [...watchDbRules];
+                                      next[idx] = { ...next[idx], exclude_table_regex: expr };
+                                      updateDbRules(next);
+                                    })}
+                                  >
+                                    <QuestionCircleOutlined
+                                      style={{ color: "var(--rcdc-text-muted)", cursor: "pointer" }}
+                                    />
+                                  </Popover>
+                                }
+                              />
+                              <Space size={2} style={{ justifyContent: "flex-end", width: "100%" }}>
+                                <Tooltip title="按此规则扫描并定位到匹配表">
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    style={{ padding: "0 4px", fontSize: 12 }}
+                                    loading={rulePreviewLoading}
+                                    onClick={() => void handlePreviewSourceRules(idx)}
+                                  >
+                                    预览
+                                  </Button>
+                                </Tooltip>
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  style={{ padding: "0 4px", fontSize: 12 }}
+                                  onClick={() => {
+                                    const next = [...watchDbRules];
+                                    next.splice(idx + 1, 0, {
+                                      database: "",
+                                      table_regex: ".*",
+                                      exclude_table_regex: "",
+                                    });
+                                    updateDbRules(next);
+                                  }}
+                                >
+                                  新增
+                                </Button>
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  danger
+                                  disabled={watchDbRules.length <= 1}
+                                  style={{ padding: "0 4px", fontSize: 12 }}
+                                  onClick={() => {
+                                    const next = watchDbRules.filter((_, i) => i !== idx);
+                                    updateDbRules(next);
+                                  }}
+                                >
+                                  删除
+                                </Button>
+                              </Space>
+                            </div>
+                          );
+                        })}
                       </div>
-                      <div
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "1.2fr 1fr 1fr",
-                          gap: 10,
-                          padding: 10,
-                        }}
-                      >
-                        <Form.Item name="source_db" style={{ marginBottom: 0 }}>
-                          <AutoComplete
-                            options={srcNamespaces.map((n) => ({ value: n }))}
-                            onSelect={(ns) => onLoadSourceTables(ns)}
-                            placeholder="选择或输入库名，如 orders"
-                          />
-                        </Form.Item>
-                        <Form.Item name="table_regex" style={{ marginBottom: 0 }}>
-                          <Input placeholder=".*" style={{ fontFamily: "monospace" }} />
-                        </Form.Item>
-                        <Form.Item name="exclude_table_regex" style={{ marginBottom: 0 }}>
-                          <Input placeholder="如 .*_bak$" style={{ fontFamily: "monospace" }} />
-                        </Form.Item>
-                      </div>
-                    </div>
+                    </Form.Item>
                   )}
 
                   {watchScopeMode === "selected_tables" && (
@@ -889,6 +1361,255 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                       rightPaneTitle="已选同步对象"
                     />
                   )}
+
+                  {/* Source Rules Mapping Preview Bar & Panel */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                      <Space size={8}>
+                        <Button
+                          size="small"
+                          icon={<EyeOutlined />}
+                          loading={rulePreviewLoading}
+                          disabled={!watchSourceDsId}
+                          onClick={() => void handlePreviewSourceRules()}
+                        >
+                          {rulePreview ? "刷新映射预览" : "映射预览"}
+                        </Button>
+                        {rulePreviewOpen && (
+                          <Button
+                            size="small"
+                            type="text"
+                            icon={<CloseOutlined />}
+                            onClick={() => setRulePreviewOpen(false)}
+                          >
+                            收起预览
+                          </Button>
+                        )}
+                      </Space>
+                      <span style={{ fontSize: 11.5, color: "var(--rcdc-text-muted)" }}>
+                        按与引擎完全一致的正则语义扫描源库，核对包含表、排除表与估算行数
+                      </span>
+                    </div>
+
+                    {rulePreviewOpen && rulePreview && (
+                      <div
+                        style={{
+                          border: "1px solid var(--rcdc-border-soft)",
+                          borderRadius: 8,
+                          padding: 10,
+                          background: "var(--rcdc-surface-subtle)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
+                          <span style={{ color: "var(--rcdc-text-secondary)" }}>
+                            源实例：<strong>{rulePreview.source_data_source_name}</strong> ({rulePreview.source_host}:{rulePreview.source_port}) · 命中库 {rulePreview.matched_databases.length} 个
+                          </span>
+                          <Space size={10} wrap>
+                            <span style={{ color: "#16a34a", fontWeight: 500 }}>
+                              包含 {rulePreview.included_count} 张
+                            </span>
+                            <span style={{ color: "#d97706" }}>
+                              排除 {rulePreview.excluded_by_rule_count} 张
+                            </span>
+                            <span style={{ color: "var(--rcdc-text-muted)" }}>
+                              同库未匹配 {rulePreview.unmatched_count} 张
+                            </span>
+                            <span style={{ color: "var(--rcdc-text-secondary)" }}>
+                              估算总行数 <strong>{rulePreview.total_estimated_rows.toLocaleString()}</strong>（非空表 {rulePreview.non_empty_table_count} 张）
+                            </span>
+                          </Space>
+                        </div>
+
+                        {rulePreview.warnings.length > 0 && (
+                          <Alert
+                            type="warning"
+                            showIcon
+                            icon={<WarningOutlined />}
+                            message={
+                              <div style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 12 }}>
+                                {rulePreview.warnings.map((w, i) => (
+                                  <div key={i}>{w}</div>
+                                ))}
+                              </div>
+                            }
+                          />
+                        )}
+
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                          <Space size={6} wrap>
+                            {(
+                              [
+                                {
+                                  key: "included" as const,
+                                  label: "包含的表",
+                                  filtered: filteredRuleIncluded.length,
+                                  total: rulePreview.included_count,
+                                },
+                                {
+                                  key: "excluded" as const,
+                                  label: "排除规则剔除",
+                                  filtered: filteredRuleExcluded.length,
+                                  total: rulePreview.excluded_by_rule_count,
+                                },
+                                {
+                                  key: "unmatched" as const,
+                                  label: "同库未匹配",
+                                  filtered: filteredRuleUnmatched.length,
+                                  total: rulePreview.unmatched_count,
+                                },
+                              ]
+                            ).map((tab) => {
+                              const active = rulePreviewTab === tab.key;
+                              const countLabel = rulePreviewHasFilter
+                                ? `${tab.filtered} / ${tab.total}`
+                                : `${tab.total}`;
+                              return (
+                                <Button
+                                  key={tab.key}
+                                  size="small"
+                                  type={active ? "primary" : "default"}
+                                  ghost={active}
+                                  onClick={() => setRulePreviewTab(tab.key)}
+                                >
+                                  {tab.label} ({countLabel})
+                                </Button>
+                              );
+                            })}
+                          </Space>
+
+                          <Space size={6} wrap>
+                            {rulePreviewSentRules.length > 0 && (
+                              <Select
+                                size="small"
+                                style={{ width: 175 }}
+                                value={rulePreviewRuleFilter}
+                                onChange={(v) => setRulePreviewRuleFilter(v)}
+                                options={[
+                                  { value: "ALL", label: "全部规则" },
+                                  ...rulePreviewSentRules.map((r, i) => ({
+                                    value: i + 1,
+                                    label: `#${i + 1} ${r.database} · ${r.table_regex}`,
+                                  })),
+                                ]}
+                              />
+                            )}
+                            <Select
+                              size="small"
+                              style={{ width: 135 }}
+                              value={rulePreviewDbFilter}
+                              onChange={(v) => setRulePreviewDbFilter(v)}
+                              options={[
+                                { value: "ALL", label: "全部命中库" },
+                                ...rulePreview.matched_databases.map((db) => ({
+                                  value: db,
+                                  label: db,
+                                })),
+                              ]}
+                            />
+                            <Input
+                              size="small"
+                              allowClear
+                              prefix={<SearchOutlined />}
+                              placeholder="搜索库名或表名..."
+                              style={{ width: 165 }}
+                              value={rulePreviewSearch}
+                              onChange={(e) => setRulePreviewSearch(e.target.value)}
+                            />
+                            {rulePreviewHasFilter && (
+                              <Button
+                                size="small"
+                                type="link"
+                                style={{ padding: "0 4px" }}
+                                onClick={() => {
+                                  setRulePreviewDbFilter("ALL");
+                                  setRulePreviewRuleFilter("ALL");
+                                  setRulePreviewSearch("");
+                                }}
+                              >
+                                清除筛选
+                              </Button>
+                            )}
+                          </Space>
+                        </div>
+
+                        <Table
+                          size="small"
+                          rowKey={(r) => `${r.database}.${r.table}`}
+                          pagination={{ pageSize: 10, size: "small", showSizeChanger: false }}
+                          dataSource={
+                            rulePreviewTab === "included"
+                              ? filteredRuleIncluded
+                              : rulePreviewTab === "excluded"
+                                ? filteredRuleExcluded
+                                : filteredRuleUnmatched
+                          }
+                          locale={{ emptyText: "当前筛选条件下无表" }}
+                          columns={[
+                            {
+                              title: "库名",
+                              dataIndex: "database",
+                              width: 150,
+                              render: (v: string) => <code style={{ fontSize: 12 }}>{v}</code>,
+                            },
+                            {
+                              title: "表名",
+                              dataIndex: "table",
+                              render: (v: string) => <code style={{ fontSize: 12 }}>{v}</code>,
+                            },
+                            {
+                              title: "估算行数",
+                              dataIndex: "estimated_rows",
+                              width: 115,
+                              align: "right" as const,
+                              render: (v: number) => (
+                                <span style={{ fontVariantNumeric: "tabular-nums" }}>
+                                  {Number(v || 0).toLocaleString()}
+                                </span>
+                              ),
+                            },
+                            {
+                              title: "命中规则",
+                              width: 130,
+                              render: (_: any, r: SourceRulePreviewItem) => {
+                                const rules =
+                                  rulePreviewTab === "excluded"
+                                    ? r.excluded_by_rules
+                                    : r.matched_rules;
+                                if (!rules || rules.length === 0) return "-";
+                                return (
+                                  <Space size={4} wrap>
+                                    {rules.map((id) => (
+                                      <Tag
+                                        key={id}
+                                        color={
+                                          rulePreviewTab === "excluded"
+                                            ? "orange"
+                                            : rulePreviewRuleFilter === id
+                                              ? "blue"
+                                              : "green"
+                                        }
+                                        style={{ margin: 0, fontSize: 11, cursor: "pointer" }}
+                                        onClick={() =>
+                                          setRulePreviewRuleFilter(
+                                            rulePreviewRuleFilter === id ? "ALL" : id,
+                                          )
+                                        }
+                                      >
+                                        #{id}
+                                      </Tag>
+                                    ))}
+                                  </Space>
+                                );
+                              },
+                            },
+                          ]}
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1471,7 +2192,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                           compact
                           projectId={currentProjectId || undefined}
                           sourceDsId={watchSourceDsId}
-                          sourceDb={selectedTables[0]?.database || pickerNs || form.getFieldValue("source_db") || "_default"}
+                          sourceDb={selectedTables[0]?.database || pickerNs || watchDbRules.find((r) => r.database?.trim())?.database?.trim() || "_default"}
                           sourceTable={selectedTables[0]?.table || srcTables[0] || ""}
                           sourceEngine={effectiveSrcEngine}
                           targetDsId={watchTargetDsId}
@@ -1503,38 +2224,75 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
               </div>
 
               {watchReconcileEnabled && (
-                <div className="ddp-tinted-box" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 18 }}>
-                  <Space size={8}>
-                    <span style={{ fontSize: 12, color: "#64748b" }}>对账模式：</span>
-                    <Form.Item name="reconcile_mode" style={{ marginBottom: 0 }}>
-                      <Select
-                        style={{ width: 175 }}
-                        options={[
-                          { value: "row_count", label: "行数比对 (RowCount)" },
-                          { value: "checksum", label: "聚合校验和 (Checksum)" },
-                          { value: "sample_row_diff", label: "抽样主键差异 (Diff)" },
-                        ]}
-                      />
-                    </Form.Item>
-                  </Space>
-                  <Space size={8}>
-                    <span style={{ fontSize: 12, color: "#64748b" }}>定时 Cron：</span>
-                    <Form.Item name="reconcile_schedule_cron" style={{ marginBottom: 0 }}>
-                      <Input style={{ width: 185, fontFamily: "monospace" }} placeholder="如 0 3 * * *（留空手动）" />
-                    </Form.Item>
-                  </Space>
-                  <Space size={8}>
-                    <span style={{ fontSize: 12, color: "#64748b" }}>延迟容忍(秒)：</span>
-                    <Form.Item name="reconcile_lag_tolerance_secs" style={{ marginBottom: 0 }}>
-                      <InputNumber min={0} max={3600} style={{ width: 85 }} />
-                    </Form.Item>
-                  </Space>
-                  <Space size={8}>
-                    <span style={{ fontSize: 12, color: "#64748b" }}>并发表数：</span>
-                    <Form.Item name="reconcile_max_concurrency" style={{ marginBottom: 0 }}>
-                      <InputNumber min={1} max={16} style={{ width: 75 }} />
-                    </Form.Item>
-                  </Space>
+                <div className="ddp-tinted-box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 16 }}>
+                    <Space size={8}>
+                      <span style={{ fontSize: 12, color: "#64748b" }}>对账模式：</span>
+                      <Form.Item name="reconcile_mode" style={{ marginBottom: 0 }}>
+                        <Select
+                          style={{ width: 175 }}
+                          options={[
+                            { value: "row_count", label: "行数比对 (RowCount)" },
+                            { value: "checksum", label: "聚合校验和 (Checksum)" },
+                            { value: "sample_row_diff", label: "抽样主键差异 (Diff)" },
+                          ]}
+                        />
+                      </Form.Item>
+                    </Space>
+                    <Space size={8}>
+                      <span style={{ fontSize: 12, color: "#64748b" }}>周期巡检间隔(分钟)：</span>
+                      <Form.Item name="reconcile_schedule_interval_mins" style={{ marginBottom: 0 }}>
+                        <InputNumber
+                          min={5}
+                          max={10080}
+                          placeholder="留空按 Cron/手动"
+                          style={{ width: 150 }}
+                        />
+                      </Form.Item>
+                    </Space>
+                    <Space size={8}>
+                      <span style={{ fontSize: 12, color: "#64748b" }}>定时 Cron：</span>
+                      <Form.Item name="reconcile_schedule_cron" style={{ marginBottom: 0 }}>
+                        <Input style={{ width: 175, fontFamily: "monospace" }} placeholder="如 0 3 * * *（留空手动）" />
+                      </Form.Item>
+                    </Space>
+                    <Space size={8}>
+                      <span style={{ fontSize: 12, color: "#64748b" }}>延迟容忍(秒)：</span>
+                      <Form.Item name="reconcile_lag_tolerance_secs" style={{ marginBottom: 0 }}>
+                        <InputNumber min={0} max={3600} style={{ width: 85 }} />
+                      </Form.Item>
+                    </Space>
+                    <Space size={8}>
+                      <span style={{ fontSize: 12, color: "#64748b" }}>并发表数：</span>
+                      <Form.Item name="reconcile_max_concurrency" style={{ marginBottom: 0 }}>
+                        <InputNumber min={1} max={16} style={{ width: 75 }} />
+                      </Form.Item>
+                    </Space>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "#64748b", marginBottom: 4 }}>
+                        源端对账过滤条件（WHERE，选填，如 <code>updated_at &gt;= CURDATE() - INTERVAL 7 DAY</code>）
+                      </div>
+                      <Form.Item name="reconcile_source_filter" style={{ marginBottom: 0 }}>
+                        <Input
+                          placeholder="留空核对全表（禁止分号/DDL/DML 关键字）"
+                          style={{ fontFamily: "monospace", fontSize: 12 }}
+                        />
+                      </Form.Item>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "#64748b", marginBottom: 4 }}>
+                        目标端对账过滤条件（WHERE，选填，不填则复用源端条件或全表核对）
+                      </div>
+                      <Form.Item name="reconcile_target_filter" style={{ marginBottom: 0 }}>
+                        <Input
+                          placeholder="留空核对全表"
+                          style={{ fontFamily: "monospace", fontSize: 12 }}
+                        />
+                      </Form.Item>
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -1696,6 +2454,44 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                   </div>
                 </div>
 
+                <div className="ddp-row">
+                  <label className="ddp-label">列不匹配</label>
+                  <div>
+                    <Form.Item name="column_not_match_policy" noStyle>
+                      <div className="ddp-seg-group">
+                        {[
+                          { v: "stop", l: "报错停止（默认）" },
+                          { v: "ignore", l: "忽略目标缺失列继续写入" },
+                        ].map((opt) => (
+                          <button
+                            key={opt.v}
+                            type="button"
+                            onClick={() => form.setFieldValue("column_not_match_policy", opt.v)}
+                            className={`ddp-seg-btn ${watchColumnNotMatchPolicy === opt.v ? "ddp-seg-btn--active" : ""}`}
+                          >
+                            {opt.l}
+                          </button>
+                        ))}
+                      </div>
+                    </Form.Item>
+                    <div className="ddp-hint">
+                      当源表字段未在目标表存在（且未启用自动加列）时的处理策略；对应 WeData 的 ColumnNotMatch。
+                    </div>
+                  </div>
+                </div>
+
+                <div className="ddp-row ddp-row--center">
+                  <label className="ddp-label">脏数据上限</label>
+                  <Space size={8}>
+                    <Form.Item name="max_dirty_rows" style={{ marginBottom: 0 }}>
+                      <InputNumber min={0} max={10000000} style={{ width: 110 }} />
+                    </Form.Item>
+                    <span style={{ fontSize: 12, color: "#64748b" }}>
+                      条（单次运行可容忍的脏数据上限；0 表示不允许任何脏数据或按写入容错策略处理）
+                    </span>
+                  </Space>
+                </div>
+
                 <div className="ddp-row ddp-row--center">
                   <label className="ddp-label">最大重启</label>
                   <Space size={8}>
@@ -1793,136 +2589,13 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
               <div className="ddp-section-block">
                 <div className="ddp-row">
                   <label className="ddp-label">高级参数</label>
-                  <div style={{ display: "grid", gridTemplateColumns: "1.15fr 1fr", gap: 14 }}>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div>
-                        <Button
-                          size="small"
-                          icon={<PlusOutlined />}
-                          onClick={() =>
-                            setAdvParams((prev) => [...prev, { scope: "target", key: "", value: "" }])
-                          }
-                        >
-                          新增自定义参数
-                        </Button>
-                      </div>
-                      <Table
-                        rowKey={(_, i) => String(i)}
-                        size="small"
-                        pagination={false}
-                        dataSource={advParams}
-                        locale={{ emptyText: "可从右侧快捷目录一键添加" }}
-                        columns={[
-                          {
-                            title: "作用域",
-                            width: 92,
-                            render: (_: any, r: WizardAdvParamRow, i: number) => (
-                              <Select
-                                size="small"
-                                style={{ width: 82 }}
-                                value={r.scope}
-                                options={[
-                                  { value: "source", label: "source" },
-                                  { value: "target", label: "target" },
-                                  { value: "runtime", label: "runtime" },
-                                ]}
-                                onChange={(val) => {
-                                  const n = [...advParams];
-                                  n[i] = { ...n[i], scope: val };
-                                  setAdvParams(n);
-                                }}
-                              />
-                            ),
-                          },
-                          {
-                            title: "Key",
-                            render: (_: any, r: WizardAdvParamRow, i: number) => (
-                              <Input
-                                size="small"
-                                value={r.key}
-                                onChange={(e) => {
-                                  const n = [...advParams];
-                                  n[i] = { ...n[i], key: e.target.value };
-                                  setAdvParams(n);
-                                }}
-                              />
-                            ),
-                          },
-                          {
-                            title: "Value",
-                            width: 105,
-                            render: (_: any, r: WizardAdvParamRow, i: number) => (
-                              <Input
-                                size="small"
-                                value={r.value}
-                                onChange={(e) => {
-                                  const n = [...advParams];
-                                  n[i] = { ...n[i], value: e.target.value };
-                                  setAdvParams(n);
-                                }}
-                              />
-                            ),
-                          },
-                          {
-                            title: "",
-                            width: 36,
-                            render: (_: any, __: any, i: number) => (
-                              <Button
-                                size="small"
-                                type="text"
-                                danger
-                                icon={<DeleteOutlined />}
-                                onClick={() => setAdvParams(advParams.filter((_, idx) => idx !== i))}
-                              />
-                            ),
-                          },
-                        ]}
-                      />
-                    </div>
-
-                    <div className="ddp-tinted-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <Input
-                        size="small"
-                        allowClear
-                        placeholder="搜索官方高级参数与说明..."
-                        value={paramSearch}
-                        onChange={(e) => setParamSearch(e.target.value)}
-                      />
-                      <div style={{ maxHeight: 220, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
-                        {filteredCatalog.map((doc) => (
-                          <div
-                            key={doc.key}
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "flex-start",
-                              gap: 8,
-                              padding: "6px 8px",
-                              background: "var(--rcdc-surface)",
-                              border: "1px solid var(--rcdc-border-soft)",
-                              borderRadius: 6,
-                            }}
-                          >
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-                                <Tag style={{ margin: 0, fontSize: 11 }}>{doc.scope}</Tag>
-                                <code style={{ fontSize: 11 }}>{doc.key}</code>
-                              </div>
-                              <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
-                                {doc.description}（默认: {doc.default_value || "空"}）
-                              </div>
-                            </div>
-                            <Button
-                              size="small"
-                              type="link"
-                              onClick={() => onInsertParamFromCatalog(doc)}
-                            >
-                              添加
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
+                  <div style={{ minWidth: 0, width: "100%" }}>
+                    <AdvancedParamEditor
+                      rows={advParams}
+                      onChange={setAdvParams}
+                      catalog={paramCatalog}
+                      allowedScopes={["source", "target", "runtime"]}
+                    />
                   </div>
                 </div>
               </div>

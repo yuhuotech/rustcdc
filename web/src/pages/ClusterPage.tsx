@@ -4,6 +4,7 @@ import {
   DeleteOutlined,
   KeyOutlined,
   LineChartOutlined,
+  MoreOutlined,
   PlusOutlined,
   ReloadOutlined,
 } from "@ant-design/icons";
@@ -13,6 +14,7 @@ import {
   Card,
   Descriptions,
   Drawer,
+  Dropdown,
   Form,
   Input,
   InputNumber,
@@ -24,6 +26,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
 } from "antd";
 import { api } from "../api/client";
@@ -32,7 +35,7 @@ import { useI18n } from "../i18n";
 
 export const ClusterPage: React.FC = () => {
   const { t } = useI18n();
-  const { message } = AntdApp.useApp();
+  const { message, modal } = AntdApp.useApp();
   const [groups, setGroups] = useState<any[]>([]);
   const [nodes, setNodes] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
@@ -171,16 +174,25 @@ export const ClusterPage: React.FC = () => {
       >
         <Table
           rowKey="id"
+          size="middle"
           loading={loading}
           dataSource={nodes}
+          scroll={{ x: 960 }}
           columns={[
             {
               title: t("cluster.colNodeName"),
+              width: 240,
               render: (_: any, r: any) => (
                 <Space direction="vertical" size={0}>
                   <Typography.Text strong>{r.name}</Typography.Text>
+                  <Typography.Text
+                    type="secondary"
+                    style={{ fontSize: 12, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}
+                  >
+                    {r.node_key}
+                  </Typography.Text>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {r.node_key} · {r.host_ip || t("cluster.unreportedIp")} ({r.hostname || "-"})
+                    {r.host_ip || t("cluster.unreportedIp")} ({r.hostname || "-"})
                   </Typography.Text>
                 </Space>
               ),
@@ -188,58 +200,125 @@ export const ClusterPage: React.FC = () => {
             {
               title: t("common.status"),
               dataIndex: "status",
-              render: (s: string) => (
-                <Tag
-                  color={
-                    s === "online"
-                      ? "green"
-                      : s === "draining" || s === "restarting"
+              width: 96,
+              render: (s: string) => {
+                const color =
+                  s === "online"
+                    ? "green"
+                    : s === "draining" || s === "restarting"
                       ? "orange"
-                      : "red"
-                  }
-                >
-                  {s}
-                </Tag>
-              ),
+                      : "red";
+                const dotColor =
+                  s === "online"
+                    ? "#52c41a"
+                    : s === "draining" || s === "restarting"
+                      ? "#fa8c16"
+                      : "#ff4d4f";
+                return (
+                  <Tag
+                    color={color}
+                    style={{
+                      marginRight: 0,
+                      whiteSpace: "nowrap",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: "50%",
+                        background: dotColor,
+                        display: "inline-block",
+                      }}
+                    />
+                    {s}
+                  </Tag>
+                );
+              },
             },
             {
               title: t("cluster.colSlots"),
+              width: 118,
               render: (_: any, r: any) => (
-                <Progress
-                  percent={Math.round(((r.used_slots || 0) * 100) / Math.max(1, r.max_slots || 1))}
-                  size="small"
-                  format={() => `${r.used_slots}/${r.max_slots}`}
-                />
+                <div style={{ whiteSpace: "nowrap" }}>
+                  <Progress
+                    percent={Math.round(((r.used_slots || 0) * 100) / Math.max(1, r.max_slots || 1))}
+                    size="small"
+                    format={() => `${r.used_slots}/${r.max_slots}`}
+                  />
+                </div>
               ),
             },
             {
               title: t("cluster.colCpuMem"),
-              render: (_: any, r: any) => (
-                <span>
-                  CPU {(r.cpu_usage || 0).toFixed(1)}% · MEM {r.mem_usage_mb || 0}/{r.mem_total_mb || 0} MB
+              width: 190,
+              render: (_: any, r: any) => {
+                const usedMb = Number(r.mem_usage_mb || 0);
+                const totalMb = Number(r.mem_total_mb || 0);
+                const memDisplay =
+                  totalMb >= 1024
+                    ? `${(usedMb / 1024).toFixed(1)}/${(totalMb / 1024).toFixed(1)} GB`
+                    : `${usedMb}/${totalMb} MB`;
+                return (
+                  <Tooltip title={`CPU ${(r.cpu_usage || 0).toFixed(1)}% · 内存 ${usedMb} / ${totalMb} MB`}>
+                    <span
+                      style={{
+                        whiteSpace: "nowrap",
+                        fontVariantNumeric: "tabular-nums",
+                        fontSize: 12,
+                      }}
+                    >
+                      {(r.cpu_usage || 0).toFixed(1)}% · {memDisplay}
+                    </span>
+                  </Tooltip>
+                );
+              },
+            },
+            {
+              title: t("cluster.colVersion"),
+              dataIndex: "version",
+              width: 96,
+              render: (v: string) => <span style={{ whiteSpace: "nowrap" }}>{v || "-"}</span>,
+            },
+            {
+              title: t("cluster.colHeartbeat"),
+              dataIndex: "last_heartbeat_at",
+              width: 162,
+              render: (v: string) => (
+                <span
+                  style={{
+                    whiteSpace: "nowrap",
+                    fontVariantNumeric: "tabular-nums",
+                    fontSize: 12,
+                  }}
+                >
+                  {v ? String(v).slice(0, 19).replace("T", " ") : "-"}
                 </span>
               ),
             },
-            { title: t("cluster.colVersion"), dataIndex: "version", render: (v: string) => v || "-" },
-            { title: t("cluster.colHeartbeat"), dataIndex: "last_heartbeat_at", width: 180 },
             {
               title: t("common.actions"),
-              width: 360,
+              width: 156,
+              fixed: "right" as const,
               render: (_: any, r: any) => (
-                <Space size={4} wrap>
+                <Space size={2} wrap={false}>
                   <Button
                     size="small"
+                    type="link"
+                    style={{ padding: "0 4px" }}
                     icon={<LineChartOutlined />}
                     onClick={() => openNodeMetrics(r)}
                   >
                     {t("cluster.metricsBtn")}
                   </Button>
-                  <Button size="small" icon={<CodeOutlined />} onClick={() => openDeployScript(r.id)}>
-                    {t("cluster.deployScriptBtn")}
-                  </Button>
                   {r.status !== "draining" ? (
                     <Button
                       size="small"
+                      type="link"
+                      style={{ padding: "0 4px" }}
                       onClick={async () => {
                         await api.put(`/api/v1/nodes/${r.id}`, { status: "draining" });
                         message.success(t("cluster.drainSuccess"));
@@ -251,8 +330,8 @@ export const ClusterPage: React.FC = () => {
                   ) : (
                     <Button
                       size="small"
-                      type="primary"
-                      ghost
+                      type="link"
+                      style={{ padding: "0 4px" }}
                       onClick={async () => {
                         await api.put(`/api/v1/nodes/${r.id}`, { status: "online" });
                         message.success(t("cluster.resumeSuccess"));
@@ -262,32 +341,60 @@ export const ClusterPage: React.FC = () => {
                       {t("cluster.resumeBtn")}
                     </Button>
                   )}
-                  <Popconfirm
-                    title={t("cluster.rotateConfirm")}
-                    onConfirm={async () => {
-                      const res = await api.post(`/api/v1/nodes/${r.id}/rotate-secret`);
-                      Modal.info({
-                        title: t("cluster.rotateModalTitle"),
-                        content: <div className="code-block">{res.node_secret}</div>,
-                      });
+                  <Dropdown
+                    trigger={["click"]}
+                    menu={{
+                      items: [
+                        {
+                          key: "deploy",
+                          icon: <CodeOutlined />,
+                          label: t("cluster.deployScriptBtn"),
+                          onClick: () => openDeployScript(r.id),
+                        },
+                        {
+                          key: "rotate",
+                          icon: <KeyOutlined />,
+                          label: t("cluster.rotateModalTitle"),
+                          onClick: () => {
+                            modal.confirm({
+                              title: t("cluster.rotateConfirm"),
+                              onOk: async () => {
+                                const res = await api.post(`/api/v1/nodes/${r.id}/rotate-secret`);
+                                modal.info({
+                                  title: t("cluster.rotateModalTitle"),
+                                  content: <div className="code-block">{res.node_secret}</div>,
+                                });
+                              },
+                            });
+                          },
+                        },
+                        { type: "divider" },
+                        {
+                          key: "delete",
+                          icon: <DeleteOutlined />,
+                          label: t("common.delete"),
+                          danger: true,
+                          onClick: () => {
+                            modal.confirm({
+                              title: t("cluster.deleteNodeConfirm"),
+                              okButtonProps: { danger: true },
+                              onOk: async () => {
+                                try {
+                                  await api.delete(`/api/v1/nodes/${r.id}`);
+                                  message.success(t("cluster.nodeDeleted"));
+                                  load();
+                                } catch (e: any) {
+                                  message.error(e.message);
+                                }
+                              },
+                            });
+                          },
+                        },
+                      ],
                     }}
                   >
-                    <Button size="small" icon={<KeyOutlined />} />
-                  </Popconfirm>
-                  <Popconfirm
-                    title={t("cluster.deleteNodeConfirm")}
-                    onConfirm={async () => {
-                      try {
-                        await api.delete(`/api/v1/nodes/${r.id}`);
-                        message.success(t("cluster.nodeDeleted"));
-                        load();
-                      } catch (e: any) {
-                        message.error(e.message);
-                      }
-                    }}
-                  >
-                    <Button size="small" danger icon={<DeleteOutlined />} />
-                  </Popconfirm>
+                    <Button size="small" type="text" icon={<MoreOutlined />} />
+                  </Dropdown>
                 </Space>
               ),
             },

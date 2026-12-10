@@ -156,6 +156,13 @@ fn all_six_transform_expressions_and_realtime_row_matrix_work() {
     assert_eq!(r_utc.get("__src_db__"), Some(&CellValue::String("sdb".into())));
     assert_eq!(r_utc.get("__src_table__"), Some(&CellValue::String("stbl".into())));
     assert_ne!(r_utc.get("__event_time__"), r_cst.get("__event_time__"));
+    if let Some(CellValue::String(ts)) = r_utc.get("p_ts") {
+        // Millisecond precision: YYYY-MM-DD HH:MM:SS.SSS (23 chars)
+        assert_eq!(ts.len(), 23, "expected millisecond format, got {}", ts);
+        assert_eq!(&ts[19..20], ".");
+    } else {
+        panic!("expected p_ts metadata string");
+    }
 }
 
 #[tokio::test]

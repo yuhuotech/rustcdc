@@ -532,6 +532,15 @@ pub struct ReconcileConfig {
     pub mode: ReconcileMode,
     #[serde(default)]
     pub schedule_cron: Option<String>,
+    /// Periodic automatic reconciliation interval in minutes (e.g. 60 = every hour).
+    #[serde(default)]
+    pub schedule_interval_mins: Option<u32>,
+    /// Optional task-wide SQL WHERE filter applied on source tables during reconciliation.
+    #[serde(default)]
+    pub source_filter: Option<String>,
+    /// Optional task-wide SQL WHERE filter applied on target tables during reconciliation.
+    #[serde(default)]
+    pub target_filter: Option<String>,
     #[serde(default = "default_reconcile_tolerance_secs")]
     pub lag_tolerance_secs: u64,
     #[serde(default = "default_reconcile_concurrency")]
@@ -556,6 +565,9 @@ impl Default for ReconcileConfig {
             enabled: false,
             mode: ReconcileMode::RowCount,
             schedule_cron: None,
+            schedule_interval_mins: None,
+            source_filter: None,
+            target_filter: None,
             lag_tolerance_secs: 120,
             max_concurrency: 2,
             table_overrides: Vec::new(),
@@ -644,6 +656,18 @@ impl Default for DdlPolicyConfig {
     }
 }
 
+/// Strategy when source table contains columns that do not exist on an already-created target table
+/// (and `ddl_policy.add_column` is not `auto_apply`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnNotMatchPolicy {
+    /// Fail fast with `FATAL_POLICY_ERROR` (default, safest).
+    #[default]
+    Stop,
+    /// Silently drop unmapped extra source columns that are absent on the target table.
+    Ignore,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RealtimeRuntimeConfig {
     #[serde(default = "default_alloc_mode")]
@@ -658,6 +682,12 @@ pub struct RealtimeRuntimeConfig {
     pub checkpoint_interval_secs: u64,
     #[serde(default = "default_write_error_policy")]
     pub write_error_policy: WriteErrorPolicy,
+    /// Maximum dirty rows tolerated & archived in a realtime run before failing fast (`0` = no limit when `write_error_policy=ignore`, or zero tolerance when `restart`).
+    #[serde(default)]
+    pub max_dirty_rows: u64,
+    /// Policy when target table lacks some source columns and auto-add is disabled (`stop` or `ignore`).
+    #[serde(default)]
+    pub column_not_match_policy: ColumnNotMatchPolicy,
     /// -1 = unlimited restarts with exponential backoff; 0 = never restart; >0 = max restarts
     #[serde(default = "default_max_restarts")]
     pub max_restart_attempts: i32,
@@ -693,6 +723,8 @@ impl Default for RealtimeRuntimeConfig {
             ddl_policy: DdlPolicyConfig::default(),
             checkpoint_interval_secs: 60,
             write_error_policy: WriteErrorPolicy::Restart,
+            max_dirty_rows: 0,
+            column_not_match_policy: ColumnNotMatchPolicy::Stop,
             max_restart_attempts: -1,
             lag_alert_threshold_secs: 600,
             advanced_params: BTreeMap::new(),
@@ -941,13 +973,58 @@ pub struct OfflineTaskConfig {
 
 // ==================== PARSED ADVANCED PARAMETERS ====================
 
+/// Encoding format for binary columns (`BINARY`/`VARBINARY`/`BLOB`) when serialized to sinks (`debezium.binary.handling.mode`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BinaryHandlingMode {
+    /// Deterministic lowercase hexadecimal encoding (default).
+    #[default]
+    Hex,
+    /// Standard Base64 encoding (Debezium/WeData compatible).
+    Base64,
+    /// Raw UTF-8 lossy string representation.
+    Bytes,
+}
+
+/// Encoding format for `DECIMAL`/`NUMERIC` values when serialized to sinks (`debezium.decimal.handling.mode`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DecimalHandlingMode {
+    /// Exact decimal string (default, zero precision loss).
+    #[default]
+    String,
+    /// IEEE-754 floating-point number (faster numeric JSON, may lose precision above 15 digits).
+    Double,
+}
+
 /// Strongly-typed interpretation of WeData-compatible `key=value` advanced parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveAdvancedParams {
     pub snapshot_chunk_size: usize,
+    /// When true (default), automatically scales chunk rows down for wide LOB tables under a 64 MiB byte budget.
+    /// Set `use.default.chunk-strategy=false` to honor `scan.incremental.snapshot.chunk.size` verbatim.
+    pub use_default_chunk_strategy: bool,
+    /// Primary-key distribution sparsity threshold (`split-key.even-distribution.factor.upper-bound`, default `10.0`).
+    /// When `(max_id - min_id) / est_rows >= upper_bound`, switches to adaptive covering-index sampling.
+    pub split_key_even_distribution_factor_upper_bound: f64,
     pub newly_added_table_enabled: bool,
     pub multi_table_key_columns: BTreeMap<String, String>,
     pub heartbeat_interval_ms: u64,
+    /// Optional keep-alive probe interval in milliseconds (`debezium.connect.keep.alive.interval.ms`).
+    pub connect_keep_alive_interval_ms: Option<u64>,
+    /// Debezium-compatible 2-digit YEAR adjuster (`debezium.enable.time.adjuster`, default true).
+    /// When true, 2-digit years (1..=69 -> 2000+y, 70..=99 -> 1900+y) are adjusted; when false, raw DB year is kept.
+    pub enable_time_adjuster: bool,
+    /// Optional bounded in-memory CDC queue depth (`debezium.max.queue.size`) to cap worker RAM usage.
+    pub max_queue_size: Option<usize>,
+    /// Source/Target TCP/HTTP connect timeout in seconds (`connect.timeout`, default 15s).
+    pub connect_timeout_secs: u64,
+    /// Source connection retry attempts (`connect.max-retries`, default 3).
+    pub connect_max_retries: u32,
+    /// Target sink batch retry attempts (`sink.max-retries`, default 5).
+    pub sink_max_retries: u32,
+    pub binary_handling_mode: BinaryHandlingMode,
+    pub decimal_handling_mode: DecimalHandlingMode,
     pub binlog_max_tx_bytes: usize,
     pub binlog_tx_spill_threshold_bytes: usize,
     pub server_id: Option<u32>,
@@ -968,6 +1045,10 @@ pub struct EffectiveAdvancedParams {
     pub doris_buckets: String,
     pub doris_replication_num: Option<u32>,
     pub doris_redirect_host_override: Option<String>,
+    /// Doris dynamic/auto partition overwrite mode (`autoPartitionOverwriteMode=atomic`).
+    pub doris_auto_partition_overwrite_mode: Option<String>,
+    /// Optional explicit Doris partition list to atomically overwrite (`doris.overwrite.partitions=p1,p2`).
+    pub doris_overwrite_partitions: Vec<String>,
     pub query_timeout_secs: u64,
     pub fetch_size: usize,
     pub foreign_key_checks: Option<bool>,
@@ -987,9 +1068,19 @@ impl Default for EffectiveAdvancedParams {
     fn default() -> Self {
         Self {
             snapshot_chunk_size: 20_000,
+            use_default_chunk_strategy: true,
+            split_key_even_distribution_factor_upper_bound: 10.0,
             newly_added_table_enabled: true,
             multi_table_key_columns: BTreeMap::new(),
             heartbeat_interval_ms: 30_000,
+            connect_keep_alive_interval_ms: None,
+            enable_time_adjuster: true,
+            max_queue_size: None,
+            connect_timeout_secs: 15,
+            connect_max_retries: 3,
+            sink_max_retries: 5,
+            binary_handling_mode: BinaryHandlingMode::Hex,
+            decimal_handling_mode: DecimalHandlingMode::String,
             binlog_max_tx_bytes: 2 * 1024 * 1024 * 1024,
             binlog_tx_spill_threshold_bytes: 64 * 1024 * 1024,
             server_id: None,
@@ -1008,6 +1099,8 @@ impl Default for EffectiveAdvancedParams {
             doris_buckets: "10".to_string(),
             doris_replication_num: None,
             doris_redirect_host_override: None,
+            doris_auto_partition_overwrite_mode: None,
+            doris_overwrite_partitions: Vec::new(),
             query_timeout_secs: 3600,
             fetch_size: 10_000,
             foreign_key_checks: None,
@@ -1038,8 +1131,85 @@ impl EffectiveAdvancedParams {
                             }
                         }
                     }
+                    "use.default.chunk-strategy"
+                    | "scan.incremental.snapshot.chunk.use-default-strategy" => {
+                        eff.use_default_chunk_strategy =
+                            !(v.eq_ignore_ascii_case("false") || v == "0");
+                    }
+                    "split-key.even-distribution.factor.upper-bound"
+                    | "chunk-key.even-distribution.factor.upper-bound" => {
+                        let cleaned = v.trim_end_matches(|c: char| c == 'd' || c == 'D' || c == 'f' || c == 'F');
+                        if let Ok(f) = cleaned.parse::<f64>() {
+                            if f.is_finite() && f >= 1.0 {
+                                eff.split_key_even_distribution_factor_upper_bound =
+                                    f.min(1_000_000.0);
+                            }
+                        }
+                    }
                     "scan.newly-added-table.enabled" => {
                         eff.newly_added_table_enabled = v.eq_ignore_ascii_case("true") || v == "1";
+                    }
+                    "debezium.enable.time.adjuster" | "enable.time.adjuster" => {
+                        eff.enable_time_adjuster = !(v.eq_ignore_ascii_case("false") || v == "0");
+                    }
+                    "debezium.connect.keep.alive.interval.ms"
+                    | "connect.keep.alive.interval.ms" => {
+                        if let Ok(ms) = v.parse::<u64>() {
+                            if ms >= 1000 {
+                                eff.connect_keep_alive_interval_ms = Some(ms.min(300_000));
+                            }
+                        }
+                    }
+                    "debezium.max.queue.size" | "max.queue.size" => {
+                        if let Ok(n) = v.parse::<usize>() {
+                            if n >= 64 {
+                                eff.max_queue_size = Some(n.min(1_000_000));
+                            }
+                        }
+                    }
+                    "connect.timeout" | "connect.timeout.ms" => {
+                        let lower = v.to_ascii_lowercase();
+                        let secs_opt = if let Some(s) = lower.strip_suffix("ms") {
+                            s.trim().parse::<u64>().ok().map(|ms| ms.div_ceil(1000))
+                        } else if let Some(s) = lower.strip_suffix('s') {
+                            s.trim().parse::<u64>().ok()
+                        } else if let Some(s) = lower.strip_suffix('m') {
+                            s.trim().parse::<u64>().ok().map(|m| m.saturating_mul(60))
+                        } else if k == "connect.timeout.ms" {
+                            lower.parse::<u64>().ok().map(|ms| ms.div_ceil(1000))
+                        } else {
+                            lower.parse::<u64>().ok()
+                        };
+                        if let Some(secs) = secs_opt {
+                            if secs >= 1 {
+                                eff.connect_timeout_secs = secs.min(600);
+                            }
+                        }
+                    }
+                    "connect.max-retries" | "connect.max.retries" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            eff.connect_max_retries = n.min(20);
+                        }
+                    }
+                    "sink.max-retries" | "sink.max.retries" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            if n >= 1 {
+                                eff.sink_max_retries = n.min(20);
+                            }
+                        }
+                    }
+                    "debezium.binary.handling.mode" | "binary.handling.mode" => {
+                        eff.binary_handling_mode = match v.to_ascii_lowercase().as_str() {
+                            "base64" => BinaryHandlingMode::Base64,
+                            "bytes" => BinaryHandlingMode::Bytes,
+                            _ => BinaryHandlingMode::Hex,
+                        };
+                    }
+                    "debezium.decimal.handling.mode" | "decimal.handling.mode" => {
+                        eff.decimal_handling_mode = match v.to_ascii_lowercase().as_str() {
+                            "double" => DecimalHandlingMode::Double,
+                            _ => DecimalHandlingMode::String,
+                        };
                     }
                     "scan.incremental.snapshot.chunk.multi-table-key-columns" => {
                         for entry in v.split(',') {
@@ -1157,21 +1327,21 @@ impl EffectiveAdvancedParams {
                             eff.session_sqls.push(v.to_string());
                         }
                     }
-                    "sink.buffer-flush.max-rows" => {
+                    "sink.buffer-flush.max-rows" | "sink.batch.size" => {
                         if let Ok(n) = v.parse::<usize>() {
                             if n > 0 {
                                 eff.sink_max_rows = n;
                             }
                         }
                     }
-                    "sink.buffer-flush.max-bytes" => {
+                    "sink.buffer-flush.max-bytes" | "sink.batch.bytes" => {
                         if let Ok(n) = v.parse::<usize>() {
                             if n >= 1024 {
                                 eff.sink_max_bytes = n;
                             }
                         }
                     }
-                    "sink.buffer-flush.interval" => {
+                    "sink.buffer-flush.interval" | "sink.batch.interval" => {
                         let lower = v.to_ascii_lowercase();
                         let (num_str, mult) = if let Some(s) = lower.strip_suffix("ms") {
                             (s.trim(), 1.0_f64)
@@ -1223,12 +1393,26 @@ impl EffectiveAdvancedParams {
                             }
                         }
                     }
-                    "fetchSize" | "fetch_size" => {
+                    "fetchSize" | "fetch_size" | "debezium.query.fetch.size"
+                    | "scan.snapshot.fetch.size" => {
                         if let Ok(n) = v.parse::<usize>() {
                             if n > 0 {
                                 eff.fetch_size = n;
                             }
                         }
+                    }
+                    "autoPartitionOverwriteMode"
+                    | "sink.doris.auto-partition-overwrite-mode" => {
+                        if !v.is_empty() {
+                            eff.doris_auto_partition_overwrite_mode = Some(v.to_ascii_lowercase());
+                        }
+                    }
+                    "doris.overwrite.partitions" | "sink.doris.overwrite-partitions" => {
+                        eff.doris_overwrite_partitions = v
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
                     }
                     other if other.starts_with("sink.properties.") => {
                         let prop_key = other.trim_start_matches("sink.properties.");
@@ -1457,5 +1641,73 @@ mod tests {
         let bad_map = parse_kv_lines("doris.stream_load.omit_null_fields=maybe");
         let eff_bad = EffectiveAdvancedParams::from_maps(&[&bad_map]);
         assert!(eff_bad.doris_omit_null_fields);
+    }
+
+    #[test]
+    fn parses_time_adjuster_keep_alive_and_chunk_strategy_params() {
+        let def = EffectiveAdvancedParams::default();
+        assert!(def.enable_time_adjuster);
+        assert!(def.use_default_chunk_strategy);
+        assert_eq!(def.connect_keep_alive_interval_ms, None);
+
+        let map = parse_kv_lines(
+            "debezium.enable.time.adjuster=false\n\
+             debezium.connect.keep.alive.interval.ms=6000\n\
+             use.default.chunk-strategy=false\n\
+             scan.incremental.snapshot.chunk.size=25000\n\
+             scan.newly-added-table.enabled=false\n",
+        );
+        let eff = EffectiveAdvancedParams::from_maps(&[&map]);
+        assert!(!eff.enable_time_adjuster);
+        assert_eq!(eff.connect_keep_alive_interval_ms, Some(6_000));
+        assert!(!eff.use_default_chunk_strategy);
+        assert_eq!(eff.snapshot_chunk_size, 25_000);
+        assert!(!eff.newly_added_table_enabled);
+    }
+
+    #[test]
+    fn parses_wedata_high_and_mid_priority_params_and_aliases() {
+        let map = parse_kv_lines(
+            "sink.batch.size=500000\n\
+             sink.batch.bytes=209715200\n\
+             sink.batch.interval=10s\n\
+             split-key.even-distribution.factor.upper-bound=5.0d\n\
+             debezium.max.queue.size=4096\n\
+             debezium.query.fetch.size=1024\n\
+             connect.timeout=30s\n\
+             connect.max-retries=5\n\
+             sink.max-retries=8\n\
+             debezium.binary.handling.mode=base64\n\
+             debezium.decimal.handling.mode=double\n\
+             autoPartitionOverwriteMode=atomic\n\
+             doris.overwrite.partitions=p20261201, p20261202\n\
+             sink.properties.format=csv\n\
+             sink.properties.column_separator=\\x01\n\
+             sink.properties.row_delimiter=\\x02\n",
+        );
+        let eff = EffectiveAdvancedParams::from_maps(&[&map]);
+        assert_eq!(eff.sink_max_rows, 500_000);
+        assert_eq!(eff.sink_max_bytes, 209_715_200);
+        assert_eq!(eff.sink_flush_interval_ms, 10_000);
+        assert!((eff.split_key_even_distribution_factor_upper_bound - 5.0).abs() < 1e-6);
+        assert_eq!(eff.max_queue_size, Some(4096));
+        assert_eq!(eff.fetch_size, 1024);
+        assert_eq!(eff.connect_timeout_secs, 30);
+        assert_eq!(eff.connect_max_retries, 5);
+        assert_eq!(eff.sink_max_retries, 8);
+        assert_eq!(eff.binary_handling_mode, BinaryHandlingMode::Base64);
+        assert_eq!(eff.decimal_handling_mode, DecimalHandlingMode::Double);
+        assert_eq!(
+            eff.doris_auto_partition_overwrite_mode.as_deref(),
+            Some("atomic")
+        );
+        assert_eq!(
+            eff.doris_overwrite_partitions,
+            vec!["p20261201".to_string(), "p20261202".to_string()]
+        );
+        assert_eq!(
+            eff.doris_stream_load_props.get("format").map(String::as_str),
+            Some("csv")
+        );
     }
 }

@@ -418,13 +418,14 @@ pub(super) async fn snapshot_single_table(
     // Capture source binlog low watermark BEFORE planning MIN/MAX / prefix_eq / sampled bounds
     // so any row inserted outside the planned bounds during planning is captured by incremental catchup.
     let low_wm = src_mysql.read_master_status().await.ok();
-    let (chunks, est_rows, resolved_plan) = plan_mysql_chunks_with_bounds(
+    let (chunks, est_rows, resolved_plan) = plan_mysql_chunks_with_options(
         src_mysql,
         &meta.source_schema,
         split_override,
         custom_where,
         adv.snapshot_chunk_size,
         saved_plan.as_ref(),
+        adv.use_default_chunk_strategy,
     )
     .await?;
     let total_chunks = chunks.len();
@@ -573,7 +574,11 @@ pub(super) async fn snapshot_single_table(
                 && !group_commit_on;
             let atomic_mysql_page = matches!(sink, RealtimeSinkClient::Mysql(_))
                 && config.target.write_mode == WriteMode::Append;
-            let raw_fetch_size = config.source.snapshot_fetch_size.clamp(500, 50_000);
+            let raw_fetch_size = if adv.fetch_size != 10_000 {
+                adv.fetch_size.clamp(100, 50_000)
+            } else {
+                config.source.snapshot_fetch_size.clamp(500, 50_000)
+            };
             let page_size = compute_effective_page_limit(raw_fetch_size, chunks[0].avg_row_bytes);
             let page_seq = Arc::new(AtomicU64::new(0));
             let src_ds_id_ks = src_mysql.ds().id;
@@ -812,7 +817,11 @@ pub(super) async fn snapshot_single_table(
             && !chunks[0].is_null_only
     };
     if !skip_chunk_loop {
-        let raw_fetch = config.source.snapshot_fetch_size.clamp(500, 50_000);
+        let raw_fetch = if adv.fetch_size != 10_000 {
+            adv.fetch_size.clamp(100, 50_000)
+        } else {
+            config.source.snapshot_fetch_size.clamp(500, 50_000)
+        };
         if let Some(first_num_chunk) = chunks.iter().find(|c| c.is_numeric_range && !c.is_null_only)
         {
             let eff_fetch =
@@ -918,7 +927,11 @@ pub(super) async fn snapshot_single_table(
             let doris_chunk_txns_cb = doris_chunk_txns.clone();
             // Honor explicit per-query snapshot fetch size (`source.snapshot_fetch_size`, default 10,000)
             // so intra-chunk `ORDER BY pk ASC LIMIT N` pages stay bounded and never trigger MySQL slow queries.
-            let batch_limit = cfg_c.source.snapshot_fetch_size.clamp(500, 50_000);
+            let batch_limit = if adv_c.fetch_size != 10_000 {
+                adv_c.fetch_size.clamp(100, 50_000)
+            } else {
+                cfg_c.source.snapshot_fetch_size.clamp(500, 50_000)
+            };
             let chunk_written = Arc::new(AtomicU64::new(0));
             let chunk_written_cb = chunk_written.clone();
             let txn_writer: Arc<Mutex<Option<rustcdc_connector_mysql::MysqlStreamingTxnWriter>>> =

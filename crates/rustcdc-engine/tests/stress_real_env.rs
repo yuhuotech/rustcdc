@@ -495,6 +495,7 @@ async fn run_whole_db_realtime_stress(
                 parallelism: 2,
             },
             advanced_params: tgt_adv,
+            ..Default::default()
         },
         reconcile: ReconcileConfig {
             enabled: false,

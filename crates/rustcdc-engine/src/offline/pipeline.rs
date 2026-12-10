@@ -1,5 +1,84 @@
 use super::*;
 
+/// Returns true when `raw_sql` is a single `TRUNCATE [TABLE] [db.]table` statement targeting
+/// the exact offline destination table (ignoring trailing semicolons, quotes, and case).
+/// Used to prevent `swapTable=true` / `autoPartitionOverwriteMode=atomic` from accidentally
+/// truncating the live target table in-place before atomic replacement completes.
+pub(crate) fn is_single_target_truncate_sql(
+    raw_sql: &str,
+    target_db: &str,
+    target_table: &str,
+) -> bool {
+    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() || trimmed.contains(';') {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 2 || tokens.len() > 3 || !tokens[0].eq_ignore_ascii_case("truncate") {
+        return false;
+    }
+    let ident = if tokens.len() == 3 {
+        if !tokens[1].eq_ignore_ascii_case("table") {
+            return false;
+        }
+        tokens[2]
+    } else {
+        tokens[1]
+    };
+    fn clean(s: &str) -> &str {
+        s.trim().trim_matches('`').trim_matches('"')
+    }
+    if let Some((db_part, tbl_part)) = ident.split_once('.') {
+        clean(db_part).eq_ignore_ascii_case(target_db)
+            && clean(tbl_part).eq_ignore_ascii_case(target_table)
+    } else {
+        clean(ident).eq_ignore_ascii_case(target_table)
+    }
+}
+
+/// Builds a validated Doris `INSERT OVERWRITE TABLE ... [PARTITION(...)] SELECT * FROM ...` statement
+/// for atomic dynamic/explicit partition replacement from a staging table.
+pub(crate) fn build_doris_insert_overwrite_sql(
+    db: &str,
+    real_table: &str,
+    staging_table: &str,
+    partitions: &[String],
+) -> Result<String> {
+    let db_esc = db.replace('`', "``");
+    let real_esc = real_table.replace('`', "``");
+    let stg_esc = staging_table.replace('`', "``");
+    if partitions.is_empty() {
+        return Ok(format!(
+            "INSERT OVERWRITE TABLE `{}`.`{}` SELECT * FROM `{}`.`{}`",
+            db_esc, real_esc, db_esc, stg_esc
+        ));
+    }
+    let mut part_idents = Vec::with_capacity(partitions.len());
+    for raw_p in partitions {
+        let p = raw_p.trim();
+        if p.is_empty()
+            || p.len() > 128
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 非法的 Doris 分区名 {:?}（仅允许字母、数字、下划线与短横线）",
+                raw_p
+            ));
+        }
+        part_idents.push(format!("`{}`", p));
+    }
+    Ok(format!(
+        "INSERT OVERWRITE TABLE `{}`.`{}` PARTITION({}) SELECT * FROM `{}`.`{}`",
+        db_esc,
+        real_esc,
+        part_idents.join(", "),
+        db_esc,
+        stg_esc
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_offline_pipeline(
     task_id: i64,
@@ -101,11 +180,19 @@ pub(super) async fn execute_offline_pipeline(
 
     let target_is_unique = target_schema.is_doris_unique();
 
-    // 3. Atomic swap staging table (when `sink.atomic-swap=true` + `truncate_before_write`) OR in-place truncate + pre_sql
+    // 3. Doris atomic partition overwrite OR atomic swap staging table OR in-place truncate + pre_sql
     check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
-    let use_atomic_swap = adv_tgt.atomic_swap && config.target.truncate_before_write;
-    let staging_table_name = if use_atomic_swap {
-        if target_ds.engine_type == EngineType::Mysql {
+    let pre_sql_is_self_truncate = rendered_pre_sql.is_some_and(|pre| {
+        is_single_target_truncate_sql(pre, &config.target.database, &config.target.table)
+    });
+    let effective_truncate = config.target.truncate_before_write || pre_sql_is_self_truncate;
+    let use_doris_partition_overwrite = target_ds.engine_type == EngineType::Doris
+        && adv_tgt.doris_auto_partition_overwrite_mode.as_deref() == Some("atomic")
+        && (effective_truncate || !adv_tgt.doris_overwrite_partitions.is_empty());
+    let use_atomic_swap =
+        !use_doris_partition_overwrite && adv_tgt.atomic_swap && effective_truncate;
+    let staging_table_name = if use_atomic_swap || use_doris_partition_overwrite {
+        if use_atomic_swap && target_ds.engine_type == EngineType::Mysql {
             let mc = MysqlClient::connect(target_ds, adv_tgt, timezone)?;
             let deps = mc
                 .list_table_triggers_and_fks(&config.target.database, &config.target.table)
@@ -145,14 +232,26 @@ pub(super) async fn execute_offline_pipeline(
         )
         .await?;
         if let Some(cp) = control_plane {
-            cp.report_log_line(
-                task_id,
-                run_id,
-                fencing_token,
-                "INFO",
-                format!("已启用原子切换模式：写入临时表 {}，完成后原子替换 {}", stg, config.target.table),
-            )
-            .await;
+            let mode_msg = if use_doris_partition_overwrite {
+                if adv_tgt.doris_overwrite_partitions.is_empty() {
+                    format!(
+                        "已启用 Doris 分区原子覆写模式 (autoPartitionOverwriteMode=atomic)：写入临时表 {}，完成后执行 INSERT OVERWRITE 原子替换 {}",
+                        stg, config.target.table
+                    )
+                } else {
+                    format!(
+                        "已启用 Doris 指定分区原子覆写模式 ({:?})：写入临时表 {}，完成后执行 INSERT OVERWRITE 原子替换 {}",
+                        adv_tgt.doris_overwrite_partitions, stg, config.target.table
+                    )
+                }
+            } else {
+                format!(
+                    "已启用原子切换模式：写入临时表 {}，完成后原子替换 {}",
+                    stg, config.target.table
+                )
+            };
+            cp.report_log_line(task_id, run_id, fencing_token, "INFO", mode_msg)
+                .await;
         }
         Some(stg)
     } else {
@@ -176,14 +275,30 @@ pub(super) async fn execute_offline_pipeline(
         }
         let write_cfg_ref = &write_config;
         if let Some(pre) = rendered_pre_sql.filter(|s| !s.trim().is_empty()) {
-            check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
-            let qual_write = format_qualified_table(
-                target_ds.engine_type,
-                &write_cfg_ref.target.database,
-                &write_cfg_ref.target.table,
-            );
-            let expanded_pre = expand_table_placeholder(pre, &qual_write);
-            execute_target_statements(target_ds, &expanded_pre, adv_tgt, timezone).await?;
+            if (use_atomic_swap || use_doris_partition_overwrite) && pre_sql_is_self_truncate {
+                if let Some(cp) = control_plane {
+                    cp.report_log_line(
+                        task_id,
+                        run_id,
+                        fencing_token,
+                        "INFO",
+                        format!(
+                            "已跳过冗余的 TRUNCATE preSql（{}），防止在原子替换完成前清空生产原表",
+                            pre.trim()
+                        ),
+                    )
+                    .await;
+                }
+            } else {
+                check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
+                let qual_write = format_qualified_table(
+                    target_ds.engine_type,
+                    &write_cfg_ref.target.database,
+                    &write_cfg_ref.target.table,
+                );
+                let expanded_pre = expand_table_placeholder(pre, &qual_write);
+                execute_target_statements(target_ds, &expanded_pre, adv_tgt, timezone).await?;
+            }
         }
 
         // 4. Determine source columns to project
@@ -952,63 +1067,82 @@ pub(super) async fn execute_offline_pipeline(
         let db_esc = config.target.database.replace('`', "``");
         let real_esc = config.target.table.replace('`', "``");
         let stg_esc = stg.replace('`', "``");
-        match target_ds.engine_type {
-            EngineType::Doris => {
-                // CORE-P0-12: When post_sql is configured, use `swap='true'` so old table data
-                // remains preserved in `stg` for rollback if post_sql fails, then drop `stg` after success.
-                let swap_prop = if has_post_sql { "true" } else { "false" };
-                let swap_sql = format!(
-                    "ALTER TABLE `{}`.`{}` REPLACE WITH TABLE `{}` PROPERTIES('swap' = '{}')",
-                    db_esc, real_esc, stg_esc, swap_prop
-                );
-                if let Err(swap_err) =
-                    execute_target_sql(target_ds, &swap_sql, adv_tgt, timezone).await
-                {
-                    cleanup_staging_table(
+        if use_doris_partition_overwrite {
+            let overwrite_sql = build_doris_insert_overwrite_sql(
+                &config.target.database,
+                &config.target.table,
+                stg,
+                &adv_tgt.doris_overwrite_partitions,
+            )?;
+            let ow_res = execute_target_sql(target_ds, &overwrite_sql, adv_tgt, timezone).await;
+            cleanup_staging_table(
+                target_ds,
+                &config.target.database,
+                Some(stg.as_str()),
+                adv_tgt,
+                timezone,
+            )
+            .await;
+            ow_res?;
+        } else {
+            match target_ds.engine_type {
+                EngineType::Doris => {
+                    // CORE-P0-12: When post_sql is configured, use `swap='true'` so old table data
+                    // remains preserved in `stg` for rollback if post_sql fails, then drop `stg` after success.
+                    let swap_prop = if has_post_sql { "true" } else { "false" };
+                    let swap_sql = format!(
+                        "ALTER TABLE `{}`.`{}` REPLACE WITH TABLE `{}` PROPERTIES('swap' = '{}')",
+                        db_esc, real_esc, stg_esc, swap_prop
+                    );
+                    if let Err(swap_err) =
+                        execute_target_sql(target_ds, &swap_sql, adv_tgt, timezone).await
+                    {
+                        cleanup_staging_table(
+                            target_ds,
+                            &config.target.database,
+                            Some(stg.as_str()),
+                            adv_tgt,
+                            timezone,
+                        )
+                        .await;
+                        return Err(swap_err);
+                    }
+                    if has_post_sql {
+                        doris_swapped_backup_to_drop = Some(stg.clone());
+                    }
+                }
+                EngineType::Mysql => {
+                    let old_tbl = build_atomic_swap_temp_table_name("o", &config.target.table, run_id);
+                    let old_esc = old_tbl.replace('`', "``");
+                    // Clean any stale `_xs_o_*` leftover from a prior crashed swap before RENAME TABLE
+                    let _ = execute_target_sql(
                         target_ds,
-                        &config.target.database,
-                        Some(stg.as_str()),
+                        &format!("DROP TABLE IF EXISTS `{}`.`{}`", db_esc, old_esc),
                         adv_tgt,
                         timezone,
                     )
                     .await;
-                    return Err(swap_err);
+                    let swap_sql = format!(
+                        "RENAME TABLE `{0}`.`{1}` TO `{0}`.`{2}`, `{0}`.`{3}` TO `{0}`.`{1}`",
+                        db_esc, real_esc, old_esc, stg_esc
+                    );
+                    if let Err(swap_err) =
+                        execute_target_sql(target_ds, &swap_sql, adv_tgt, timezone).await
+                    {
+                        cleanup_staging_table(
+                            target_ds,
+                            &config.target.database,
+                            Some(stg.as_str()),
+                            adv_tgt,
+                            timezone,
+                        )
+                        .await;
+                        return Err(swap_err);
+                    }
+                    mysql_old_table_to_drop = Some(old_tbl);
                 }
-                if has_post_sql {
-                    doris_swapped_backup_to_drop = Some(stg.clone());
-                }
+                _ => {}
             }
-            EngineType::Mysql => {
-                let old_tbl = build_atomic_swap_temp_table_name("o", &config.target.table, run_id);
-                let old_esc = old_tbl.replace('`', "``");
-                // Clean any stale `_xs_o_*` leftover from a prior crashed swap before RENAME TABLE
-                let _ = execute_target_sql(
-                    target_ds,
-                    &format!("DROP TABLE IF EXISTS `{}`.`{}`", db_esc, old_esc),
-                    adv_tgt,
-                    timezone,
-                )
-                .await;
-                let swap_sql = format!(
-                    "RENAME TABLE `{0}`.`{1}` TO `{0}`.`{2}`, `{0}`.`{3}` TO `{0}`.`{1}`",
-                    db_esc, real_esc, old_esc, stg_esc
-                );
-                if let Err(swap_err) =
-                    execute_target_sql(target_ds, &swap_sql, adv_tgt, timezone).await
-                {
-                    cleanup_staging_table(
-                        target_ds,
-                        &config.target.database,
-                        Some(stg.as_str()),
-                        adv_tgt,
-                        timezone,
-                    )
-                    .await;
-                    return Err(swap_err);
-                }
-                mysql_old_table_to_drop = Some(old_tbl);
-            }
-            _ => {}
         }
     }
 
@@ -1125,4 +1259,63 @@ pub(super) async fn execute_offline_pipeline(
     }
 
     Ok(target_schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_single_target_truncate_sql_safely() {
+        assert!(is_single_target_truncate_sql(
+            "truncate table  mall4cloud_saas_user.dwd_customer_asset_type;",
+            "mall4cloud_saas_user",
+            "dwd_customer_asset_type"
+        ));
+        assert!(is_single_target_truncate_sql(
+            "TRUNCATE `dwd_customer_asset_type`",
+            "mall4cloud_saas_user",
+            "dwd_customer_asset_type"
+        ));
+        assert!(!is_single_target_truncate_sql(
+            "TRUNCATE TABLE other_db.dwd_customer_asset_type",
+            "mall4cloud_saas_user",
+            "dwd_customer_asset_type"
+        ));
+        assert!(!is_single_target_truncate_sql(
+            "TRUNCATE TABLE dwd_customer_asset_type; DELETE FROM foo;",
+            "mall4cloud_saas_user",
+            "dwd_customer_asset_type"
+        ));
+    }
+
+    #[test]
+    fn builds_and_validates_doris_insert_overwrite_sql() {
+        let all_sql = build_doris_insert_overwrite_sql("ods_db", "wework_msg", "_xs_s_1", &[])
+            .unwrap();
+        assert_eq!(
+            all_sql,
+            "INSERT OVERWRITE TABLE `ods_db`.`wework_msg` SELECT * FROM `ods_db`.`_xs_s_1`"
+        );
+
+        let part_sql = build_doris_insert_overwrite_sql(
+            "ods_db",
+            "wework_msg",
+            "_xs_s_1",
+            &["p20261201".into(), "p20261202".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            part_sql,
+            "INSERT OVERWRITE TABLE `ods_db`.`wework_msg` PARTITION(`p20261201`, `p20261202`) SELECT * FROM `ods_db`.`_xs_s_1`"
+        );
+
+        assert!(build_doris_insert_overwrite_sql(
+            "ods_db",
+            "wework_msg",
+            "_xs_s_1",
+            &["p1; DROP TABLE x".into()],
+        )
+        .is_err());
+    }
 }

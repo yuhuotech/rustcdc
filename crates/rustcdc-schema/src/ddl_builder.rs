@@ -445,14 +445,14 @@ fn build_doris_create_table(
         if opts.system_metadata.include_processing_time {
             push_meta_col(
                 &opts.system_metadata.processing_time_column,
-                "DATETIME(6) NULL COMMENT \"数据写入时间\"",
+                "DATETIME(3) NULL COMMENT \"数据写入时间\"",
             );
         }
         if opts.system_metadata.include_op_type {
             push_meta_col("__op_type__", "VARCHAR(16) NULL COMMENT \"操作类型(I/U/D)\"");
         }
         if opts.system_metadata.include_event_time {
-            push_meta_col("__event_time__", "DATETIME(6) NULL COMMENT \"源端事件时间\"");
+            push_meta_col("__event_time__", "DATETIME(3) NULL COMMENT \"源端事件时间\"");
         }
         if opts.system_metadata.include_source_db {
             push_meta_col("__src_db__", "VARCHAR(256) NULL COMMENT \"来源库名\"");
@@ -699,14 +699,14 @@ fn build_mysql_create_table(
         if opts.system_metadata.include_processing_time {
             push_meta_col(
                 &opts.system_metadata.processing_time_column,
-                "DATETIME(6) NULL COMMENT '数据写入时间'",
+                "DATETIME(3) NULL COMMENT '数据写入时间'",
             );
         }
         if opts.system_metadata.include_op_type {
             push_meta_col("__op_type__", "VARCHAR(16) NULL COMMENT 'CDC操作类型(I/U/D)'");
         }
         if opts.system_metadata.include_event_time {
-            push_meta_col("__event_time__", "DATETIME(6) NULL COMMENT '源库事件时间'");
+            push_meta_col("__event_time__", "DATETIME(3) NULL COMMENT '源库事件时间'");
         }
         if opts.system_metadata.include_source_db {
             push_meta_col("__src_db__", "VARCHAR(128) NULL COMMENT '源库名'");
@@ -828,13 +828,13 @@ fn build_postgres_create_table(
             }
         };
         if opts.system_metadata.include_processing_time {
-            push_meta_col(&opts.system_metadata.processing_time_column, "TIMESTAMP(6)");
+            push_meta_col(&opts.system_metadata.processing_time_column, "TIMESTAMP(3)");
         }
         if opts.system_metadata.include_op_type {
             push_meta_col("__op_type__", "VARCHAR(16)");
         }
         if opts.system_metadata.include_event_time {
-            push_meta_col("__event_time__", "TIMESTAMP(6)");
+            push_meta_col("__event_time__", "TIMESTAMP(3)");
         }
         if opts.system_metadata.include_source_db {
             push_meta_col("__src_db__", "VARCHAR(128)");
@@ -1340,7 +1340,7 @@ mod tests {
         assert!(built.ddl.contains("\"enable_unique_key_merge_on_write\" = \"true\""));
         assert!(built.ddl.contains("\"light_schema_change\" = \"true\""));
         assert!(built.ddl.contains("DEFAULT \"1970-01-01 00:00:00\""));
-        assert!(built.ddl.contains("`_rustcdc_ingest_time` DATETIME(6)"));
+        assert!(built.ddl.contains("`_rustcdc_ingest_time` DATETIME(3)"));
     }
 
     #[test]
@@ -1460,9 +1460,9 @@ mod tests {
                 excluded_columns: vec![],
             },
         );
-        assert!(res.ddl.contains("`SYNC_TS` DATETIME(6)"));
+        assert!(res.ddl.contains("`SYNC_TS` DATETIME(3)"));
         assert!(res.ddl.contains("`__OP_TYPE__` VARCHAR(16)"));
-        assert!(res.ddl.contains("`__EVENT_TIME__` DATETIME(6)"));
+        assert!(res.ddl.contains("`__EVENT_TIME__` DATETIME(3)"));
         assert!(res.ddl.contains("`__SRC_DB__` VARCHAR(128)"));
         assert!(res.ddl.contains("`__SRC_TABLE__` VARCHAR(128)"));
         assert!(!res.ddl.contains("DEFAULT 'active'"));

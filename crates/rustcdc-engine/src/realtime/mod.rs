@@ -25,16 +25,17 @@ use rustcdc_connector_doris::{DorisBatchRowRef, DorisSqlClient, DorisStreamLoade
 use rustcdc_connector_mysql::{
     cleanup_stale_tx_spill_files, compute_binlog_backlog_bytes, compute_effective_page_limit,
     eligible_keyset_pk_columns, intra_chunk_pk_pagination_columns,
-    locate_binlog_file_for_timestamp, plan_mysql_chunks_with_bounds, read_mysql_chunk_in_batches,
+    locate_binlog_file_for_timestamp, plan_mysql_chunks_with_options, read_mysql_chunk_in_batches,
     read_mysql_table_keyset_pages, write_mysql_batch_with_schema_and_deadline, BinlogMessage,
     MysqlBinlogConsumer, MysqlClient,
 };
 use rustcdc_protocol::{
-    gtid_set_contains_tx, BinlogPosition, CheckpointState, ConsistencySemantics, DataSourceSpec,
-    DdlAction, DdlAuditReport, DdlErrorPolicy, DirtyRecordReport, DmlOp, DorisIncrementalMode,
-    EffectiveAdvancedParams, EngineType, FieldMappingItem, LocalCheckpointStore, Pending2PcTxn,
-    RateLimitUnit, ReadMode, RealtimeTaskConfig, RowRecord, RuntimeTelemetry, SavedColumnSchema,
-    StartupMode, SystemMetadataConfig, TableCheckpointState, TableMappingOverride, TableStage,
+    gtid_set_contains_tx, BinlogPosition, CheckpointState, ColumnNotMatchPolicy,
+    ConsistencySemantics, DataSourceSpec, DdlAction, DdlAuditReport, DdlErrorPolicy,
+    DirtyRecordReport, DmlOp, DorisIncrementalMode, EffectiveAdvancedParams, EngineType,
+    FieldMappingItem, LocalCheckpointStore, Pending2PcTxn, RateLimitUnit, ReadMode,
+    RealtimeTaskConfig, RowRecord, RuntimeTelemetry, SavedColumnSchema, StartupMode,
+    SystemMetadataConfig, TableCheckpointState, TableMappingOverride, TableStage,
     TableStatusReportItem, TaskPhase, TaskStatusReport, TaskType, UpsertMaterialize,
     WriteErrorPolicy, WriteMode,
 };

@@ -1,5 +1,5 @@
 use super::jsonb_decode::jsonb_to_serde_value;
-use crate::client::mysql_value_to_cell;
+use crate::client::{adjust_two_digit_year_i64, mysql_value_to_cell_with_opts};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, FixedOffset, Utc};
 use chrono_tz::Tz;
@@ -229,6 +229,15 @@ pub fn binlog_value_to_cell(
     col_schema: Option<&ColumnSchema>,
     tz_str: &str,
 ) -> Result<CellValue> {
+    binlog_value_to_cell_with_opts(bv, col_schema, tz_str, true)
+}
+
+pub fn binlog_value_to_cell_with_opts(
+    bv: &BinlogValue,
+    col_schema: Option<&ColumnSchema>,
+    tz_str: &str,
+    enable_time_adjuster: bool,
+) -> Result<CellValue> {
     match bv {
         BinlogValue::Value(v) => {
             if matches!(v, Value::NULL) {
@@ -311,15 +320,26 @@ pub fn binlog_value_to_cell(
                                         return Ok(CellValue::Int(0));
                                     }
                                     if let Ok(y) = trimmed.parse::<i64>() {
-                                        return Ok(CellValue::Int(y));
+                                        return Ok(CellValue::Int(adjust_two_digit_year_i64(
+                                            y,
+                                            enable_time_adjuster,
+                                        )));
                                     }
                                 }
                             }
                             Value::Int(y) => {
-                                return Ok(CellValue::Int(if *y == 1900 { 0 } else { *y }));
+                                let base = if *y == 1900 { 0 } else { *y };
+                                return Ok(CellValue::Int(adjust_two_digit_year_i64(
+                                    base,
+                                    enable_time_adjuster,
+                                )));
                             }
                             Value::UInt(y) => {
-                                return Ok(CellValue::Int(if *y == 1900 { 0 } else { *y as i64 }));
+                                let base = if *y == 1900 { 0 } else { *y as i64 };
+                                return Ok(CellValue::Int(adjust_two_digit_year_i64(
+                                    base,
+                                    enable_time_adjuster,
+                                )));
                             }
                             _ => {}
                         }
@@ -388,7 +408,11 @@ pub fn binlog_value_to_cell(
                     _ => {}
                 }
             }
-            Ok(mysql_value_to_cell(Some(v), col_schema))
+            Ok(mysql_value_to_cell_with_opts(
+                Some(v),
+                col_schema,
+                enable_time_adjuster,
+            ))
         }
         BinlogValue::Jsonb(jb) => {
             let jv = jsonb_to_serde_value(jb).map_err(|e| {

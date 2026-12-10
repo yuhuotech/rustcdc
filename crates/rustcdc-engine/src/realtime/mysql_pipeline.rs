@@ -291,15 +291,37 @@ pub(super) async fn run_mysql_realtime_pipeline(
         matched_tables.len(),
         table_estimates.len()
     );
+    let total_estimated_rows: u64 = matched_tables
+        .iter()
+        .filter_map(|(sdb, stbl)| {
+            table_estimates.get(&(sdb.to_ascii_lowercase(), stbl.to_ascii_lowercase()))
+        })
+        .map(|e| e.estimated_rows)
+        .sum();
     if let Some(api) = control_plane {
         api.report_log_line(
             task_id,
             run_id,
             fencing_token,
             "INFO",
-            format!("实时任务发现 {} 张匹配源表，准备初始化目标表结构", matched_tables.len()),
+            format!(
+                "实时任务发现 {} 张匹配源表（估算总行数 {}），准备初始化目标表结构",
+                matched_tables.len(),
+                total_estimated_rows
+            ),
         )
         .await;
+        if !matched_tables.is_empty() && total_estimated_rows == 0 {
+            let warn_msg = format!(
+                "警告：源数据源（{}:{}）下匹配到的 {} 张表估算总行数为 0（全为空表），若为存量业务库同步/切流请重点核对源数据源实例与库名是否配置正确",
+                source_ds.host,
+                source_ds.port,
+                matched_tables.len()
+            );
+            warn!("task={}: {}", task_id, warn_msg);
+            api.report_log_line(task_id, run_id, fencing_token, "WARN", warn_msg)
+                .await;
+        }
     }
 
     // Immediately transition task out of `starting` once source tables are discovered
@@ -381,12 +403,17 @@ pub(super) async fn run_mysql_realtime_pipeline(
         Option<BinlogPosition>,
     )> = Vec::with_capacity(total_matched);
     let mut has_legacy_missing_schema = false;
-    let (global_binlog_pos, is_resumed_incremental) = {
+    let (global_binlog_pos, is_resumed_incremental, skipped_new_tables_on_resume) = {
         let cp = checkpoint.lock().await;
         let has_global_offset = cp.binlog.is_some();
         let resumed_inc = is_resumed_incremental_checkpoint(&cp);
+        let mut skipped_new: Vec<String> = Vec::new();
         for (sdb, stbl) in &matched_tables {
             let key = CheckpointState::table_key(sdb, stbl);
+            if resumed_inc && !adv.newly_added_table_enabled && !cp.tables.contains_key(&key) {
+                skipped_new.push(key);
+                continue;
+            }
             let lkey = table_lookup_key(sdb, stbl);
             let (saved_src_schema, legacy_missing_schema, table_pos) = match cp.tables.get(&key) {
                 Some(t) if !t.source_columns.is_empty() => (
@@ -418,8 +445,40 @@ pub(super) async fn run_mysql_realtime_pipeline(
                 table_pos,
             ));
         }
-        (cp.binlog.clone(), resumed_inc)
+        (cp.binlog.clone(), resumed_inc, skipped_new)
     };
+    let total_matched = prep_inputs.len();
+    if !skipped_new_tables_on_resume.is_empty() {
+        let sample = if skipped_new_tables_on_resume.len() <= 5 {
+            skipped_new_tables_on_resume.join(", ")
+        } else {
+            format!(
+                "{} 等 {} 张表",
+                skipped_new_tables_on_resume[..5].join(", "),
+                skipped_new_tables_on_resume.len()
+            )
+        };
+        info!(
+            "Resumed task={} skipped {} newly matched table(s) because scan.newly-added-table.enabled=false: {}",
+            task_id,
+            skipped_new_tables_on_resume.len(),
+            sample
+        );
+        if let Some(api) = control_plane {
+            api.report_log_line(
+                task_id,
+                run_id,
+                fencing_token,
+                "INFO",
+                format!(
+                    "由于 scan.newly-added-table.enabled=false，暂停恢复时已忽略 {} 张新增表：{}",
+                    skipped_new_tables_on_resume.len(),
+                    sample
+                ),
+            )
+            .await;
+        }
+    }
     let live_master_pos_for_repair =
         if has_legacy_missing_schema && !adv.allow_legacy_schema_fallback {
             src_mysql.read_master_status().await.ok()
@@ -654,10 +713,15 @@ pub(super) async fn run_mysql_realtime_pipeline(
             last_init_report.elapsed() >= Duration::from_secs(5) || ready_count == total_matched
         };
         if newly_scheduled_full_on_inc {
-            info!(
-                "Resumed IncrementalOnly task={} detected newly added table {}.{}; scheduling background full snapshot + incremental catch-up",
-                task_id, sdb, stbl
+            let msg = format!(
+                "暂停恢复阶段感知到新增匹配表 {}.{}（scan.newly-added-table.enabled=true），已排入后台无锁快照 + 增量追平",
+                sdb, stbl
             );
+            info!("task={}: {}", task_id, msg);
+            if let Some(api) = control_plane {
+                api.report_log_line(task_id, run_id, fencing_token, "INFO", msg)
+                    .await;
+            }
         }
         if should_report_init {
             last_init_report = Instant::now();

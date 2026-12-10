@@ -268,6 +268,9 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
         let mut consumer =
             MysqlBinlogConsumer::new(source_ds.clone(), base_server_id, start_pos, use_gtid)
                 .with_heartbeat_interval_ms(adv.heartbeat_interval_ms)
+                .with_connect_timeout_secs(adv.connect_timeout_secs)
+                .with_connect_max_retries(adv.connect_max_retries)
+                .with_enable_time_adjuster(adv.enable_time_adjuster)
                 .with_timezone(config.source.timezone.clone())
                 .with_min_event_ts_ms(timestamp_filter_ms)
                 .with_max_tx_buffer_bytes(adv.binlog_max_tx_bytes)
@@ -282,7 +285,11 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                         .map(|g| g.contains_key(&lkey))
                         .unwrap_or(false)
                         || matcher_for_filter.matches(db, tbl)
-                })
+                });
+        if let Some(ka_ms) = adv.connect_keep_alive_interval_ms {
+            consumer = consumer.with_connect_keep_alive_interval_ms(ka_ms);
+        }
+        let mut consumer = consumer
                 .with_before_row_predicate(move |db, tbl| {
                     let lkey = table_lookup_key(db, tbl);
                     if let Ok(g) = schemas_for_before.read() {
@@ -801,9 +808,14 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                                     target_row,
                                                     read_ts_ms,
                                                 );
+                                                let eff_queue_cap = adv_m
+                                                    .max_queue_size
+                                                    .map(|q| adv_m.sink_max_rows.min(q))
+                                                    .unwrap_or(adv_m.sink_max_rows)
+                                                    .max(1);
                                                 let bp_x10 = ((total_rows as u64)
                                                     .saturating_mul(1000)
-                                                    / (adv_m.sink_max_rows.max(1) as u64))
+                                                    / (eff_queue_cap as u64))
                                                     .min(1000);
                                                 metrics_m
                                                     .backpressure_pct_x10
@@ -914,15 +926,20 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                                     target_row,
                                                     read_ts_ms,
                                                 );
+                                            let eff_queue_cap = adv_m
+                                                .max_queue_size
+                                                .map(|q| adv_m.sink_max_rows.min(q))
+                                                .unwrap_or(adv_m.sink_max_rows)
+                                                .max(1);
                                             let bp_x10 = ((total_rows as u64).saturating_mul(1000)
-                                                / (adv_m.sink_max_rows.max(1) as u64))
+                                                / (eff_queue_cap as u64))
                                                 .min(1000);
                                             metrics_m
                                                 .backpressure_pct_x10
                                                 .store(bp_x10, Ordering::Relaxed);
-                                            if entry_len >= adv_m.sink_max_rows
+                                            if entry_len >= eff_queue_cap
                                                 || entry_bytes >= adv_m.sink_max_bytes
-                                                || total_rows >= adv_m.sink_max_rows
+                                                || total_rows >= eff_queue_cap
                                                 || total_bytes >= adv_m.sink_max_bytes
                                             {
                                                 hit_threshold = true;

@@ -5,6 +5,7 @@ use super::url_label::{
     build_probe_label, build_retry_label, redact_url_credentials, rewrite_be_url_with_base,
     sanitize_doris_label, truncate_chars,
 };
+use super::encoding::unescape_doris_delimiter;
 use super::{validate_partial_columns_homogeneous_refs, DorisStreamLoader};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -133,6 +134,9 @@ const RESERVED_STREAM_LOAD_HEADERS: &[&str] = &[
     "format",
     "read_json_by_line",
     "strip_outer_array",
+    "column_separator",
+    "line_delimiter",
+    "row_delimiter",
     "compress_type",
     "two_phase_commit",
     "columns",
@@ -373,14 +377,77 @@ impl DorisStreamLoader {
             .sum();
         let use_gzip = rows.len() >= 100 || est_bytes >= 64 * 1024;
 
-        let (raw_body, columns) = if use_gzip {
-            Self::encode_json_lines_gzip_refs_with_options(
+        let use_csv = self
+            .extra_props
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("format"))
+            .map(|(_, v)| v.trim().eq_ignore_ascii_case("csv"))
+            .unwrap_or(false);
+        let csv_col_sep_raw = self
+            .extra_props
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("column_separator"))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "\\x01".to_string());
+        let csv_row_delim_raw = self
+            .extra_props
+            .iter()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case("line_delimiter") || k.eq_ignore_ascii_case("row_delimiter")
+            })
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "\\x02".to_string());
+
+        let (raw_body, columns) = if use_csv {
+            let col_sep_bytes = unescape_doris_delimiter(&csv_col_sep_raw);
+            let row_delim_bytes = unescape_doris_delimiter(&csv_row_delim_raw);
+            let eff_col_sep = if col_sep_bytes.is_empty() {
+                vec![0x01]
+            } else {
+                col_sep_bytes
+            };
+            let eff_row_delim = if row_delim_bytes.is_empty() {
+                vec![0x02]
+            } else {
+                row_delim_bytes
+            };
+            if use_gzip {
+                Self::encode_csv_lines_gzip_refs_with_modes(
+                    rows,
+                    use_delete_sign,
+                    &eff_col_sep,
+                    &eff_row_delim,
+                    self.binary_handling_mode,
+                    self.decimal_handling_mode,
+                )?
+            } else {
+                Self::encode_csv_lines_refs_with_modes(
+                    rows,
+                    use_delete_sign,
+                    &eff_col_sep,
+                    &eff_row_delim,
+                    self.binary_handling_mode,
+                    self.decimal_handling_mode,
+                )?
+            }
+        } else if use_gzip {
+            Self::encode_json_lines_gzip_refs_with_modes(
                 rows,
                 use_delete_sign,
                 self.omit_null_fields,
+                self.binary_handling_mode,
+                self.decimal_handling_mode,
             )?
         } else {
-            Self::encode_json_lines_refs_with_options(rows, use_delete_sign, self.omit_null_fields)?
+            Self::encode_json_lines_refs_with_modes(
+                rows,
+                use_delete_sign,
+                self.omit_null_fields,
+                self.binary_handling_mode,
+                self.decimal_handling_mode,
+            )?
         };
         let bytes_sent = raw_body.len() as u64;
         let body = Bytes::from(raw_body);
@@ -417,9 +484,23 @@ impl DorisStreamLoader {
         if !group_commit_enabled {
             headers.insert("label", HeaderValue::from_str(&base_label)?);
         }
-        headers.insert("format", HeaderValue::from_static("json"));
-        headers.insert("read_json_by_line", HeaderValue::from_static("true"));
-        headers.insert("strip_outer_array", HeaderValue::from_static("false"));
+        if use_csv {
+            headers.insert("format", HeaderValue::from_static("csv"));
+            headers.insert(
+                "column_separator",
+                HeaderValue::from_bytes(csv_col_sep_raw.as_bytes())
+                    .with_context(|| format!("invalid Doris CSV column_separator: {}", csv_col_sep_raw))?,
+            );
+            headers.insert(
+                "line_delimiter",
+                HeaderValue::from_bytes(csv_row_delim_raw.as_bytes())
+                    .with_context(|| format!("invalid Doris CSV line_delimiter: {}", csv_row_delim_raw))?,
+            );
+        } else {
+            headers.insert("format", HeaderValue::from_static("json"));
+            headers.insert("read_json_by_line", HeaderValue::from_static("true"));
+            headers.insert("strip_outer_array", HeaderValue::from_static("false"));
+        }
         if use_gzip {
             headers.insert("compress_type", HeaderValue::from_static("gz"));
         }
@@ -499,7 +580,7 @@ impl DorisStreamLoader {
             bytes_sent
         );
 
-        let max_attempts = 5u32;
+        let max_attempts = self.max_retries.max(1);
         let mut backoff_secs = 2u64;
         let mut label_revision = 0u32;
 

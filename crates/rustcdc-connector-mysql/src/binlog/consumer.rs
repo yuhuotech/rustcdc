@@ -1,6 +1,6 @@
 use super::gtid::parse_gtid_set_to_sids;
 use super::raw_row::decode_rows_event_pairs;
-use super::row_convert::binlog_rows_to_events_with_tz_opts;
+use super::row_convert::binlog_rows_to_events_with_tz_and_adjuster;
 use super::tx::{
     BinlogTxAccumulator, BinlogTxAction, DEFAULT_TX_SPILL_THRESHOLD_BYTES, MAX_TX_BUFFER_BYTES,
     TX_SPILL_CHUNK_MAX_BYTES, TX_SPILL_CHUNK_MAX_ROWS,
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Computes standard IEEE 802.3 CRC32 (matching MySQL's `binlog_checksum=CRC32`).
 pub(super) fn ieee_crc32(parts: &[&[u8]]) -> u32 {
@@ -218,6 +218,10 @@ pub struct MysqlBinlogConsumer {
     position: BinlogPosition,
     use_gtid: bool,
     heartbeat_interval_ms: u64,
+    tcp_keepalive_ms: u32,
+    connect_timeout_secs: u64,
+    connect_max_retries: u32,
+    enable_time_adjuster: bool,
     timezone: String,
     table_filter: Option<TableFilterFn>,
     before_row_predicate: Option<TableFilterFn>,
@@ -243,6 +247,10 @@ impl MysqlBinlogConsumer {
             position: start_pos,
             use_gtid,
             heartbeat_interval_ms: 30_000,
+            tcp_keepalive_ms: 30_000,
+            connect_timeout_secs: 15,
+            connect_max_retries: 3,
+            enable_time_adjuster: true,
             timezone: "Asia/Shanghai".to_string(),
             table_filter: None,
             before_row_predicate: None,
@@ -260,6 +268,32 @@ impl MysqlBinlogConsumer {
         if ms >= 1000 {
             self.heartbeat_interval_ms = ms;
         }
+        self
+    }
+
+    pub fn with_connect_keep_alive_interval_ms(mut self, ms: u64) -> Self {
+        if ms >= 1000 {
+            let clamped = ms.min(300_000);
+            self.tcp_keepalive_ms = clamped as u32;
+            self.heartbeat_interval_ms = self.heartbeat_interval_ms.min(clamped);
+        }
+        self
+    }
+
+    pub fn with_enable_time_adjuster(mut self, enabled: bool) -> Self {
+        self.enable_time_adjuster = enabled;
+        self
+    }
+
+    pub fn with_connect_timeout_secs(mut self, secs: u64) -> Self {
+        if secs >= 1 {
+            self.connect_timeout_secs = secs.min(600);
+        }
+        self
+    }
+
+    pub fn with_connect_max_retries(mut self, retries: u32) -> Self {
+        self.connect_max_retries = retries.min(20);
         self
     }
 
@@ -388,21 +422,66 @@ impl MysqlBinlogConsumer {
             .tcp_port(binlog_port)
             .user(Some(self.ds.username.clone()))
             .pass(Some(self.ds.password.clone()))
-            .tcp_keepalive(Some(30_000u32))
+            .tcp_keepalive(Some(self.tcp_keepalive_ms))
             .max_allowed_packet(Some(1024 * 1024 * 1024));
         if self.ds.verify_ssl {
             opts = opts.ssl_opts(SslOpts::default());
         }
-        let mut conn = tokio::time::timeout(Duration::from_secs(20), Conn::new(opts))
+        let total_attempts = self.connect_max_retries.saturating_add(1).max(1);
+        let timeout_secs = self.connect_timeout_secs.max(1);
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut conn_opt: Option<Conn> = None;
+        for attempt in 1..=total_attempts {
+            match tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                Conn::new(opts.clone()),
+            )
             .await
-            .map_err(|_| {
-                anyhow!(
-                    "Binlog connect timed out after 20s: {}:{}",
-                    binlog_host,
-                    binlog_port
-                )
-            })?
-            .with_context(|| format!("Binlog connect failed: {}:{}", binlog_host, binlog_port))?;
+            {
+                Ok(Ok(c)) => {
+                    conn_opt = Some(c);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    let wrapped = anyhow!(
+                        "Binlog connect failed: {}:{}: {}",
+                        binlog_host,
+                        binlog_port,
+                        e
+                    );
+                    if attempt < total_attempts {
+                        let backoff_ms = (500u64 << (attempt - 1).min(4)).min(8_000);
+                        warn!(
+                            "Binlog connect attempt {}/{} failed ({}:{}); retrying in {}ms: {}",
+                            attempt, total_attempts, binlog_host, binlog_port, backoff_ms, e
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                    last_err = Some(wrapped);
+                }
+                Err(_) => {
+                    let wrapped = anyhow!(
+                        "Binlog connect timed out after {}s: {}:{}",
+                        timeout_secs,
+                        binlog_host,
+                        binlog_port
+                    );
+                    if attempt < total_attempts {
+                        let backoff_ms = (500u64 << (attempt - 1).min(4)).min(8_000);
+                        warn!(
+                            "Binlog connect attempt {}/{} timed out after {}s ({}:{}); retrying in {}ms",
+                            attempt, total_attempts, timeout_secs, binlog_host, binlog_port, backoff_ms
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                    last_err = Some(wrapped);
+                }
+            }
+        }
+        let mut conn = match conn_opt {
+            Some(c) => c,
+            None => return Err(last_err.unwrap_or_else(|| anyhow!("Binlog connect failed"))),
+        };
 
         // Ensure UTF-8 session charset & CRC32 checksum handshake on MySQL 5.7/8.0/8.4
         use mysql_async::prelude::Queryable;
@@ -794,7 +873,7 @@ impl MysqlBinlogConsumer {
                     }
                     for (before_opt, after_opt) in decoded_pairs {
                         if before_opt.is_some() || after_opt.is_some() {
-                            let records = match binlog_rows_to_events_with_tz_opts(
+                            let records = match binlog_rows_to_events_with_tz_and_adjuster(
                                 before_opt.as_ref(),
                                 before_ordinals.as_deref(),
                                 after_opt.as_ref(),
@@ -804,6 +883,7 @@ impl MysqlBinlogConsumer {
                                 effective_schema.as_ref(),
                                 &self.timezone,
                                 retain_before_row,
+                                self.enable_time_adjuster,
                             ) {
                                 Ok(r) => r,
                                 Err(err) => {

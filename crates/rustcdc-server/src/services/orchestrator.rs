@@ -836,7 +836,7 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
         }
     }
 
-    // 6. Scheduled reconciliation (reconcile.schedule_cron) for active realtime tasks
+    // 6. Scheduled reconciliation (reconcile.schedule_cron OR reconcile.schedule_interval_mins) for active realtime tasks
     if tick_count % 6 == 0 {
         let rt_tasks = db
             .fetch_all(
@@ -852,15 +852,19 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
             let cfg = t.get_json("config_json");
             let rec = cfg.get("reconcile").unwrap_or(&Value::Null);
             let enabled = rec.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-            let Some(cron_expr) = rec
+            if !enabled {
+                continue;
+            }
+            let cron_expr = rec
                 .get("schedule_cron")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if !enabled {
+                .filter(|s| !s.is_empty());
+            let interval_mins = rec
+                .get("schedule_interval_mins")
+                .and_then(|v| v.as_u64())
+                .filter(|&m| (5..=10_080).contains(&m));
+            if cron_expr.is_none() && interval_mins.is_none() {
                 continue;
             }
             // Skip if a reconcile job is already running
@@ -884,34 +888,43 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
                 .flatten()
                 .and_then(|r| r.get_opt_str("started_at").ok().flatten())
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|| Utc::now() - chrono::Duration::hours(24));
+                .map(|d| d.with_timezone(&Utc));
 
-            let sched_val = json!({ "schedule_type": "periodic", "cron_expression": cron_expr });
-            if let Ok(Some(due_at)) = compute_next_run_at(&sched_val, last_started) {
-                if due_at <= Utc::now() {
-                    let mode = rec
-                        .get("mode")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("row_count");
-                    if let Ok(jid) = db
-                        .insert_returning_id(
-                            "INSERT INTO sync_reconcile_jobs (task_id, trigger_type, mode, status, started_at) VALUES (?, 'scheduled', ?, 'running', ?)",
-                            vec![tid.into(), mode.into(), now.clone().into()],
-                        )
-                        .await
-                    {
-                        let _ = enqueue_command(
-                            db,
-                            nid,
-                            Some(tid),
-                            None,
-                            "reconcile",
-                            json!({ "reconcile_job_id": jid, "mode": mode }),
-                            None,
-                        )
-                        .await;
-                    }
+            let is_due = if let Some(expr) = cron_expr {
+                let base = last_started.unwrap_or_else(|| Utc::now() - chrono::Duration::hours(24));
+                let sched_val = json!({ "schedule_type": "periodic", "cron_expression": expr });
+                matches!(compute_next_run_at(&sched_val, base), Ok(Some(due_at)) if due_at <= Utc::now())
+            } else if let Some(mins) = interval_mins {
+                match last_started {
+                    None => true,
+                    Some(ts) => ts + chrono::Duration::minutes(mins as i64) <= Utc::now(),
+                }
+            } else {
+                false
+            };
+
+            if is_due {
+                let mode = rec
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("row_count");
+                if let Ok(jid) = db
+                    .insert_returning_id(
+                        "INSERT INTO sync_reconcile_jobs (task_id, trigger_type, mode, status, started_at) VALUES (?, 'scheduled', ?, 'running', ?)",
+                        vec![tid.into(), mode.into(), now.clone().into()],
+                    )
+                    .await
+                {
+                    let _ = enqueue_command(
+                        db,
+                        nid,
+                        Some(tid),
+                        None,
+                        "reconcile",
+                        json!({ "reconcile_job_id": jid, "mode": mode }),
+                        None,
+                    )
+                    .await;
                 }
             }
         }

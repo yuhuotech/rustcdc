@@ -257,6 +257,11 @@ pub struct MysqlClient {
     tz_offset_fallback: String,
     iana_tz_unsupported: Arc<AtomicBool>,
     query_timeout_secs: u64,
+    connect_timeout_secs: u64,
+    connect_max_retries: u32,
+    tcp_keepalive_ms: u32,
+    enable_time_adjuster: bool,
+    even_dist_upper_bound: f64,
     ensured_databases: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
@@ -313,13 +318,17 @@ impl MysqlClient {
             adv.foreign_key_checks,
             &adv.session_sqls,
         );
+        let tcp_keepalive_ms = adv
+            .connect_keep_alive_interval_ms
+            .unwrap_or(30_000)
+            .clamp(1_000, 300_000) as u32;
         let mut builder = OptsBuilder::default()
             .ip_or_hostname(ds.host.clone())
             .tcp_port(ds.port)
             .user(Some(ds.username.clone()))
             .pass(Some(ds.password.clone()))
             .client_found_rows(true)
-            .tcp_keepalive(Some(30_000u32))
+            .tcp_keepalive(Some(tcp_keepalive_ms))
             .max_allowed_packet(Some(128 * 1024 * 1024))
             .init(init_sqls)
             .pool_opts(pool_opts);
@@ -339,8 +348,21 @@ impl MysqlClient {
             tz_offset_fallback,
             iana_tz_unsupported: Arc::new(AtomicBool::new(false)),
             query_timeout_secs: adv.query_timeout_secs,
+            connect_timeout_secs: adv.connect_timeout_secs.clamp(1, 600),
+            connect_max_retries: adv.connect_max_retries.min(20),
+            tcp_keepalive_ms,
+            enable_time_adjuster: adv.enable_time_adjuster,
+            even_dist_upper_bound: adv.split_key_even_distribution_factor_upper_bound.max(1.0),
             ensured_databases: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
+    }
+
+    pub fn enable_time_adjuster(&self) -> bool {
+        self.enable_time_adjuster
+    }
+
+    pub fn even_dist_upper_bound(&self) -> f64 {
+        self.even_dist_upper_bound
     }
 
     async fn apply_session_timezone(&self, conn: &mut Conn) {
@@ -391,27 +413,67 @@ impl MysqlClient {
             .user(Some(self.ds.username.clone()))
             .pass(Some(self.ds.password.clone()))
             .client_found_rows(true)
-            .tcp_keepalive(Some(30_000u32))
+            .tcp_keepalive(Some(self.tcp_keepalive_ms))
             .max_allowed_packet(Some(128 * 1024 * 1024))
             .init(init_sqls);
         if self.ds.verify_ssl {
             builder = builder.ssl_opts(SslOpts::default());
         }
-        let mut conn = tokio::time::timeout(Duration::from_secs(20), Conn::new(builder))
+        let total_attempts = self.connect_max_retries.saturating_add(1).max(1);
+        let timeout_secs = self.connect_timeout_secs.max(1);
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut conn_opt: Option<Conn> = None;
+        for attempt in 1..=total_attempts {
+            match tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                Conn::new(builder.clone()),
+            )
             .await
-            .map_err(|_| {
-                anyhow!(
-                    "MySQL dedicated connect timed out after 20s: {}:{}",
-                    self.ds.host,
-                    self.ds.port
-                )
-            })?
-            .with_context(|| {
-                format!(
-                    "MySQL dedicated connect failed: {}:{}",
-                    self.ds.host, self.ds.port
-                )
-            })?;
+            {
+                Ok(Ok(c)) => {
+                    conn_opt = Some(c);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    let wrapped = anyhow!(
+                        "MySQL dedicated connect failed: {}:{}: {}",
+                        self.ds.host,
+                        self.ds.port,
+                        e
+                    );
+                    if attempt < total_attempts {
+                        let backoff_ms = (500u64 << (attempt - 1).min(4)).min(8_000);
+                        warn!(
+                            "MySQL dedicated connect attempt {}/{} failed ({}:{}); retrying in {}ms: {}",
+                            attempt, total_attempts, self.ds.host, self.ds.port, backoff_ms, e
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                    last_err = Some(wrapped);
+                }
+                Err(_) => {
+                    let wrapped = anyhow!(
+                        "MySQL dedicated connect timed out after {}s: {}:{}",
+                        timeout_secs,
+                        self.ds.host,
+                        self.ds.port
+                    );
+                    if attempt < total_attempts {
+                        let backoff_ms = (500u64 << (attempt - 1).min(4)).min(8_000);
+                        warn!(
+                            "MySQL dedicated connect attempt {}/{} timed out after {}s ({}:{}); retrying in {}ms",
+                            attempt, total_attempts, timeout_secs, self.ds.host, self.ds.port, backoff_ms
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                    last_err = Some(wrapped);
+                }
+            }
+        }
+        let mut conn = match conn_opt {
+            Some(c) => c,
+            None => return Err(last_err.unwrap_or_else(|| anyhow!("MySQL dedicated connect failed"))),
+        };
         self.apply_session_timezone(&mut conn).await;
         if self.query_timeout_secs > 0 && self.query_timeout_secs <= 86_400 {
             let ms = self.query_timeout_secs.saturating_mul(1000);
@@ -1095,7 +1157,63 @@ fn normalize_mysql_time_str(raw: &str) -> String {
     }
 }
 
+/// Debezium-compatible 2-digit year adjuster (`debezium.enable.time.adjuster`).
+/// When `enabled == true` (default): maps 2-digit years `1..=69` -> `2000 + y` (e.g. `0002` -> `2002`)
+/// and `70..=99` -> `1900 + y` (e.g. `85` -> `1985`), leaving `0` (`0000`) untouched.
+/// When `enabled == false`: keeps the raw database year untouched.
+pub fn adjust_two_digit_year(y: u16, enabled: bool) -> u16 {
+    if !enabled {
+        return y;
+    }
+    if (1..=69).contains(&y) {
+        y + 2000
+    } else if (70..=99).contains(&y) {
+        y + 1900
+    } else {
+        y
+    }
+}
+
+pub fn adjust_two_digit_year_i64(y: i64, enabled: bool) -> i64 {
+    if !enabled {
+        return y;
+    }
+    if (1..=69).contains(&y) {
+        y + 2000
+    } else if (70..=99).contains(&y) {
+        y + 1900
+    } else {
+        y
+    }
+}
+
+/// Adjusts a leading 4-digit year in a MySQL `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` text string when
+/// `debezium.enable.time.adjuster=true` and year is in `1..=99` (e.g. `0002-05-01` -> `2002-05-01`).
+pub fn adjust_temporal_string_year(s: &str, enabled: bool) -> String {
+    if !enabled || s.len() < 10 {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] == b'-' && bytes[7] == b'-' {
+        if let Ok(y) = s[..4].parse::<u16>() {
+            let adj = adjust_two_digit_year(y, true);
+            if adj != y {
+                return format!("{:04}{}", adj, &s[4..]);
+            }
+        }
+    }
+    s.to_string()
+}
+
 pub fn mysql_value_to_cell(v: Option<&Value>, col_schema: Option<&ColumnSchema>) -> CellValue {
+    mysql_value_to_cell_with_opts(v, col_schema, true)
+}
+
+pub fn mysql_value_to_cell_with_opts(
+    v: Option<&Value>,
+    col_schema: Option<&ColumnSchema>,
+    enable_time_adjuster: bool,
+) -> CellValue {
     match v {
         None | Some(Value::NULL) => CellValue::Null,
         Some(Value::Int(i)) => CellValue::Int(*i),
@@ -1135,7 +1253,18 @@ pub fn mysql_value_to_cell(v: Option<&Value>, col_schema: Option<&ColumnSchema>)
                     | "geomcollection" => {
                         return CellValue::Bytes(b.clone());
                     }
-                    "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "year" => {
+                    "year" => {
+                        if let Ok(s) = std::str::from_utf8(b) {
+                            let trimmed = s.trim();
+                            if let Ok(i) = trimmed.parse::<i64>() {
+                                return CellValue::Int(adjust_two_digit_year_i64(
+                                    i,
+                                    enable_time_adjuster,
+                                ));
+                            }
+                        }
+                    }
+                    "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
                         if let Ok(s) = std::str::from_utf8(b) {
                             let trimmed = s.trim();
                             if cs.is_unsigned {
@@ -1174,7 +1303,10 @@ pub fn mysql_value_to_cell(v: Option<&Value>, col_schema: Option<&ColumnSchema>)
                             if is_zero_date_str(s) {
                                 return zero_date_cell(col_schema, cs.data_type == "date");
                             }
-                            return CellValue::String(s.to_string());
+                            return CellValue::String(adjust_temporal_string_year(
+                                s,
+                                enable_time_adjuster,
+                            ));
                         }
                     }
                     "time" => {
@@ -1198,17 +1330,18 @@ pub fn mysql_value_to_cell(v: Option<&Value>, col_schema: Option<&ColumnSchema>)
             if *y == 0 || *m == 0 || *d == 0 {
                 return zero_date_cell(col_schema, is_date_only);
             }
+            let eff_y = adjust_two_digit_year(*y, enable_time_adjuster);
             if is_date_only {
-                CellValue::String(format!("{:04}-{:02}-{:02}", y, m, d))
+                CellValue::String(format!("{:04}-{:02}-{:02}", eff_y, m, d))
             } else if *us == 0 {
                 CellValue::String(format!(
                     "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                    y, m, d, hh, mm, ss
+                    eff_y, m, d, hh, mm, ss
                 ))
             } else {
                 CellValue::String(format!(
                     "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-                    y, m, d, hh, mm, ss, us
+                    eff_y, m, d, hh, mm, ss, us
                 ))
             }
         }
@@ -1497,5 +1630,43 @@ mod tests {
         let (iana_bad, off_bad) = resolve_mysql_tz_candidates("Not/A_Zone");
         assert_eq!(iana_bad, None);
         assert_eq!(off_bad, "+08:00");
+    }
+
+    #[test]
+    fn time_adjuster_toggle_controls_two_digit_year_mapping() {
+        let year_col = ColumnSchema::from_raw_type("yr", "year");
+        let date_col = ColumnSchema::from_raw_type("dt", "date");
+
+        // Enabled (default): 0002 -> 2002, 85 -> 1985, 0 -> 0
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Bytes(b"0002".to_vec())), Some(&year_col), true),
+            CellValue::Int(2002)
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Bytes(b"85".to_vec())), Some(&year_col), true),
+            CellValue::Int(1985)
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Date(2, 5, 1, 0, 0, 0, 0)), Some(&date_col), true),
+            CellValue::String("2002-05-01".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Bytes(b"0002-05-01".to_vec())), Some(&date_col), true),
+            CellValue::String("2002-05-01".into())
+        );
+
+        // Disabled (`debezium.enable.time.adjuster=false`): preserve raw database year
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Bytes(b"0002".to_vec())), Some(&year_col), false),
+            CellValue::Int(2)
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Date(2, 5, 1, 0, 0, 0, 0)), Some(&date_col), false),
+            CellValue::String("0002-05-01".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Bytes(b"0002-05-01".to_vec())), Some(&date_col), false),
+            CellValue::String("0002-05-01".into())
+        );
     }
 }

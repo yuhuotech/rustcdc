@@ -746,13 +746,31 @@ pub(super) fn build_realtime_reconcile_pairs(
             } else {
                 None
             };
+            let combine_where = |a: Option<String>, b: Option<&str>| -> Option<String> {
+                let pa = a.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                let pb = b.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                match (pa, pb) {
+                    (Some(x), Some(y)) => Some(format!("({}) AND ({})", x, y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(y),
+                    (None, None) => None,
+                }
+            };
+            let source_where = combine_where(
+                m.override_cfg.as_ref().and_then(|o| o.where_filter.clone()),
+                config.reconcile.source_filter.as_deref(),
+            );
+            let final_target_where = combine_where(
+                target_where_clause,
+                config.reconcile.target_filter.as_deref(),
+            );
             ReconcileTablePair {
                 source_db: m.source_db.clone(),
                 source_table: m.source_table.clone(),
                 target_db: m.target_db.clone(),
                 target_table: m.target_table.clone(),
-                where_clause: m.override_cfg.as_ref().and_then(|o| o.where_filter.clone()),
-                target_where_clause,
+                where_clause: source_where,
+                target_where_clause: final_target_where,
                 primary_keys: pks,
                 mode_override: rec_ov.and_then(|ov| ov.mode),
             }

@@ -3,6 +3,7 @@ import {
   CheckOutlined,
   CopyOutlined,
   DeleteOutlined,
+  DownOutlined,
   DownloadOutlined,
   EllipsisOutlined,
   LockOutlined,
@@ -520,8 +521,12 @@ export const RealtimePage: React.FC = () => {
     if (pickerNs && srcTables.length > 0) {
       return srcTables.slice(0, 50).map((t) => [pickerNs, t]);
     }
-    if (vals.source_db && vals.table_regex && !vals.table_regex.includes("*")) {
-      return [[vals.source_db, vals.table_regex]];
+    const rules = Array.isArray(vals.database_rules) ? vals.database_rules : [];
+    const firstLiteral = rules.find(
+      (r: any) => r?.database?.trim() && r?.table_regex?.trim() && !String(r.table_regex).includes("*"),
+    );
+    if (firstLiteral) {
+      return [[String(firstLiteral.database).trim(), String(firstLiteral.table_regex).trim()]];
     }
     return [];
   };
@@ -599,9 +604,7 @@ export const RealtimePage: React.FC = () => {
       resource_group_id: resourceGroups[0]?.id,
       extra_data_source_ids: [],
       scope_mode: "selected_databases",
-      source_db: "",
-      table_regex: ".*",
-      exclude_table_regex: "",
+      database_rules: [{ database: "", table_regex: ".*", exclude_table_regex: "" }],
       filtered_ops: [],
       read_mode: "full_and_incremental",
       startup_mode: "initial",
@@ -633,10 +636,15 @@ export const RealtimePage: React.FC = () => {
       reconcile_enabled: false,
       reconcile_mode: "row_count",
       reconcile_schedule_cron: "",
+      reconcile_schedule_interval_mins: null,
+      reconcile_source_filter: "",
+      reconcile_target_filter: "",
       reconcile_lag_tolerance_secs: 120,
       reconcile_max_concurrency: 2,
       alert_rule_ids: [],
       write_error_policy: "restart",
+      column_not_match_policy: "stop",
+      max_dirty_rows: 0,
       checkpoint_interval_secs: 10,
       max_restart_attempts: -1,
       lag_alert_threshold_secs: 600,
@@ -655,7 +663,6 @@ export const RealtimePage: React.FC = () => {
     setSrcTables([]);
     setPreviewItems([]);
     const c = task.config || {};
-    const rule = c.source?.database_rules?.[0] || {};
     const dp = c.runtime?.ddl_policy || {};
     const sm = c.target?.system_metadata || {};
     const rec = c.reconcile || {};
@@ -707,12 +714,14 @@ export const RealtimePage: React.FC = () => {
       target_ds_id: task.target_ds_id,
       resource_group_id: task.resource_group_id,
       scope_mode: c.source?.scope_mode || "selected_databases",
-      source_db:
+      database_rules:
         Array.isArray(c.source?.database_rules) && c.source.database_rules.length > 0
-          ? c.source.database_rules.map((r: any) => r.database).filter(Boolean).join(",")
-          : rule.database || "",
-      table_regex: rule.table_regex || ".*",
-      exclude_table_regex: rule.exclude_table_regex || "",
+          ? c.source.database_rules.map((r: any) => ({
+              database: r.database || "",
+              table_regex: r.table_regex || ".*",
+              exclude_table_regex: r.exclude_table_regex || "",
+            }))
+          : [{ database: "", table_regex: ".*", exclude_table_regex: "" }],
       filtered_ops: c.source?.filtered_ops || [],
       read_mode: c.source?.read_mode || "full_and_incremental",
       startup_mode: c.source?.startup_position?.mode || "initial",
@@ -752,10 +761,15 @@ export const RealtimePage: React.FC = () => {
       reconcile_enabled: Boolean(rec.enabled),
       reconcile_mode: rec.mode || "row_count",
       reconcile_schedule_cron: rec.schedule_cron || "",
+      reconcile_schedule_interval_mins: rec.schedule_interval_mins ?? null,
+      reconcile_source_filter: rec.source_filter || "",
+      reconcile_target_filter: rec.target_filter || "",
       reconcile_lag_tolerance_secs: rec.lag_tolerance_secs ?? 120,
       reconcile_max_concurrency: rec.max_concurrency ?? 2,
       alert_rule_ids: Array.isArray(task.alert_rule_ids) ? task.alert_rule_ids : [],
       write_error_policy: c.runtime?.write_error_policy || "restart",
+      column_not_match_policy: c.runtime?.column_not_match_policy || "stop",
+      max_dirty_rows: c.runtime?.max_dirty_rows ?? 0,
       checkpoint_interval_secs: c.runtime?.checkpoint_interval_secs ?? 10,
       max_restart_attempts: c.runtime?.max_restart_attempts ?? -1,
       lag_alert_threshold_secs: c.runtime?.lag_alert_threshold_secs ?? 600,
@@ -789,16 +803,18 @@ export const RealtimePage: React.FC = () => {
         extra_data_source_ids: vals.task_type === "sharding" ? vals.extra_data_source_ids || [] : [],
         scope_mode: scopeMode,
         database_rules:
-          scopeMode === "selected_databases" && vals.source_db
-            ? String(vals.source_db)
-                .split(",")
-                .map((s) => s.trim())
-                .filter(Boolean)
-                .map((dbName) => ({
-                  database: dbName,
-                  table_regex: vals.table_regex || ".*",
-                  exclude_table_regex: vals.exclude_table_regex || null,
-                }))
+          scopeMode === "selected_databases"
+            ? (Array.isArray(vals.database_rules) ? vals.database_rules : []).flatMap((r: any) =>
+                String(r?.database || "")
+                  .split(",")
+                  .map((s: string) => s.trim())
+                  .filter(Boolean)
+                  .map((dbName: string) => ({
+                    database: dbName,
+                    table_regex: String(r?.table_regex || "").trim() || ".*",
+                    exclude_table_regex: String(r?.exclude_table_regex || "").trim() || null,
+                  })),
+              )
             : [],
         selected_tables:
           scopeMode === "selected_tables"
@@ -828,6 +844,13 @@ export const RealtimePage: React.FC = () => {
         enabled: Boolean(vals.reconcile_enabled),
         mode: vals.reconcile_mode || "row_count",
         schedule_cron: vals.reconcile_schedule_cron?.trim() || null,
+        schedule_interval_mins:
+          vals.reconcile_schedule_interval_mins != null &&
+          Number(vals.reconcile_schedule_interval_mins) > 0
+            ? Number(vals.reconcile_schedule_interval_mins)
+            : null,
+        source_filter: vals.reconcile_source_filter?.trim() || null,
+        target_filter: vals.reconcile_target_filter?.trim() || null,
         lag_tolerance_secs: vals.reconcile_lag_tolerance_secs ?? 120,
         max_concurrency: vals.reconcile_max_concurrency ?? 2,
         table_overrides: [],
@@ -846,6 +869,8 @@ export const RealtimePage: React.FC = () => {
         },
         checkpoint_interval_secs: vals.checkpoint_interval_secs ?? 10,
         write_error_policy: vals.write_error_policy || "restart",
+        column_not_match_policy: vals.column_not_match_policy || "stop",
+        max_dirty_rows: Number(vals.max_dirty_rows || 0),
         max_restart_attempts: vals.max_restart_attempts ?? -1,
         lag_alert_threshold_secs: vals.lag_alert_threshold_secs ?? 600,
         ddl_policy: {
@@ -1075,24 +1100,83 @@ export const RealtimePage: React.FC = () => {
             </span>
           </div>
           <div className="rt-filter-right">
-            <Tooltip
-              title={
-                selectedMergeIds.length >= 2
-                  ? `合并已选的 ${selectedMergeIds.length} 个同源同目标实时任务为 1 个草稿`
-                  : "勾选 2 个及以上「同源数据源 + 同目标数据源」实时任务即可合并（也可点击下方可合并分组一键全选）"
-              }
-            >
-              <Button
-                size="small"
-                icon={<MergeCellsOutlined />}
-                disabled={selectedMergeIds.length < 2}
-                type={selectedMergeIds.length >= 2 ? "primary" : "default"}
-                ghost={selectedMergeIds.length >= 2}
-                onClick={() => setMergeModalOpen(true)}
+            {mergeableGroups.length > 0 && (
+              <Dropdown
+                trigger={["click"]}
+                placement="bottomRight"
+                menu={{
+                  items: mergeableGroups.map((g) => {
+                    const groupIds = g.tasks.map((x) => x.id);
+                    const isGroupSelected =
+                      selectedMergeIds.length === groupIds.length &&
+                      groupIds.every((id) => selectedMergeIds.includes(id));
+                    return {
+                      key: g.key,
+                      label: (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 14,
+                            minWidth: 240,
+                          }}
+                        >
+                          <span style={{ fontWeight: isGroupSelected ? 600 : 400 }}>
+                            {isGroupSelected ? "✓ " : ""}
+                            {g.sourceDsName} → {g.targetDsName}
+                          </span>
+                          <Space size={4}>
+                            <Tag style={{ margin: 0, fontSize: 11 }}>
+                              {g.scopeMode === "selected_tables" ? "指定表" : "按库正则"}
+                            </Tag>
+                            <Tag color="blue" style={{ margin: 0, fontSize: 11 }}>
+                              {g.tasks.length} 个
+                            </Tag>
+                          </Space>
+                        </div>
+                      ),
+                      onClick: () => {
+                        setSelectedMergeIds(isGroupSelected ? [] : groupIds);
+                      },
+                    };
+                  }),
+                }}
               >
-                合并任务{selectedMergeIds.length > 0 ? ` (${selectedMergeIds.length})` : ""}
-              </Button>
-            </Tooltip>
+                <Button size="small" icon={<MergeCellsOutlined />}>
+                  可合并分组 ({mergeableGroups.length}) <DownOutlined style={{ fontSize: 10 }} />
+                </Button>
+              </Dropdown>
+            )}
+            {selectedMergeIds.length > 0 && (
+              <>
+                <Button
+                  size="small"
+                  type="link"
+                  style={{ padding: "0 4px", fontSize: 12 }}
+                  onClick={() => setSelectedMergeIds([])}
+                >
+                  清空
+                </Button>
+                <Tooltip
+                  title={
+                    selectedMergeIds.length >= 2
+                      ? `合并已选的 ${selectedMergeIds.length} 个同源同目标实时任务为 1 个草稿`
+                      : "至少勾选 2 个同源同目标任务即可合并"
+                  }
+                >
+                  <Button
+                    size="small"
+                    icon={<MergeCellsOutlined />}
+                    disabled={selectedMergeIds.length < 2}
+                    type="primary"
+                    onClick={() => setMergeModalOpen(true)}
+                  >
+                    合并任务 ({selectedMergeIds.length})
+                  </Button>
+                </Tooltip>
+              </>
+            )}
             <Button size="small" icon={<ReloadOutlined />} onClick={loadAll} loading={loading}>
               {t("common.refresh")}
             </Button>
@@ -1107,74 +1191,6 @@ export const RealtimePage: React.FC = () => {
             </Button>
           </div>
         </div>
-        {(mergeableGroups.length > 0 || selectedMergeIds.length > 0) && (
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              padding: "8px 10px",
-              marginBottom: 10,
-              borderRadius: 6,
-              background: "var(--rcdc-surface-subtle, rgba(22, 119, 255, 0.04))",
-              border: "1px solid var(--rcdc-border, rgba(22, 119, 255, 0.16))",
-              fontSize: 12,
-            }}
-          >
-            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-              <MergeCellsOutlined style={{ color: "#1677ff" }} />
-              <span style={{ fontWeight: 500 }}>
-                可合并分组（{mergeableGroups.length} 组同源同目标任务，点击一键勾选）：
-              </span>
-              {mergeableGroups.map((g) => {
-                const groupIds = g.tasks.map((x) => x.id);
-                const isGroupSelected =
-                  selectedMergeIds.length === groupIds.length &&
-                  groupIds.every((id) => selectedMergeIds.includes(id));
-                return (
-                  <Tag
-                    key={g.key}
-                    color={isGroupSelected ? "blue" : "default"}
-                    style={{ cursor: "pointer", marginRight: 0 }}
-                    onClick={() => {
-                      if (isGroupSelected) {
-                        setSelectedMergeIds([]);
-                      } else {
-                        setSelectedMergeIds(groupIds);
-                      }
-                    }}
-                  >
-                    {g.sourceDsName} → {g.targetDsName} ·{" "}
-                    {g.scopeMode === "selected_tables" ? "指定表" : "按库正则"}（{g.tasks.length}{" "}
-                    个任务）
-                  </Tag>
-                );
-              })}
-            </div>
-            {selectedMergeIds.length > 0 && (
-              <Space size={6}>
-                <span style={{ color: "var(--rcdc-text-muted)" }}>
-                  已选 {selectedMergeIds.length} 个任务
-                </span>
-                {selectedMergeIds.length >= 2 && (
-                  <Button
-                    size="small"
-                    type="primary"
-                    icon={<MergeCellsOutlined />}
-                    onClick={() => setMergeModalOpen(true)}
-                  >
-                    去合并
-                  </Button>
-                )}
-                <Button size="small" type="link" onClick={() => setSelectedMergeIds([])}>
-                  清空选择
-                </Button>
-              </Space>
-            )}
-          </div>
-        )}
         <Table
           className="rt-list-table"
           rowKey="id"

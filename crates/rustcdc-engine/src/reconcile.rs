@@ -347,6 +347,40 @@ pub async fn run_reconciliation_full_with_tz(
     })
 }
 
+fn validate_reconcile_where_clause(raw: Option<&str>, side: &str) -> Result<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.contains(';') || s.contains("--") || s.contains("/*") || s.contains("*/") {
+        return Err(anyhow!(
+            "非法的{}对账过滤条件：禁止包含分号或 SQL 注释",
+            side
+        ));
+    }
+    let upper = s.to_ascii_uppercase();
+    for forbidden in [
+        " DROP ",
+        " DELETE ",
+        " TRUNCATE ",
+        " ALTER ",
+        " UPDATE ",
+        " INSERT ",
+        " CREATE ",
+        " GRANT ",
+        " INTO OUTFILE",
+        " LOAD_FILE",
+    ] {
+        if format!(" {} ", upper).contains(forbidden) {
+            return Err(anyhow!(
+                "非法的{}对账过滤条件：禁止包含写操作或高危 SQL 关键字 ({})",
+                side,
+                forbidden.trim()
+            ));
+        }
+    }
+    Ok(Some(s.to_string()))
+}
+
 async fn reconcile_single_pair(
     src_client: &ReconcileClient,
     tgt_client: &ReconcileClient,
@@ -358,14 +392,44 @@ async fn reconcile_single_pair(
         return reconcile_metadata_pair(src_client, tgt_client, pair, mode).await;
     }
 
+    let make_err_res = |err_msg: String| ReconcileTableResult {
+        source_db: pair.source_db.clone(),
+        source_table: pair.source_table.clone(),
+        target_db: pair.target_db.clone(),
+        target_table: pair.target_table.clone(),
+        source_count: 0,
+        target_count: 0,
+        diff_count: 0,
+        matched: false,
+        checksum_source: None,
+        checksum_target: None,
+        sample_diff_keys: vec![],
+        extra_target_keys: vec![],
+        schema_diffs: vec![],
+        index_diffs: vec![],
+        compared_columns: vec![],
+        skipped_columns: vec![],
+        error: Some(err_msg),
+    };
+
+    let validated_src_where = match validate_reconcile_where_clause(pair.where_clause.as_deref(), "源端") {
+        Ok(w) => w,
+        Err(e) => return make_err_res(e.to_string()),
+    };
+    let validated_tgt_where =
+        match validate_reconcile_where_clause(pair.target_where_clause.as_deref(), "目标端") {
+            Ok(w) => w,
+            Err(e) => return make_err_res(e.to_string()),
+        };
+
     let src_cnt_res = src_client
-        .count_rows(&pair.source_db, &pair.source_table, pair.where_clause.as_deref())
+        .count_rows(&pair.source_db, &pair.source_table, validated_src_where.as_deref())
         .await;
     let tgt_cnt_res = tgt_client
         .count_rows(
             &pair.target_db,
             &pair.target_table,
-            pair.target_where_clause.as_deref(),
+            validated_tgt_where.as_deref(),
         )
         .await;
 
@@ -402,7 +466,7 @@ async fn reconcile_single_pair(
                                 &pair.source_db,
                                 &pair.source_table,
                                 &resolved.src_cols,
-                                pair.where_clause.as_deref(),
+                                validated_src_where.as_deref(),
                                 use_md5,
                             )
                             .await,
@@ -411,7 +475,7 @@ async fn reconcile_single_pair(
                                 &pair.target_db,
                                 &pair.target_table,
                                 &resolved.tgt_cols,
-                                pair.target_where_clause.as_deref(),
+                                validated_tgt_where.as_deref(),
                                 use_md5,
                             )
                             .await,
@@ -468,7 +532,7 @@ async fn reconcile_single_pair(
                                 &pair.source_table,
                                 &src_pks,
                                 &resolved.src_cols,
-                                pair.where_clause.as_deref(),
+                                validated_src_where.as_deref(),
                                 500,
                                 use_md5,
                             )
@@ -479,7 +543,7 @@ async fn reconcile_single_pair(
                                 &pair.target_table,
                                 &tgt_pks,
                                 &resolved.tgt_cols,
-                                pair.target_where_clause.as_deref(),
+                                validated_tgt_where.as_deref(),
                                 500,
                                 use_md5,
                             )

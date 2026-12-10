@@ -101,7 +101,6 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
           updateTabTitle(tabKey, `编辑 · ${found.name}`);
 
           const c = found.config || {};
-          const rule = c.source?.database_rules?.[0] || {};
           const dp = c.runtime?.ddl_policy || {};
           const sm = c.target?.system_metadata || {};
           const rec = c.reconcile || {};
@@ -151,12 +150,14 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
             target_ds_id: found.target_ds_id,
             resource_group_id: found.resource_group_id,
             scope_mode: c.source?.scope_mode || "selected_databases",
-            source_db:
+            database_rules:
               Array.isArray(c.source?.database_rules) && c.source.database_rules.length > 0
-                ? c.source.database_rules.map((r: any) => r.database).filter(Boolean).join(",")
-                : rule.database || "",
-            table_regex: rule.table_regex || ".*",
-            exclude_table_regex: rule.exclude_table_regex || "",
+                ? c.source.database_rules.map((r: any) => ({
+                    database: r.database || "",
+                    table_regex: r.table_regex || ".*",
+                    exclude_table_regex: r.exclude_table_regex || "",
+                  }))
+                : [{ database: "", table_regex: ".*", exclude_table_regex: "" }],
             filtered_ops: c.source?.filtered_ops || [],
             read_mode: c.source?.read_mode || "full_and_incremental",
             startup_mode: c.source?.startup_position?.mode || "initial",
@@ -196,10 +197,15 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
             reconcile_enabled: Boolean(rec.enabled),
             reconcile_mode: rec.mode || "row_count",
             reconcile_schedule_cron: rec.schedule_cron || "",
+            reconcile_schedule_interval_mins: rec.schedule_interval_mins ?? null,
+            reconcile_source_filter: rec.source_filter || "",
+            reconcile_target_filter: rec.target_filter || "",
             reconcile_lag_tolerance_secs: rec.lag_tolerance_secs ?? 120,
             reconcile_max_concurrency: rec.max_concurrency ?? 2,
             alert_rule_ids: Array.isArray(found.alert_rule_ids) ? found.alert_rule_ids : [],
             write_error_policy: c.runtime?.write_error_policy || "restart",
+            column_not_match_policy: c.runtime?.column_not_match_policy || "stop",
+            max_dirty_rows: c.runtime?.max_dirty_rows ?? 0,
             checkpoint_interval_secs: c.runtime?.checkpoint_interval_secs ?? 10,
             max_restart_attempts: c.runtime?.max_restart_attempts ?? -1,
             lag_alert_threshold_secs: c.runtime?.lag_alert_threshold_secs ?? 600,
@@ -213,9 +219,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
             resource_group_id: rgs[0]?.id,
             extra_data_source_ids: [],
             scope_mode: "selected_databases",
-            source_db: "",
-            table_regex: ".*",
-            exclude_table_regex: "",
+            database_rules: [{ database: "", table_regex: ".*", exclude_table_regex: "" }],
             filtered_ops: [],
             read_mode: "full_and_incremental",
             startup_mode: "initial",
@@ -247,10 +251,15 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
             reconcile_enabled: false,
             reconcile_mode: "row_count",
             reconcile_schedule_cron: "",
+            reconcile_schedule_interval_mins: null,
+            reconcile_source_filter: "",
+            reconcile_target_filter: "",
             reconcile_lag_tolerance_secs: 120,
             reconcile_max_concurrency: 2,
             alert_rule_ids: [],
             write_error_policy: "restart",
+            column_not_match_policy: "stop",
+            max_dirty_rows: 0,
             checkpoint_interval_secs: 10,
             max_restart_attempts: -1,
             lag_alert_threshold_secs: 600,
@@ -385,8 +394,12 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
     if (pickerNs && srcTables.length > 0) {
       return srcTables.slice(0, 50).map((t) => [pickerNs, t]);
     }
-    if (vals.source_db && vals.table_regex && !vals.table_regex.includes("*")) {
-      return [[vals.source_db, vals.table_regex]];
+    const rules = Array.isArray(vals.database_rules) ? vals.database_rules : [];
+    const firstLiteral = rules.find(
+      (r: any) => r?.database?.trim() && r?.table_regex?.trim() && !String(r.table_regex).includes("*"),
+    );
+    if (firstLiteral) {
+      return [[String(firstLiteral.database).trim(), String(firstLiteral.table_regex).trim()]];
     }
     return [];
   };
@@ -490,16 +503,18 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
         extra_data_source_ids: vals.task_type === "sharding" ? vals.extra_data_source_ids || [] : [],
         scope_mode: scopeMode,
         database_rules:
-          scopeMode === "selected_databases" && vals.source_db
-            ? String(vals.source_db)
-                .split(",")
-                .map((s) => s.trim())
-                .filter(Boolean)
-                .map((dbName) => ({
-                  database: dbName,
-                  table_regex: vals.table_regex || ".*",
-                  exclude_table_regex: vals.exclude_table_regex || null,
-                }))
+          scopeMode === "selected_databases"
+            ? (Array.isArray(vals.database_rules) ? vals.database_rules : []).flatMap((r: any) =>
+                String(r?.database || "")
+                  .split(",")
+                  .map((s: string) => s.trim())
+                  .filter(Boolean)
+                  .map((dbName: string) => ({
+                    database: dbName,
+                    table_regex: String(r?.table_regex || "").trim() || ".*",
+                    exclude_table_regex: String(r?.exclude_table_regex || "").trim() || null,
+                  })),
+              )
             : [],
         selected_tables:
           scopeMode === "selected_tables"
@@ -529,6 +544,13 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
         enabled: Boolean(vals.reconcile_enabled),
         mode: vals.reconcile_mode || "row_count",
         schedule_cron: vals.reconcile_schedule_cron?.trim() || null,
+        schedule_interval_mins:
+          vals.reconcile_schedule_interval_mins != null &&
+          Number(vals.reconcile_schedule_interval_mins) > 0
+            ? Number(vals.reconcile_schedule_interval_mins)
+            : null,
+        source_filter: vals.reconcile_source_filter?.trim() || null,
+        target_filter: vals.reconcile_target_filter?.trim() || null,
         lag_tolerance_secs: vals.reconcile_lag_tolerance_secs ?? 120,
         max_concurrency: vals.reconcile_max_concurrency ?? 2,
         table_overrides: [],
@@ -547,6 +569,8 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
         },
         checkpoint_interval_secs: vals.checkpoint_interval_secs ?? 10,
         write_error_policy: vals.write_error_policy || "restart",
+        column_not_match_policy: vals.column_not_match_policy || "stop",
+        max_dirty_rows: Number(vals.max_dirty_rows || 0),
         max_restart_attempts: vals.max_restart_attempts ?? -1,
         lag_alert_threshold_secs: vals.lag_alert_threshold_secs ?? 600,
         ddl_policy: {
