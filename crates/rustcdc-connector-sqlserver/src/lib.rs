@@ -701,4 +701,122 @@ mod tests {
             "CASE WHEN ty.is_user_defined = 1 AND ty.is_assembly_type = 0 THEN sty.name ELSE ty.name END AS type_name"
         ));
     }
+
+    #[test]
+    fn crit6_sqlserver_keyless_split_and_typed_nulls_in_merge() {
+        // 1. MERGE USING (VALUES (...)) must cast NULLs for binary/spatial/hierarchyid/money to avoid Msg 206
+        let schema = TableSchema {
+            database: "dbo".into(),
+            table: "typed_nulls".into(),
+            columns: vec![
+                ColumnSchema::from_raw_type("id", "bigint"),
+                ColumnSchema::from_raw_type("bin_col", "varbinary(64)"),
+                ColumnSchema::from_raw_type("geo_col", "geometry"),
+                ColumnSchema::from_raw_type("geog_col", "geography"),
+                ColumnSchema::from_raw_type("hid_col", "hierarchyid"),
+                ColumnSchema::from_raw_type("amt_col", "money"),
+            ],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: Some("SQLSERVER".into()),
+        };
+        let row = RowRecord {
+            columns: vec![
+                "id".into(),
+                "bin_col".into(),
+                "geo_col".into(),
+                "geog_col".into(),
+                "hid_col".into(),
+                "amt_col".into(),
+            ],
+            values: vec![
+                CellValue::Int(1),
+                CellValue::Null,
+                CellValue::Null,
+                CellValue::Null,
+                CellValue::Null,
+                CellValue::Null,
+            ],
+        };
+        let (sql, _params, _) = build_mssql_upsert_sql(
+            "dbo",
+            "typed_nulls",
+            &row.columns,
+            &schema.primary_keys,
+            &[&row],
+            WriteMode::Upsert,
+            Some(&schema),
+        );
+        assert!(sql.contains("CAST(NULL AS VARBINARY(MAX))"), "sql={}", sql);
+        assert!(sql.contains("CAST(NULL AS geometry)"), "sql={}", sql);
+        assert!(sql.contains("CAST(NULL AS geography)"), "sql={}", sql);
+        assert!(sql.contains("CAST(NULL AS hierarchyid)"), "sql={}", sql);
+        assert!(sql.contains("CAST(NULL AS MONEY)"), "sql={}", sql);
+
+        // 2. build_mssql_delete_sql with NULL binary PK must still emit `IS NULL` (not `= CAST(NULL AS ...)`)
+        let del_row = RowRecord {
+            columns: vec!["bin_col".into()],
+            values: vec![CellValue::Null],
+        };
+        let (del_sql, del_params) =
+            build_mssql_delete_sql("dbo", "typed_nulls", &["bin_col".into()], &del_row, Some(&schema));
+        assert!(del_sql.contains("[bin_col] IS NULL"), "del_sql={}", del_sql);
+        assert!(del_params.is_empty());
+
+        // 3. Keyless table & custom_sql MUST NEVER populate keyset primary_keys from split_key
+        let keyless_schema = TableSchema {
+            database: "dbo".into(),
+            table: "events".into(),
+            columns: vec![ColumnSchema::from_raw_type("tenant_id", "bigint")],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: Some("SQLSERVER".into()),
+        };
+        assert!(resolve_mssql_keyset_pks(None, Some(&keyless_schema)).is_empty());
+        assert!(resolve_mssql_keyset_pks(Some("SELECT * FROM dbo.events"), Some(&schema)).is_empty());
+        assert_eq!(resolve_mssql_keyset_pks(None, Some(&schema)), vec!["id"]);
+
+        let splits = build_mssql_range_splits(
+            "tenant_id",
+            "bigint",
+            true,
+            None,
+            &resolve_mssql_keyset_pks(None, Some(&keyless_schema)),
+            "1",
+            "100",
+            None,
+            4,
+        )
+        .unwrap();
+        assert!(splits.len() >= 2);
+        for sp in &splits {
+            let pks = sp.spec["primary_keys"].as_array().unwrap();
+            assert!(pks.is_empty(), "keyless split must use streaming scan, not keyset: {:?}", sp);
+        }
+
+        // 4. Unsupported cdc_mode="watermark" fails fast before snapshot
+        let mut ds = rustcdc_protocol::DataSourceSpec {
+            id: 1,
+            name: "ms".into(),
+            engine_type: rustcdc_protocol::EngineType::Sqlserver,
+            host: "127.0.0.1".into(),
+            port: 1433,
+            http_port: None,
+            username: "sa".into(),
+            password: "pwd".into(),
+            database: "master".into(),
+            protocol: None,
+            verify_ssl: false,
+            extra_config: Default::default(),
+        };
+        assert!(validate_mssql_cdc_mode(&ds).is_ok());
+        ds.extra_config
+            .insert("cdc_mode".into(), serde_json::json!("watermark"));
+        assert!(validate_mssql_cdc_mode(&ds)
+            .unwrap_err()
+            .to_string()
+            .contains("FATAL_POLICY_ERROR"));
+    }
 }

@@ -194,7 +194,7 @@ pub fn mssql_typed_param_expr(
                     "{sp}::STGeomFromText(NULLIF(NULLIF(@P{p1}, N''), N'NULL'), CAST(@P{p2} AS INT))"
                 )
             }
-            _ => "NULL".to_string(),
+            _ => format!("CAST(NULL AS {sp})"),
         }
     } else if is_mssql_hierarchyid_type(&dt_lower) {
         match cell.to_display_string() {
@@ -204,20 +204,20 @@ pub fn mssql_typed_param_expr(
                 params.push(Some(raw));
                 format!("hierarchyid::Parse(NULLIF(@P{p1}, N''))")
             }
-            _ => "NULL".to_string(),
+            _ => "CAST(NULL AS hierarchyid)".to_string(),
         }
     } else if matches!(dt_lower.as_str(), "money" | "smallmoney") {
+        let sql_ty = if dt_lower == "smallmoney" {
+            "SMALLMONEY"
+        } else {
+            "MONEY"
+        };
         if cell.is_null() {
-            "NULL".to_string()
+            format!("CAST(NULL AS {sql_ty})")
         } else {
             let p1 = *pidx;
             *pidx += 1;
             params.push(cell.to_display_string());
-            let sql_ty = if dt_lower == "smallmoney" {
-                "SMALLMONEY"
-            } else {
-                "MONEY"
-            };
             format!("CONVERT({sql_ty}, @P{p1})")
         }
     } else if matches!(dt_lower.as_str(), "binary" | "varbinary" | "image") {
@@ -250,7 +250,7 @@ pub fn mssql_typed_param_expr(
                 params.push(Some(s.clone()));
                 format!("CONVERT(VARBINARY(MAX), @P{p1})")
             }
-            CellValue::Null => "NULL".to_string(),
+            CellValue::Null => "CAST(NULL AS VARBINARY(MAX))".to_string(),
             other => {
                 let p1 = *pidx;
                 *pidx += 1;
@@ -356,10 +356,10 @@ pub fn build_mssql_delete_sql(
             .map(|c| c.data_type.as_str())
             .unwrap_or("");
         let cell = row.get(pk).cloned().unwrap_or(CellValue::Null);
-        let expr = mssql_typed_param_expr(&cell, dt, &mut pidx, &mut params);
-        if expr == "NULL" {
+        if cell.is_null() {
             where_parts.push(format!("{id} IS NULL"));
         } else {
+            let expr = mssql_typed_param_expr(&cell, dt, &mut pidx, &mut params);
             where_parts.push(format!("{id} = {expr}"));
         }
     }

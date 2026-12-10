@@ -433,6 +433,41 @@ pub(crate) fn build_mssql_range_splits(
     Ok(splits)
 }
 
+/// Resolves keyset pagination primary keys strictly from verified table PRIMARY KEY metadata.
+/// Never falls back to an arbitrary/nullable `split_key` or `custom_sql` column: keyset `>`
+/// pagination requires uniqueness and NOT NULL, otherwise duplicate values across page boundaries
+/// or `IS NULL` splits silently drop rows.
+pub fn resolve_mssql_keyset_pks(
+    custom_sql: Option<&str>,
+    schema: Option<&TableSchema>,
+) -> Vec<String> {
+    if custom_sql.is_some() {
+        return Vec::new();
+    }
+    schema
+        .filter(|ts| !ts.primary_keys.is_empty())
+        .map(|ts| ts.primary_keys.clone())
+        .unwrap_or_default()
+}
+
+pub fn validate_mssql_cdc_mode(ds: &DataSourceSpec) -> Result<()> {
+    let cdc_mode = ds
+        .extra_config
+        .get("cdc_mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cdc")
+        .to_ascii_lowercase();
+    if cdc_mode != "cdc" {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: SQL Server streaming currently only supports cdc_mode='cdc' (got '{}')",
+            cdc_mode
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves the `(from_hex, to_hex, allow_clamp_below_min)` CDC polling window.
 /// When `last_lsn` is `None` (freshly CDC-enabled DB where `fn_cdc_get_max_lsn()` returned `NULL`)
 /// and `max_lsn` later becomes `Some(to_hex)`, starts from `0x00000000000000000000` with clamping allowed.
@@ -1154,22 +1189,7 @@ impl BatchSource for SqlServerConnector {
         } else {
             None
         };
-        let pks = if custom_sql.is_some() {
-            split_key
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| vec![s.to_string()])
-                .unwrap_or_default()
-        } else {
-            match &schema {
-                Some(ts) if !ts.primary_keys.is_empty() => ts.primary_keys.clone(),
-                _ => split_key
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| vec![s.to_string()])
-                    .unwrap_or_default(),
-            }
-        };
+        let pks = resolve_mssql_keyset_pks(custom_sql.as_deref(), schema.as_ref());
 
         // Parallel range splitting on integer, ASCII string/uniqueidentifier, or temporal split_key
         if custom_sql.is_none() && concurrency > 1 {
@@ -1742,16 +1762,7 @@ impl StreamingSource for SqlServerConnector {
         &self,
         resources: &[ResourceId],
     ) -> Result<Option<serde_json::Value>> {
-        let cdc_mode = self
-            .ds
-            .extra_config
-            .get("cdc_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("cdc")
-            .to_ascii_lowercase();
-        if cdc_mode == "watermark" {
-            return Ok(None);
-        }
+        validate_mssql_cdc_mode(&self.ds)?;
         let mut client = self.connect().await?;
         let lsn_hex: Option<String> = tokio::time::timeout(self.timeout, async {
             client
@@ -1781,6 +1792,7 @@ impl StreamingSource for SqlServerConnector {
         on_message: &mut StreamCallback<'_>,
         mut stop_rx: watch::Receiver<bool>,
     ) -> Result<()> {
+        validate_mssql_cdc_mode(&self.ds)?;
         let poll_ms = self
             .ds
             .extra_config
