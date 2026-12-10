@@ -577,7 +577,10 @@ pub async fn send_channel_notification(
     let resp = req.send().await?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let raw_bytes = crate::services::http_guard::read_bounded_body(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&raw_bytes);
         let summary = sanitize_upstream_body(&text, 200);
         return Err(anyhow!("Webhook 返回 HTTP {}: {}", code, summary));
     }

@@ -1,6 +1,10 @@
 use anyhow::{anyhow, Result};
-use reqwest::{redirect::Policy, Client, Url};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use reqwest::{
+    dns::{Addrs, Name, Resolve, Resolving},
+    redirect::Policy,
+    Client, Url,
+};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -10,17 +14,92 @@ const MAX_CONCURRENT_OUTBOUND_NOTIFICATIONS: usize = 32;
 static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 static NOTIFY_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-/// Shared outbound HTTP client with redirects disabled and sensible timeouts.
+/// Custom reqwest DNS resolver that validates every resolved IP at connect time,
+/// closing the DNS-rebinding TOCTOU window between `validate_outbound_url` and TCP connect.
+#[derive(Debug, Default)]
+pub struct SsrfSafeDnsResolver;
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let allow_private = allow_private_webhooks();
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if !allow_private
+                && (lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower == "localhost.localdomain"
+                    || lower == "metadata.google.internal")
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("出于 SSRF 安全限制，禁止访问本地或云元数据主机 '{}'", host),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("DNS 未返回主机 '{}' 的有效 IP 地址", host),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !allow_private {
+                for addr in &addrs {
+                    if is_forbidden_ip(addr.ip()) {
+                        return Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "出于 SSRF 安全限制，主机 '{}' 解析到受限地址 {}",
+                                host,
+                                addr.ip()
+                            ),
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Shared outbound HTTP client with redirects disabled, connect-time SSRF DNS guard, and sensible timeouts.
 pub fn shared_http_client() -> &'static Client {
     SHARED_HTTP_CLIENT.get_or_init(|| {
         Client::builder()
             .redirect(Policy::none())
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(16)
             .build()
             .expect("failed to build shared reqwest client")
     })
+}
+
+/// Streams a `reqwest::Response` body up to `max_bytes`, failing fast without unbounded buffering.
+pub async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(anyhow!(
+                "上游响应体大小 ({} bytes) 超过安全上限 ({} bytes)",
+                cl,
+                max_bytes
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(anyhow!("上游响应体超过安全上限 ({} bytes)", max_bytes));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Shared concurrency limiter for asynchronous outbound alert & webhook deliveries.
@@ -67,7 +146,56 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(v4) = v6.to_ipv4() {
         return is_forbidden_ipv4(v4);
     }
-    let seg0 = v6.segments()[0];
+    let s = v6.segments();
+    let seg0 = s[0];
+    // RFC 6052 well-known NAT64 prefix 64:ff9b::/96 (embeds IPv4 in last 32 bits)
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        let embedded = Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        );
+        return is_forbidden_ipv4(embedded);
+    }
+    // RFC 8215 local-use NAT64 prefix 64:ff9b:1::/48
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        return true;
+    }
+    // RFC 2765 IPv4-translated addresses ::ffff:0:0:0/96
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+        let embedded = Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        );
+        return is_forbidden_ipv4(embedded);
+    }
+    // RFC 3056 6to4 prefix 2002::/16 (embeds IPv4 in segments 1..=2)
+    if s[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
+        );
+        if is_forbidden_ipv4(embedded) {
+            return true;
+        }
+    }
+    // RFC 4380 Teredo tunneling 2001:0000::/32
+    if s[0] == 0x2001 && s[1] == 0x0000 {
+        return true;
+    }
+    // RFC 6666 discard-only 100::/64
+    if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+        return true;
+    }
+    // RFC 3849 documentation 2001:db8::/32
+    if s[0] == 0x2001 && s[1] == 0x0db8 {
+        return true;
+    }
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
@@ -233,6 +361,37 @@ mod tests {
         assert!(validate_url_syntax_and_literal_host("http://[::ffff:127.0.0.1]/hook").is_err());
         assert!(validate_url_syntax_and_literal_host("https://8.8.8.8/hook").is_ok());
         assert!(validate_url_syntax_and_literal_host("https://hooks.example.com/abc").is_ok());
+    }
+
+    #[tokio::test]
+    async fn high_sec1e_blocks_ipv6_embedded_v4_and_enforces_dns_resolver_ssrf_guard() {
+        // IPv6 NAT64, IPv4-translated, 6to4, Teredo, discard prefixes
+        assert!(validate_url_syntax_and_literal_host("http://[64:ff9b::169.254.169.254]/latest").is_err());
+        assert!(validate_url_syntax_and_literal_host("http://[64:ff9b::127.0.0.1]/admin").is_err());
+        assert!(validate_url_syntax_and_literal_host("http://[64:ff9b:1::1]/hook").is_err());
+        assert!(validate_url_syntax_and_literal_host("http://[::ffff:0:127.0.0.1]/hook").is_err());
+        assert!(validate_url_syntax_and_literal_host("http://[2002:7f00:0001::1]/hook").is_err());
+        assert!(validate_url_syntax_and_literal_host("http://[2001::1]/hook").is_err());
+        assert!(validate_url_syntax_and_literal_host("http://[100::1]/hook").is_err());
+
+        // Even if a caller bypasses validate_outbound_url (or DNS rebinds after validation),
+        // shared_http_client's custom DNS resolver MUST refuse loopback resolution at connect time.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let res = shared_http_client()
+            .get(format!("http://localhost:{}/rebind", addr.port()))
+            .send()
+            .await;
+        assert!(
+            res.is_err(),
+            "shared_http_client must reject loopback DNS resolution at connect time"
+        );
+        let err_msg = format!("{:#}", anyhow::Error::new(res.unwrap_err()));
+        assert!(
+            err_msg.contains("SSRF") || err_msg.contains("受限") || err_msg.contains("forbidden"),
+            "expected SSRF error from DNS resolver, got: {}",
+            err_msg
+        );
     }
 
     #[test]

@@ -165,10 +165,16 @@ impl AliyunAcs3Client {
             ));
         }
         let canonical_host = canonicalize_host_header(&host, scheme)?;
-        let http = reqwest::Client::builder()
+        let mut http_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(10));
+        if scheme == "https" {
+            http_builder = http_builder.dns_resolver(std::sync::Arc::new(
+                crate::services::http_guard::SsrfSafeDnsResolver,
+            ));
+        }
+        let http = http_builder
             .build()
             .context("初始化阿里云 HTTP 客户端失败")?;
 

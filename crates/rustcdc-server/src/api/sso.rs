@@ -311,9 +311,10 @@ async fn resolve_oidc_endpoints(
                     resp.status()
                 )));
             }
-            let doc: Value = resp
-                .json()
+            let raw_doc = crate::services::http_guard::read_bounded_body(resp, 1024 * 1024)
                 .await
+                .map_err(|e| ApiError::bad_request(format!("读取 OIDC Discovery 响应失败: {}", e)))?;
+            let doc: Value = serde_json::from_slice(&raw_doc)
                 .map_err(|e| ApiError::bad_request(format!("OIDC Discovery 响应非法: {}", e)))?;
             if a.is_none() {
                 a = doc.get("authorization_endpoint").and_then(|v| v.as_str()).map(String::from);
@@ -536,9 +537,10 @@ async fn verify_oidc_id_token(
             jwks_resp.status()
         )));
     }
-    let jwks: JwkSet = jwks_resp
-        .json()
+    let raw_jwks = crate::services::http_guard::read_bounded_body(jwks_resp, 1024 * 1024)
         .await
+        .map_err(|e| ApiError::unauthorized(format!("读取 OIDC JWKS 响应失败: {}", e)))?;
+    let jwks: JwkSet = serde_json::from_slice(&raw_jwks)
         .map_err(|e| ApiError::unauthorized(format!("解析 OIDC JWKS 失败: {}", e)))?;
 
     let jwk = match header.kid.as_deref() {
@@ -683,9 +685,10 @@ async fn sso_callback(
             tok_resp.status()
         )));
     }
-    let tok_json: Value = tok_resp
-        .json()
+    let raw_tok = crate::services::http_guard::read_bounded_body(tok_resp, 1024 * 1024)
         .await
+        .map_err(|e| ApiError::unauthorized(format!("读取 OIDC Token 响应失败: {}", e)))?;
+    let tok_json: Value = serde_json::from_slice(&raw_tok)
         .map_err(|e| ApiError::unauthorized(format!("OIDC Token 响应解析失败: {}", e)))?;
 
     let access_tok = tok_json
@@ -734,7 +737,10 @@ async fn sso_callback(
                 )));
             }
         } else {
-            let ujson = ur.json::<Value>().await.map_err(|e| {
+            let raw_ui = crate::services::http_guard::read_bounded_body(ur, 1024 * 1024)
+                .await
+                .map_err(|e| ApiError::unauthorized(format!("读取 OIDC UserInfo 响应失败: {}", e)))?;
+            let ujson: Value = serde_json::from_slice(&raw_ui).map_err(|e| {
                 ApiError::unauthorized(format!("OIDC UserInfo 响应解析失败: {}", e))
             })?;
             match &mut verified_profile {

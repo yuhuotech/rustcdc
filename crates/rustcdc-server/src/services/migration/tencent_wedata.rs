@@ -134,6 +134,9 @@ impl WeDataClient {
         )?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(std::sync::Arc::new(
+                crate::services::http_guard::SsrfSafeDnsResolver,
+            ))
             .timeout(Duration::from_secs(25))
             .connect_timeout(Duration::from_secs(10))
             .build()
