@@ -1024,4 +1024,38 @@ mod cli_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn crit2_dockerfile_copies_embedded_assets_and_respects_env_overrides() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let dockerfile =
+            std::fs::read_to_string(workspace_root.join("deploy/Dockerfile")).unwrap();
+        let compose =
+            std::fs::read_to_string(workspace_root.join("deploy/docker-compose.yml")).unwrap();
+
+        // Stage 2 MUST copy deploy/grafana/rustcdc-dashboard.json (included at compile time via include_str!)
+        assert!(
+            dockerfile.contains("deploy/grafana/rustcdc-dashboard.json")
+                || dockerfile.contains("COPY deploy/"),
+            "Dockerfile rust-builder stage must copy deploy/grafana/rustcdc-dashboard.json"
+        );
+
+        // Dockerfile CMD must NOT hardcode `--db`, which overrides RUSTCDC_DATABASE_URL from docker-compose.yml
+        let cmd_line = dockerfile
+            .lines()
+            .find(|l| l.trim_start().starts_with("CMD "))
+            .expect("Dockerfile must have CMD");
+        assert!(
+            !cmd_line.contains("--db"),
+            "Dockerfile CMD must not hardcode --db (overrides RUSTCDC_DATABASE_URL): {}",
+            cmd_line
+        );
+
+        // Verify docker-compose.yml passes RUSTCDC_DATABASE_URL without being shadowed by CMD
+        assert!(compose.contains("RUSTCDC_DATABASE_URL:"));
+    }
 }
