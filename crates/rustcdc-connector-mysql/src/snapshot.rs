@@ -1,4 +1,4 @@
-use crate::client::{mysql_value_to_cell, mysql_value_to_cell_with_opts, MysqlClient};
+use crate::client::{mysql_value_to_cell_with_opts, MysqlClient};
 use anyhow::{anyhow, Result};
 use mysql_async::prelude::*;
 use mysql_async::{Row, Value};
@@ -316,6 +316,7 @@ fn format_integer_prefix_eq_sql(prefix_eq: &[(String, String)]) -> Result<Option
     Ok(Some(parts.join(" AND ")))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sample_integer_pk_split_points(
     conn: &mut mysql_async::Conn,
     database: &str,
@@ -389,8 +390,6 @@ async fn sample_keyset_pk_split_points(
     let desired_chunks = (est_rows / 100_000).clamp(4, (MAX_KEYSET_PROBES + 1) as u64) as usize;
     let stride = (est_rows / desired_chunks as u64).max(50_000);
     let pk_refs: Vec<&str> = pk_cols.iter().map(String::as_str).collect();
-    let pk_schemas: Vec<Option<rustcdc_schema::ColumnSchema>> =
-        pk_cols.iter().map(|c| schema.column(c).cloned()).collect();
     let select_list = pk_cols
         .iter()
         .map(|c| format!("`{}`", c.replace('`', "``")))
@@ -442,12 +441,11 @@ async fn sample_keyset_pk_split_points(
         let mut raw_tuple = Vec::with_capacity(pk_cols.len());
         let mut str_tuple = Vec::with_capacity(pk_cols.len());
         let mut ok = true;
-        for (i, cs) in pk_schemas.iter().enumerate() {
+        for i in 0..pk_cols.len() {
             match r.as_ref(i) {
                 Some(v) if !matches!(v, Value::NULL) => {
                     raw_tuple.push(v.clone());
-                    let cell = mysql_value_to_cell(Some(v), cs.as_ref());
-                    if let Some(s) = cell_to_keyset_cursor_string(&cell) {
+                    if let Some(s) = raw_mysql_value_to_cursor_string(v) {
                         str_tuple.push(s);
                     } else {
                         ok = false;
@@ -1960,13 +1958,58 @@ pub fn eligible_keyset_pk_columns(schema: &TableSchema) -> Option<Vec<String>> {
                 | "timestamp"
                 | "time"
                 | "year"
-                | "enum"
         );
         if !supported {
             return None;
         }
     }
     Some(schema.primary_keys.clone())
+}
+
+/// Converts a raw `mysql_async::Value` directly into a lossless keyset cursor string without
+/// applying display/sink mutations (`zero_date_cell` or `adjust_two_digit_year`), ensuring
+/// `WHERE pk > ?` comparisons match MySQL's exact stored key values.
+pub(crate) fn raw_mysql_value_to_cursor_string(v: &Value) -> Option<String> {
+    match v {
+        Value::NULL | Value::Float(_) | Value::Double(_) => None,
+        Value::Int(i) => Some(i.to_string()),
+        Value::UInt(u) => Some(u.to_string()),
+        Value::Bytes(b) => std::str::from_utf8(b).ok().map(str::to_string),
+        Value::Date(y, m, d, hh, mm, ss, us) => {
+            if *hh == 0 && *mm == 0 && *ss == 0 && *us == 0 {
+                Some(format!("{:04}-{:02}-{:02}", y, m, d))
+            } else if *us == 0 {
+                Some(format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    y, m, d, hh, mm, ss
+                ))
+            } else {
+                Some(format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+                    y,
+                    m,
+                    d,
+                    hh,
+                    mm,
+                    ss,
+                    (*us).min(999_999)
+                ))
+            }
+        }
+        Value::Time(neg, days, hh, mm, ss, us) => {
+            let total_h = (*days as u64) * 24 + (*hh as u64);
+            let sign = if *neg { "-" } else { "" };
+            let clamped_us = (*us).min(999_999);
+            if clamped_us == 0 {
+                Some(format!("{}{:02}:{:02}:{:02}", sign, total_h, mm, ss))
+            } else {
+                Some(format!(
+                    "{}{:02}:{:02}:{:02}.{:06}",
+                    sign, total_h, mm, ss, clamped_us
+                ))
+            }
+        }
+    }
 }
 
 /// Converts a primary-key `CellValue` into a lossless string cursor for keyset checkpointing.
@@ -2060,6 +2103,7 @@ fn keyset_cursor_str_to_mysql_value(
 /// Reads a MySQL table in resumable keyset-paginated batches ordered by `pk_columns`,
 /// passing `(rows, next_cursor)` to `on_page` after each page so callers can durably persist
 /// `snapshot_keyset_cursor` and resume from the exact PK boundary after any restart.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_mysql_table_keyset_pages<F, Fut>(
     client: &MysqlClient,
     schema: &TableSchema,
@@ -2158,7 +2202,7 @@ where
             let mut cur_tuple = Vec::with_capacity(pk_indices.len());
             let mut all_ok = true;
             for &pi in &pk_indices {
-                if let Some(s) = cell_to_keyset_cursor_string(&vals[pi]) {
+                if let Some(s) = row.as_ref(pi).and_then(raw_mysql_value_to_cursor_string) {
                     cur_tuple.push(s);
                 } else {
                     all_ok = false;
@@ -2447,6 +2491,48 @@ mod tests {
         uuid_schema.columns.push(rustcdc_schema::ColumnSchema::from_raw_type("raw_key", "varbinary(32)"));
         uuid_schema.primary_keys = vec!["raw_key".into()];
         assert!(eligible_keyset_pk_columns(&uuid_schema).is_none());
+
+        // M-3: ENUM PK must NOT be keyset-eligible (index-order ORDER BY vs string-order WHERE)
+        uuid_schema.columns.push(rustcdc_schema::ColumnSchema::from_raw_type("state", "enum('b','a')"));
+        uuid_schema.primary_keys = vec!["state".into()];
+        assert!(eligible_keyset_pk_columns(&uuid_schema).is_none());
+        uuid_schema.primary_keys = vec!["tenant_id".into(), "state".into()];
+        assert!(eligible_keyset_pk_columns(&uuid_schema).is_none());
+
+        // M-4: Raw Value cursor extraction preserves zero-dates & 2-digit years verbatim
+        assert_eq!(
+            raw_mysql_value_to_cursor_string(&Value::Date(0, 0, 0, 0, 0, 0, 0)).as_deref(),
+            Some("0000-00-00")
+        );
+        assert_eq!(
+            raw_mysql_value_to_cursor_string(&Value::Date(2, 5, 1, 0, 0, 0, 0)).as_deref(),
+            Some("0002-05-01")
+        );
+        assert_eq!(
+            raw_mysql_value_to_cursor_string(&Value::Date(2024, 1, 2, 3, 4, 5, 123_000)).as_deref(),
+            Some("2024-01-02 03:04:05.123000")
+        );
+        assert_eq!(
+            raw_mysql_value_to_cursor_string(&Value::Bytes(b"0000-00-00".to_vec())).as_deref(),
+            Some("0000-00-00")
+        );
+        assert_eq!(
+            raw_mysql_value_to_cursor_string(&Value::Bytes(b"0002-05-01".to_vec())).as_deref(),
+            Some("0002-05-01")
+        );
+        assert_eq!(
+            raw_mysql_value_to_cursor_string(&Value::Int(-42)).as_deref(),
+            Some("-42")
+        );
+        assert_eq!(
+            raw_mysql_value_to_cursor_string(&Value::UInt(u64::MAX)).as_deref(),
+            Some("18446744073709551615")
+        );
+        assert_eq!(
+            raw_mysql_value_to_cursor_string(&Value::Time(true, 1, 2, 3, 4, 500_000)).as_deref(),
+            Some("-26:03:04.500000")
+        );
+        assert_eq!(raw_mysql_value_to_cursor_string(&Value::NULL), None);
 
         assert_eq!(
             cell_to_keyset_cursor_string(&rustcdc_protocol::CellValue::String("u-001".into())).as_deref(),

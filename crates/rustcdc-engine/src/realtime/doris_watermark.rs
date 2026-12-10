@@ -26,8 +26,6 @@ pub(super) fn is_iso_datetime_literal(raw: &str) -> bool {
         && b[17..19].iter().all(|c| c.is_ascii_digit())
 }
 
-/// Determines whether a committed MySQL transaction is already covered by `committed_pos`.
-
 #[cfg(test)]
 pub(super) fn build_doris_watermark_where(
     col: &str,
@@ -297,6 +295,7 @@ pub(super) async fn prepare_doris_watermark_table_meta(
         override_cfg,
         effective_field_mappings: effective_mappings,
         row_filter: None,
+        last_ddl_pos: None,
     })
 }
 
@@ -554,9 +553,18 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                     .is_none()
             };
             if missing {
-                if let Some(cur_max) = doris_src
-                    .max_watermark(&meta.source_db, &meta.source_table, &wm_col)
-                    .await?
+                let extra_where = meta
+                    .override_cfg
+                    .as_ref()
+                    .and_then(|o| o.where_filter.as_deref());
+                if let Some(cur_max) = query_doris_max_watermark(
+                    &doris_src,
+                    &meta.source_db,
+                    &meta.source_table,
+                    &wm_col,
+                    extra_where,
+                )
+                .await?
                 {
                     let mut cp = checkpoint.lock().await;
                     let entry = cp.tables.entry(key.clone()).or_insert_with(|| TableCheckpointState {
@@ -729,9 +737,18 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                 continue;
             }
 
-            let next_wm = doris_src
-                .max_watermark(&meta.source_db, &meta.source_table, &wm_col)
-                .await?;
+            let extra_where = meta
+                .override_cfg
+                .as_ref()
+                .and_then(|o| o.where_filter.as_deref());
+            let next_wm = query_doris_max_watermark(
+                &doris_src,
+                &meta.source_db,
+                &meta.source_table,
+                &wm_col,
+                extra_where,
+            )
+            .await?;
             let target_idempotent = !is_table_effective_append(
                 target_ds.engine_type,
                 config.target.write_mode,
@@ -759,10 +776,6 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                 }
             }
 
-            let extra_where = meta
-                .override_cfg
-                .as_ref()
-                .and_then(|o| o.where_filter.as_deref());
             let where_cond = build_doris_watermark_where_with_options(
                 &wm_col,
                 prev_wm.as_deref(),
@@ -900,7 +913,20 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                             "Ignoring Doris watermark poll error on {}.{} per policy: {}",
                             meta.source_db, meta.source_table, e
                         );
-                        metrics.dirty_rows.fetch_add(1, Ordering::Relaxed);
+                        let new_dirty = metrics.dirty_rows.fetch_add(1, Ordering::Relaxed) + 1;
+                        if config.runtime.max_dirty_rows > 0
+                            && new_dirty > config.runtime.max_dirty_rows
+                        {
+                            return Err(anyhow!(
+                                "{} Doris 水位线增量同步异常/脏数据累计 {} 条，已超过容忍上限 {} 条（表 {}.{}：{}）",
+                                FATAL_POLICY_PREFIX,
+                                new_dirty,
+                                config.runtime.max_dirty_rows,
+                                meta.source_db,
+                                meta.source_table,
+                                e
+                            ));
+                        }
                         continue;
                     }
                 },
@@ -1021,6 +1047,40 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
             _ = tokio::time::sleep(Duration::from_secs(poll_secs)) => {}
             _ = inner_stop_rx.changed() => {}
         }
+    }
+}
+
+/// Builds a Doris `MAX(wm_col)` SQL query honoring an optional `extra_where` filter (ENG-17).
+pub(super) fn build_doris_max_watermark_sql(
+    db: &str,
+    table: &str,
+    wm_col: &str,
+    extra_where: Option<&str>,
+) -> String {
+    let base = format!(
+        "SELECT CAST(MAX(`{}`) AS STRING) FROM `{}`.`{}`",
+        wm_col.replace('`', "``"),
+        db.replace('`', "``"),
+        table.replace('`', "``"),
+    );
+    match extra_where.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(w) => format!("{} WHERE ({})", base, w),
+        None => base,
+    }
+}
+
+async fn query_doris_max_watermark(
+    doris_src: &DorisSqlClient,
+    db: &str,
+    table: &str,
+    wm_col: &str,
+    extra_where: Option<&str>,
+) -> Result<Option<String>> {
+    if extra_where.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        let sql = build_doris_max_watermark_sql(db, table, wm_col, extra_where);
+        doris_src.query_scalar_string(&sql).await
+    } else {
+        doris_src.max_watermark(db, table, wm_col).await
     }
 }
 

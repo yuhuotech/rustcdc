@@ -82,8 +82,30 @@ pub(super) fn is_non_ignorable_write_error(err_msg: &str) -> bool {
 }
 
 
+fn is_strictly_earlier_binlog(a: &BinlogPosition, b: &BinlogPosition) -> Option<bool> {
+    let both_gtid = a
+        .gtid_set
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && b.gtid_set
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if both_gtid {
+        if b.has_reached(a) && !a.has_reached(b) {
+            Some(true)
+        } else if a.has_reached(b) {
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        a.cmp_file_pos(b).map(|ord| ord == std::cmp::Ordering::Less)
+    }
+}
+
 /// Clamps the persisted global binlog position so it NEVER advances past any table's pinned
-/// dynamic-snapshot / resnapshot low watermark (P0-4), honoring GTID partial order across failovers.
+/// dynamic-snapshot / resnapshot low watermark (P0-4 / ENG-21), scanning ALL watermarks in
+/// deterministic sorted-key order instead of early-returning on the first incomparable entry.
 pub(super) fn compute_safe_global_binlog_pos(
     candidate: &BinlogPosition,
     active_low_wms: &HashMap<String, BinlogPosition>,
@@ -91,37 +113,41 @@ pub(super) fn compute_safe_global_binlog_pos(
     if active_low_wms.is_empty() {
         return candidate.clone();
     }
+    let mut keys: Vec<&String> = active_low_wms.keys().collect();
+    keys.sort();
     let mut min_pos = candidate.clone();
-    for wm in active_low_wms.values() {
-        let both_gtid = wm
-            .gtid_set
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            && min_pos
-                .gtid_set
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-        if both_gtid {
-            if min_pos.has_reached(wm) && !wm.has_reached(&min_pos) {
+    let mut pinned_incomparable: Option<BinlogPosition> = None;
+    for key in keys {
+        let wm = &active_low_wms[key];
+        match is_strictly_earlier_binlog(wm, &min_pos) {
+            Some(true) => {
                 min_pos = wm.clone();
-            } else if !wm.has_reached(&min_pos) {
-                // Incomparable GTID sets (e.g. mid-failover): conservatively pin at watermark
-                return wm.clone();
             }
-            continue;
+            Some(false) => {}
+            None => match pinned_incomparable.as_mut() {
+                None => pinned_incomparable = Some(wm.clone()),
+                Some(pin) => {
+                    if is_strictly_earlier_binlog(wm, pin) == Some(true) {
+                        *pin = wm.clone();
+                    }
+                }
+            },
         }
-        match wm.cmp_file_pos(&min_pos) {
-            Some(std::cmp::Ordering::Less) => {
-                min_pos = wm.clone();
+        if let Some(ref mut pin) = pinned_incomparable {
+            if is_strictly_earlier_binlog(wm, pin) == Some(true) {
+                *pin = wm.clone();
             }
-            None => {
-                // When filename ordering is unavailable (e.g. GTID-only), conservatively pin at watermark
-                return wm.clone();
-            }
-            _ => {}
         }
     }
-    min_pos
+    if let Some(pin) = pinned_incomparable {
+        if is_strictly_earlier_binlog(&min_pos, &pin) == Some(true) {
+            min_pos
+        } else {
+            pin
+        }
+    } else {
+        min_pos
+    }
 }
 
 /// Merges in-memory active low-watermarks with persisted `PendingSnapshot` / `Snapshotting`
@@ -293,6 +319,7 @@ pub(crate) fn partition_startup_snapshot_tables(
 }
 
 /// Guard against same-instance realtime self-loop where a target table falls back into the source scope (P0-1).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_realtime_no_self_loop(
     source_ds: &DataSourceSpec,
     target_ds: &DataSourceSpec,
@@ -819,10 +846,12 @@ pub(crate) fn derive_catchup_server_id(task_id: i64, source_ds_id: i64) -> u32 {
     900_000 + (hash % 99_000) as u32
 }
 
+pub(crate) type DeferredCdcEvent = (Option<(String, u64)>, Option<BinlogPosition>, DmlOp, RowRecord);
+
 /// Filters deferred CDC events captured during dynamic snapshot/resnapshot so lagged
 /// historical events older than or equal to `snap_low_wm` are never replayed over fresh snapshot rows.
 pub(crate) fn filter_deferred_after_watermark(
-    deferred: Vec<(Option<(String, u64)>, Option<BinlogPosition>, DmlOp, RowRecord)>,
+    deferred: Vec<DeferredCdcEvent>,
     snap_low_wm: &BinlogPosition,
 ) -> Vec<(DmlOp, RowRecord)> {
     deferred
@@ -914,8 +943,7 @@ pub(super) struct PendingBufferState {
     pub(super) total_bytes: usize,
     pub(super) latest_pos: Option<BinlogPosition>,
     pub(super) oldest_read_ts_ms: Option<i64>,
-    pub(super) deferred_snapshotting:
-        HashMap<String, Vec<(Option<(String, u64)>, Option<BinlogPosition>, DmlOp, RowRecord)>>,
+    pub(super) deferred_snapshotting: HashMap<String, Vec<DeferredCdcEvent>>,
     pub(super) deferred_rows: usize,
     pub(super) deferred_bytes: usize,
     pub(super) active_low_watermarks: HashMap<String, BinlogPosition>,
@@ -960,10 +988,7 @@ impl PendingBufferState {
         Ok(true)
     }
 
-    pub(super) fn take_deferred(
-        &mut self,
-        key: &str,
-    ) -> Vec<(Option<(String, u64)>, Option<BinlogPosition>, DmlOp, RowRecord)> {
+    pub(super) fn take_deferred(&mut self, key: &str) -> Vec<DeferredCdcEvent> {
         let removed = self.deferred_snapshotting.remove(key).unwrap_or_default();
         let rem_bytes: usize = removed.iter().map(|(_, _, _, r)| estimate_row_bytes(r)).sum();
         self.deferred_rows = self.deferred_rows.saturating_sub(removed.len());
@@ -974,10 +999,7 @@ impl PendingBufferState {
     /// Drains currently queued deferred events for `key` WITHOUT removing the slot from
     /// `deferred_snapshotting`, so concurrent binlog events keep routing to the deferred queue
     /// until the final atomic transition inside `buffers.lock()` (CORE-P0-9).
-    pub(super) fn drain_deferred_keep_slot(
-        &mut self,
-        key: &str,
-    ) -> Vec<(Option<(String, u64)>, Option<BinlogPosition>, DmlOp, RowRecord)> {
+    pub(super) fn drain_deferred_keep_slot(&mut self, key: &str) -> Vec<DeferredCdcEvent> {
         let drained = self
             .deferred_snapshotting
             .get_mut(key)
@@ -1206,6 +1228,109 @@ pub(super) struct TableRuntimeMeta {
     pub(super) override_cfg: Option<TableMappingOverride>,
     pub(super) effective_field_mappings: Vec<FieldMappingItem>,
     pub(super) row_filter: Option<RowFilterExpr>,
+    /// Latest binlog position at which live DDL evolved this table's cached schema (ENG-06).
+    pub(super) last_ddl_pos: Option<BinlogPosition>,
+}
+
+/// Remaps synthetic binlog column names (`col_0`, `col_1`, ...) to real source schema column names.
+pub(super) fn remap_synthetic_row(raw: RowRecord, source_schema: &TableSchema) -> RowRecord {
+    if raw.columns.first().is_some_and(|c| c.starts_with("col_"))
+        && !source_schema.columns.is_empty()
+    {
+        let cols: Vec<String> = raw
+            .columns
+            .iter()
+            .map(|c| {
+                c.strip_prefix("col_")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|ord| source_schema.columns.get(ord))
+                    .map(|sc| sc.name.clone())
+                    .unwrap_or_else(|| c.clone())
+            })
+            .collect();
+        RowRecord {
+            columns: cols,
+            values: raw.values,
+        }
+    } else {
+        raw
+    }
+}
+
+/// Hydrates a driving-table CDC row via `override_cfg.custom_sql` reusing the existing `MysqlClient`
+/// pool, supporting composite PKs, and converting `DmlOp::Update` -> `DmlOp::Delete` when the row
+/// leaves the DQL filter (ENG-15 / ENG-23). Returns `Ok(None)` when an `Insert` does not match.
+pub(super) async fn hydrate_realtime_dql_row(
+    src_mysql: &MysqlClient,
+    source_engine: EngineType,
+    meta: &TableRuntimeMeta,
+    effective_op: DmlOp,
+    filtered_row: RowRecord,
+) -> Result<Option<(DmlOp, RowRecord)>> {
+    if effective_op == DmlOp::Delete {
+        return Ok(Some((effective_op, filtered_row)));
+    }
+    let Some(custom_sql) = meta
+        .override_cfg
+        .as_ref()
+        .and_then(|o| o.custom_sql.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(Some((effective_op, filtered_row)));
+    };
+    let explicit_pks: Vec<&str> = meta
+        .override_cfg
+        .as_ref()
+        .and_then(|o| o.custom_sql_pk_column.as_deref())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let pk_cols: Vec<&str> = if !explicit_pks.is_empty() {
+        explicit_pks
+    } else {
+        meta.source_schema
+            .primary_keys
+            .iter()
+            .map(String::as_str)
+            .collect()
+    };
+    if pk_cols.is_empty() {
+        return Ok(Some((effective_op, filtered_row)));
+    }
+    let mut owned_pairs: Vec<(String, String)> = Vec::with_capacity(pk_cols.len());
+    for pk_c in &pk_cols {
+        let Some(val) = filtered_row.get(pk_c).and_then(|v| v.to_display_string()) else {
+            return Ok(Some((effective_op, filtered_row)));
+        };
+        owned_pairs.push(((*pk_c).to_string(), val));
+    }
+    let borrowed: Vec<(&str, &str)> = owned_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    match crate::custom_sql::hydrate_dql_row_by_pk_with_mysql(
+        src_mysql,
+        source_engine,
+        custom_sql,
+        &borrowed,
+    )
+    .await?
+    {
+        Some(hydrated) => Ok(Some((effective_op, hydrated))),
+        None => {
+            if effective_op == DmlOp::Update {
+                // Row no longer satisfies the DQL filter/JOIN after UPDATE -> delete from target!
+                Ok(Some((DmlOp::Delete, filtered_row)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]

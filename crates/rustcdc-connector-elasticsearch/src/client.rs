@@ -235,6 +235,122 @@ impl ElasticsearchConnector {
             .send()
             .await;
     }
+
+    pub(crate) async fn close_scroll(&self, scroll_id: &str) {
+        let _ = self
+            .http
+            .delete(self.url("/_search/scroll"))
+            .headers(self.base_headers("application/json"))
+            .json(&serde_json::json!({ "scroll_id": [scroll_id] }))
+            .send()
+            .await;
+    }
+}
+
+/// Verifies an Elasticsearch search/count response did not time out or suffer partial shard failures.
+pub(crate) fn ensure_es_shards_complete(body: &JsonValue, ctx: &str) -> Result<()> {
+    if body.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(anyhow!(
+            "ES {} timed out (partial results rejected): {}",
+            ctx,
+            body
+        ));
+    }
+    if let Some(failed) = body.pointer("/_shards/failed").and_then(|v| v.as_u64()) {
+        if failed > 0 {
+            return Err(anyhow!(
+                "ES {} reported {} failed shard(s) (partial results rejected): {}",
+                ctx,
+                failed,
+                body
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// RAII guard for an owned Elasticsearch PIT handle.
+/// Call `close().await` for orderly async cleanup or `disarm()` to transfer ownership;
+/// if dropped while armed (e.g. task cancelled or early `?`), spawns a best-effort async `DELETE /_pit`.
+pub(crate) struct PitGuard {
+    conn: ElasticsearchConnector,
+    pit_id: Option<String>,
+}
+
+impl PitGuard {
+    pub(crate) fn new(conn: ElasticsearchConnector, pit_id: Option<String>) -> Self {
+        Self { conn, pit_id }
+    }
+
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.pit_id.as_deref()
+    }
+
+    pub(crate) fn update(&mut self, new_pit_id: String) {
+        self.pit_id = Some(new_pit_id);
+    }
+
+    pub(crate) fn disarm(&mut self) -> Option<String> {
+        self.pit_id.take()
+    }
+
+    pub(crate) async fn close(mut self) {
+        if let Some(pid) = self.pit_id.take() {
+            self.conn.close_pit(&pid).await;
+        }
+    }
+}
+
+impl Drop for PitGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pit_id.take() {
+            let conn = self.conn.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    conn.close_pit(&pid).await;
+                });
+            }
+        }
+    }
+}
+
+/// RAII guard for an Elasticsearch Scroll handle with best-effort async cleanup on Drop.
+pub(crate) struct ScrollGuard {
+    conn: ElasticsearchConnector,
+    scroll_id: Option<String>,
+}
+
+impl ScrollGuard {
+    pub(crate) fn new(conn: ElasticsearchConnector, scroll_id: Option<String>) -> Self {
+        Self { conn, scroll_id }
+    }
+
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.scroll_id.as_deref()
+    }
+
+    pub(crate) fn update(&mut self, new_scroll_id: String) {
+        self.scroll_id = Some(new_scroll_id);
+    }
+
+    pub(crate) async fn close(mut self) {
+        if let Some(sid) = self.scroll_id.take() {
+            self.conn.close_scroll(&sid).await;
+        }
+    }
+}
+
+impl Drop for ScrollGuard {
+    fn drop(&mut self) {
+        if let Some(sid) = self.scroll_id.take() {
+            let conn = self.conn.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    conn.close_scroll(&sid).await;
+                });
+            }
+        }
+    }
 }
 
 pub(crate) fn urlencoding_seg(seg: &str) -> String {

@@ -18,8 +18,8 @@ pub fn parse_gtid_set_to_sids(gtid_set: &str) -> Result<Vec<mysql_async::Sid<'st
             .next()
             .ok_or_else(|| anyhow!("invalid GTID segment: {}", part))?;
         let hex_str = uuid_str.replace('-', "");
-        if hex_str.len() != 32 {
-            return Err(anyhow!("invalid GTID UUID length: {}", uuid_str));
+        if hex_str.len() != 32 || !hex_str.is_ascii() {
+            return Err(anyhow!("invalid GTID UUID: {}", uuid_str));
         }
         let mut uuid_bytes = [0u8; 16];
         for (i, slot) in uuid_bytes.iter_mut().enumerate() {
@@ -49,6 +49,24 @@ pub fn parse_gtid_set_to_sids(gtid_set: &str) -> Result<Vec<mysql_async::Sid<'st
     }
     Ok(sids)
 }
+fn coalesce_gtid_intervals(ivs: &mut Vec<(u64, u64)>) {
+    if ivs.len() <= 1 {
+        return;
+    }
+    ivs.sort_by_key(|x| x.0);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ivs.len());
+    for (s, e) in ivs.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    *ivs = merged;
+}
+
 /// Appends or extends a single `(uuid, gno)` into a MySQL GTID set string safely.
 pub fn merge_single_gtid(existing: Option<&str>, uuid: &str, gno: u64) -> String {
     let mut entries: Vec<(String, Vec<(u64, u64)>)> = Vec::new();
@@ -58,42 +76,45 @@ pub fn merge_single_gtid(existing: Option<&str>, uuid: &str, gno: u64) -> String
                 continue;
             }
             let mut segs = part.split(':');
-            if let Some(u) = segs.next() {
+            if let Some(u) = segs.next().filter(|s| !s.is_empty()) {
                 let mut ivs = Vec::new();
                 for s in segs {
                     if let Some((a, b)) = s.split_once('-') {
                         if let (Ok(sa), Ok(sb)) = (a.parse::<u64>(), b.parse::<u64>()) {
-                            ivs.push((sa, sb));
+                            if sa <= sb {
+                                ivs.push((sa, sb));
+                            }
                         }
                     } else if let Ok(v) = s.parse::<u64>() {
                         ivs.push((v, v));
                     }
                 }
-                entries.push((u.to_string(), ivs));
+                if ivs.is_empty() {
+                    continue;
+                }
+                if let Some((_, prev_ivs)) =
+                    entries.iter_mut().find(|(eu, _)| eu.eq_ignore_ascii_case(u))
+                {
+                    prev_ivs.extend(ivs);
+                    coalesce_gtid_intervals(prev_ivs);
+                } else {
+                    coalesce_gtid_intervals(&mut ivs);
+                    entries.push((u.to_string(), ivs));
+                }
             }
         }
     }
 
     if let Some((_, ivs)) = entries.iter_mut().find(|(u, _)| u.eq_ignore_ascii_case(uuid)) {
         ivs.push((gno, gno));
-        ivs.sort_by_key(|x| x.0);
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (s, e) in ivs.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1.saturating_add(1) {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
-            }
-            merged.push((s, e));
-        }
-        *ivs = merged;
+        coalesce_gtid_intervals(ivs);
     } else {
         entries.push((uuid.to_string(), vec![(gno, gno)]));
     }
 
     entries
         .into_iter()
+        .filter(|(_, ivs)| !ivs.is_empty())
         .map(|(u, ivs)| {
             let iv_str = ivs
                 .into_iter()

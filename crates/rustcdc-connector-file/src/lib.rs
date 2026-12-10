@@ -9,16 +9,19 @@
 pub mod ftp;
 pub mod sftp;
 
-use crate::ftp::FtpClient;
-use crate::sftp::{SftpAuth, SftpClient};
+use crate::ftp::{FtpClient, FtpPathKind, FtpTlsMode};
+use crate::sftp::{SftpAuth, SftpClient, SftpPathKind};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
+use uuid::Uuid;
 use rustcdc_connector_api::{
     BatchCallback, BatchSink, BatchSource, CatalogClient, ConnectorCapabilities, ConnectorFactory,
     SinkWriteOutcome, SplitPlan,
@@ -34,6 +37,7 @@ use rustcdc_protocol::{
 };
 use rustcdc_schema::{ColumnSchema, TableSchema};
 
+const MAX_TRAVERSE_DIRS: usize = 512;
 static FILE_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,13 +58,15 @@ impl FileProtocol {
             .unwrap_or_default();
         match raw.as_str() {
             "sftp" | "ssh" => Self::Sftp,
-            "ftps" => Self::Ftps,
+            "ftps" | "ftps_implicit" | "ftpsi" => Self::Ftps,
             "ftp" => Self::Ftp,
             "local" | "file" | "fs" => Self::Local,
             _ => {
                 if ds.port == 22 {
                     Self::Sftp
-                } else if ds.port == 21 || ds.port == 990 {
+                } else if ds.port == 990 {
+                    Self::Ftps
+                } else if ds.port == 21 {
                     Self::Ftp
                 } else {
                     Self::Local
@@ -79,8 +85,13 @@ fn is_marker_file(name: &str) -> bool {
         || name.eq_ignore_ascii_case("SUCCESS")
 }
 
-/// Validates a relative path component against `..` traversal attacks.
+/// Validates a relative path component against `..` traversal attacks and CR/LF/NUL injection.
 fn sanitize_relative_subpath(raw: &str) -> Result<String> {
+    if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 文件路径包含非法的控制字符 (CR/LF/NUL)"
+        ));
+    }
     let trimmed = raw.trim().trim_start_matches('/');
     if trimmed.is_empty() || trimmed == "_default" {
         return Ok(String::new());
@@ -106,6 +117,68 @@ fn sanitize_relative_subpath(raw: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+fn normalize_posix_path(path: &str) -> Result<String> {
+    if path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 文件路径包含非法的控制字符 (CR/LF/NUL)"
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 文件路径 '{}' 包含非法的 '..' 上级目录跳转",
+                path
+            ));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+fn is_posix_under_root(root: &str, candidate: &str) -> bool {
+    if root == "/" {
+        return candidate.starts_with('/');
+    }
+    candidate == root
+        || candidate
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn resolve_safe_ftp_entry(root_norm: &str, current_dir: &str, entry_name: &str) -> Option<String> {
+    if entry_name
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+    {
+        return None;
+    }
+    if entry_name.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    let raw_child = if entry_name.starts_with('/') {
+        entry_name.to_string()
+    } else {
+        join_posix_path(current_dir, entry_name)
+    };
+    let child_norm = normalize_posix_path(&raw_child).ok()?;
+    if !is_posix_under_root(root_norm, &child_norm) || child_norm == current_dir {
+        return None;
+    }
+    let base_name = child_norm.rsplit('/').next().unwrap_or("");
+    if is_marker_file(base_name) {
+        return None;
+    }
+    Some(child_norm)
+}
+
 fn join_posix_path(base: &str, child: &str) -> String {
     let b = base.trim_end_matches('/');
     let c = child.trim_start_matches('/');
@@ -128,12 +201,17 @@ struct FileSplitSpec {
 }
 
 #[derive(Debug, Default)]
-struct FileWriteBuffer {
+struct FileTableBuffer {
     rows: Vec<RowRecord>,
     approx_bytes: usize,
     target_schema: Option<TableSchema>,
     staged_renames: Vec<(String, String)>,
     staging_dirs: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct FileWriteBuffer {
+    tables: HashMap<String, FileTableBuffer>,
 }
 
 #[derive(Clone)]
@@ -153,6 +231,7 @@ pub struct FileConnector {
     write_conflict_mode: String,
     staging_commit: bool,
     timeout: Duration,
+    instance_nonce: String,
     write_buf: Arc<tokio::sync::Mutex<FileWriteBuffer>>,
 }
 
@@ -251,6 +330,7 @@ impl FileConnector {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let timeout = Duration::from_secs(adv.query_timeout_secs.clamp(15, 600));
+        let instance_nonce = Uuid::new_v4().simple().to_string();
 
         Ok(Self {
             ds: ds.clone(),
@@ -268,6 +348,7 @@ impl FileConnector {
             write_conflict_mode,
             staging_commit,
             timeout,
+            instance_nonce,
             write_buf: Arc::new(tokio::sync::Mutex::new(FileWriteBuffer::default())),
         })
     }
@@ -339,17 +420,51 @@ impl FileConnector {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(String::from),
+            verify_host_key: self.ds.verify_ssl,
+            host_key_fingerprint: self
+                .ds
+                .extra_config
+                .get("host_key_fingerprint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        }
+    }
+
+    fn ftp_tls_mode(&self, port: u16) -> FtpTlsMode {
+        if self.protocol != FileProtocol::Ftps {
+            return FtpTlsMode::None;
+        }
+        let raw_proto = self
+            .ds
+            .protocol
+            .as_deref()
+            .or_else(|| self.ds.extra_config.get("protocol").and_then(|v| v.as_str()))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let implicit_cfg = self
+            .ds
+            .extra_config
+            .get("implicit_tls")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if implicit_cfg || port == 990 || matches!(raw_proto.as_str(), "ftps_implicit" | "ftpsi") {
+            FtpTlsMode::Implicit
+        } else {
+            FtpTlsMode::Explicit
         }
     }
 
     async fn connect_ftp(&self) -> Result<FtpClient> {
         let port = if self.ds.port > 0 { self.ds.port } else { 21 };
-        FtpClient::connect(
+        let tls_mode = self.ftp_tls_mode(port);
+        FtpClient::connect_with_mode(
             &self.ds.host,
             port,
             &self.ds.username,
             &self.ds.password,
-            self.protocol == FileProtocol::Ftps,
+            tls_mode,
             self.ds.verify_ssl,
             self.timeout,
         )
@@ -416,18 +531,41 @@ impl FileConnector {
     }
 
     async fn list_data_files(&self, root: &str) -> Result<Vec<String>> {
+        self.list_data_files_with_limit(root, MAX_TRAVERSE_DIRS)
+            .await
+    }
+
+    async fn list_data_files_with_limit(
+        &self,
+        root: &str,
+        max_dirs: usize,
+    ) -> Result<Vec<String>> {
         match self.protocol {
             FileProtocol::Local => {
                 let p = Path::new(root);
-                if p.is_file() {
+                let meta = match tokio::fs::metadata(p).await {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("failed to stat local path '{}'", root))
+                    }
+                };
+                if meta.is_file() {
                     return Ok(vec![root.to_string()]);
-                }
-                if !p.exists() {
-                    return Ok(Vec::new());
                 }
                 let mut files = Vec::new();
                 let mut stack = vec![p.to_path_buf()];
+                let mut visited = 0usize;
                 while let Some(dir) = stack.pop() {
+                    if visited >= max_dirs {
+                        return Err(anyhow!(
+                            "local directory traversal on '{}' exceeded MAX_DIRS limit ({})",
+                            root,
+                            max_dirs
+                        ));
+                    }
+                    visited += 1;
                     let mut rd = tokio::fs::read_dir(&dir).await?;
                     while let Some(entry) = rd.next_entry().await? {
                         let name = entry.file_name().to_string_lossy().into_owned();
@@ -446,108 +584,158 @@ impl FileConnector {
                 Ok(files)
             }
             FileProtocol::Ftp | FileProtocol::Ftps => {
+                let root_norm = normalize_posix_path(root)?;
                 let mut client = self.connect_ftp().await?;
-                let mut files = Vec::new();
-                let mut stack = vec![root.to_string()];
-                let mut visited = 0usize;
-                while let Some(dir) = stack.pop() {
-                    if visited >= 512 {
-                        break;
-                    }
-                    visited += 1;
-                    match client.list_entries(&dir).await {
-                        Ok(entries) => {
-                            for (name, is_dir) in entries {
-                                let base_name = name.rsplit('/').next().unwrap_or(&name);
-                                if is_marker_file(base_name) {
-                                    continue;
-                                }
-                                let child = if name.starts_with('/') {
-                                    name
-                                } else {
-                                    join_posix_path(&dir, &name)
-                                };
-                                if is_dir {
-                                    stack.push(child);
-                                } else {
-                                    files.push(child);
-                                }
-                            }
-                        }
-                        Err(_) if visited == 1 => {
-                            // `root` may itself be a single file
-                            files.push(dir);
-                        }
-                        Err(_) => {}
-                    }
-                }
+                let res = self
+                    .list_ftp_files_with_client(&mut client, &root_norm, max_dirs)
+                    .await;
                 client.quit().await;
-                files.sort();
-                Ok(files)
+                res
             }
             FileProtocol::Sftp => {
+                let root_norm = normalize_posix_path(root)?;
                 let client = self.connect_sftp().await?;
-                let mut files = Vec::new();
-                let mut stack = vec![root.to_string()];
-                let mut visited = 0usize;
-                while let Some(dir) = stack.pop() {
-                    if visited >= 512 {
-                        break;
-                    }
-                    visited += 1;
-                    match client.read_dir(&dir).await {
-                        Ok(entries) => {
-                            for (name, is_dir, _len) in entries {
-                                if is_marker_file(&name) {
-                                    continue;
-                                }
-                                let child = join_posix_path(&dir, &name);
-                                if is_dir {
-                                    stack.push(child);
-                                } else {
-                                    files.push(child);
-                                }
-                            }
-                        }
-                        Err(_) if visited == 1 => {
-                            files.push(dir);
-                        }
-                        Err(_) => {}
-                    }
-                }
-                files.sort();
-                Ok(files)
+                let res = self
+                    .list_sftp_files_with_client(&client, &root_norm, max_dirs)
+                    .await;
+                client.close().await;
+                res
             }
         }
     }
 
+    async fn list_ftp_files_with_client(
+        &self,
+        client: &mut FtpClient,
+        root_norm: &str,
+        max_dirs: usize,
+    ) -> Result<Vec<String>> {
+        // Distinguish regular file, existing dir, and missing path without guessing on LIST error.
+        let kind = match client.mlst(root_norm).await? {
+            Some(k) => k,
+            None => {
+                if client.size(root_norm).await?.is_some() {
+                    FtpPathKind::File
+                } else if client.cwd(root_norm).await? {
+                    FtpPathKind::Dir
+                } else {
+                    FtpPathKind::NotFound
+                }
+            }
+        };
+        match kind {
+            FtpPathKind::NotFound => return Ok(Vec::new()),
+            FtpPathKind::File => return Ok(vec![root_norm.to_string()]),
+            FtpPathKind::Dir => {}
+        }
+
+        let mut files = Vec::new();
+        let mut stack = vec![root_norm.to_string()];
+        let mut visited = 0usize;
+        while let Some(dir) = stack.pop() {
+            if visited >= max_dirs {
+                return Err(anyhow!(
+                    "FTP directory traversal on '{}' exceeded MAX_DIRS limit ({})",
+                    root_norm,
+                    max_dirs
+                ));
+            }
+            visited += 1;
+            let entries = client.list_entries(&dir).await?;
+            for (name, is_dir) in entries {
+                let Some(child) = resolve_safe_ftp_entry(root_norm, &dir, &name) else {
+                    warn!(
+                        "ignoring unsafe or out-of-root FTP LIST entry '{}' under '{}'",
+                        name, root_norm
+                    );
+                    continue;
+                };
+                if is_dir {
+                    stack.push(child);
+                } else {
+                    files.push(child);
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    async fn list_sftp_files_with_client(
+        &self,
+        client: &SftpClient,
+        root_norm: &str,
+        max_dirs: usize,
+    ) -> Result<Vec<String>> {
+        match client.stat_kind(root_norm).await? {
+            SftpPathKind::NotFound | SftpPathKind::Other => return Ok(Vec::new()),
+            SftpPathKind::File => return Ok(vec![root_norm.to_string()]),
+            SftpPathKind::Dir => {}
+        }
+
+        let mut files = Vec::new();
+        let mut stack = vec![root_norm.to_string()];
+        let mut visited = 0usize;
+        while let Some(dir) = stack.pop() {
+            if visited >= max_dirs {
+                return Err(anyhow!(
+                    "SFTP directory traversal on '{}' exceeded MAX_DIRS limit ({})",
+                    root_norm,
+                    max_dirs
+                ));
+            }
+            visited += 1;
+            let entries = client.read_dir(&dir).await?;
+            for (name, is_dir, _len) in entries {
+                let Some(child) = resolve_safe_ftp_entry(root_norm, &dir, &name) else {
+                    warn!(
+                        "ignoring unsafe or out-of-root SFTP entry '{}' under '{}'",
+                        name, root_norm
+                    );
+                    continue;
+                };
+                if is_dir {
+                    stack.push(child);
+                } else {
+                    files.push(child);
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    async fn read_raw_local_file(&self, path: &str) -> Result<Vec<u8>> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("failed to stat local file '{}'", path))?;
+        if meta.len() as usize > self.max_object_bytes {
+            return Err(anyhow!(
+                "local file '{}' size {} exceeds max_object_bytes {}",
+                path,
+                meta.len(),
+                self.max_object_bytes
+            ));
+        }
+        tokio::fs::read(path)
+            .await
+            .with_context(|| format!("failed to read local file '{}'", path))
+    }
+
     async fn read_raw_file(&self, path: &str) -> Result<Vec<u8>> {
         match self.protocol {
-            FileProtocol::Local => {
-                let meta = tokio::fs::metadata(path)
-                    .await
-                    .with_context(|| format!("failed to stat local file '{}'", path))?;
-                if meta.len() as usize > self.max_object_bytes {
-                    return Err(anyhow!(
-                        "local file '{}' size {} exceeds max_object_bytes {}",
-                        path,
-                        meta.len(),
-                        self.max_object_bytes
-                    ));
-                }
-                tokio::fs::read(path)
-                    .await
-                    .with_context(|| format!("failed to read local file '{}'", path))
-            }
+            FileProtocol::Local => self.read_raw_local_file(path).await,
             FileProtocol::Ftp | FileProtocol::Ftps => {
                 let mut client = self.connect_ftp().await?;
-                let data = client.retr(path, self.max_object_bytes).await?;
+                let res = client.retr(path, self.max_object_bytes).await;
                 client.quit().await;
-                Ok(data)
+                res
             }
             FileProtocol::Sftp => {
                 let client = self.connect_sftp().await?;
-                client.read_file(path, self.max_object_bytes).await
+                let res = client.read_file(path, self.max_object_bytes).await;
+                client.close().await;
+                res
             }
         }
     }
@@ -565,7 +753,8 @@ impl FileConnector {
         let bytes_written = payload.len() as u64;
         let seq = FILE_PART_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f");
-        let file_name = format!("part_{}_p{}_{:06}.{}", ts, std::process::id(), seq, ext);
+        let file_name = format!("part_{}_{}_{:06}.{}", ts, self.instance_nonce, seq, ext);
+        let stg_dir_name = format!("_rcdc_tmp_{}", self.instance_nonce);
 
         match self.protocol {
             FileProtocol::Local => {
@@ -573,7 +762,7 @@ impl FileConnector {
                 tokio::fs::create_dir_all(&dir_pb).await?;
                 let final_path = dir_pb.join(&file_name);
                 if self.staging_commit {
-                    let stg_dir = dir_pb.join(format!("_rcdc_tmp_p{}", std::process::id()));
+                    let stg_dir = dir_pb.join(&stg_dir_name);
                     tokio::fs::create_dir_all(&stg_dir).await?;
                     let stg_path = stg_dir.join(&file_name);
                     tokio::fs::write(&stg_path, &payload).await?;
@@ -592,38 +781,43 @@ impl FileConnector {
             }
             FileProtocol::Ftp | FileProtocol::Ftps => {
                 let mut client = self.connect_ftp().await?;
-                client.mkdir_all(target_dir).await?;
-                let final_path = join_posix_path(target_dir, &file_name);
-                let out = if self.staging_commit {
-                    let stg_dir =
-                        join_posix_path(target_dir, &format!("_rcdc_tmp_p{}", std::process::id()));
-                    client.mkdir_all(&stg_dir).await?;
-                    let stg_path = join_posix_path(&stg_dir, &file_name);
-                    client.stor(&stg_path, &payload).await?;
-                    Some((stg_dir, stg_path, final_path))
-                } else {
-                    client.stor(&final_path, &payload).await?;
-                    None
-                };
+                let res = async {
+                    client.mkdir_all(target_dir).await?;
+                    let final_path = join_posix_path(target_dir, &file_name);
+                    if self.staging_commit {
+                        let stg_dir = join_posix_path(target_dir, &stg_dir_name);
+                        client.mkdir_all(&stg_dir).await?;
+                        let stg_path = join_posix_path(&stg_dir, &file_name);
+                        client.stor(&stg_path, &payload).await?;
+                        Ok((bytes_written, Some((stg_dir, stg_path, final_path))))
+                    } else {
+                        client.stor(&final_path, &payload).await?;
+                        Ok((bytes_written, None))
+                    }
+                }
+                .await;
                 client.quit().await;
-                Ok((bytes_written, out))
+                res
             }
             FileProtocol::Sftp => {
                 let client = self.connect_sftp().await?;
-                client.mkdir_all(target_dir).await?;
-                let final_path = join_posix_path(target_dir, &file_name);
-                let out = if self.staging_commit {
-                    let stg_dir =
-                        join_posix_path(target_dir, &format!("_rcdc_tmp_p{}", std::process::id()));
-                    client.mkdir_all(&stg_dir).await?;
-                    let stg_path = join_posix_path(&stg_dir, &file_name);
-                    client.write_file(&stg_path, &payload).await?;
-                    Some((stg_dir, stg_path, final_path))
-                } else {
-                    client.write_file(&final_path, &payload).await?;
-                    None
-                };
-                Ok((bytes_written, out))
+                let res = async {
+                    client.mkdir_all(target_dir).await?;
+                    let final_path = join_posix_path(target_dir, &file_name);
+                    if self.staging_commit {
+                        let stg_dir = join_posix_path(target_dir, &stg_dir_name);
+                        client.mkdir_all(&stg_dir).await?;
+                        let stg_path = join_posix_path(&stg_dir, &file_name);
+                        client.write_file(&stg_path, &payload).await?;
+                        Ok((bytes_written, Some((stg_dir, stg_path, final_path))))
+                    } else {
+                        client.write_file(&final_path, &payload).await?;
+                        Ok((bytes_written, None))
+                    }
+                }
+                .await;
+                client.close().await;
+                res
             }
         }
     }
@@ -657,14 +851,15 @@ impl CatalogClient for FileConnector {
             }
             FileProtocol::Ftp | FileProtocol::Ftps => {
                 let mut client = self.connect_ftp().await?;
-                let _ = client.pwd().await?;
+                let res = client.pwd().await.map(|_| ());
                 client.quit().await;
-                Ok(())
+                res
             }
             FileProtocol::Sftp => {
                 let client = self.connect_sftp().await?;
-                let _ = client.canonicalize(".").await?;
-                Ok(())
+                let res = client.canonicalize(".").await.map(|_| ());
+                client.close().await;
+                res
             }
         }
     }
@@ -678,7 +873,7 @@ impl CatalogClient for FileConnector {
         match self.protocol {
             FileProtocol::Local => {
                 let p = Path::new(&dir);
-                if !p.exists() {
+                if !tokio::fs::try_exists(p).await? {
                     return Ok(Vec::new());
                 }
                 let mut out = Vec::new();
@@ -694,26 +889,41 @@ impl CatalogClient for FileConnector {
             }
             FileProtocol::Ftp | FileProtocol::Ftps => {
                 let mut client = self.connect_ftp().await?;
-                let entries = client.list_entries(&dir).await.unwrap_or_default();
+                let res = async {
+                    if !client.cwd(&dir).await? {
+                        return Ok(Vec::new());
+                    }
+                    let entries = client.list_entries(&dir).await?;
+                    let mut out: Vec<String> = entries
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .filter(|n| !is_marker_file(n))
+                        .collect();
+                    out.sort();
+                    Ok(out)
+                }
+                .await;
                 client.quit().await;
-                let mut out: Vec<String> = entries
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .filter(|n| !is_marker_file(n))
-                    .collect();
-                out.sort();
-                Ok(out)
+                res
             }
             FileProtocol::Sftp => {
                 let client = self.connect_sftp().await?;
-                let entries = client.read_dir(&dir).await.unwrap_or_default();
-                let mut out: Vec<String> = entries
-                    .into_iter()
-                    .map(|(n, _, _)| n)
-                    .filter(|n| !is_marker_file(n))
-                    .collect();
-                out.sort();
-                Ok(out)
+                let res = async {
+                    if client.stat_kind(&dir).await? != SftpPathKind::Dir {
+                        return Ok(Vec::new());
+                    }
+                    let entries = client.read_dir(&dir).await?;
+                    let mut out: Vec<String> = entries
+                        .into_iter()
+                        .map(|(n, _, _)| n)
+                        .filter(|n| !is_marker_file(n))
+                        .collect();
+                    out.sort();
+                    Ok(out)
+                }
+                .await;
+                client.close().await;
+                res
             }
         }
     }
@@ -803,36 +1013,78 @@ impl BatchSource for FileConnector {
         on_batch: &mut BatchCallback<'_>,
     ) -> Result<u64> {
         let spec: FileSplitSpec = serde_json::from_value(split.spec.clone())?;
+        if spec.files.is_empty() {
+            return Ok(0);
+        }
+        let chunk_sz = batch_size.max(1);
         let mut buf = Vec::with_capacity(batch_size.clamp(1, 10_000));
         let mut total = 0u64;
-        for fpath in &spec.files {
-            let raw = self.read_raw_file(fpath).await?;
-            let rows = self.decode_file_bytes(fpath, raw)?;
-            for row in rows {
-                let projected = if columns.is_empty() {
-                    row
-                } else {
-                    let vals = columns
-                        .iter()
-                        .map(|c| row.get(c).cloned().unwrap_or(CellValue::Null))
-                        .collect();
-                    RowRecord {
-                        columns: columns.to_vec(),
-                        values: vals,
+
+        // Reuse a single remote FTP/SFTP session across all files in this split and always close cleanly.
+        let mut ftp_client = match self.protocol {
+            FileProtocol::Ftp | FileProtocol::Ftps => Some(self.connect_ftp().await?),
+            _ => None,
+        };
+        let sftp_client = match self.protocol {
+            FileProtocol::Sftp => Some(self.connect_sftp().await?),
+            _ => None,
+        };
+
+        let result: Result<u64> = async {
+            for fpath in &spec.files {
+                let raw = match self.protocol {
+                    FileProtocol::Local => self.read_raw_local_file(fpath).await?,
+                    FileProtocol::Ftp | FileProtocol::Ftps => {
+                        ftp_client
+                            .as_mut()
+                            .expect("FTP client connected")
+                            .retr(fpath, self.max_object_bytes)
+                            .await?
+                    }
+                    FileProtocol::Sftp => {
+                        sftp_client
+                            .as_ref()
+                            .expect("SFTP client connected")
+                            .read_file(fpath, self.max_object_bytes)
+                            .await?
                     }
                 };
-                buf.push(projected);
-                total += 1;
-                if buf.len() >= batch_size.max(1) {
-                    let b = std::mem::take(&mut buf);
-                    on_batch(b).await?;
+                let rows = self.decode_file_bytes(fpath, raw)?;
+                for row in rows {
+                    let projected = if columns.is_empty() {
+                        row
+                    } else {
+                        let vals = columns
+                            .iter()
+                            .map(|c| row.get(c).cloned().unwrap_or(CellValue::Null))
+                            .collect();
+                        RowRecord {
+                            columns: columns.to_vec(),
+                            values: vals,
+                        }
+                    };
+                    buf.push(projected);
+                    total += 1;
+                    if buf.len() >= chunk_sz {
+                        let b = std::mem::take(&mut buf);
+                        on_batch(b).await?;
+                    }
                 }
             }
+            if !buf.is_empty() {
+                on_batch(buf).await?;
+            }
+            Ok(total)
         }
-        if !buf.is_empty() {
-            on_batch(buf).await?;
+        .await;
+
+        if let Some(client) = ftp_client {
+            client.quit().await;
         }
-        Ok(total)
+        if let Some(client) = sftp_client {
+            client.close().await;
+        }
+        result
     }
 }
 
@@ -851,7 +1103,7 @@ impl BatchSink for FileConnector {
         }
         let target_dir = self.resolve_target_path(resource)?;
         if self.write_conflict_mode == "non_conflict" || self.write_conflict_mode == "nonconflict" {
-            let existing = self.list_data_files(&target_dir).await.unwrap_or_default();
+            let existing = self.list_data_files(&target_dir).await?;
             if !existing.is_empty() {
                 return Err(anyhow!(
                     "FATAL_POLICY_ERROR: 文件目标路径 '{}' 已存在 {} 个数据文件，write_conflict_mode=non_conflict 拒绝覆盖写入",
@@ -860,24 +1112,45 @@ impl BatchSink for FileConnector {
                 ));
             }
         } else if truncate_before_write || self.write_conflict_mode == "truncate" {
-            let existing = self.list_data_files(&target_dir).await.unwrap_or_default();
-            match self.protocol {
-                FileProtocol::Local => {
-                    for f in existing {
-                        let _ = tokio::fs::remove_file(f).await;
+            let existing = self.list_data_files(&target_dir).await?;
+            if !existing.is_empty() {
+                match self.protocol {
+                    FileProtocol::Local => {
+                        for f in existing {
+                            match tokio::fs::remove_file(&f).await {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    return Err(e).with_context(|| {
+                                        format!("failed to delete local file '{}' during truncate", f)
+                                    });
+                                }
+                            }
+                        }
                     }
-                }
-                FileProtocol::Ftp | FileProtocol::Ftps => {
-                    let mut client = self.connect_ftp().await?;
-                    for f in existing {
-                        let _ = client.delete_file(&f).await;
+                    FileProtocol::Ftp | FileProtocol::Ftps => {
+                        let mut client = self.connect_ftp().await?;
+                        let res = async {
+                            for f in existing {
+                                client.delete_file(&f).await?;
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                        client.quit().await;
+                        res?;
                     }
-                    client.quit().await;
-                }
-                FileProtocol::Sftp => {
-                    let client = self.connect_sftp().await?;
-                    for f in existing {
-                        let _ = client.remove_file(&f).await;
+                    FileProtocol::Sftp => {
+                        let client = self.connect_sftp().await?;
+                        let res = async {
+                            for f in existing {
+                                client.remove_file(&f).await?;
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                        client.close().await;
+                        res?;
                     }
                 }
             }
@@ -908,19 +1181,20 @@ impl BatchSink for FileConnector {
             let mut flush_rows: Option<(Vec<RowRecord>, Option<TableSchema>)> = None;
             {
                 let mut guard = self.write_buf.lock().await;
-                if guard.target_schema.is_none() {
-                    guard.target_schema = target_schema.cloned();
+                let entry = guard.tables.entry(target_dir.clone()).or_default();
+                if entry.target_schema.is_none() {
+                    entry.target_schema = target_schema.cloned();
                 }
                 for r in rows {
-                    guard.approx_bytes = guard
+                    entry.approx_bytes = entry
                         .approx_bytes
                         .saturating_add(r.values.len().saturating_mul(24).max(32));
-                    guard.rows.push(r);
+                    entry.rows.push(r);
                 }
-                if guard.approx_bytes >= self.max_file_size_bytes {
-                    let drained = std::mem::take(&mut guard.rows);
-                    guard.approx_bytes = 0;
-                    flush_rows = Some((drained, guard.target_schema.clone()));
+                if entry.approx_bytes >= self.max_file_size_bytes {
+                    let drained = std::mem::take(&mut entry.rows);
+                    entry.approx_bytes = 0;
+                    flush_rows = Some((drained, entry.target_schema.clone()));
                 }
             }
             let mut bytes_written = 0u64;
@@ -931,9 +1205,10 @@ impl BatchSink for FileConnector {
                 bytes_written = b;
                 if let Some((stg_dir, stg_path, final_path)) = staged {
                     let mut guard = self.write_buf.lock().await;
-                    guard.staged_renames.push((stg_path, final_path));
-                    if !guard.staging_dirs.contains(&stg_dir) {
-                        guard.staging_dirs.push(stg_dir);
+                    let entry = guard.tables.entry(target_dir).or_default();
+                    entry.staged_renames.push((stg_path, final_path));
+                    if !entry.staging_dirs.contains(&stg_dir) {
+                        entry.staging_dirs.push(stg_dir);
                     }
                 }
             }
@@ -951,9 +1226,10 @@ impl BatchSink for FileConnector {
             .await?;
         if let Some((stg_dir, stg_path, final_path)) = staged {
             let mut guard = self.write_buf.lock().await;
-            guard.staged_renames.push((stg_path, final_path));
-            if !guard.staging_dirs.contains(&stg_dir) {
-                guard.staging_dirs.push(stg_dir);
+            let entry = guard.tables.entry(target_dir).or_default();
+            entry.staged_renames.push((stg_path, final_path));
+            if !entry.staging_dirs.contains(&stg_dir) {
+                entry.staging_dirs.push(stg_dir);
             }
         }
         Ok(SinkWriteOutcome {
@@ -976,30 +1252,27 @@ impl BatchSink for FileConnector {
             ));
         }
         let target_dir = self.resolve_target_path(resource)?;
-        let (rem_rows, schema_opt) = {
+        let table_buf = {
             let mut guard = self.write_buf.lock().await;
-            guard.approx_bytes = 0;
-            (std::mem::take(&mut guard.rows), guard.target_schema.clone())
+            guard.tables.remove(&target_dir).unwrap_or_default()
         };
-        if !rem_rows.is_empty() {
+        let mut renames = table_buf.staged_renames;
+        let mut stg_dirs = table_buf.staging_dirs;
+        if !table_buf.rows.is_empty() {
             let (_, staged) = self
-                .flush_rows_part(&target_dir, &rem_rows, schema_opt.as_ref())
+                .flush_rows_part(
+                    &target_dir,
+                    &table_buf.rows,
+                    table_buf.target_schema.as_ref(),
+                )
                 .await?;
             if let Some((stg_dir, stg_path, final_path)) = staged {
-                let mut guard = self.write_buf.lock().await;
-                guard.staged_renames.push((stg_path, final_path));
-                if !guard.staging_dirs.contains(&stg_dir) {
-                    guard.staging_dirs.push(stg_dir);
+                renames.push((stg_path, final_path));
+                if !stg_dirs.contains(&stg_dir) {
+                    stg_dirs.push(stg_dir);
                 }
             }
         }
-        let (renames, stg_dirs) = {
-            let mut guard = self.write_buf.lock().await;
-            (
-                std::mem::take(&mut guard.staged_renames),
-                std::mem::take(&mut guard.staging_dirs),
-            )
-        };
         if renames.is_empty() && stg_dirs.is_empty() {
             return Ok(());
         }
@@ -1014,19 +1287,33 @@ impl BatchSink for FileConnector {
             }
             FileProtocol::Ftp | FileProtocol::Ftps => {
                 let mut client = self.connect_ftp().await?;
-                for (src, dst) in renames {
-                    client.rename(&src, &dst).await?;
+                let res = async {
+                    for (src, dst) in renames {
+                        client.rename(&src, &dst).await?;
+                    }
+                    for dir in stg_dirs {
+                        let _ = client.remove_dir(&dir).await;
+                    }
+                    Ok::<(), anyhow::Error>(())
                 }
+                .await;
                 client.quit().await;
+                res?;
             }
             FileProtocol::Sftp => {
                 let client = self.connect_sftp().await?;
-                for (src, dst) in renames {
-                    client.rename(&src, &dst).await?;
+                let res = async {
+                    for (src, dst) in renames {
+                        client.rename(&src, &dst).await?;
+                    }
+                    for dir in stg_dirs {
+                        let _ = client.remove_dir(&dir).await;
+                    }
+                    Ok::<(), anyhow::Error>(())
                 }
-                for dir in stg_dirs {
-                    let _ = client.remove_dir(&dir).await;
-                }
+                .await;
+                client.close().await;
+                res?;
             }
         }
         Ok(())
@@ -1276,5 +1563,498 @@ mod tests {
         let got = client.retr("/data/test.csv", 1024 * 1024).await.unwrap();
         assert_eq!(got, b"id,name\n1,alice\n");
         client.quit().await;
+    }
+
+    #[test]
+    fn file1_file2_file8_protocol_port990_subpath_control_chars_and_sftp_auth_wiring() {
+        // FILE-2: reject CR/LF/NUL in sanitize_relative_subpath
+        assert!(sanitize_relative_subpath("safe/sub_dir").is_ok());
+        assert!(sanitize_relative_subpath("bad\r\nDELE x").is_err());
+        assert!(sanitize_relative_subpath("bad\nline").is_err());
+        assert!(sanitize_relative_subpath("bad\0nul").is_err());
+
+        // FILE-8: port 990 maps cleanly to Ftps (implicit TLS), never plaintext Ftp
+        let ds_990 = DataSourceSpec {
+            id: 10,
+            name: "implicit_ftps".into(),
+            engine_type: EngineType::File,
+            protocol: None,
+            host: "ftps.example.com".into(),
+            port: 990,
+            http_port: None,
+            database: "/".into(),
+            username: String::new(),
+            password: String::new(),
+            verify_ssl: true,
+            extra_config: BTreeMap::new(),
+        };
+        assert_eq!(FileProtocol::parse(&ds_990), FileProtocol::Ftps);
+        let conn_990 = FileConnector::new(&ds_990, &EffectiveAdvancedParams::default()).unwrap();
+        assert_eq!(conn_990.ftp_tls_mode(990), FtpTlsMode::Implicit);
+
+        // FILE-1: sftp_auth propagates verify_ssl and host_key_fingerprint
+        let mut sftp_extra = BTreeMap::new();
+        sftp_extra.insert(
+            "host_key_fingerprint".into(),
+            serde_json::json!("SHA256:testfp123"),
+        );
+        let ds_sftp = DataSourceSpec {
+            id: 11,
+            name: "sftp_cfg".into(),
+            engine_type: EngineType::File,
+            protocol: Some("sftp".into()),
+            host: "sftp.example.com".into(),
+            port: 22,
+            http_port: None,
+            database: "/".into(),
+            username: "u".into(),
+            password: "p".into(),
+            verify_ssl: true,
+            extra_config: sftp_extra,
+        };
+        let conn_sftp = FileConnector::new(&ds_sftp, &EffectiveAdvancedParams::default()).unwrap();
+        let auth = conn_sftp.sftp_auth();
+        assert!(auth.verify_host_key);
+        assert_eq!(auth.host_key_fingerprint.as_deref(), Some("SHA256:testfp123"));
+
+        // FILE-8: resolve_safe_ftp_entry blocks `..` and out-of-root absolute paths
+        assert!(resolve_safe_ftp_entry("/data", "/data", "../secret.csv").is_none());
+        assert!(resolve_safe_ftp_entry("/data", "/data", "/etc/passwd").is_none());
+        assert!(resolve_safe_ftp_entry("/data", "/data", "/data_evil/a.csv").is_none());
+        assert!(resolve_safe_ftp_entry("/data", "/data", "/data").is_none());
+        assert_eq!(
+            resolve_safe_ftp_entry("/data", "/data", "my file 1.csv").as_deref(),
+            Some("/data/my file 1.csv")
+        );
+    }
+
+    #[tokio::test]
+    async fn file8_multitable_write_buffer_isolation_nonce_and_dir_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "base_path".into(),
+            serde_json::json!(dir.path().to_string_lossy()),
+        );
+        extra.insert("file_format".into(), serde_json::json!("jsonl"));
+        extra.insert("max_file_size_mb".into(), serde_json::json!(1));
+        extra.insert("staging_commit".into(), serde_json::json!(true));
+        let ds = DataSourceSpec {
+            id: 2,
+            name: "local_multi".into(),
+            engine_type: EngineType::File,
+            protocol: Some("local".into()),
+            host: "localhost".into(),
+            port: 0,
+            http_port: None,
+            database: String::new(),
+            username: String::new(),
+            password: String::new(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn1 = FileConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let conn2 = FileConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        assert_ne!(conn1.instance_nonce, conn2.instance_nonce);
+
+        let res_a = ResourceId::new("_default", "tbl_a");
+        let res_b = ResourceId::new("_default", "tbl_b");
+        conn1
+            .write_batch(
+                &res_a,
+                &[(
+                    DmlOp::Insert,
+                    RowRecord {
+                        columns: vec!["k".into()],
+                        values: vec![CellValue::String("val_a".into())],
+                    },
+                )],
+                WriteMode::Append,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        conn1
+            .write_batch(
+                &res_b,
+                &[(
+                    DmlOp::Insert,
+                    RowRecord {
+                        columns: vec!["k".into()],
+                        values: vec![CellValue::String("val_b".into())],
+                    },
+                )],
+                WriteMode::Append,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Finalize only tbl_a: tbl_a contains only val_a with instance_nonce in filename; tbl_b untouched
+        conn1.finalize_target(&res_a, None).await.unwrap();
+        let a_files = conn1
+            .list_data_files(&conn1.resolve_target_path(&res_a).unwrap())
+            .await
+            .unwrap();
+        let b_files = conn1
+            .list_data_files(&conn1.resolve_target_path(&res_b).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(a_files.len(), 1);
+        assert!(a_files[0].contains(&conn1.instance_nonce));
+        let a_text = std::fs::read_to_string(&a_files[0]).unwrap();
+        assert!(a_text.contains("val_a"));
+        assert!(!a_text.contains("val_b"));
+        assert!(b_files.is_empty());
+
+        // Finalize tbl_b
+        conn1.finalize_target(&res_b, None).await.unwrap();
+        let b_files = conn1
+            .list_data_files(&conn1.resolve_target_path(&res_b).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(b_files.len(), 1);
+        let b_text = std::fs::read_to_string(&b_files[0]).unwrap();
+        assert!(b_text.contains("val_b"));
+        assert!(!b_text.contains("val_a"));
+
+        // Local directory traversal exceeding max_dirs returns Err
+        let err = conn1
+            .list_data_files_with_limit(dir.path().to_str().unwrap(), 2)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("MAX_DIRS"));
+    }
+
+    #[tokio::test]
+    async fn file4_file5_file7_file8_ftp_end_to_end_missing_dir_pasv_host_rmd_and_single_session() {
+        use std::collections::{BTreeMap as StdBTreeMap, BTreeSet};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct MockFtpState {
+            dirs: BTreeSet<String>,
+            files: StdBTreeMap<String, Vec<u8>>,
+            rmd_calls: Vec<String>,
+            fail_dele: bool,
+        }
+
+        let state = Arc::new(Mutex::new(MockFtpState {
+            dirs: BTreeSet::from(["/".into(), "/exports".into()]),
+            files: StdBTreeMap::from([
+                ("/exports/f1.csv".into(), b"id,name\n1,alice\n".to_vec()),
+                (
+                    "/exports/my report 2.csv".into(),
+                    b"id,name\n2,bob\n".to_vec(),
+                ),
+            ]),
+            rmd_calls: Vec::new(),
+            fail_dele: false,
+        }));
+        let conn_count = Arc::new(AtomicUsize::new(0));
+
+        let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+        let st_srv = state.clone();
+        let cnt_srv = conn_count.clone();
+
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = ctrl_listener.accept().await {
+                cnt_srv.fetch_add(1, Ordering::SeqCst);
+                let st = st_srv.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(sock);
+                    if reader
+                        .get_mut()
+                        .write_all(b"220 Mock FTP \xff Ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut pending_dl: Option<TcpListener> = None;
+                    let mut pending_rnfr: Option<String> = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let cmd = line.trim();
+                        if cmd.starts_with("USER ") {
+                            let _ = reader.get_mut().write_all(b"331 Pass\r\n").await;
+                        } else if cmd.starts_with("PASS ") {
+                            let _ = reader.get_mut().write_all(b"230 OK\r\n").await;
+                        } else if cmd == "TYPE I" {
+                            let _ = reader.get_mut().write_all(b"200 OK\r\n").await;
+                        } else if cmd == "EPSV" {
+                            // Force PASV path to verify FILE-5 ignores bogus PASV IP and uses control host
+                            let _ = reader.get_mut().write_all(b"502 EPSV unsupported\r\n").await;
+                        } else if cmd == "PASV" {
+                            let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                            let dp = dl.local_addr().unwrap().port();
+                            pending_dl = Some(dl);
+                            // Advertise unreachable NAT IP 10.255.255.1; client MUST connect to 127.0.0.1
+                            let resp = format!(
+                                "227 Entering Passive Mode (10,255,255,1,{},{})\r\n",
+                                dp / 256,
+                                dp % 256
+                            );
+                            let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                        } else if let Some(path) = cmd.strip_prefix("MLST ") {
+                            let _ = reader.get_mut().write_all(b"502 MLST unsupported\r\n").await;
+                            let _ = path;
+                        } else if let Some(path) = cmd.strip_prefix("SIZE ") {
+                            let sz = st.lock().unwrap().files.get(path).map(|b| b.len());
+                            if let Some(n) = sz {
+                                let _ = reader
+                                    .get_mut()
+                                    .write_all(format!("213 {}\r\n", n).as_bytes())
+                                    .await;
+                            } else {
+                                let _ = reader.get_mut().write_all(b"550 Not a file\r\n").await;
+                            }
+                        } else if let Some(path) = cmd.strip_prefix("CWD ") {
+                            let exists = st.lock().unwrap().dirs.contains(path);
+                            if exists {
+                                let _ = reader.get_mut().write_all(b"250 CWD OK\r\n").await;
+                            } else {
+                                let _ = reader.get_mut().write_all(b"550 No such dir\r\n").await;
+                            }
+                        } else if let Some(path) = cmd.strip_prefix("LIST ") {
+                            let listing = {
+                                let g = st.lock().unwrap();
+                                if !g.dirs.contains(path) {
+                                    None
+                                } else {
+                                    let prefix = if path == "/" {
+                                        "/".to_string()
+                                    } else {
+                                        format!("{}/", path)
+                                    };
+                                    let mut lines = Vec::new();
+                                    // Inject unsafe out-of-root and traversal lines to verify filtering
+                                    lines.push("-rw-r--r-- 1 u g 10 Jan 01 00:00 ../evil.csv".to_string());
+                                    lines.push("-rw-r--r-- 1 u g 10 Jan 01 00:00 /etc/passwd".to_string());
+                                    for (f, data) in &g.files {
+                                        if let Some(rest) = f.strip_prefix(&prefix) {
+                                            if !rest.contains('/') {
+                                                lines.push(format!(
+                                                    "-rw-r--r-- 1 user grp {} Jan  5 12:00 {}",
+                                                    data.len(),
+                                                    rest
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Some(lines.join("\r\n") + "\r\n")
+                                }
+                            };
+                            if let Some(body) = listing {
+                                let _ = reader.get_mut().write_all(b"150 Opening\r\n").await;
+                                if let Some(dl) = pending_dl.take() {
+                                    let (mut ds, _) = dl.accept().await.unwrap();
+                                    let _ = ds.write_all(body.as_bytes()).await;
+                                    let _ = ds.shutdown().await;
+                                }
+                                let _ = reader.get_mut().write_all(b"226 Done\r\n").await;
+                            } else {
+                                let _ = reader.get_mut().write_all(b"550 Not found\r\n").await;
+                            }
+                        } else if let Some(path) = cmd.strip_prefix("RETR ") {
+                            let data = st.lock().unwrap().files.get(path).cloned();
+                            if let Some(bytes) = data {
+                                let _ = reader.get_mut().write_all(b"150 Opening\r\n").await;
+                                if let Some(dl) = pending_dl.take() {
+                                    let (mut ds, _) = dl.accept().await.unwrap();
+                                    let _ = ds.write_all(&bytes).await;
+                                    let _ = ds.shutdown().await;
+                                }
+                                let _ = reader.get_mut().write_all(b"226 Done\r\n").await;
+                            } else {
+                                let _ = reader.get_mut().write_all(b"550 No file\r\n").await;
+                            }
+                        } else if let Some(path) = cmd.strip_prefix("STOR ") {
+                            let _ = reader.get_mut().write_all(b"150 Opening\r\n").await;
+                            if let Some(dl) = pending_dl.take() {
+                                let (mut ds, _) = dl.accept().await.unwrap();
+                                let mut buf = Vec::new();
+                                let _ = ds.read_to_end(&mut buf).await;
+                                st.lock().unwrap().files.insert(path.to_string(), buf);
+                            }
+                            let _ = reader.get_mut().write_all(b"226 Done\r\n").await;
+                        } else if let Some(path) = cmd.strip_prefix("MKD ") {
+                            st.lock().unwrap().dirs.insert(path.to_string());
+                            let _ = reader.get_mut().write_all(b"257 Created\r\n").await;
+                        } else if let Some(path) = cmd.strip_prefix("RNFR ") {
+                            pending_rnfr = Some(path.to_string());
+                            let _ = reader.get_mut().write_all(b"350 Ready\r\n").await;
+                        } else if let Some(dst) = cmd.strip_prefix("RNTO ") {
+                            if let Some(src) = pending_rnfr.take() {
+                                let mut g = st.lock().unwrap();
+                                if let Some(b) = g.files.remove(&src) {
+                                    g.files.insert(dst.to_string(), b);
+                                }
+                            }
+                            let _ = reader.get_mut().write_all(b"250 Renamed\r\n").await;
+                        } else if let Some(path) = cmd.strip_prefix("RMD ") {
+                            {
+                                let mut g = st.lock().unwrap();
+                                g.dirs.remove(path);
+                                g.rmd_calls.push(path.to_string());
+                            }
+                            let _ = reader.get_mut().write_all(b"250 Removed\r\n").await;
+                        } else if let Some(path) = cmd.strip_prefix("DELE ") {
+                            let failed = {
+                                let mut g = st.lock().unwrap();
+                                if g.fail_dele {
+                                    true
+                                } else {
+                                    g.files.remove(path);
+                                    false
+                                }
+                            };
+                            if failed {
+                                let _ = reader.get_mut().write_all(b"450 Permission denied\r\n").await;
+                            } else {
+                                let _ = reader.get_mut().write_all(b"250 Deleted\r\n").await;
+                            }
+                        } else if cmd == "QUIT" {
+                            let _ = reader.get_mut().write_all(b"221 Bye\r\n").await;
+                            break;
+                        } else {
+                            let _ = reader.get_mut().write_all(b"200 OK\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/"));
+        extra.insert("file_format".into(), serde_json::json!("csv"));
+        extra.insert("staging_commit".into(), serde_json::json!(true));
+        let ds = DataSourceSpec {
+            id: 3,
+            name: "mock_ftp".into(),
+            engine_type: EngineType::File,
+            protocol: Some("ftp".into()),
+            host: "127.0.0.1".into(),
+            port: ctrl_port,
+            http_port: None,
+            database: "/".into(),
+            username: "u".into(),
+            password: "p".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = FileConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+
+        // FILE-4: missing directory returns empty vec (never [dir]!)
+        assert!(conn.list_data_files("/does_not_exist").await.unwrap().is_empty());
+
+        // FILE-4 + FILE-5 + FILE-6 + FILE-8: lists files with spaces, filters out `../evil.csv` and `/etc/passwd`,
+        // and connects to 127.0.0.1 ignoring advertised PASV IP 10.255.255.1!
+        let files = conn.list_data_files("/exports").await.unwrap();
+        assert_eq!(
+            files,
+            vec![
+                "/exports/f1.csv".to_string(),
+                "/exports/my report 2.csv".to_string()
+            ]
+        );
+
+        // Single regular file path works via SIZE probe
+        assert_eq!(
+            conn.list_data_files("/exports/f1.csv").await.unwrap(),
+            vec!["/exports/f1.csv".to_string()]
+        );
+
+        // FILE-8: read_split reuses ONE FTP connection for both files in the split!
+        let splits = conn
+            .plan_splits(&ResourceId::new("_default", "exports"), None, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(splits.len(), 1);
+        let before_conns = conn_count.load(Ordering::SeqCst);
+        let collected = Arc::new(Mutex::new(Vec::<RowRecord>::new()));
+        let c_ref = collected.clone();
+        let mut cb: BatchCallback<'_> = Box::new(move |b: Vec<RowRecord>| {
+            let c = c_ref.clone();
+            Box::pin(async move {
+                c.lock().unwrap().extend(b);
+                Ok(())
+            })
+        });
+        let read_rows = conn
+            .read_split(&ResourceId::new("_default", "exports"), &[], &splits[0], 10, &mut cb)
+            .await
+            .unwrap();
+        assert_eq!(read_rows, 2);
+        assert_eq!(
+            conn_count.load(Ordering::SeqCst) - before_conns,
+            1,
+            "read_split must reuse a single FTP connection across all files in a split"
+        );
+
+        // FILE-8: staging commit + finalize_target removes staging dir via RMD
+        let write_res = ResourceId::new("_default", "out");
+        conn.write_batch(
+            &write_res,
+            &[(
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["id".into()],
+                    values: vec![CellValue::Int(42)],
+                },
+            )],
+            WriteMode::Append,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        conn.finalize_target(&write_res, None).await.unwrap();
+        {
+            let g = state.lock().unwrap();
+            assert!(
+                g.rmd_calls
+                    .iter()
+                    .any(|d| d.contains(&format!("_rcdc_tmp_{}", conn.instance_nonce))),
+                "expected RMD on staging dir, got {:?}",
+                g.rmd_calls
+            );
+        }
+
+        // FILE-8: prepare_target propagates DELE errors instead of swallowing them
+        state.lock().unwrap().fail_dele = true;
+        assert!(conn
+            .prepare_target(&ResourceId::new("_default", "exports"), true, None)
+            .await
+            .is_err());
+
+        // FILE-7: stalled FTP server triggers timeout error
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_s, _) = stall_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let timeout_err = FtpClient::connect(
+            "127.0.0.1",
+            stall_port,
+            "u",
+            "p",
+            false,
+            false,
+            Duration::from_millis(150),
+        )
+        .await
+        .err()
+        .expect("expected timeout error on stalled FTP server");
+        assert!(timeout_err.to_string().contains("timed out"));
     }
 }

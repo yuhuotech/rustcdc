@@ -52,11 +52,243 @@ fn parse_mysql_bit_literal(raw: &str) -> Option<u128> {
     u128::from_str_radix(inner, 2).ok()
 }
 
+fn unwrap_balanced_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut depth = 0usize;
+        let mut in_quote = false;
+        let mut wraps_entire = true;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_quote {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_quote = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' => in_quote = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_entire = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if wraps_entire && depth == 0 && !in_quote {
+            s = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Strips a top-level PostgreSQL `::type` cast outside single quotes and parentheses.
+fn strip_top_level_pg_cast(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_quote = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b':' => {
+                return s[..i].trim();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    s.trim()
+}
+
+fn unquote_sql_single_quoted(s: &str) -> Option<String> {
+    let body = s
+        .strip_prefix("N'")
+        .or_else(|| s.strip_prefix("n'"))
+        .or_else(|| s.strip_prefix('\''))?;
+    let inner = body.strip_suffix('\'')?;
+    // Ensure all internal single quotes are properly doubled (`''`).
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    Some(inner.replace("''", "'"))
+}
+
+fn is_plain_number_literal(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let rest = t
+        .strip_prefix('+')
+        .or_else(|| t.strip_prefix('-'))
+        .unwrap_or(t);
+    if rest.is_empty() {
+        return false;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    for b in rest.bytes() {
+        if b.is_ascii_digit() {
+            seen_digit = true;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    seen_digit
+}
+
+fn is_now_like_expr(upper: &str) -> bool {
+    matches!(
+        upper,
+        "NOW()"
+            | "CURRENT_TIMESTAMP"
+            | "CURRENT_TIMESTAMP()"
+            | "LOCALTIMESTAMP"
+            | "LOCALTIMESTAMP()"
+            | "TRANSACTION_TIMESTAMP()"
+            | "STATEMENT_TIMESTAMP()"
+            | "CLOCK_TIMESTAMP()"
+            | "GETDATE()"
+            | "SYSDATETIME()"
+            | "GETUTCDATE()"
+            | "SYSUTCDATETIME()"
+    ) || (upper.starts_with("CURRENT_TIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIMESTAMP(") && upper.ends_with(')'))
+}
+
+enum NormalizedDefault {
+    SqlNull,
+    CurrentTimestamp { on_update: bool },
+    Literal(String),
+    MysqlExpr(String),
+    Skip,
+}
+
+fn normalize_column_default(
+    raw_def: &str,
+    col: &ColumnSchema,
+    source_engine: EngineType,
+) -> NormalizedDefault {
+    let trimmed = raw_def.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "NULL" {
+        return NormalizedDefault::SqlNull;
+    }
+    if upper.starts_with("CURRENT_TIMESTAMP") {
+        return NormalizedDefault::CurrentTimestamp {
+            on_update: upper.contains("ON UPDATE"),
+        };
+    }
+
+    let col_dt = col.data_type.trim().to_ascii_lowercase();
+    let is_heterogeneous = !matches!(
+        source_engine,
+        EngineType::Mysql | EngineType::Oceanbase | EngineType::Doris
+    );
+
+    if is_heterogeneous {
+        let mut cur = trimmed;
+        for _ in 0..4 {
+            let unwrapped = unwrap_balanced_parens(cur);
+            let uncased = strip_top_level_pg_cast(unwrapped);
+            if uncased == cur {
+                break;
+            }
+            cur = uncased;
+        }
+        let cur_upper = cur.to_ascii_uppercase();
+        if cur_upper == "NULL" {
+            return NormalizedDefault::SqlNull;
+        }
+        if is_now_like_expr(&cur_upper) {
+            return NormalizedDefault::CurrentTimestamp { on_update: false };
+        }
+        if let Some(unquoted) = unquote_sql_single_quoted(cur) {
+            return NormalizedDefault::Literal(unquoted);
+        }
+        if parse_mysql_bit_literal(cur).is_some() {
+            return NormalizedDefault::Literal(cur.to_string());
+        }
+        if cur_upper == "TRUE" || cur_upper == "FALSE" {
+            return NormalizedDefault::Literal(cur.to_ascii_lowercase());
+        }
+        if is_plain_number_literal(cur) {
+            return NormalizedDefault::Literal(cur.to_string());
+        }
+        // Drop engine-specific expressions (e.g. PG nextval(...), MSSQL newid(), timezone(...))
+        if cur.contains('(') || cur.contains(')') || cur.contains("::") || col.default_is_expr {
+            return NormalizedDefault::Skip;
+        }
+        return NormalizedDefault::Literal(cur.to_string());
+    }
+
+    // MySQL / OceanBase / Doris sources
+    if upper == "NOW()"
+        && (col.default_is_expr
+            || matches!(
+                col_dt.as_str(),
+                "datetime" | "datetimev2" | "timestamp" | "date" | "datev2"
+            ))
+    {
+        return NormalizedDefault::CurrentTimestamp { on_update: false };
+    }
+    if col.default_is_expr {
+        if source_engine.is_mysql_protocol() {
+            return NormalizedDefault::MysqlExpr(trimmed.to_string());
+        }
+        return NormalizedDefault::Skip;
+    }
+    NormalizedDefault::Literal(raw_def.to_string())
+}
+
 fn format_doris_default(
     col: &ColumnSchema,
     mapped: &MappedType,
     effective_nullable: bool,
     sync_default: bool,
+    source_engine: EngineType,
 ) -> String {
     if !sync_default || !mapped.doris_default_eligible {
         return String::new();
@@ -64,57 +296,52 @@ fn format_doris_default(
     let Some(raw_def) = col.default_value.as_deref() else {
         return String::new();
     };
-    let upper = raw_def.trim().to_ascii_uppercase();
-    // Distinguish literal string default `'NULL'` on text columns vs SQL NULL default.
-    if upper == "NULL"
-        && !matches!(
-            col.data_type.as_str(),
-            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
-        )
-    {
-        return if effective_nullable {
-            " DEFAULT NULL".to_string()
-        } else {
-            String::new()
-        };
-    }
-    if upper.starts_with("CURRENT_TIMESTAMP") {
-        // Doris requires matching precision: DATETIME(3) -> DEFAULT CURRENT_TIMESTAMP(3).
-        if let Some(rest) = mapped.sql_type.strip_prefix("DATETIME") {
-            let trimmed_rest = rest.trim();
-            if trimmed_rest.starts_with('(') && trimmed_rest.ends_with(')') {
-                return format!(" DEFAULT CURRENT_TIMESTAMP{}", trimmed_rest);
+    match normalize_column_default(raw_def, col, source_engine) {
+        NormalizedDefault::SqlNull => {
+            if effective_nullable {
+                " DEFAULT NULL".to_string()
+            } else {
+                String::new()
             }
-            return " DEFAULT CURRENT_TIMESTAMP".to_string();
         }
-        return String::new();
-    }
-    // MySQL zero-date fallback aligned with production ods_ddp tables
-    if raw_def.starts_with("0000-00-00") {
-        if mapped.sql_type.starts_with("DATETIME") {
-            return " DEFAULT \"1970-01-01 00:00:00\"".to_string();
+        NormalizedDefault::CurrentTimestamp { .. } => {
+            // Doris requires matching precision: DATETIME(3) -> DEFAULT CURRENT_TIMESTAMP(3).
+            if let Some(rest) = mapped.sql_type.strip_prefix("DATETIME") {
+                let trimmed_rest = rest.trim();
+                if trimmed_rest.starts_with('(') && trimmed_rest.ends_with(')') {
+                    return format!(" DEFAULT CURRENT_TIMESTAMP{}", trimmed_rest);
+                }
+                return " DEFAULT CURRENT_TIMESTAMP".to_string();
+            }
+            String::new()
         }
-        if mapped.sql_type == "DATE" {
-            return " DEFAULT \"1970-01-01\"".to_string();
+        NormalizedDefault::MysqlExpr(_) | NormalizedDefault::Skip => String::new(),
+        NormalizedDefault::Literal(val) => {
+            // MySQL zero-date fallback aligned with production ods_ddp tables
+            if val.trim().starts_with("0000-00-00") {
+                if mapped.sql_type.starts_with("DATETIME") {
+                    return " DEFAULT \"1970-01-01 00:00:00\"".to_string();
+                }
+                if mapped.sql_type == "DATE" {
+                    return " DEFAULT \"1970-01-01\"".to_string();
+                }
+            }
+            // BIT literal like b'0' / b'1' / b'101'
+            if mapped.sql_type == "BOOLEAN" {
+                if val.trim() == "1"
+                    || parse_mysql_bit_literal(&val).is_some_and(|v| v != 0)
+                    || val.trim().eq_ignore_ascii_case("true")
+                {
+                    return " DEFAULT \"true\"".to_string();
+                }
+                return " DEFAULT \"false\"".to_string();
+            }
+            if let Some(bit_val) = parse_mysql_bit_literal(&val) {
+                return format!(" DEFAULT \"{}\"", bit_val);
+            }
+            format!(" DEFAULT \"{}\"", escape_string_literal(&val))
         }
     }
-    if col.default_is_expr {
-        return String::new();
-    }
-    // BIT literal like b'0' / b'1' / b'101'
-    if mapped.sql_type == "BOOLEAN" {
-        if raw_def == "1"
-            || parse_mysql_bit_literal(raw_def).is_some_and(|v| v != 0)
-            || raw_def.eq_ignore_ascii_case("true")
-        {
-            return " DEFAULT \"true\"".to_string();
-        }
-        return " DEFAULT \"false\"".to_string();
-    }
-    if let Some(bit_val) = parse_mysql_bit_literal(raw_def) {
-        return format!(" DEFAULT \"{}\"", bit_val);
-    }
-    format!(" DEFAULT \"{}\"", escape_string_literal(raw_def))
 }
 
 fn format_mysql_default(
@@ -122,6 +349,7 @@ fn format_mysql_default(
     effective_nullable: bool,
     target_sql_type: &str,
     sync_default: bool,
+    source_engine: EngineType,
 ) -> String {
     if !sync_default {
         return String::new();
@@ -129,76 +357,86 @@ fn format_mysql_default(
     let Some(raw_def) = col.default_value.as_deref() else {
         return String::new();
     };
-    let trimmed = raw_def.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if upper == "NULL"
-        && !matches!(
-            col.data_type.as_str(),
-            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
-        )
-    {
-        return if effective_nullable {
-            " DEFAULT NULL".to_string()
-        } else {
-            String::new()
-        };
-    }
-    let target_base = parse_sql_type(target_sql_type).base_type;
-    // MySQL forbids literal DEFAULT values on TEXT/BLOB/JSON columns (expression defaults only in 8.0.13+)
-    if !col.default_is_expr
-        && matches!(
-            target_base.as_str(),
-            "tinytext"
-                | "text"
-                | "mediumtext"
-                | "longtext"
-                | "tinyblob"
-                | "blob"
-                | "mediumblob"
-                | "longblob"
-                | "json"
-        )
-    {
-        return String::new();
-    }
-    if upper.starts_with("CURRENT_TIMESTAMP") {
-        // MySQL requires CURRENT_TIMESTAMP(fsp) precision to match the column's DATETIME/TIMESTAMP(fsp).
-        let target_parsed = parse_sql_type(target_sql_type);
-        if !matches!(target_parsed.base_type.as_str(), "datetime" | "timestamp") {
-            return String::new();
+    let target_parsed = parse_sql_type(target_sql_type);
+    let target_base = target_parsed.base_type.as_str();
+    match normalize_column_default(raw_def, col, source_engine) {
+        NormalizedDefault::SqlNull => {
+            if effective_nullable {
+                " DEFAULT NULL".to_string()
+            } else {
+                String::new()
+            }
         }
-        let fsp = target_parsed.args.first().copied().unwrap_or(0).min(6);
-        let ts_expr = if fsp > 0 {
-            format!("CURRENT_TIMESTAMP({})", fsp)
-        } else {
-            "CURRENT_TIMESTAMP".to_string()
-        };
-        if upper.contains("ON UPDATE") {
-            return format!(" DEFAULT {} ON UPDATE {}", ts_expr, ts_expr);
+        NormalizedDefault::CurrentTimestamp { on_update } => {
+            // MySQL requires CURRENT_TIMESTAMP(fsp) precision to match the column's DATETIME/TIMESTAMP(fsp).
+            if !matches!(target_base, "datetime" | "timestamp") {
+                return String::new();
+            }
+            let fsp = target_parsed.args.first().copied().unwrap_or(0).min(6);
+            let ts_expr = if fsp > 0 {
+                format!("CURRENT_TIMESTAMP({})", fsp)
+            } else {
+                "CURRENT_TIMESTAMP".to_string()
+            };
+            if on_update {
+                format!(" DEFAULT {} ON UPDATE {}", ts_expr, ts_expr)
+            } else {
+                format!(" DEFAULT {}", ts_expr)
+            }
         }
-        return format!(" DEFAULT {}", ts_expr);
-    }
-    // MySQL 8.0 strict mode (`NO_ZERO_DATE`) rejects `DEFAULT '0000-00-00'` / `'0000-00-00 00:00:00'`
-    if trimmed.starts_with("0000-00-00") {
-        if matches!(target_base.as_str(), "datetime" | "timestamp") {
-            return " DEFAULT '1970-01-01 00:00:00'".to_string();
+        NormalizedDefault::MysqlExpr(expr) => {
+            // MySQL 8.0 requires parentheses around expression defaults (e.g. DEFAULT (uuid())).
+            if expr.starts_with('(') && expr.ends_with(')') {
+                format!(" DEFAULT {}", expr)
+            } else {
+                format!(" DEFAULT ({})", expr)
+            }
         }
-        if target_base == "date" {
-            return " DEFAULT '1970-01-01'".to_string();
+        NormalizedDefault::Skip => String::new(),
+        NormalizedDefault::Literal(val) => {
+            // MySQL forbids literal DEFAULT values on TEXT/BLOB/JSON columns
+            if matches!(
+                target_base,
+                "tinytext"
+                    | "text"
+                    | "mediumtext"
+                    | "longtext"
+                    | "tinyblob"
+                    | "blob"
+                    | "mediumblob"
+                    | "longblob"
+                    | "json"
+            ) {
+                return String::new();
+            }
+            let trimmed = val.trim();
+            // MySQL 8.0 strict mode (`NO_ZERO_DATE`) rejects `DEFAULT '0000-00-00'` / `'0000-00-00 00:00:00'`
+            if trimmed.starts_with("0000-00-00") {
+                if matches!(target_base, "datetime" | "timestamp") {
+                    return " DEFAULT '1970-01-01 00:00:00'".to_string();
+                }
+                if target_base == "date" {
+                    return " DEFAULT '1970-01-01'".to_string();
+                }
+            }
+            if parse_mysql_bit_literal(trimmed).is_some() {
+                return format!(" DEFAULT {}", trimmed);
+            }
+            if matches!(
+                target_base,
+                "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "bit"
+            ) {
+                if trimmed.eq_ignore_ascii_case("true") {
+                    return " DEFAULT '1'".to_string();
+                }
+                if trimmed.eq_ignore_ascii_case("false") {
+                    return " DEFAULT '0'".to_string();
+                }
+            }
+            let escaped = val.replace('\\', "\\\\").replace('\'', "''");
+            format!(" DEFAULT '{}'", escaped)
         }
     }
-    if col.default_is_expr {
-        // MySQL 8.0 requires parentheses around expression defaults (e.g. DEFAULT (uuid())).
-        if trimmed.starts_with('(') && trimmed.ends_with(')') {
-            return format!(" DEFAULT {}", trimmed);
-        }
-        return format!(" DEFAULT ({})", trimmed);
-    }
-    if parse_mysql_bit_literal(trimmed).is_some() {
-        return format!(" DEFAULT {}", trimmed);
-    }
-    let escaped = raw_def.replace('\\', "\\\\").replace('\'', "''");
-    format!(" DEFAULT '{}'", escaped)
 }
 
 /// Generates a production-grade `CREATE TABLE IF NOT EXISTS` DDL for Doris or MySQL targets.
@@ -266,44 +504,59 @@ pub fn build_create_table_ddl(
     }
 }
 
-fn build_meta_pk_column(name: &str, opts: &CreateTableOptions) -> Option<ColumnSchema> {
+/// Returns `(synthetic ColumnSchema, exact Doris target SQL type)` for enabled metadata PKs.
+/// Keeping the exact Doris target type prevents 4x UTF8MB4 inflation when `source_engine` is MySQL/PG.
+fn build_doris_meta_pk_column(
+    name: &str,
+    opts: &CreateTableOptions,
+) -> Option<(ColumnSchema, &'static str)> {
     if !opts.system_metadata.enabled {
         return None;
     }
     let matches_meta = |enabled: bool, raw_name: &str| -> bool {
         enabled && name.eq_ignore_ascii_case(raw_name)
     };
-    let raw_type = if matches_meta(opts.system_metadata.include_source_db, "__src_db__") {
-        if opts.target_engine == EngineType::Doris {
-            "varchar(256)"
-        } else {
-            "varchar(128)"
-        }
-    } else if matches_meta(opts.system_metadata.include_source_table, "__src_table__") {
-        if opts.target_engine == EngineType::Doris {
-            "varchar(256)"
-        } else {
-            "varchar(128)"
-        }
+    let doris_type = if matches_meta(opts.system_metadata.include_source_db, "__src_db__")
+        || matches_meta(opts.system_metadata.include_source_table, "__src_table__")
+    {
+        "VARCHAR(256)"
     } else if matches_meta(opts.system_metadata.include_source_ds_id, "__src_ds_id__") {
-        "bigint"
+        "BIGINT"
     } else if matches_meta(opts.system_metadata.include_op_type, "__op_type__") {
-        "varchar(16)"
+        "VARCHAR(16)"
     } else {
         return None;
     };
-    let mut col = ColumnSchema::from_raw_type(name.to_string(), raw_type);
+    let mut col = ColumnSchema::from_raw_type(name.to_string(), doris_type);
     col.nullable = false;
     col.is_primary_key = true;
-    Some(col)
+    Some((col, doris_type))
+}
+
+fn coerce_doris_key_type(mapped: MappedType, is_key: bool) -> MappedType {
+    if !is_key || mapped.doris_key_eligible {
+        return mapped;
+    }
+    let base = parse_sql_type(&mapped.sql_type).base_type;
+    let sql_type = if matches!(base.as_str(), "float" | "double" | "double precision") {
+        "VARCHAR(64)".to_string()
+    } else {
+        format!("VARCHAR({})", crate::mapper::DORIS_VARCHAR_MAX_BYTES)
+    };
+    MappedType {
+        sql_type,
+        doris_key_eligible: true,
+        doris_default_eligible: true,
+    }
 }
 
 fn resolve_doris_mapped_type(
     col: &ColumnSchema,
     is_key: bool,
     opts: &CreateTableOptions,
+    exact_meta_type: Option<&str>,
 ) -> MappedType {
-    if let Some(ov) = opts
+    let mapped = if let Some(ov) = opts
         .column_type_overrides
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
@@ -325,11 +578,20 @@ fn resolve_doris_mapped_type(
                 | "quantile_state"
                 | "agg_state"
         );
-        let is_float = matches!(ov_parsed.base_type.as_str(), "float" | "double");
+        let is_float = matches!(
+            ov_parsed.base_type.as_str(),
+            "float" | "double" | "double precision"
+        );
         MappedType {
             sql_type: ov,
             doris_key_eligible: !non_default_type && !is_float,
             doris_default_eligible: !non_default_type,
+        }
+    } else if let Some(meta_ty) = exact_meta_type {
+        MappedType {
+            sql_type: meta_ty.to_string(),
+            doris_key_eligible: true,
+            doris_default_eligible: true,
         }
     } else {
         map_column_type(
@@ -339,7 +601,8 @@ fn resolve_doris_mapped_type(
             is_key,
             opts.timestamp_precision_override,
         )
-    }
+    };
+    coerce_doris_key_type(mapped, is_key)
 }
 
 fn build_doris_create_table(
@@ -351,23 +614,26 @@ fn build_doris_create_table(
     // Doris requires all KEY columns to be an ordered prefix of the table schema.
     // Supports promoting enabled system metadata columns (e.g. `__src_db__`, `__src_table__`)
     // into the composite UNIQUE KEY for sharded merge tables so auto-increment IDs never collide.
-    let mut pk_cols: Vec<ColumnSchema> = Vec::new();
-    let mut non_pk_cols: Vec<ColumnSchema> = Vec::new();
+    let mut pk_cols: Vec<(ColumnSchema, Option<&'static str>)> = Vec::new();
+    let mut non_pk_cols: Vec<(ColumnSchema, Option<&'static str>)> = Vec::new();
 
     for pk_name in effective_pks {
         if let Some(c) = active_cols
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(pk_name))
         {
-            if !pk_cols.iter().any(|p| p.name.eq_ignore_ascii_case(&c.name)) {
-                pk_cols.push((*c).clone());
-            }
-        } else if let Some(meta_pk) = build_meta_pk_column(pk_name, opts) {
             if !pk_cols
                 .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&meta_pk.name))
+                .any(|(p, _)| p.name.eq_ignore_ascii_case(&c.name))
             {
-                pk_cols.push(meta_pk);
+                pk_cols.push(((*c).clone(), None));
+            }
+        } else if let Some((meta_pk, meta_ty)) = build_doris_meta_pk_column(pk_name, opts) {
+            if !pk_cols
+                .iter()
+                .any(|(p, _)| p.name.eq_ignore_ascii_case(&meta_pk.name))
+            {
+                pk_cols.push((meta_pk, Some(meta_ty)));
             }
         }
     }
@@ -375,8 +641,11 @@ fn build_doris_create_table(
 
     if has_pk {
         for c in active_cols {
-            if !pk_cols.iter().any(|p| p.name.eq_ignore_ascii_case(&c.name)) {
-                non_pk_cols.push((*c).clone());
+            if !pk_cols
+                .iter()
+                .any(|(p, _)| p.name.eq_ignore_ascii_case(&c.name))
+            {
+                non_pk_cols.push(((*c).clone(), None));
             }
         }
     } else {
@@ -384,23 +653,24 @@ fn build_doris_create_table(
         // Resolve `column_type_overrides` BEFORE selecting key-eligible prefix columns (up to 32)
         // so overridden STRING/FLOAT columns are never illegally placed into DUPLICATE KEY.
         for c in active_cols {
-            let mapped = resolve_doris_mapped_type(c, false, opts);
+            let mapped = resolve_doris_mapped_type(c, false, opts, None);
             if mapped.doris_key_eligible && pk_cols.len() < 32 {
-                pk_cols.push((*c).clone());
+                pk_cols.push(((*c).clone(), None));
             } else {
-                non_pk_cols.push((*c).clone());
+                non_pk_cols.push(((*c).clone(), None));
             }
         }
     }
 
-    let ordered_src: Vec<&ColumnSchema> = pk_cols.iter().chain(non_pk_cols.iter()).collect();
+    let ordered_src: Vec<&(ColumnSchema, Option<&'static str>)> =
+        pk_cols.iter().chain(non_pk_cols.iter()).collect();
     let mut col_defs: Vec<String> = Vec::with_capacity(ordered_src.len() + 5);
     let mut ordered_col_names: Vec<String> = Vec::new();
     let mut key_col_names: Vec<String> = Vec::new();
 
-    for (idx, col) in ordered_src.iter().enumerate() {
+    for (idx, (col, exact_meta_type)) in ordered_src.iter().enumerate() {
         let is_key = idx < pk_cols.len();
-        let mapped = resolve_doris_mapped_type(col, is_key, opts);
+        let mapped = resolve_doris_mapped_type(col, is_key, opts, *exact_meta_type);
 
         let target_col_name = apply_case(&col.name, opts.case_strategy);
         ordered_col_names.push(target_col_name.clone());
@@ -411,8 +681,13 @@ fn build_doris_create_table(
         // Primary key columns in UNIQUE KEY must be NOT NULL; non-PK DUPLICATE key columns preserve nullability
         let effective_nullable = !(has_pk && is_key) && col.nullable;
         let null_str = if effective_nullable { "NULL" } else { "NOT NULL" };
-        let default_str =
-            format_doris_default(col, &mapped, effective_nullable, opts.sync_default_value);
+        let default_str = format_doris_default(
+            col,
+            &mapped,
+            effective_nullable,
+            opts.sync_default_value,
+            opts.source_engine,
+        );
         let comment_str = match col.comment.as_deref() {
             Some(cmt) if !cmt.is_empty() => {
                 format!(" COMMENT \"{}\"", escape_string_literal(cmt))
@@ -463,6 +738,15 @@ fn build_doris_create_table(
         if opts.system_metadata.include_source_ds_id {
             push_meta_col("__src_ds_id__", "BIGINT NULL COMMENT \"来源数据源ID\"");
         }
+    }
+
+    if col_defs.is_empty() {
+        return BuiltCreateTable {
+            ddl: String::new(),
+            target_model: "DUPLICATE".to_string(),
+            ordered_columns: ordered_col_names,
+            key_columns: key_col_names,
+        };
     }
 
     let key_idents: Vec<String> = key_col_names.iter().map(|k| escape_ident(k)).collect();
@@ -636,7 +920,7 @@ fn build_mysql_create_table(
                 None
             })
             .collect();
-        varchar_candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        varchar_candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
         for (idx, _) in varchar_candidates {
             if total_inline_bytes <= MYSQL_SAFE_INLINE_ROW_BYTES {
                 break;
@@ -660,6 +944,7 @@ fn build_mysql_create_table(
             effective_nullable,
             &sql_type,
             opts.sync_default_value,
+            opts.source_engine,
         );
         let comment_str = match col.comment.as_deref() {
             Some(cmt) if !cmt.is_empty() => {
@@ -717,6 +1002,15 @@ fn build_mysql_create_table(
         if opts.system_metadata.include_source_ds_id {
             push_meta_col("__src_ds_id__", "BIGINT NULL COMMENT '来源数据源ID'");
         }
+    }
+
+    if col_defs.is_empty() {
+        return BuiltCreateTable {
+            ddl: String::new(),
+            target_model: "MYSQL".to_string(),
+            ordered_columns: ordered_col_names,
+            key_columns: key_col_names,
+        };
     }
 
     for pk in effective_pks {
@@ -847,6 +1141,15 @@ fn build_postgres_create_table(
         }
     }
 
+    if col_defs.is_empty() {
+        return BuiltCreateTable {
+            ddl: String::new(),
+            target_model: "POSTGRES".to_string(),
+            ordered_columns: ordered_col_names,
+            key_columns: key_col_names,
+        };
+    }
+
     for pk in effective_pks {
         let target_pk = apply_case(pk, opts.case_strategy);
         if ordered_col_names
@@ -883,6 +1186,53 @@ fn build_postgres_create_table(
     }
 }
 
+fn unwrap_clickhouse_nullable(ty: &str) -> String {
+    let mut s = ty.trim().to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("nullable(") && s.ends_with(')') {
+            if let Some(inner) = s.get(9..s.len() - 1) {
+                s = inner.trim().to_string();
+                continue;
+            }
+        }
+        if lower.starts_with("lowcardinality(") && s.ends_with(')') {
+            if let Some(inner) = s.get(15..s.len() - 1) {
+                let inner_unwrapped = unwrap_clickhouse_nullable(inner);
+                if inner_unwrapped != inner.trim() {
+                    s = format!("LowCardinality({})", inner_unwrapped);
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    s
+}
+
+/// Formats a ClickHouse column type, unwrapping `Nullable(...)` for sorting/PK or non-null columns
+/// and avoiding invalid `Nullable(...)` wrappers around composite/JSON/LowCardinality types.
+pub(crate) fn format_clickhouse_column_type(base_type: &str, nullable: bool, is_pk: bool) -> String {
+    let trimmed = base_type.trim();
+    if is_pk || !nullable {
+        return unwrap_clickhouse_nullable(trimmed);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let cannot_wrap = lower.starts_with("nullable(")
+        || lower.starts_with("array(")
+        || lower.starts_with("map(")
+        || lower.starts_with("tuple(")
+        || lower.starts_with("nested(")
+        || lower.starts_with("lowcardinality(")
+        || lower == "json"
+        || lower.starts_with("json(");
+    if cannot_wrap {
+        trimmed.to_string()
+    } else {
+        format!("Nullable({})", trimmed)
+    }
+}
+
 fn build_clickhouse_create_table(
     _src_schema: &TableSchema,
     active_cols: &[&ColumnSchema],
@@ -915,16 +1265,7 @@ fn build_clickhouse_create_table(
         let target_col_name = apply_case(&col.name, opts.case_strategy);
         ordered_col_names.push(target_col_name.clone());
         // ClickHouse ORDER BY / sorting key columns must not be Nullable by default.
-        let ch_type = if !is_pk
-            && col.nullable
-            && !base_type.starts_with("Nullable(")
-            && !base_type.starts_with("Array(")
-            && !base_type.starts_with("Map(")
-        {
-            format!("Nullable({})", base_type)
-        } else {
-            base_type
-        };
+        let ch_type = format_clickhouse_column_type(&base_type, col.nullable, is_pk);
         col_defs.push(format!("  {} {}", escape_ident(&target_col_name), ch_type));
     }
 
@@ -965,6 +1306,15 @@ fn build_clickhouse_create_table(
         if opts.system_metadata.include_source_ds_id {
             push_meta_col("__src_ds_id__", "Int64");
         }
+    }
+
+    if col_defs.is_empty() {
+        return BuiltCreateTable {
+            ddl: String::new(),
+            target_model: "CLICKHOUSE_MERGETREE".to_string(),
+            ordered_columns: ordered_col_names,
+            key_columns: key_col_names,
+        };
     }
 
     for pk in effective_pks {
@@ -1095,6 +1445,15 @@ fn build_snowflake_create_table(
         }
     }
 
+    if col_defs.is_empty() {
+        return BuiltCreateTable {
+            ddl: String::new(),
+            target_model: "SNOWFLAKE".to_string(),
+            ordered_columns: ordered_col_names,
+            key_columns: key_col_names,
+        };
+    }
+
     for pk in effective_pks {
         let target_pk = apply_case(pk, opts.case_strategy);
         if ordered_col_names
@@ -1216,6 +1575,15 @@ fn build_sqlserver_create_table(
         if opts.system_metadata.include_source_ds_id {
             push_meta_col("__src_ds_id__", "BIGINT");
         }
+    }
+
+    if col_defs.is_empty() {
+        return BuiltCreateTable {
+            ddl: String::new(),
+            target_model: "SQLSERVER".to_string(),
+            ordered_columns: ordered_col_names,
+            key_columns: key_col_names,
+        };
     }
 
     for pk in effective_pks {
@@ -1513,6 +1881,18 @@ mod tests {
         );
         assert_eq!(built.key_columns, vec!["__src_db__", "__src_table__", "id"]);
         assert!(built.ddl.contains("UNIQUE KEY(`__src_db__`, `__src_table__`, `id`)"));
+        // Synthetic metadata PK columns must stay VARCHAR(256), never 4x inflated to VARCHAR(1024)
+        assert!(
+            built.ddl.contains("`__src_db__` VARCHAR(256) NOT NULL"),
+            "ddl={}",
+            built.ddl
+        );
+        assert!(
+            built.ddl.contains("`__src_table__` VARCHAR(256) NOT NULL"),
+            "ddl={}",
+            built.ddl
+        );
+        assert!(!built.ddl.contains("VARCHAR(1024)"), "ddl={}", built.ddl);
         // System metadata columns promoted to PK must NOT be duplicated at table tail
         assert_eq!(built.ddl.matches("`__src_db__`").count(), 3); // col def + UNIQUE KEY + HASH
 
@@ -1919,5 +2299,334 @@ mod tests {
         assert!(sf_built.ddl.contains("\"ID\" NUMBER(38, 0) NOT NULL"), "ddl={}", sf_built.ddl);
         assert!(sf_built.ddl.contains("\"AMOUNT\" NUMBER(18, 4) NULL"), "ddl={}", sf_built.ddl);
         assert!(sf_built.ddl.contains("PRIMARY KEY (\"ID\")"));
+    }
+
+    #[test]
+    fn defaults_normalize_null_pg_and_mssql_expressions_without_invalid_sql() {
+        // 1. Uppercase `data_type` + `NULL` default must never emit literal DEFAULT "NULL" / 'NULL'
+        let mut vc_null = ColumnSchema::from_raw_type("note", "VARCHAR(64)");
+        vc_null.data_type = "VARCHAR".into();
+        vc_null.nullable = true;
+        vc_null.default_value = Some("NULL".into());
+        let mut vc_notnull = ColumnSchema::from_raw_type("code", "VARCHAR(32)");
+        vc_notnull.data_type = "VARCHAR".into();
+        vc_notnull.nullable = false;
+        vc_notnull.default_value = Some("NULL".into());
+
+        let s_mysql = TableSchema {
+            database: "d".into(),
+            table: "t".into(),
+            columns: vec![vc_null, vc_notnull],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let d_out = build_create_table_ddl(
+            &s_mysql,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Doris,
+                target_db: "ods".into(),
+                target_table: "t".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "AUTO".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert!(d_out.ddl.contains("`note` VARCHAR(256) NULL DEFAULT NULL"), "ddl={}", d_out.ddl);
+        assert!(!d_out.ddl.contains("DEFAULT \"NULL\""), "ddl={}", d_out.ddl);
+        assert!(!d_out.ddl.contains("NOT NULL DEFAULT"), "ddl={}", d_out.ddl);
+
+        let m_out = build_create_table_ddl(
+            &s_mysql,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Mysql,
+                target_db: "tgt".into(),
+                target_table: "t".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert!(m_out.ddl.contains("`note` VARCHAR(64) NULL DEFAULT NULL"), "ddl={}", m_out.ddl);
+        assert!(!m_out.ddl.contains("DEFAULT 'NULL'"), "ddl={}", m_out.ddl);
+
+        // 2. PostgreSQL defaults: nextval skipped, 'val'::type extracted, NULL::type normalized, now() -> CURRENT_TIMESTAMP
+        let mut pg_id = ColumnSchema::from_raw_type("id", "integer");
+        pg_id.nullable = false;
+        pg_id.default_value = Some("nextval('orders_id_seq'::regclass)".into());
+        let mut pg_status = ColumnSchema::from_raw_type("status", "character varying(32)");
+        pg_status.nullable = false;
+        pg_status.default_value = Some("'pending'::character varying".into());
+        let mut pg_ts = ColumnSchema::from_raw_type("created_at", "timestamp(3) without time zone");
+        pg_ts.nullable = false;
+        pg_ts.default_value = Some("now()".into());
+        let mut pg_flag = ColumnSchema::from_raw_type("active", "boolean");
+        pg_flag.nullable = false;
+        pg_flag.default_value = Some("true".into());
+        let pg_schema = TableSchema {
+            database: "public".into(),
+            table: "orders".into(),
+            columns: vec![pg_id, pg_status, pg_ts, pg_flag],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let pg_to_doris = build_create_table_ddl(
+            &pg_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Postgres,
+                target_engine: EngineType::Doris,
+                target_db: "ods".into(),
+                target_table: "orders".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert!(!pg_to_doris.ddl.contains("nextval"), "ddl={}", pg_to_doris.ddl);
+        assert!(pg_to_doris.ddl.contains("`status` VARCHAR(128) NOT NULL DEFAULT \"pending\""), "ddl={}", pg_to_doris.ddl);
+        assert!(pg_to_doris.ddl.contains("`created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"), "ddl={}", pg_to_doris.ddl);
+        assert!(pg_to_doris.ddl.contains("`active` BOOLEAN NOT NULL DEFAULT \"true\""), "ddl={}", pg_to_doris.ddl);
+
+        let pg_to_mysql = build_create_table_ddl(
+            &pg_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Postgres,
+                target_engine: EngineType::Mysql,
+                target_db: "tgt".into(),
+                target_table: "orders".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert!(!pg_to_mysql.ddl.contains("nextval"), "ddl={}", pg_to_mysql.ddl);
+        assert!(pg_to_mysql.ddl.contains("`status` VARCHAR(32) NOT NULL DEFAULT 'pending'"), "ddl={}", pg_to_mysql.ddl);
+        assert!(pg_to_mysql.ddl.contains("`created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"), "ddl={}", pg_to_mysql.ddl);
+        assert!(pg_to_mysql.ddl.contains("`active` TINYINT(1) NOT NULL DEFAULT '1'"), "ddl={}", pg_to_mysql.ddl);
+
+        // 3. SQL Server defaults: ((0)) unwrapped, (getdate()) -> CURRENT_TIMESTAMP, (newid()) skipped, (N'hi') unwrapped
+        let mut ms_cnt = ColumnSchema::from_raw_type("cnt", "int");
+        ms_cnt.nullable = false;
+        ms_cnt.default_value = Some("((0))".into());
+        let mut ms_ts = ColumnSchema::from_raw_type("ts", "datetime2(3)");
+        ms_ts.nullable = false;
+        ms_ts.default_value = Some("(getdate())".into());
+        let mut ms_uid = ColumnSchema::from_raw_type("uid", "uniqueidentifier");
+        ms_uid.nullable = false;
+        ms_uid.default_value = Some("(newid())".into());
+        let mut ms_lbl = ColumnSchema::from_raw_type("lbl", "nvarchar(32)");
+        ms_lbl.nullable = false;
+        ms_lbl.default_value = Some("(N'init')".into());
+        let ms_schema = TableSchema {
+            database: "dbo".into(),
+            table: "items".into(),
+            columns: vec![ms_cnt, ms_ts, ms_uid, ms_lbl],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let ms_to_mysql = build_create_table_ddl(
+            &ms_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Sqlserver,
+                target_engine: EngineType::Mysql,
+                target_db: "tgt".into(),
+                target_table: "items".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert!(ms_to_mysql.ddl.contains("`cnt` INT NOT NULL DEFAULT '0'"), "ddl={}", ms_to_mysql.ddl);
+        assert!(ms_to_mysql.ddl.contains("`ts` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"), "ddl={}", ms_to_mysql.ddl);
+        assert!(!ms_to_mysql.ddl.contains("newid"), "ddl={}", ms_to_mysql.ddl);
+        assert!(ms_to_mysql.ddl.contains("`lbl` VARCHAR(32) NOT NULL DEFAULT 'init'"), "ddl={}", ms_to_mysql.ddl);
+    }
+
+    #[test]
+    fn clickhouse_nullable_handling_doris_unique_key_override_coercion_and_empty_col_defs_guard() {
+        // 1. ClickHouse unwraps Nullable(...) on PK and avoids case-insensitively wrapping composite/JSON/LowCardinality types
+        let mut pk = ColumnSchema::from_raw_type("id", "bigint");
+        pk.nullable = true;
+        let mut c_arr = ColumnSchema::from_raw_type("arr", "text");
+        c_arr.nullable = true;
+        let mut c_map = ColumnSchema::from_raw_type("mp", "text");
+        c_map.nullable = true;
+        let mut c_tup = ColumnSchema::from_raw_type("tp", "text");
+        c_tup.nullable = true;
+        let mut c_nest = ColumnSchema::from_raw_type("ns", "text");
+        c_nest.nullable = true;
+        let mut c_lc = ColumnSchema::from_raw_type("lc", "text");
+        c_lc.nullable = true;
+        let mut c_json = ColumnSchema::from_raw_type("js", "json");
+        c_json.nullable = true;
+        let mut c_null = ColumnSchema::from_raw_type("nu", "int");
+        c_null.nullable = true;
+
+        let mut ch_ov = BTreeMap::new();
+        ch_ov.insert("id".into(), "nullable(Int64)".into());
+        ch_ov.insert("arr".into(), "array(String)".into());
+        ch_ov.insert("mp".into(), "map(String, Int32)".into());
+        ch_ov.insert("tp".into(), "tuple(Int32, String)".into());
+        ch_ov.insert("ns".into(), "nested(k String)".into());
+        ch_ov.insert("lc".into(), "lowcardinality(String)".into());
+        ch_ov.insert("js".into(), "JSON".into());
+        ch_ov.insert("nu".into(), "nullable(Int32)".into());
+
+        let ch_schema = TableSchema {
+            database: "d".into(),
+            table: "t".into(),
+            columns: vec![pk, c_arr, c_map, c_tup, c_nest, c_lc, c_json, c_null],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let ch_built = build_create_table_ddl(
+            &ch_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Clickhouse,
+                target_db: "dwd".into(),
+                target_table: "t".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: false,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: ch_ov,
+                excluded_columns: vec![],
+            },
+        );
+        assert!(ch_built.ddl.contains("`id` Int64\n") || ch_built.ddl.contains("`id` Int64,"), "ddl={}", ch_built.ddl);
+        assert!(!ch_built.ddl.contains("Nullable(array("), "ddl={}", ch_built.ddl);
+        assert!(!ch_built.ddl.contains("Nullable(map("), "ddl={}", ch_built.ddl);
+        assert!(!ch_built.ddl.contains("Nullable(tuple("), "ddl={}", ch_built.ddl);
+        assert!(!ch_built.ddl.contains("Nullable(nested("), "ddl={}", ch_built.ddl);
+        assert!(!ch_built.ddl.contains("Nullable(lowcardinality("), "ddl={}", ch_built.ddl);
+        assert!(!ch_built.ddl.contains("Nullable(JSON)"), "ddl={}", ch_built.ddl);
+        assert!(!ch_built.ddl.contains("Nullable(nullable("), "ddl={}", ch_built.ddl);
+
+        // 2. Doris UNIQUE KEY PK columns with ineligible overrides (STRING / FLOAT / DOUBLE) are coerced safely
+        let mut doris_ov = BTreeMap::new();
+        doris_ov.insert("k_str".into(), "STRING".into());
+        doris_ov.insert("k_flt".into(), "DOUBLE".into());
+        let doris_pk_schema = TableSchema {
+            database: "d".into(),
+            table: "t".into(),
+            columns: vec![
+                ColumnSchema::from_raw_type("k_str", "varchar(32)"),
+                ColumnSchema::from_raw_type("k_flt", "double"),
+            ],
+            primary_keys: vec!["k_str".into(), "k_flt".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let d_built = build_create_table_ddl(
+            &doris_pk_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Doris,
+                target_db: "ods".into(),
+                target_table: "t".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: false,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: doris_ov,
+                excluded_columns: vec![],
+            },
+        );
+        assert!(d_built.ddl.contains("`k_str` VARCHAR(65533) NOT NULL"), "ddl={}", d_built.ddl);
+        assert!(d_built.ddl.contains("`k_flt` VARCHAR(64) NOT NULL"), "ddl={}", d_built.ddl);
+        assert!(d_built.ddl.contains("UNIQUE KEY(`k_str`, `k_flt`)"), "ddl={}", d_built.ddl);
+
+        // 3. Empty col_defs (all columns excluded, no metadata cols) must never emit invalid `CREATE TABLE ... ()`
+        let one_col = TableSchema {
+            database: "d".into(),
+            table: "t".into(),
+            columns: vec![ColumnSchema::from_raw_type("only_col", "int")],
+            primary_keys: vec!["only_col".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        for target_engine in [
+            EngineType::Doris,
+            EngineType::Mysql,
+            EngineType::Oceanbase,
+            EngineType::Postgres,
+            EngineType::Kingbase,
+            EngineType::Clickhouse,
+            EngineType::Snowflake,
+            EngineType::Sqlserver,
+        ] {
+            let built = build_create_table_ddl(
+                &one_col,
+                &CreateTableOptions {
+                    source_engine: EngineType::Mysql,
+                    target_engine,
+                    target_db: "tgt".into(),
+                    target_table: "t".into(),
+                    case_strategy: CaseStrategy::KeepSource,
+                    system_metadata: SystemMetadataConfig::default(),
+                    doris_buckets: "10".into(),
+                    doris_replication_num: None,
+                    sync_default_value: false,
+                    timestamp_precision_override: None,
+                    custom_primary_keys: vec![],
+                    column_type_overrides: BTreeMap::new(),
+                    excluded_columns: vec!["only_col".into()],
+                },
+            );
+            assert!(
+                built.ddl.is_empty(),
+                "engine={:?} should not emit invalid empty CREATE TABLE: {}",
+                target_engine,
+                built.ddl
+            );
+        }
     }
 }

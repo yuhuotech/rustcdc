@@ -11,21 +11,20 @@ mod tests;
 use anyhow::{Context, Result};
 use commands::handle_node_command;
 use dedup::HandledCommandStore;
-use lifecycle::{gracefully_stop_all_workers, reap_and_recover_workers};
-use metrics::{detect_local_ip, HostCpuSampler};
+use lifecycle::{
+    gracefully_stop_all_workers, gracefully_stop_all_workers_with_timeout, reap_and_recover_workers,
+};
+use metrics::{detect_local_ip, HostCpuSampler, WorkerProcessSampler};
 use state::{
-    count_occupied_slots, drain_spawned_workers, graceful_stop_timeout, ManagedWorker,
-    PendingSpawnedQueue, StartingWorkersMap, StoppingWorkersMap,
+    count_occupied_slots, drain_spawned_workers, graceful_stop_timeout, self_fence_cutoff,
+    ManagedWorker, PendingSpawnedQueue, StartingWorkersMap, StoppingWorkersMap,
 };
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use sysinfo::{
-    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
-    System,
-};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use tokio::sync::{watch, Mutex as TokioMutex, Semaphore};
 use tracing::{error, info, warn};
 use rustcdc_engine::ControlPlaneClient;
@@ -71,7 +70,7 @@ pub async fn run_manager_with_shutdown(
         .ok()
         .and_then(|h| h.into_string().ok())
         .unwrap_or_else(|| "unknown-host".to_string());
-    let host_ip = detect_local_ip().unwrap_or_else(|| "127.0.0.1".to_string());
+    let host_ip = detect_local_ip(Some(&cfg.api_url)).unwrap_or_else(|| "127.0.0.1".to_string());
 
     let mut sys = System::new_with_specifics(
         RefreshKind::new()
@@ -79,6 +78,7 @@ pub async fn run_manager_with_shutdown(
             .with_memory(MemoryRefreshKind::everything()),
     );
     let mut cpu_sampler = HostCpuSampler::new(&mut sys);
+    let mut worker_sampler = WorkerProcessSampler::new();
     let mut workers: HashMap<(i64, i64), ManagedWorker> = HashMap::new();
     let stopping_workers: StoppingWorkersMap = Arc::new(StdMutex::new(HashMap::new()));
     let starting_workers: StartingWorkersMap = Arc::new(StdMutex::new(HashMap::new()));
@@ -86,7 +86,8 @@ pub async fn run_manager_with_shutdown(
     let handled_cmds = Arc::new(StdMutex::new(HandledCommandStore::load(&cfg.wal_dir)));
     let mut last_cp_ok = Instant::now();
     let mut lease_ttl_secs: u64 = 75;
-    let bg_cmd_sem = Arc::new(Semaphore::new(4));
+    let reconcile_sem = Arc::new(Semaphore::new(4));
+    let test_conn_sem = Arc::new(Semaphore::new(4));
     let spawn_pacer: Arc<TokioMutex<Option<Instant>>> = Arc::new(TokioMutex::new(None));
     let manager_boot_id = uuid::Uuid::new_v4().simple().to_string();
 
@@ -97,7 +98,7 @@ pub async fn run_manager_with_shutdown(
 
     let tick_interval = Duration::from_secs(cfg.heartbeat_interval_secs.max(2));
     loop {
-        drain_spawned_workers(&mut workers, &pending_spawned, &cfg.wal_dir).await;
+        drain_spawned_workers(&mut workers, &stopping_workers, &pending_spawned, &cfg.wal_dir);
         if *shutdown_rx.borrow() {
             // Notify control plane of planned in-place restart window BEFORE draining workers so
             // scheduler keeps pinned tasks on this node during the brief restart instead of
@@ -139,18 +140,12 @@ pub async fn run_manager_with_shutdown(
         // 2. Collect host & per-worker OS metrics (CPU, RSS MB)
         let cpu_usage = cpu_sampler.sample(&mut sys);
         sys.refresh_memory();
-        let worker_pids: Vec<Pid> = workers
+        let worker_pids: Vec<u32> = workers
             .values()
             .filter(|w| w.child.is_some() && w.pid > 0)
-            .map(|w| Pid::from_u32(w.pid))
+            .map(|w| w.pid)
             .collect();
-        if !worker_pids.is_empty() {
-            sys.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&worker_pids),
-                true,
-                ProcessRefreshKind::new().with_cpu().with_memory(),
-            );
-        }
+        let worker_metrics = worker_sampler.sample(&mut sys, &worker_pids);
 
         let mem_total_mb = sys.total_memory() / (1024 * 1024);
         let mem_usage_mb = sys.used_memory() / (1024 * 1024);
@@ -158,10 +153,7 @@ pub async fn run_manager_with_shutdown(
         let mut worker_entries = Vec::new();
         for w in workers.values() {
             if w.child.is_some() {
-                let (rss_mb, cpu_pct) = sys
-                    .process(Pid::from_u32(w.pid))
-                    .map(|p| (p.memory() as f64 / (1024.0 * 1024.0), p.cpu_usage() as f64))
-                    .unwrap_or((0.0, 0.0));
+                let (rss_mb, cpu_pct) = worker_metrics.get(&w.pid).copied().unwrap_or((0.0, 0.0));
                 worker_entries.push(WorkerHeartbeatEntry {
                     task_id: w.task_id,
                     run_id: w.run_id,
@@ -202,14 +194,20 @@ pub async fn run_manager_with_shutdown(
             workers: worker_entries,
         };
 
+        let hb_started_at = Instant::now();
         match api.send_heartbeat(&hb).await {
             Ok(resp) => {
-                last_cp_ok = Instant::now();
+                last_cp_ok = hb_started_at;
                 if resp.lease_ttl_secs >= 15 {
                     lease_ttl_secs = resp.lease_ttl_secs;
                 }
                 for cmd in resp.commands {
-                    drain_spawned_workers(&mut workers, &pending_spawned, &cfg.wal_dir).await;
+                    drain_spawned_workers(
+                        &mut workers,
+                        &stopping_workers,
+                        &pending_spawned,
+                        &cfg.wal_dir,
+                    );
                     handle_node_command(
                         cmd,
                         &api,
@@ -219,28 +217,36 @@ pub async fn run_manager_with_shutdown(
                         &starting_workers,
                         &pending_spawned,
                         &handled_cmds,
-                        &bg_cmd_sem,
+                        &reconcile_sem,
+                        &test_conn_sem,
                         &spawn_pacer,
                     )
                     .await;
                 }
             }
             Err(e) => {
-                let lease_cutoff = Duration::from_secs(lease_ttl_secs.saturating_sub(5).max(15));
-                if !workers.is_empty() && last_cp_ok.elapsed() >= lease_cutoff {
+                let lease_cutoff = self_fence_cutoff(lease_ttl_secs);
+                let current_occupied = count_occupied_slots(
+                    &workers,
+                    &stopping_workers,
+                    &starting_workers,
+                    &pending_spawned,
+                );
+                if current_occupied > 0 && last_cp_ok.elapsed() >= lease_cutoff {
                     error!(
-                        "Control plane unreachable for {}s (>= local lease safety cutoff {}s): self-fencing and stopping all {} worker(s) to prevent split-brain writes ({})",
+                        "Control plane unreachable for {}s (>= local lease safety cutoff {}s): self-fencing and stopping all {} occupied worker slot(s) within 5s to prevent split-brain writes ({})",
                         last_cp_ok.elapsed().as_secs(),
                         lease_cutoff.as_secs(),
-                        workers.len(),
+                        current_occupied,
                         e
                     );
-                    gracefully_stop_all_workers(
+                    gracefully_stop_all_workers_with_timeout(
                         &mut workers,
                         &stopping_workers,
                         &starting_workers,
                         &pending_spawned,
                         &cfg.wal_dir,
+                        Duration::from_secs(5),
                     )
                     .await;
                 } else {
@@ -267,13 +273,14 @@ pub fn stop_marker_path(wal_dir: &Path, task_id: i64) -> PathBuf {
 
 pub fn stop_marker_for_worker(
     wal_dir: &Path,
-    sync_mode: SyncMode,
+    _sync_mode: SyncMode,
     task_id: i64,
     run_id: i64,
 ) -> PathBuf {
-    match sync_mode {
-        SyncMode::Realtime => stop_marker_path(wal_dir, task_id),
-        SyncMode::Offline => wal_dir.join(format!("task_{}_run_{}.stop", task_id, run_id)),
+    if run_id > 0 {
+        wal_dir.join(format!("task_{}_run_{}.stop", task_id, run_id))
+    } else {
+        stop_marker_path(wal_dir, task_id)
     }
 }
 

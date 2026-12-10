@@ -1,7 +1,8 @@
-use crate::client::{urlencoding_seg, ElasticsearchConnector};
+use crate::client::{ensure_es_shards_complete, urlencoding_seg, ElasticsearchConnector};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{Map, Value as JsonValue};
+use std::collections::HashSet;
 use tracing::debug;
 use rustcdc_connector_api::CatalogClient;
 use rustcdc_protocol::{CellValue, EngineType, ResourceId};
@@ -50,6 +51,119 @@ pub(crate) fn flatten_es_properties(
             out.push(ColumnSchema::from_raw_type(full_name, es_type));
         }
     }
+}
+
+/// Extracts deduplicated flattened columns across ALL backing indices returned by `GET /{index}/_mapping`
+/// (supporting aliases and data streams spanning multiple rollover indices).
+pub(crate) fn extract_es_mapping_columns(body: &JsonValue) -> Vec<ColumnSchema> {
+    let mut id_col = ColumnSchema::from_raw_type("_id", "keyword");
+    id_col.nullable = false;
+    id_col.is_primary_key = true;
+    id_col.pk_ordinal = Some(1);
+    let mut cols = vec![id_col];
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert("_id".to_string());
+
+    if let Some(root_map) = body.as_object() {
+        for idx_val in root_map.values() {
+            let props = idx_val
+                .pointer("/mappings/properties")
+                .or_else(|| idx_val.pointer("/mappings/_doc/properties"))
+                .and_then(|v| v.as_object());
+            if let Some(p) = props {
+                let mut idx_cols = Vec::new();
+                flatten_es_properties("", p, &mut idx_cols);
+                for col in idx_cols {
+                    if seen.insert(col.name.clone()) {
+                        cols.push(col);
+                    }
+                }
+            }
+        }
+    }
+    cols
+}
+
+fn insert_es_mapping_property(
+    props: &mut Map<String, JsonValue>,
+    parts: &[&str],
+    leaf_def: JsonValue,
+) {
+    if parts.is_empty() {
+        return;
+    }
+    if parts.len() == 1 {
+        props.insert(parts[0].to_string(), leaf_def);
+        return;
+    }
+    let entry = props
+        .entry(parts[0].to_string())
+        .or_insert_with(|| serde_json::json!({ "properties": {} }));
+    if !entry.is_object() {
+        *entry = serde_json::json!({ "properties": {} });
+    }
+    let obj = entry.as_object_mut().unwrap();
+    let child_props = obj
+        .entry("properties".to_string())
+        .or_insert_with(|| JsonValue::Object(Map::new()));
+    if !child_props.is_object() {
+        *child_props = JsonValue::Object(Map::new());
+    }
+    insert_es_mapping_property(child_props.as_object_mut().unwrap(), &parts[1..], leaf_def);
+}
+
+/// Builds nested Elasticsearch `mappings.properties` from a `TableSchema`, expanding dotted
+/// column names (e.g. `user.profile.city`) into nested `properties` objects and skipping flat
+/// parent `"object"` leaves when child paths define their `properties`.
+pub(crate) fn build_es_index_properties(
+    source_schema: &TableSchema,
+    opts: &CreateTableOptions,
+) -> Map<String, JsonValue> {
+    let mut parent_prefixes: HashSet<String> = HashSet::new();
+    for col in &source_schema.columns {
+        if col.name == "_id" {
+            continue;
+        }
+        let parts: Vec<&str> = col.name.split('.').filter(|s| !s.is_empty()).collect();
+        if parts.len() > 1 {
+            let mut prefix = String::new();
+            for seg in &parts[..parts.len() - 1] {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(seg);
+                parent_prefixes.insert(prefix.clone());
+            }
+        }
+    }
+
+    let mut props = Map::new();
+    for col in &source_schema.columns {
+        if col.name == "_id" {
+            continue;
+        }
+        let parts: Vec<&str> = col.name.split('.').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let mapped = map_column_type(
+            opts.source_engine,
+            EngineType::Elasticsearch,
+            col,
+            col.is_primary_key,
+            opts.timestamp_precision_override,
+        );
+        let norm_name = parts.join(".");
+        if parent_prefixes.contains(&norm_name) && mapped.sql_type.eq_ignore_ascii_case("object") {
+            continue;
+        }
+        insert_es_mapping_property(
+            &mut props,
+            &parts,
+            serde_json::json!({ "type": mapped.sql_type }),
+        );
+    }
+    props
 }
 
 #[async_trait]
@@ -109,23 +223,7 @@ impl CatalogClient for ElasticsearchConnector {
                 body
             ));
         }
-        let mut id_col = ColumnSchema::from_raw_type("_id", "keyword");
-        id_col.nullable = false;
-        id_col.is_primary_key = true;
-        id_col.pk_ordinal = Some(1);
-        let mut cols = vec![id_col];
-
-        if let Some(root_map) = body.as_object() {
-            if let Some((_, idx_val)) = root_map.iter().next() {
-                let props = idx_val
-                    .pointer("/mappings/properties")
-                    .or_else(|| idx_val.pointer("/mappings/_doc/properties"))
-                    .and_then(|v| v.as_object());
-                if let Some(p) = props {
-                    flatten_es_properties("", p, &mut cols);
-                }
-            }
-        }
+        let cols = extract_es_mapping_columns(&body);
         Ok(TableSchema {
             database: "_default".to_string(),
             table: index.to_string(),
@@ -153,20 +251,7 @@ impl CatalogClient for ElasticsearchConnector {
         if head.status().is_success() {
             return Ok(());
         }
-        let mut props = Map::new();
-        for col in &source_schema.columns {
-            if col.name == "_id" {
-                continue;
-            }
-            let mapped = map_column_type(
-                opts.source_engine,
-                EngineType::Elasticsearch,
-                col,
-                col.is_primary_key,
-                opts.timestamp_precision_override,
-            );
-            props.insert(col.name.clone(), serde_json::json!({ "type": mapped.sql_type }));
-        }
+        let props = build_es_index_properties(source_schema, opts);
         let payload = serde_json::json!({
             "mappings": {
                 "properties": props
@@ -209,6 +294,7 @@ impl CatalogClient for ElasticsearchConnector {
         if !st.is_success() {
             return Err(anyhow!("ES _count failed for '{}' (HTTP {}): {}", index, st, body));
         }
+        ensure_es_shards_complete(&body, &format!("_count on '{}'", index))?;
         Ok(body.get("count").and_then(|v| v.as_i64()))
     }
 

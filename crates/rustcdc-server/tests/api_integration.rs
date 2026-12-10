@@ -1623,3 +1623,1280 @@ async fn migration_profiles_encrypted_crud_and_safe_draft_import() {
     assert_eq!(created["current_version"], 1);
     assert_eq!(created["name"], "DTS迁移-订单实时同步");
 }
+
+#[tokio::test]
+async fn security_hardening_regression_srv01_to_srv11_and_srv19_srv20() {
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        database_url: "sqlite::memory:".into(),
+        master_key: "sec-regression-test-key-2026".into(),
+        public_api_url: "http://127.0.0.1:8080".into(),
+        wal_dir: "/tmp/rustcdc-sec-test-wal".into(),
+        bootstrap_admin_user: None,
+        bootstrap_admin_pass: None,
+        metrics_token: Some("metrics_secret_tok_999".into()),
+    };
+    let state = init_app_state(&cfg).await.unwrap();
+    let app = build_router(state.clone());
+
+    // Setup super_admin
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "username": "rootadmin",
+            "password": "RootPassword123!",
+            "display_name": "超管"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "setup failed: {:?}", setup);
+    let admin_jwt = setup["access_token"].as_str().unwrap().to_string();
+    let admin_refresh = setup["refresh_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_jwt), None).await;
+    let admin_uid = me["id"].as_i64().unwrap();
+    let pid1 = me["projects"][0]["id"].as_i64().unwrap();
+
+    // Create project 2
+    let (st, proj2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(&admin_jwt),
+        Some(json!({ "name": "Project Two", "code": "proj2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create proj2: {:?}", proj2);
+    let pid2 = proj2["id"].as_i64().unwrap();
+
+    // SRV-19: Refresh token single-use atomic consumption
+    let (st, ref1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/refresh",
+        None,
+        Some(json!({ "refresh_token": admin_refresh })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "first refresh failed: {:?}", ref1);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/refresh",
+        None,
+        Some(json!({ "refresh_token": admin_refresh })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "replayed refresh token must fail");
+
+    // SRV-20: /api/v1/install/status omits config_path
+    let (st, inst) = send_json(&app, Method::GET, "/api/v1/install/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(inst.get("config_path").is_none(), "install status must not expose config_path");
+
+    // SRV-27: Metrics token check
+    let (st, _) = send_json(&app, Method::GET, "/metrics", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_json(&app, Method::GET, "/metrics", Some("wrong_tok"), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_json(&app, Method::GET, "/metrics", Some("metrics_secret_tok_999"), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create DS in project 1 and DS in project 2
+    let (st, ds1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "p1_mysql",
+            "engine_type": "mysql",
+            "allowed_role": "both",
+            "host": "10.0.1.1",
+            "port": 3306,
+            "database_name": "app",
+            "username": "cdc",
+            "password": "pw1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ds1_id = ds1["id"].as_i64().unwrap();
+
+    let (st, ds1_tgt) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "p1_doris_tgt_only",
+            "engine_type": "doris",
+            "allowed_role": "target_only",
+            "host": "10.0.1.2",
+            "port": 9030,
+            "http_port": 8030,
+            "database_name": "ods",
+            "username": "root",
+            "password": "pw2"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ds1_tgt_id = ds1_tgt["id"].as_i64().unwrap();
+
+    let (st, ds2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid2),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "p2_mysql",
+            "engine_type": "mysql",
+            "allowed_role": "both",
+            "host": "10.0.2.1",
+            "port": 3306,
+            "database_name": "other",
+            "username": "cdc",
+            "password": "pw3"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ds2_id = ds2["id"].as_i64().unwrap();
+
+    // SRV-04: extra_data_source_ids must reject cross-project DS and target_only DS
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "bad_cross_proj_extra",
+            "sync_mode": "realtime",
+            "task_type": "sharding",
+            "source_ds_id": ds1_id,
+            "target_ds_id": ds1_tgt_id,
+            "config": {
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": ds1_id,
+                    "extra_data_source_ids": [ds2_id],
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [{"database": "app", "table": "orders"}]
+                },
+                "target": { "engine_type": "doris", "data_source_id": ds1_tgt_id }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "cross-project extra DS must be rejected");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "bad_role_extra",
+            "sync_mode": "realtime",
+            "task_type": "sharding",
+            "source_ds_id": ds1_id,
+            "target_ds_id": ds1_tgt_id,
+            "config": {
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": ds1_id,
+                    "extra_data_source_ids": [ds1_tgt_id],
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [{"database": "app", "table": "orders"}]
+                },
+                "target": { "engine_type": "doris", "data_source_id": ds1_tgt_id }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "target_only extra DS must be rejected");
+
+    // Create valid task in project 1
+    let (st, task1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "valid_rt_task",
+            "sync_mode": "realtime",
+            "task_type": "whole_db",
+            "source_ds_id": ds1_id,
+            "target_ds_id": ds1_tgt_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": ds1_id,
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [{"database": "app", "table": "orders"}]
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": ds1_tgt_id,
+                    "db_match_strategy": "custom",
+                    "custom_db_name": "ods"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create valid task: {:?}", task1);
+    let tid1 = task1["id"].as_i64().unwrap();
+
+    // SRV-01: Create project-scoped read-only PAT as super_admin
+    let (st, pat_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "scoped_ro_pat",
+            "project_id": pid1,
+            "scopes": ["task:read"],
+            "expires_days": 99999
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create PAT failed: {:?}", pat_res);
+    let pat = pat_res["token"].as_str().unwrap().to_string();
+    let pat_id = pat_res["id"].as_i64().unwrap();
+
+    // PAT cannot mint or revoke PATs (prevents privilege escalation)
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(&pat),
+        Some(json!({ "name": "escalated_pat", "scopes": ["*"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "PAT must not create another PAT");
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/api-tokens/{}", pat_id),
+        Some(&pat),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "PAT must not revoke PATs");
+
+    // Project-scoped super_admin PAT cannot call system endpoints (/api/v1/users)
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/users", Some(&pat), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "project-scoped PAT must not have system perm");
+
+    // Project-scoped read-only PAT CAN read task in pid1, CANNOT write task in pid1, CANNOT read pid2
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks/{}", pid1, tid1),
+        Some(&pat),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Even with explicit resource ACL allow for write, PAT scopes must NOT be bypassed
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/acls", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "resource_type": "task",
+            "resource_id": tid1,
+            "user_id": admin_uid,
+            "effect": "allow",
+            "actions": ["write"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{}/tasks/{}", pid1, tid1),
+        Some(&pat),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "read-only PAT must not delete task even with ACL allow");
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/data-sources/{}", pid2, ds2_id),
+        Some(&pat),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "pid1-scoped PAT must not access pid2");
+
+    // SRV-05: Local file datasource restricted to super_admin + safe paths
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "bad_etc_file",
+            "engine_type": "file",
+            "protocol": "local",
+            "host": "localhost",
+            "port": 0,
+            "database_name": "/etc"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "/etc local file DS must be blocked");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "bad_traversal_file",
+            "engine_type": "file",
+            "protocol": "local",
+            "host": "localhost",
+            "port": 0,
+            "database_name": "/tmp/../etc/passwd"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "path traversal must be blocked");
+
+    let safe_dir = std::env::temp_dir().join(format!("rustcdc-safe-local-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&safe_dir).unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "ok_local_file",
+            "engine_type": "file",
+            "protocol": "local",
+            "host": "localhost",
+            "port": 0,
+            "database_name": safe_dir.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "super_admin valid temp local file DS should succeed");
+    let _ = std::fs::remove_dir_all(&safe_dir);
+
+    // Create a roleless user and an IAM-delegate (non-super-admin with iam:manage) user
+    let (st, roleless_u) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_jwt),
+        Some(json!({
+            "username": "nobody_user",
+            "password": "NobodyPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _nobody_uid = roleless_u["id"].as_i64().unwrap();
+    let (st, nobody_login) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "nobody_user", "password": "NobodyPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let nobody_jwt = nobody_login["access_token"].as_str().unwrap().to_string();
+
+    // SRV-20: roleless user blocked on cluster endpoints & system/migrations
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/resource-groups", Some(&nobody_jwt), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/nodes", Some(&nobody_jwt), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/nodes/1/metrics", Some(&nobody_jwt), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/system/migrations", Some(&nobody_jwt), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // SRV-09: Non-super-admin with iam:manage cannot escalate to super_admin or touch super_admin accounts
+    let (st, iam_role) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(&admin_jwt),
+        Some(json!({
+            "code": "iam_operator",
+            "name": "IAM运维",
+            "scope": "system",
+            "permissions": ["iam:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let iam_role_id = iam_role["id"].as_i64().unwrap();
+
+    let (st, iam_u) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_jwt),
+        Some(json!({
+            "username": "iam_op",
+            "password": "IamOpPassword123!",
+            "system_role_ids": [iam_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let iam_uid = iam_u["id"].as_i64().unwrap();
+
+    let (st, iam_login) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "iam_op", "password": "IamOpPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let iam_jwt = iam_login["access_token"].as_str().unwrap().to_string();
+
+    // iam_op cannot create super_admin user
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&iam_jwt),
+        Some(json!({
+            "username": "evil_super",
+            "password": "EvilPassword123!",
+            "is_super_admin": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // iam_op cannot create wildcard `*` role
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(&iam_jwt),
+        Some(json!({
+            "code": "evil_star",
+            "name": "Evil Star",
+            "scope": "system",
+            "permissions": ["*"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // iam_op cannot reset super_admin password
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/users/{}/reset-password", admin_uid),
+        Some(&iam_jwt),
+        Some(json!({ "new_password": "HijackedPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // SRV-09: upsert_project_member rejects system-scoped role
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/members", pid1),
+        Some(&admin_jwt),
+        Some(json!({ "user_id": iam_uid, "role_id": iam_role_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "system role must not be assignable as project member role");
+
+    // SRV-09: super_admin can edit own display_name, cannot disable self
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/users/{}", admin_uid),
+        Some(&admin_jwt),
+        Some(json!({ "display_name": "超管已更新" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "super_admin updating own display_name must succeed");
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/users/{}", admin_uid),
+        Some(&admin_jwt),
+        Some(json!({ "status": "disabled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "super_admin must not disable self");
+
+    // Give iam_op project_admin on pid1 to test SRV-05, SRV-06, SRV-08
+    let (_, roles_list) = send_json(&app, Method::GET, "/api/v1/roles", Some(&admin_jwt), None).await;
+    let proj_admin_rid = roles_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == "project_admin")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/members", pid1),
+        Some(&admin_jwt),
+        Some(json!({ "user_id": iam_uid, "role_id": proj_admin_rid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // SRV-05: non-super-admin (even project_admin) cannot create local file datasource
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid1),
+        Some(&iam_jwt),
+        Some(json!({
+            "name": "non_super_local",
+            "engine_type": "file",
+            "protocol": "local",
+            "host": "localhost",
+            "port": 0,
+            "database_name": "/tmp"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // SRV-08 & SRV-11: Alert channel SSRF check + global channel/rule protection + cross-project task metrics
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/alert-channels", pid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "ssrf_chan",
+            "channel_type": "webhook",
+            "config": { "url": "http://169.254.169.254/latest/meta-data/" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "metadata SSRF webhook URL must be rejected");
+
+    // Global alert channel (project_id IS NULL) cannot be modified by project_admin without system alert:write
+    let now = chrono::Utc::now().to_rfc3339();
+    let global_chan_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO alert_channels (project_id, name, channel_type, config_encrypted, enabled, created_at, updated_at) VALUES (NULL, 'global_wh', 'webhook', '{}', 1, ?, ?)",
+            vec![now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{}/alert-channels/{}", pid1, global_chan_id),
+        Some(&iam_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "project_admin must not delete global alert channel");
+
+    // SRV-08: cross-project task versions & metrics rejected
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks/{}/versions", pid2, tid1),
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks/{}/metrics", pid2, tid1),
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // SRV-02: SSO SSRF URL validation on provider create + callback cookie binding & atomic state consumption
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sso-providers",
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "bad_sso",
+            "client_id": "cid",
+            "client_secret": "csec",
+            "issuer_url": "http://127.0.0.1:9999/realms/x"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "loopback SSO issuer URL must be rejected");
+
+    let (st, sso_prov) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/sso-providers",
+        Some(&admin_jwt),
+        Some(json!({
+            "name": "corp_sso",
+            "client_id": "cid",
+            "client_secret": "csec",
+            "auth_url": "https://idp.example.com/authorize",
+            "token_url": "https://idp.example.com/token"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sso_id = sso_prov["id"].as_i64().unwrap();
+
+    // Trigger authorize to get redirect + bind cookie
+    let auth_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/auth/sso/{}/authorize", sso_id))
+        .body(Body::empty())
+        .unwrap();
+    let auth_resp = app.clone().oneshot(auth_req).await.unwrap();
+    assert_eq!(auth_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let loc = auth_resp.headers().get("location").unwrap().to_str().unwrap().to_string();
+    assert!(loc.contains("code_challenge_method=S256"), "PKCE S256 must be included");
+    assert!(loc.contains("nonce="), "OIDC nonce must be included");
+    let set_cookie = auth_resp.headers().get("set-cookie").unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Lax"));
+    let state_param = loc
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+
+    // Callback without bind cookie must fail with 401
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/auth/sso/{}/callback?code=abc&state={}", sso_id, state_param),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "SSO callback without bind cookie must be rejected");
+
+    // SRV-03, SRV-06, SRV-10: Register an agent node
+    let (_, rgs) = send_json(&app, Method::GET, "/api/v1/resource-groups", Some(&admin_jwt), None).await;
+    let rg_id = rgs["items"][0]["id"].as_i64().unwrap();
+    let (st, node_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_jwt),
+        Some(json!({ "name": "sec-node-1", "resource_group_id": rg_id, "max_slots": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_id = node_res["id"].as_i64().unwrap();
+    let nk = node_res["node_key"].as_str().unwrap().to_string();
+    let ns = node_res["node_secret"].as_str().unwrap().to_string();
+
+    // SRV-03: Unassigned agent cannot fetch arbitrary datasource credentials or task bootstrap without run_id
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::GET,
+        &format!("/api/v1/agent/data-sources/{}", ds2_id),
+        &nk,
+        &ns,
+        Vec::new(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "unassigned node must not read arbitrary DS credentials");
+
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::GET,
+        &format!("/api/v1/agent/tasks/{}/bootstrap", tid1),
+        &nk,
+        &ns,
+        Vec::new(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "unassigned node must not bootstrap task without run_id");
+
+    // SRV-06: iam_op (only member of pid1, not pid2) cannot trigger node_test_datasource on pid2's DS
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/nodes/{}/test-datasource", node_id),
+        Some(&iam_jwt),
+        Some(json!({ "data_source_id": ds2_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Super admin triggers test-datasource on ds1_id -> now agent IS authorized to fetch ds1_id!
+    let (st, test_cmd) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/nodes/{}/test-datasource", node_id),
+        Some(&admin_jwt),
+        Some(json!({ "data_source_id": ds1_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cmd_id = test_cmd["command_id"].as_i64().unwrap();
+
+    // SRV-06: nobody_user cannot read command status
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/commands/{}", cmd_id),
+        Some(&nobody_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, ds_spec) = send_signed_agent(
+        &app,
+        Method::GET,
+        &format!("/api/v1/agent/data-sources/{}", ds1_id),
+        &nk,
+        &ns,
+        Vec::new(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "authorized test_connection command should allow agent DS read: {:?}", ds_spec);
+
+    // SRV-07: reconcile diff-detail, repair, and dirty replay reject out-of-scope tables
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/reconcile/diff-detail", pid1, tid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "source_db": "secret_other_db",
+            "source_table": "payroll",
+            "target_db": "ods",
+            "target_table": "payroll",
+            "pk_columns": ["id"],
+            "diff_keys": ["1"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "out-of-scope diff-detail must be rejected");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/reconcile/repair", pid1, tid1),
+        Some(&admin_jwt),
+        Some(json!({
+            "source_db": "app",
+            "source_table": "orders",
+            "target_db": "wrong_target_db",
+            "target_table": "orders",
+            "pk_columns": ["id"],
+            "diff_keys": ["1"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "mismatched target_db in repair must be rejected");
+
+    let dirty_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_dirty_records (task_id, source_db, source_table, reason, raw_sample_json, created_at) VALUES (?, 'app', 'orders', 'type err', '{}', ?)",
+            vec![tid1.into(), now.into()],
+        )
+        .await
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/dirty-records/{}/replay", pid1, tid1, dirty_id),
+        Some(&admin_jwt),
+        Some(json!({
+            "target_db": "evil_other_db",
+            "target_table": "orders",
+            "edited_row": { "id": 1 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "dirty replay to arbitrary target_db must be rejected");
+
+    // SRV-10: Gzip bomb (> 32 MiB decompressed) rejected with 400
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let zeros = vec![b' '; 1024 * 1024];
+    for _ in 0..33 {
+        enc.write_all(&zeros).unwrap();
+    }
+    let bomb_gz = enc.finish().unwrap();
+    assert!(bomb_gz.len() < 200_000, "compressed bomb should be small enough to pass body cap");
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/heartbeat",
+        &nk,
+        &ns,
+        bomb_gz,
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "gzip bomb > 32 MiB must be rejected");
+}
+
+#[tokio::test]
+async fn correctness_and_state_machine_regression_srv14_to_srv27() {
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        database_url: "sqlite::memory:".into(),
+        master_key: "state-regression-test-key-2026".into(),
+        public_api_url: "http://127.0.0.1:8080".into(),
+        wal_dir: "/tmp/rustcdc-state-test-wal".into(),
+        bootstrap_admin_user: None,
+        bootstrap_admin_pass: None,
+        metrics_token: None,
+    };
+    let state = init_app_state(&cfg).await.unwrap();
+    let app = build_router(state.clone());
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "opsadmin", "password": "OpsPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let jwt = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&jwt), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+    let (_, rgs) = send_json(&app, Method::GET, "/api/v1/resource-groups", Some(&jwt), None).await;
+    let rg_id = rgs["items"][0]["id"].as_i64().unwrap();
+
+    // Register two nodes (node1 & node2)
+    let (_, n1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&jwt),
+        Some(json!({ "name": "node-1", "resource_group_id": rg_id, "max_slots": 4 })),
+    )
+    .await;
+    let n1_id = n1["id"].as_i64().unwrap();
+    let n1_key = n1["node_key"].as_str().unwrap().to_string();
+    let n1_sec = n1["node_secret"].as_str().unwrap().to_string();
+
+    let (_, n2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&jwt),
+        Some(json!({ "name": "node-2", "resource_group_id": rg_id, "max_slots": 4 })),
+    )
+    .await;
+    let n2_key = n2["node_key"].as_str().unwrap().to_string();
+    let n2_sec = n2["node_secret"].as_str().unwrap().to_string();
+
+    // Bring node-1 online via heartbeat
+    let hb = json!({
+        "hostname": "node-1",
+        "host_ip": "10.0.0.11",
+        "version": "0.1.0",
+        "max_slots": 4,
+        "used_slots": 0,
+        "cpu_usage": 10.0,
+        "mem_usage_mb": 256,
+        "mem_total_mb": 8192,
+        "boot_id": "boot-1",
+        "workers": []
+    });
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/heartbeat", &n1_key, &n1_sec, hb.to_string().into_bytes(), false).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create source & target DS
+    let (_, ds_src) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&jwt),
+        Some(json!({
+            "name": "src_mysql",
+            "engine_type": "mysql",
+            "host": "10.0.0.1",
+            "port": 3306,
+            "database_name": "app",
+            "username": "cdc",
+            "password": "pw"
+        })),
+    )
+    .await;
+    let src_id = ds_src["id"].as_i64().unwrap();
+
+    let (_, ds_tgt) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&jwt),
+        Some(json!({
+            "name": "tgt_doris",
+            "engine_type": "doris",
+            "host": "10.0.0.2",
+            "port": 9030,
+            "http_port": 8030,
+            "database_name": "ods",
+            "username": "root",
+            "password": "pw"
+        })),
+    )
+    .await;
+    let tgt_id = ds_tgt["id"].as_i64().unwrap();
+
+    // SRV-27: Secret masking in task config & merge-on-update
+    let (st, task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&jwt),
+        Some(json!({
+            "name": "rt_secret_task",
+            "sync_mode": "realtime",
+            "task_type": "whole_db",
+            "source_ds_id": src_id,
+            "target_ds_id": tgt_id,
+            "resource_group_id": rg_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": src_id,
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [{"database": "app", "table": "t1"}],
+                    "advanced_params": { "ssl_passphrase": "top-secret-passphrase" }
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": tgt_id
+                }
+            },
+            "schedule": {
+                "callback_webhook_secret": "cb-secret-999"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create task failed: {:?}", task);
+    let tid = task["id"].as_i64().unwrap();
+    assert_eq!(task["config"]["source"]["advanced_params"]["ssl_passphrase"], "********");
+    assert_eq!(task["schedule"]["callback_webhook_secret"], "********");
+
+    // Update task sending masked secret back -> original secret must remain intact in DB
+    let (st, upd) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/tasks/{}", pid, tid),
+        Some(&jwt),
+        Some(json!({
+            "name": "rt_secret_task_v2",
+            "config": task["config"],
+            "schedule": task["schedule"],
+            "commit_message": "preserve secrets"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update task failed: {:?}", upd);
+    let raw_row = state
+        .db
+        .fetch_optional("SELECT config_json, schedule_json FROM sync_tasks WHERE id = ?", vec![tid.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw_row.get_str("config_json").unwrap().contains("top-secret-passphrase"));
+    assert!(raw_row.get_str("schedule_json").unwrap().contains("cb-secret-999"));
+
+    // SRV-23: copy_task writes v1 into sync_task_versions
+    let (st, copied) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/copy", pid, tid),
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let copy_id = copied["id"].as_i64().unwrap();
+    let (st, copy_vers) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks/{}/versions", pid, copy_id),
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(copy_vers["items"].as_array().unwrap().len(), 1);
+
+    // SRV-26: add_tables and recover_table reject non-running draft task
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/add-tables", pid, tid),
+        Some(&jwt),
+        Some(json!({ "tables": [{"database": "app", "table": "t2"}] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/tables/recover", pid, tid),
+        Some(&jwt),
+        Some(json!({ "source_db": "app", "source_table": "t1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Submit & start task on node-1
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/submit", pid, tid),
+        Some(&jwt),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, started) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/start", pid, tid),
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "start failed: {:?}", started);
+    let run_id = started["run_id"].as_i64().unwrap();
+
+    // SRV-17: Wrong node (node-2) rejected on status, ddl-audit, dirty-records, reconcile-report, logs
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/ddl-audit",
+        &n2_key,
+        &n2_sec,
+        json!({
+            "task_id": tid,
+            "fencing_token": 1,
+            "source_db": "app",
+            "source_table": "t1",
+            "ddl_type": "ADD_COLUMN",
+            "source_ddl": "ALTER TABLE t1 ADD COLUMN c INT",
+            "policy_applied": "auto_apply",
+            "status": "applied"
+        })
+        .to_string()
+        .into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "wrong node must be rejected on ddl-audit");
+
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/dirty-records",
+        &n2_key,
+        &n2_sec,
+        json!({
+            "task_id": tid,
+            "run_id": run_id,
+            "fencing_token": 1,
+            "source_db": "app",
+            "source_table": "t1",
+            "reason": "spoofed"
+        })
+        .to_string()
+        .into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "wrong node must be rejected on dirty-records");
+
+    // SRV-26: agent_report_logs caps batch at 2000 entries
+    let too_many_entries: Vec<Value> = (0..2001)
+        .map(|i| json!({ "level": "INFO", "message": format!("m{}", i), "timestamp": Utc::now() }))
+        .collect();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/logs",
+        &n1_key,
+        &n1_sec,
+        json!({ "task_id": tid, "run_id": run_id, "fencing_token": 1, "entries": too_many_entries })
+            .to_string()
+            .into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, ">2000 log batch entries must be rejected");
+
+    // SRV-26: SQL WHERE filter before LIMIT in get_run_logs
+    let log_entries = vec![
+        json!({ "level": "ERROR", "message": "needle_fatal_error", "timestamp": Utc::now() }),
+        json!({ "level": "INFO", "message": "filler_1", "timestamp": Utc::now() }),
+        json!({ "level": "INFO", "message": "filler_2", "timestamp": Utc::now() }),
+    ];
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/logs",
+        &n1_key,
+        &n1_sec,
+        json!({ "task_id": tid, "run_id": run_id, "fencing_token": 1, "entries": log_entries })
+            .to_string()
+            .into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, filtered_logs) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/runs/{}/logs?tail=true&limit=1&level=ERROR&keyword=needle", pid, run_id),
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        filtered_logs["items"].as_array().unwrap().len(),
+        1,
+        "SQL WHERE must filter before LIMIT"
+    );
+
+    // SRV-14 & SRV-26: trigger_reconcile writes details_json = '[]' and falls back to node-2 when node-1 is offline
+    state
+        .db
+        .execute("UPDATE agent_nodes SET status = 'offline' WHERE id = ?", vec![n1_id.into()])
+        .await
+        .unwrap();
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/heartbeat", &n2_key, &n2_sec, hb.to_string().into_bytes(), false).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, rec_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/reconcile", pid, tid),
+        Some(&jwt),
+        Some(json!({ "mode": "row_count" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "trigger_reconcile fallback failed: {:?}", rec_res);
+    let rec_job_id = rec_res["reconcile_job_id"].as_i64().unwrap();
+    let rec_row = state
+        .db
+        .fetch_optional("SELECT details_json FROM sync_reconcile_jobs WHERE id = ?", vec![rec_job_id.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_row.get_str("details_json").unwrap(), "[]");
+
+    // SRV-26: stop_run refuses overwriting terminal ('success') run
+    state
+        .db
+        .execute("UPDATE sync_runs SET status = 'success' WHERE id = ?", vec![run_id.into()])
+        .await
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/runs/{}/stop", pid, run_id),
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "stop_run must not overwrite terminal run");
+
+    // SRV-16 & SRV-25: emit_alert resets expired silenced incident back to firing and clears silenced_until
+    let inc_id = rustcdc_server::services::alerting::emit_alert(
+        &state.db,
+        &state.crypto,
+        rustcdc_server::services::alerting::AlertEmitInput {
+            project_id: Some(pid),
+            task_id: Some(tid),
+            node_id: None,
+            scope: "realtime".into(),
+            event_type: "task_failed".into(),
+            severity: "critical".into(),
+            title: "initial".into(),
+            message: "initial".into(),
+            payload: json!({}),
+            cooldown_secs: 60,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("initial alert incident should be created");
+    let past_ts = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    state
+        .db
+        .execute(
+            "UPDATE alert_incidents SET status = 'silenced', silenced_until = ?, last_notified_at = ? WHERE id = ?",
+            vec![past_ts.clone().into(), past_ts.into(), inc_id.into()],
+        )
+        .await
+        .unwrap();
+    let emitted_id = rustcdc_server::services::alerting::emit_alert(
+        &state.db,
+        &state.crypto,
+        rustcdc_server::services::alerting::AlertEmitInput {
+            project_id: Some(pid),
+            task_id: Some(tid),
+            node_id: None,
+            scope: "realtime".into(),
+            event_type: "task_failed".into(),
+            severity: "critical".into(),
+            title: "refired".into(),
+            message: "refired".into(),
+            payload: json!({}),
+            cooldown_secs: 60,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(emitted_id, Some(inc_id));
+    let inc_row = state
+        .db
+        .fetch_optional("SELECT status, silenced_until FROM alert_incidents WHERE id = ?", vec![inc_id.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inc_row.get_str("status").unwrap(), "firing");
+    assert!(inc_row.get_opt_str("silenced_until").unwrap().is_none());
+}

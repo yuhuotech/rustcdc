@@ -49,7 +49,9 @@ export const SettingsOpenApiPage: React.FC = () => {
         api.get("/api/v1/engines"),
         api.get("/api/v1/openapi.json"),
         api.get("/api/v1/system/migrations").catch(() => null),
-        fetch("/metrics").then((r) => r.text()).catch(() => ""),
+        fetch("/metrics")
+          .then((r) => (r.ok ? r.text() : ""))
+          .catch(() => ""),
       ]);
       setEngines(engRes.items || []);
       setOpenapiRaw(oasRes);
@@ -105,6 +107,9 @@ rustcdc maintenance --api-url "${origin}" --node-key "$NODE_KEY" --node-secret "
   const downloadGrafanaDashboard = async () => {
     try {
       const resp = await fetch("/api/v1/grafana-dashboard.json");
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
       const text = await resp.text();
       const blob = new Blob([text], { type: "application/json" });
       const url = URL.createObjectURL(blob);

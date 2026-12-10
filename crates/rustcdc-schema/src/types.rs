@@ -109,12 +109,6 @@ pub fn parse_sql_type(raw: &str) -> ParsedSqlType {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
 
-    // Extract base type name before '(', '<' (Doris ARRAY<T>/MAP<K,V>/STRUCT<...>), or whitespace
-    let base_end = lower
-        .find(|c: char| c == '(' || c == '<' || c.is_ascii_whitespace())
-        .unwrap_or(lower.len());
-    let base_type = lower[..base_end].to_string();
-
     // Check `unsigned` ONLY outside parentheses and angle brackets so `enum('signed','unsigned')`
     // and `struct<a:int unsigned>` are never misclassified as top-level unsigned.
     let outside_parens: String = if let (Some(open), Some(close)) = (lower.find('<'), lower.rfind('>')) {
@@ -132,9 +126,27 @@ pub fn parse_sql_type(raw: &str) -> ParsedSqlType {
     } else {
         lower.clone()
     };
-    let is_unsigned = outside_parens
-        .split_whitespace()
-        .any(|tok| tok == "unsigned");
+    let outside_words: Vec<&str> = outside_parens.split_whitespace().collect();
+    let is_unsigned = outside_words.contains(&"unsigned");
+
+    // Recognize multi-word SQL base types before splitting at the first whitespace
+    // (also handles forms like `timestamp(6) with time zone`).
+    let base_type = match outside_words.as_slice() {
+        ["character", "varying", ..] => "character varying".to_string(),
+        ["char", "varying", ..] => "char varying".to_string(),
+        ["double", "precision", ..] => "double precision".to_string(),
+        ["time", "with", "time", "zone", ..] => "time with time zone".to_string(),
+        ["time", "without", "time", "zone", ..] => "time without time zone".to_string(),
+        ["timestamp", "with", "time", "zone", ..] => "timestamp with time zone".to_string(),
+        ["timestamp", "without", "time", "zone", ..] => "timestamp without time zone".to_string(),
+        _ => {
+            // Extract base type name before '(', '<' (Doris ARRAY<T>/MAP<K,V>/STRUCT<...>), or whitespace
+            let base_end = lower
+                .find(|c: char| c == '(' || c == '<' || c.is_ascii_whitespace())
+                .unwrap_or(lower.len());
+            lower[..base_end].to_string()
+        }
+    };
 
     let mut args = Vec::new();
     if !matches!(base_type.as_str(), "enum" | "set" | "array" | "map" | "struct") {
@@ -161,27 +173,53 @@ impl ColumnSchema {
     pub fn from_raw_type(name: impl Into<String>, raw_type: impl Into<String>) -> Self {
         let raw = raw_type.into();
         let parsed = parse_sql_type(&raw);
-        let char_max_len = if matches!(parsed.base_type.as_str(), "char" | "varchar" | "binary" | "varbinary" | "bit") {
+        let char_max_len = if matches!(
+            parsed.base_type.as_str(),
+            "char"
+                | "character"
+                | "varchar"
+                | "character varying"
+                | "char varying"
+                | "binary"
+                | "varbinary"
+                | "bit"
+        ) {
             parsed.args.first().copied()
         } else {
             None
         };
         let (numeric_precision, numeric_scale) = if matches!(
             parsed.base_type.as_str(),
-            "decimal" | "decimalv3" | "numeric" | "float" | "double"
+            "decimal" | "decimalv3" | "numeric" | "float" | "double" | "double precision"
         ) {
             (
-                parsed.args.first().map(|v| *v as u32),
-                parsed.args.get(1).map(|v| *v as u32),
+                parsed
+                    .args
+                    .first()
+                    .map(|v| u32::try_from(*v).unwrap_or(u32::MAX)),
+                parsed
+                    .args
+                    .get(1)
+                    .map(|v| u32::try_from(*v).unwrap_or(u32::MAX)),
             )
         } else {
             (None, None)
         };
         let datetime_precision = if matches!(
             parsed.base_type.as_str(),
-            "datetime" | "datetimev2" | "timestamp" | "time"
+            "datetime"
+                | "datetimev2"
+                | "timestamp"
+                | "timestamp with time zone"
+                | "timestamp without time zone"
+                | "time"
+                | "time with time zone"
+                | "time without time zone"
         ) {
-            parsed.args.first().map(|v| *v as u8)
+            parsed
+                .args
+                .first()
+                .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
         } else {
             None
         };
@@ -243,5 +281,48 @@ mod tests {
 
         let c = ColumnSchema::from_raw_type("created_at", "datetime(6)");
         assert_eq!(c.datetime_precision, Some(6));
+    }
+
+    #[test]
+    fn parses_multiword_sql_types_char_max_len_and_saturating_casts() {
+        let cv = ColumnSchema::from_raw_type("v1", "CHARACTER VARYING(128)");
+        assert_eq!(cv.data_type, "character varying");
+        assert_eq!(cv.char_max_len, Some(128));
+
+        let chv = ColumnSchema::from_raw_type("v2", "char varying(64)");
+        assert_eq!(chv.data_type, "char varying");
+        assert_eq!(chv.char_max_len, Some(64));
+
+        let ch = ColumnSchema::from_raw_type("c1", "character(16)");
+        assert_eq!(ch.data_type, "character");
+        assert_eq!(ch.char_max_len, Some(16));
+
+        let dp = parse_sql_type("DOUBLE PRECISION UNSIGNED");
+        assert_eq!(dp.base_type, "double precision");
+        assert!(dp.is_unsigned);
+
+        let tz = ColumnSchema::from_raw_type("t1", "time(4) with time zone");
+        assert_eq!(tz.data_type, "time with time zone");
+        assert_eq!(tz.datetime_precision, Some(4));
+
+        let t_notz = ColumnSchema::from_raw_type("t2", "time without time zone");
+        assert_eq!(t_notz.data_type, "time without time zone");
+        assert_eq!(t_notz.datetime_precision, None);
+
+        let tstz = ColumnSchema::from_raw_type("ts1", "timestamp(6) with time zone");
+        assert_eq!(tstz.data_type, "timestamp with time zone");
+        assert_eq!(tstz.datetime_precision, Some(6));
+
+        let ts_notz = ColumnSchema::from_raw_type("ts2", "timestamp(3) without time zone");
+        assert_eq!(ts_notz.data_type, "timestamp without time zone");
+        assert_eq!(ts_notz.datetime_precision, Some(3));
+
+        // Saturating conversions must never silently wrap around u32::MAX / u8::MAX
+        let huge_dec = ColumnSchema::from_raw_type("d", "decimal(5000000000, 4294967300)");
+        assert_eq!(huge_dec.numeric_precision, Some(u32::MAX));
+        assert_eq!(huge_dec.numeric_scale, Some(u32::MAX));
+
+        let huge_ts = ColumnSchema::from_raw_type("ts", "datetime(300)");
+        assert_eq!(huge_ts.datetime_precision, Some(u8::MAX));
     }
 }

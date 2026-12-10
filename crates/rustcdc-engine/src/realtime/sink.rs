@@ -756,16 +756,27 @@ pub(super) async fn commit_precommitted_2pc_batch(
             let mut cp = checkpoint.lock().await;
             cp.pending_2pc_committed_any = true;
             for (db, tid, lbl) in succeeded_txns {
-                if let Some(idx) = cp
+                if let Some(entry) = cp
                     .pending_2pc_txns
-                    .iter()
-                    .position(|p| p.target_db == db && p.txn_id == tid && p.label == lbl)
+                    .iter_mut()
+                    .find(|p| p.target_db == db && p.txn_id == tid && p.label == lbl)
                 {
-                    cp.pending_2pc_txns.remove(idx);
+                    // ENG-07: Retain committed entry as sentinel (`txn_id = -1`, `label = ""`)
+                    // so its `source_key` survives until recovery completes the remaining slices.
+                    entry.txn_id = -1;
+                    entry.label.clear();
                 }
             }
         }
-        let _ = persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await;
+        if let Err(pe) =
+            persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await
+        {
+            return Err(anyhow!(
+                "Doris 2PC partial commit failed ({}) AND strict checkpoint persist failed ({})",
+                err,
+                pe
+            ));
+        }
         return Err(err);
     }
 
@@ -1038,9 +1049,14 @@ async fn write_events_to_target_inner(
             };
             if meta.target_schema.table_model.as_deref() == Some("UNIQUE_MOR")
                 && effective_mode == WriteMode::Upsert
-                && doris_rows
-                    .iter()
-                    .any(|r| r.op == DmlOp::Update && r.columns.len() < expected_full_cols)
+                && doris_rows.iter().any(|r| {
+                    r.op == DmlOp::Update
+                        && count_business_columns_excluding_sys_meta(
+                            r.columns,
+                            &config.target.system_metadata,
+                            config.target.case_strategy,
+                        ) < expected_full_cols
+                })
             {
                 return Err(anyhow!(
                     "{} 目标 Doris 表 {}.{} 为 UNIQUE_MOR (Merge-on-Read) 模型，不支持 binlog_row_image=MINIMAL/部分列更新（会用 NULL/默认值覆盖未变更列），请改为 MoW 模型或将源库 binlog_row_image 设为 FULL",
@@ -1139,6 +1155,31 @@ async fn write_events_to_target_inner(
                 metrics
                     .bytes_written
                     .fetch_add(outcome.bytes_sent, Ordering::Relaxed);
+                let current_slice_2pc = if use_2pc {
+                    let existing = outcome
+                        .response
+                        .existing_job_status
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    let already_committed = outcome
+                        .response
+                        .status
+                        .eq_ignore_ascii_case("Label Already Exists")
+                        && matches!(existing.as_str(), "FINISHED" | "VISIBLE" | "COMMITTED");
+                    if !already_committed {
+                        let actual_label = if outcome.response.label.trim().is_empty() {
+                            label
+                        } else {
+                            outcome.response.label.clone()
+                        };
+                        Some((outcome.response.txn_id, actual_label))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if outcome.response.number_filtered_rows > 0 {
                     let new_dirty = metrics
                         .dirty_rows
@@ -1164,6 +1205,31 @@ async fn write_events_to_target_inner(
                     if config.runtime.max_dirty_rows > 0
                         && new_dirty > config.runtime.max_dirty_rows
                     {
+                        // ENG-11: Abort current slice's precommitted 2PC txn AND all prior
+                        // precommitted slices in `txn_ids` before returning Err so no dangling
+                        // precommitted transactions leak in Doris.
+                        if use_2pc {
+                            if let Some((cur_tid, ref cur_lbl)) = current_slice_2pc {
+                                finish_doris_2pc_abort_one(
+                                    loader,
+                                    &meta.target_db,
+                                    &meta.target_table,
+                                    cur_tid,
+                                    cur_lbl,
+                                )
+                                .await;
+                            }
+                            for (tid, lbl) in &txn_ids {
+                                finish_doris_2pc_abort_one(
+                                    loader,
+                                    &meta.target_db,
+                                    &meta.target_table,
+                                    *tid,
+                                    lbl,
+                                )
+                                .await;
+                            }
+                        }
                         return Err(anyhow!(
                             "{} 实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（Doris 过滤表 {}.{}：{}）；请在「运维监控 → 脏数据」排查异常行",
                             FATAL_POLICY_PREFIX,
@@ -1175,26 +1241,8 @@ async fn write_events_to_target_inner(
                         ));
                     }
                 }
-                if use_2pc {
-                    let existing = outcome
-                        .response
-                        .existing_job_status
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_uppercase();
-                    let already_committed = outcome
-                        .response
-                        .status
-                        .eq_ignore_ascii_case("Label Already Exists")
-                        && matches!(existing.as_str(), "FINISHED" | "VISIBLE" | "COMMITTED");
-                    if !already_committed {
-                        let actual_label = if outcome.response.label.trim().is_empty() {
-                            label
-                        } else {
-                            outcome.response.label.clone()
-                        };
-                        txn_ids.push((outcome.response.txn_id, actual_label));
-                    }
+                if let Some(pair) = current_slice_2pc {
+                    txn_ids.push(pair);
                 }
             }
             Ok(txn_ids)
@@ -1326,5 +1374,47 @@ async fn write_events_to_target_inner(
             Ok(Vec::new())
         }
     }
+}
+
+/// Counts non-metadata business columns in a prepared target row so injected `system_metadata`
+/// columns (`processing_time_wedata_di`, `__op_type__`, `__event_time__`, `__src_db__`,
+/// `__src_table__`, `__src_ds_id__`) NEVER mask missing business columns on Doris `UNIQUE_MOR`
+/// partial-update safety checks (ENG-11).
+pub(super) fn count_business_columns_excluding_sys_meta(
+    columns: &[String],
+    sys_meta: &rustcdc_protocol::SystemMetadataConfig,
+    case_strategy: CaseStrategy,
+) -> usize {
+    if !sys_meta.enabled {
+        return columns.len();
+    }
+    let mut injected: HashSet<String> = HashSet::new();
+    if sys_meta.include_processing_time {
+        let col = if sys_meta.processing_time_column.trim().is_empty() {
+            "processing_time_wedata_di"
+        } else {
+            sys_meta.processing_time_column.trim()
+        };
+        injected.insert(apply_case(col, case_strategy).to_ascii_lowercase());
+    }
+    if sys_meta.include_op_type {
+        injected.insert(apply_case("__op_type__", case_strategy).to_ascii_lowercase());
+    }
+    if sys_meta.include_event_time {
+        injected.insert(apply_case("__event_time__", case_strategy).to_ascii_lowercase());
+    }
+    if sys_meta.include_source_db {
+        injected.insert(apply_case("__src_db__", case_strategy).to_ascii_lowercase());
+    }
+    if sys_meta.include_source_table {
+        injected.insert(apply_case("__src_table__", case_strategy).to_ascii_lowercase());
+    }
+    if sys_meta.include_source_ds_id {
+        injected.insert(apply_case("__src_ds_id__", case_strategy).to_ascii_lowercase());
+    }
+    columns
+        .iter()
+        .filter(|c| !injected.contains(&c.to_ascii_lowercase()))
+        .count()
 }
 

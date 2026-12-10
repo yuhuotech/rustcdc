@@ -81,16 +81,32 @@ pub fn parse_missing_update_lookup_policy(
     }
 }
 
-/// Translates one MongoDB Change Stream event into a `StreamMessage` (or `Err` on destructive DDL/Invalidate).
+/// Extracts source event timestamp in epoch milliseconds from MongoDB Change Stream
+/// `wall_time` (MongoDB 6.0+), falling back to `cluster_time` seconds, then `fallback_now_ms`.
+pub fn extract_change_stream_event_ts_ms(
+    wall_time: Option<mongodb::bson::DateTime>,
+    cluster_time: Option<mongodb::bson::Timestamp>,
+    fallback_now_ms: i64,
+) -> i64 {
+    wall_time
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| cluster_time.map(|ts| (ts.time as i64) * 1000))
+        .unwrap_or(fallback_now_ms)
+}
+
+/// Translates one MongoDB Change Stream event into a `StreamMessage` (or `Err` on destructive DDL/Invalidate)
+/// with distinct `event_ts_ms` and `read_ts_ms` so replication lag is tracked accurately.
 /// Guarantees `Update`/`Replace`/`Insert` with `full_document = None` NEVER falls back to `_id`-only `document_key`
 /// that would overwrite target business columns with NULL.
-pub fn map_change_stream_event_with_policy(
+#[allow(clippy::too_many_arguments)]
+pub fn map_change_stream_event_with_timestamps(
     op_type: &OperationType,
     matched_res: &ResourceId,
     full_document: Option<Document>,
     document_key: Option<Document>,
     has_update_description: bool,
-    now_ms: i64,
+    event_ts_ms: i64,
+    read_ts_ms: i64,
     missing_lookup_policy: MissingUpdateLookupPolicy,
 ) -> Result<Option<StreamMessage>> {
     match op_type {
@@ -110,8 +126,8 @@ pub fn map_change_stream_event_with_policy(
                 op: DmlOp::Insert,
                 row: doc_to_row(&doc, &[]),
                 before_row: None,
-                event_ts_ms: now_ms,
-                read_ts_ms: now_ms,
+                event_ts_ms,
+                read_ts_ms,
             }))),
             None => Ok(Some(StreamMessage::Dirty {
                 resource: matched_res.clone(),
@@ -126,8 +142,8 @@ pub fn map_change_stream_event_with_policy(
                 op: DmlOp::Update,
                 row: doc_to_row(&doc, &[]),
                 before_row: None,
-                event_ts_ms: now_ms,
-                read_ts_ms: now_ms,
+                event_ts_ms,
+                read_ts_ms,
             }))),
             None => match missing_lookup_policy {
                 MissingUpdateLookupPolicy::Skip => {
@@ -154,8 +170,8 @@ pub fn map_change_stream_event_with_policy(
                 op: DmlOp::Delete,
                 row: doc_to_row(&doc, &[]),
                 before_row: None,
-                event_ts_ms: now_ms,
-                read_ts_ms: now_ms,
+                event_ts_ms,
+                read_ts_ms,
             }))),
             None => Ok(Some(StreamMessage::Dirty {
                 resource: matched_res.clone(),
@@ -165,6 +181,28 @@ pub fn map_change_stream_event_with_policy(
         },
         _ => Ok(None),
     }
+}
+
+/// Translates one MongoDB Change Stream event into a `StreamMessage` (or `Err` on destructive DDL/Invalidate).
+pub fn map_change_stream_event_with_policy(
+    op_type: &OperationType,
+    matched_res: &ResourceId,
+    full_document: Option<Document>,
+    document_key: Option<Document>,
+    has_update_description: bool,
+    now_ms: i64,
+    missing_lookup_policy: MissingUpdateLookupPolicy,
+) -> Result<Option<StreamMessage>> {
+    map_change_stream_event_with_timestamps(
+        op_type,
+        matched_res,
+        full_document,
+        document_key,
+        has_update_description,
+        now_ms,
+        now_ms,
+        missing_lookup_policy,
+    )
 }
 
 pub fn map_change_stream_event(
@@ -228,39 +266,42 @@ pub fn parse_mongo_initial_offset(
     if off_val.is_null() {
         return Ok(MongoStartPosition::None);
     }
-    if let Some(obj) = off_val.as_object() {
-        if obj
-            .get("__rustcdc_anchor_kind")
-            .and_then(|v| v.as_str())
-            .is_some_and(|k| k == MONGO_OPTIME_ANCHOR_KIND)
-        {
-            let time = obj
-                .get("time")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "FATAL_POLICY_ERROR: 无效的 MongoDB operationTime 锚点 (缺少合法 u32 time)"
-                    )
-                })?;
-            let increment = obj
-                .get("increment")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "FATAL_POLICY_ERROR: 无效的 MongoDB operationTime 锚点 (缺少合法 u32 increment)"
-                    )
-                })?;
-            return Ok(MongoStartPosition::OperationTime(
-                mongodb::bson::Timestamp { time, increment },
-            ));
-        }
-        if !obj.contains_key("_data") {
-            return Err(anyhow!(
-                "FATAL_POLICY_ERROR: 无效的 MongoDB Change Stream ResumeToken (缺少 _data 字段)，拒绝静默从最新位点跳过历史变更"
-            ));
-        }
+    let Some(obj) = off_val.as_object() else {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 无效的 MongoDB Change Stream 初始位点（必须为 JSON 对象），拒绝静默从最新位点跳过历史变更"
+        ));
+    };
+    if obj
+        .get("__rustcdc_anchor_kind")
+        .and_then(|v| v.as_str())
+        .is_some_and(|k| k == MONGO_OPTIME_ANCHOR_KIND)
+    {
+        let time = obj
+            .get("time")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                anyhow!(
+                    "FATAL_POLICY_ERROR: 无效的 MongoDB operationTime 锚点 (缺少合法 u32 time)"
+                )
+            })?;
+        let increment = obj
+            .get("increment")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                anyhow!(
+                    "FATAL_POLICY_ERROR: 无效的 MongoDB operationTime 锚点 (缺少合法 u32 increment)"
+                )
+            })?;
+        return Ok(MongoStartPosition::OperationTime(
+            mongodb::bson::Timestamp { time, increment },
+        ));
+    }
+    if !obj.contains_key("_data") {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 无效的 MongoDB Change Stream ResumeToken (缺少 _data 字段)，拒绝静默从最新位点跳过历史变更"
+        ));
     }
     let tok = serde_json::from_value::<mongodb::change_stream::event::ResumeToken>(off_val)
         .map_err(|e| {
@@ -448,12 +489,15 @@ impl StreamingSource for MongoDbConnector {
                 });
                 if let Some(matched_res) = matched_res {
                     let now_ms = Utc::now().timestamp_millis();
-                    if let Some(msg) = map_change_stream_event_with_policy(
+                    let event_ts_ms =
+                        extract_change_stream_event_ts_ms(ev.wall_time, ev.cluster_time, now_ms);
+                    if let Some(msg) = map_change_stream_event_with_timestamps(
                         &ev.operation_type,
                         matched_res,
                         ev.full_document,
                         ev.document_key,
                         ev.update_description.is_some(),
+                        event_ts_ms,
                         now_ms,
                         missing_lookup_policy,
                     )? {

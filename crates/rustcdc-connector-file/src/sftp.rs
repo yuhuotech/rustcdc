@@ -3,24 +3,133 @@
 
 use anyhow::{anyhow, Context, Result};
 use russh::client;
-use russh::keys::{decode_secret_key, load_secret_key, PrivateKeyWithHashAlg};
+use russh::keys::{
+    check_known_hosts, check_known_hosts_path, decode_secret_key, load_secret_key, HashAlg,
+    PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+};
+use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{OpenFlags, StatusCode as SftpStatusCode};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::warn;
 
-struct SftpHandler;
+fn bytes_to_hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{:02x}", b);
+    }
+    s
+}
+
+/// Checks whether `pubkey`'s SHA-256 fingerprint matches `expected`
+/// (accepts `SHA256:<base64>`, bare `<base64>`, or hex / colon-hex SHA-256).
+pub(crate) fn verify_host_key_fingerprint(pubkey: &PublicKey, expected: &str) -> bool {
+    let trimmed = expected.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let fp = pubkey.fingerprint(HashAlg::Sha256);
+    let canonical = fp.to_string(); // "SHA256:<unpadded-base64>"
+    let b64_actual = canonical.strip_prefix("SHA256:").unwrap_or(&canonical);
+    let hex_actual = bytes_to_hex_lower(fp.as_bytes());
+
+    let candidate = trimmed
+        .strip_prefix("SHA256:")
+        .or_else(|| trimmed.strip_prefix("sha256:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if candidate.is_empty() {
+        return false;
+    }
+    if candidate.trim_end_matches('=') == b64_actual {
+        return true;
+    }
+    let candidate_hex: String = candidate
+        .chars()
+        .filter(|c| *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    candidate_hex == hex_actual
+}
+
+struct SftpHandler {
+    host: String,
+    port: u16,
+    verify_host_key: bool,
+    host_key_fingerprint: Option<String>,
+    known_hosts_path: Option<PathBuf>,
+}
+
+impl SftpHandler {
+    fn verify_server_key(&self, server_public_key: &PublicKeyOrCertificate) -> Result<bool> {
+        let pubkey = PublicKey::new(server_public_key.public_key().key_data().clone(), "");
+        let actual_fp = pubkey.fingerprint(HashAlg::Sha256).to_string();
+
+        if !self.verify_host_key {
+            warn!(
+                "SFTP host key verification disabled (verify_ssl=false) for {}:{}; accepting server key {}",
+                self.host, self.port, actual_fp
+            );
+            return Ok(true);
+        }
+
+        if let Some(ref expected) = self.host_key_fingerprint {
+            if verify_host_key_fingerprint(&pubkey, expected) {
+                return Ok(true);
+            }
+            return Err(anyhow!(
+                "SFTP host key fingerprint mismatch for {}:{}: expected '{}', got '{}'",
+                self.host,
+                self.port,
+                expected,
+                actual_fp
+            ));
+        }
+
+        let known_res = match &self.known_hosts_path {
+            Some(path) => check_known_hosts_path(&self.host, self.port, &pubkey, path),
+            None => check_known_hosts(&self.host, self.port, &pubkey),
+        };
+        match known_res {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(anyhow!(
+                "SFTP host key for {}:{} ({}) is not trusted in known_hosts and no host_key_fingerprint was configured",
+                self.host,
+                self.port,
+                actual_fp
+            )),
+            Err(e) => Err(anyhow!(
+                "SFTP host key verification failed for {}:{} ({}): {}",
+                self.host,
+                self.port,
+                actual_fp,
+                e
+            )),
+        }
+    }
+}
 
 impl client::Handler for SftpHandler {
     type Error = anyhow::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        self.verify_server_key(server_public_key)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpPathKind {
+    File,
+    Dir,
+    NotFound,
+    Other,
 }
 
 pub struct SftpAuth {
@@ -29,11 +138,14 @@ pub struct SftpAuth {
     pub private_key_pem: Option<String>,
     pub private_key_path: Option<String>,
     pub passphrase: Option<String>,
+    pub verify_host_key: bool,
+    pub host_key_fingerprint: Option<String>,
 }
 
 pub struct SftpClient {
-    _session: client::Handle<SftpHandler>,
+    session: client::Handle<SftpHandler>,
     sftp: SftpSession,
+    timeout: Duration,
 }
 
 impl SftpClient {
@@ -43,11 +155,20 @@ impl SftpClient {
         auth: &SftpAuth,
         timeout: Duration,
     ) -> Result<Self> {
-        let mut cfg = client::Config::default();
-        cfg.inactivity_timeout = Some(timeout.max(Duration::from_secs(30)));
+        let cfg = client::Config {
+            inactivity_timeout: Some(timeout.max(Duration::from_secs(30))),
+            ..Default::default()
+        };
+        let handler = SftpHandler {
+            host: host.to_string(),
+            port,
+            verify_host_key: auth.verify_host_key,
+            host_key_fingerprint: auth.host_key_fingerprint.clone(),
+            known_hosts_path: None,
+        };
         let mut session = tokio::time::timeout(
             timeout,
-            client::connect(Arc::new(cfg), (host, port), SftpHandler),
+            client::connect(Arc::new(cfg), (host, port), handler),
         )
         .await
         .map_err(|_| anyhow!("SFTP TCP/SSH connect timed out ({}:{})", host, port))??;
@@ -56,29 +177,49 @@ impl SftpClient {
         if let Some(ref pem) = auth.private_key_pem {
             let key = decode_secret_key(pem, auth.passphrase.as_deref())
                 .context("failed to decode SFTP private_key PEM")?;
-            let hash_alg = session.best_supported_rsa_hash().await?.flatten();
+            let hash_alg = tokio::time::timeout(timeout, session.best_supported_rsa_hash())
+                .await
+                .map_err(|_| anyhow!("SFTP RSA hash negotiation timed out"))??
+                .flatten();
             let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-            authed = session
-                .authenticate_publickey(&auth.username, key_with_hash)
-                .await?
-                .success();
+            authed = tokio::time::timeout(
+                timeout,
+                session.authenticate_publickey(&auth.username, key_with_hash),
+            )
+            .await
+            .map_err(|_| anyhow!("SFTP public-key authentication timed out"))??
+            .success();
         } else if let Some(ref path) = auth.private_key_path {
             let key = load_secret_key(path, auth.passphrase.as_deref())
                 .with_context(|| format!("failed to load SFTP private_key_path '{}'", path))?;
-            let hash_alg = session.best_supported_rsa_hash().await?.flatten();
+            let hash_alg = tokio::time::timeout(timeout, session.best_supported_rsa_hash())
+                .await
+                .map_err(|_| anyhow!("SFTP RSA hash negotiation timed out"))??
+                .flatten();
             let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-            authed = session
-                .authenticate_publickey(&auth.username, key_with_hash)
-                .await?
-                .success();
+            authed = tokio::time::timeout(
+                timeout,
+                session.authenticate_publickey(&auth.username, key_with_hash),
+            )
+            .await
+            .map_err(|_| anyhow!("SFTP public-key authentication timed out"))??
+            .success();
         }
         if !authed && !auth.password.is_empty() {
-            authed = session
-                .authenticate_password(&auth.username, &auth.password)
-                .await?
-                .success();
+            authed = tokio::time::timeout(
+                timeout,
+                session.authenticate_password(&auth.username, &auth.password),
+            )
+            .await
+            .map_err(|_| anyhow!("SFTP password authentication timed out"))??
+            .success();
         }
         if !authed {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                session.disconnect(russh::Disconnect::AuthCancelledByUser, "auth failed", "en"),
+            )
+            .await;
             return Err(anyhow!(
                 "SFTP authentication failed for user '{}' on {}:{}",
                 auth.username,
@@ -87,35 +228,60 @@ impl SftpClient {
             ));
         }
 
-        let channel = session
-            .channel_open_session()
+        let channel = tokio::time::timeout(timeout, session.channel_open_session())
             .await
+            .map_err(|_| anyhow!("SFTP channel_open_session timed out"))?
             .context("SFTP failed to open SSH session channel")?;
-        channel
-            .request_subsystem(true, "sftp")
+        tokio::time::timeout(timeout, channel.request_subsystem(true, "sftp"))
             .await
+            .map_err(|_| anyhow!("SFTP subsystem request timed out"))?
             .context("SFTP subsystem request rejected by SSH server")?;
-        let sftp = SftpSession::new(channel.into_stream())
+        let sftp = tokio::time::timeout(timeout, SftpSession::new(channel.into_stream()))
             .await
+            .map_err(|_| anyhow!("SFTP session initialization timed out"))?
             .context("failed to initialize SFTP protocol session")?;
         Ok(Self {
-            _session: session,
+            session,
             sftp,
+            timeout,
         })
     }
 
     pub async fn canonicalize(&self, path: &str) -> Result<String> {
-        self.sftp
-            .canonicalize(path)
+        tokio::time::timeout(self.timeout, self.sftp.canonicalize(path))
             .await
+            .map_err(|_| anyhow!("SFTP canonicalize '{}' timed out", path))?
             .map_err(|e| anyhow!("SFTP canonicalize '{}' failed: {}", path, e))
     }
 
-    pub async fn read_dir(&self, dir: &str) -> Result<Vec<(String, bool, u64)>> {
-        let entries = self
-            .sftp
-            .read_dir(dir)
+    pub async fn stat_kind(&self, path: &str) -> Result<SftpPathKind> {
+        let res = tokio::time::timeout(self.timeout, self.sftp.metadata(path))
             .await
+            .map_err(|_| anyhow!("SFTP metadata '{}' timed out", path))?;
+        match res {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_file() {
+                    Ok(SftpPathKind::File)
+                } else if ft.is_dir() {
+                    Ok(SftpPathKind::Dir)
+                } else {
+                    Ok(SftpPathKind::Other)
+                }
+            }
+            Err(SftpError::Status(status))
+                if status.status_code == SftpStatusCode::NoSuchFile =>
+            {
+                Ok(SftpPathKind::NotFound)
+            }
+            Err(e) => Err(anyhow!("SFTP metadata '{}' failed: {}", path, e)),
+        }
+    }
+
+    pub async fn read_dir(&self, dir: &str) -> Result<Vec<(String, bool, u64)>> {
+        let entries = tokio::time::timeout(self.timeout, self.sftp.read_dir(dir))
+            .await
+            .map_err(|_| anyhow!("SFTP read_dir '{}' timed out", dir))?
             .map_err(|e| anyhow!("SFTP read_dir '{}' failed: {}", dir, e))?;
         let mut out = Vec::new();
         for e in entries {
@@ -136,23 +302,40 @@ impl SftpClient {
         for seg in dir.split('/').filter(|s| !s.is_empty()) {
             cur.push('/');
             cur.push_str(seg);
-            if !self.sftp.try_exists(&cur).await.unwrap_or(false) {
-                let _ = self.sftp.create_dir(&cur).await;
+            let exists = tokio::time::timeout(self.timeout, self.sftp.try_exists(&cur))
+                .await
+                .map_err(|_| anyhow!("SFTP try_exists '{}' timed out", cur))?
+                .map_err(|e| anyhow!("SFTP try_exists '{}' failed: {}", cur, e))?;
+            if !exists {
+                let create_res = tokio::time::timeout(self.timeout, self.sftp.create_dir(&cur))
+                    .await
+                    .map_err(|_| anyhow!("SFTP create_dir '{}' timed out", cur))?;
+                if let Err(e) = create_res {
+                    // Concurrent task may have created the same directory
+                    let exists_now = tokio::time::timeout(self.timeout, self.sftp.try_exists(&cur))
+                        .await
+                        .map_err(|_| anyhow!("SFTP try_exists '{}' timed out", cur))?
+                        .unwrap_or(false);
+                    if !exists_now {
+                        return Err(anyhow!("SFTP create_dir '{}' failed: {}", cur, e));
+                    }
+                }
             }
         }
         Ok(())
     }
 
     pub async fn read_file(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        let mut file = self
-            .sftp
-            .open(path)
+        let mut file = tokio::time::timeout(self.timeout, self.sftp.open(path))
             .await
+            .map_err(|_| anyhow!("SFTP open '{}' timed out", path))?
             .map_err(|e| anyhow!("SFTP open '{}' failed: {}", path, e))?;
         let mut out = Vec::new();
         let mut chunk = [0u8; 32 * 1024];
         loop {
-            let n = file.read(&mut chunk).await?;
+            let n = tokio::time::timeout(self.timeout, file.read(&mut chunk))
+                .await
+                .map_err(|_| anyhow!("SFTP read '{}' timed out", path))??;
             if n == 0 {
                 break;
             }
@@ -169,36 +352,148 @@ impl SftpClient {
     }
 
     pub async fn write_file(&self, path: &str, payload: &[u8]) -> Result<()> {
-        let mut file = self
-            .sftp
-            .open_with_flags(
+        let mut file = tokio::time::timeout(
+            self.timeout,
+            self.sftp.open_with_flags(
                 path,
                 OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-            )
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("SFTP create '{}' timed out", path))?
+        .map_err(|e| anyhow!("SFTP create '{}' failed: {}", path, e))?;
+        tokio::time::timeout(self.timeout, file.write_all(payload))
             .await
-            .map_err(|e| anyhow!("SFTP create '{}' failed: {}", path, e))?;
-        file.write_all(payload).await?;
-        file.flush().await?;
-        file.shutdown().await?;
+            .map_err(|_| anyhow!("SFTP write '{}' timed out", path))??;
+        tokio::time::timeout(self.timeout, file.flush())
+            .await
+            .map_err(|_| anyhow!("SFTP flush '{}' timed out", path))??;
+        tokio::time::timeout(self.timeout, file.shutdown())
+            .await
+            .map_err(|_| anyhow!("SFTP shutdown '{}' timed out", path))??;
         Ok(())
     }
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
-        self.sftp
-            .rename(from, to)
+        tokio::time::timeout(self.timeout, self.sftp.rename(from, to))
             .await
+            .map_err(|_| anyhow!("SFTP rename '{}' -> '{}' timed out", from, to))?
             .map_err(|e| anyhow!("SFTP rename '{}' -> '{}' failed: {}", from, to, e))
     }
 
     pub async fn remove_file(&self, path: &str) -> Result<()> {
-        self.sftp
-            .remove_file(path)
+        let res = tokio::time::timeout(self.timeout, self.sftp.remove_file(path))
             .await
-            .map_err(|e| anyhow!("SFTP remove_file '{}' failed: {}", path, e))
+            .map_err(|_| anyhow!("SFTP remove_file '{}' timed out", path))?;
+        match res {
+            Ok(()) => Ok(()),
+            Err(SftpError::Status(s)) if s.status_code == SftpStatusCode::NoSuchFile => Ok(()),
+            Err(e) => Err(anyhow!("SFTP remove_file '{}' failed: {}", path, e)),
+        }
     }
 
     pub async fn remove_dir(&self, path: &str) -> Result<()> {
-        let _ = self.sftp.remove_dir(path).await;
-        Ok(())
+        let res = tokio::time::timeout(self.timeout, self.sftp.remove_dir(path))
+            .await
+            .map_err(|_| anyhow!("SFTP remove_dir '{}' timed out", path))?;
+        match res {
+            Ok(()) => Ok(()),
+            Err(SftpError::Status(s)) if s.status_code == SftpStatusCode::NoSuchFile => Ok(()),
+            Err(e) => Err(anyhow!("SFTP remove_dir '{}' failed: {}", path, e)),
+        }
+    }
+
+    pub async fn close(self) {
+        let _ = tokio::time::timeout(self.timeout, self.sftp.close()).await;
+        let _ = tokio::time::timeout(
+            self.timeout,
+            self.session
+                .disconnect(russh::Disconnect::ByApplication, "done", "en"),
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::client::Handler;
+    use russh::keys::known_hosts::learn_known_hosts_path;
+
+    // Static Ed25519 public key for deterministic host-key verification tests
+    const TEST_PUBKEY_A: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test-a";
+    const TEST_PUBKEY_B: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFx8g7G9j8P7V4oY5X5bH3uQ8L5zV4mQ5r2X5mN8wL2K test-b";
+
+    #[tokio::test]
+    async fn file1_sftp_host_key_verification_checks_fingerprint_and_known_hosts() {
+        let key_a = PublicKey::from_openssh(TEST_PUBKEY_A).unwrap();
+        let key_b = PublicKey::from_openssh(TEST_PUBKEY_B).unwrap();
+        let fp_a = key_a.fingerprint(HashAlg::Sha256);
+        let fp_a_str = fp_a.to_string(); // "SHA256:..."
+        let fp_a_b64 = fp_a_str.strip_prefix("SHA256:").unwrap().to_string();
+        let fp_a_hex = bytes_to_hex_lower(fp_a.as_bytes());
+
+        // 1. verify_host_key=false accepts with warning
+        let mut insecure = SftpHandler {
+            host: "sftp.example.com".into(),
+            port: 22,
+            verify_host_key: false,
+            host_key_fingerprint: None,
+            known_hosts_path: None,
+        };
+        assert!(insecure
+            .check_server_key(&PublicKeyOrCertificate::from(key_a.clone()))
+            .await
+            .unwrap());
+
+        // 2. verify_host_key=true with matching SHA256 fingerprint (canonical, bare b64, hex)
+        for fp_cfg in [fp_a_str.clone(), fp_a_b64, fp_a_hex] {
+            let mut h = SftpHandler {
+                host: "sftp.example.com".into(),
+                port: 22,
+                verify_host_key: true,
+                host_key_fingerprint: Some(fp_cfg),
+                known_hosts_path: None,
+            };
+            assert!(h
+                .check_server_key(&PublicKeyOrCertificate::from(key_a.clone()))
+                .await
+                .unwrap());
+            // Mismatched key must be rejected
+            assert!(h
+                .check_server_key(&PublicKeyOrCertificate::from(key_b.clone()))
+                .await
+                .is_err());
+        }
+
+        // 3. verify_host_key=true with known_hosts file (trusted, untrusted, changed key)
+        let tmp = tempfile::tempdir().unwrap();
+        let kh_path = tmp.path().join("known_hosts");
+
+        // Missing known_hosts entry must be rejected
+        let mut h_kh = SftpHandler {
+            host: "sftp.internal".into(),
+            port: 2222,
+            verify_host_key: true,
+            host_key_fingerprint: None,
+            known_hosts_path: Some(kh_path.clone()),
+        };
+        assert!(h_kh
+            .check_server_key(&PublicKeyOrCertificate::from(key_a.clone()))
+            .await
+            .is_err());
+
+        // Learn key_a into known_hosts -> key_a accepted, key_b rejected (KeyChanged)
+        learn_known_hosts_path("sftp.internal", 2222, &key_a, &kh_path).unwrap();
+        assert!(h_kh
+            .check_server_key(&PublicKeyOrCertificate::from(key_a.clone()))
+            .await
+            .unwrap());
+        assert!(h_kh
+            .check_server_key(&PublicKeyOrCertificate::from(key_b.clone()))
+            .await
+            .is_err());
     }
 }

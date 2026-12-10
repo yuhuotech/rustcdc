@@ -371,9 +371,20 @@ pub fn decode_record_batches_ex(
                     frame.len()
                 ));
             }
+            let expected_crc = u32::from_be_bytes(frame[5..9].try_into().unwrap());
+            let actual_crc = crc32c(&frame[9..]);
+            if expected_crc != actual_crc {
+                return Err(anyhow!(
+                    "corrupted Kafka RecordBatch v2 at base_offset={}: CRC32C mismatch (header=0x{:08x}, computed=0x{:08x})",
+                    base_offset,
+                    expected_crc,
+                    actual_crc
+                ));
+            }
             let attributes = i16::from_be_bytes(frame[9..11].try_into().unwrap());
             let last_offset_delta = i32::from_be_bytes(frame[11..15].try_into().unwrap());
             let first_ts = i64::from_be_bytes(frame[15..23].try_into().unwrap());
+            let max_ts = i64::from_be_bytes(frame[23..31].try_into().unwrap());
             let producer_id = i64::from_be_bytes(frame[31..39].try_into().unwrap());
             let rec_count = i32::from_be_bytes(frame[45..49].try_into().unwrap()).max(0) as usize;
 
@@ -512,9 +523,14 @@ pub fn decode_record_batches_ex(
                 } else {
                     None
                 };
+                let timestamp_ms = if (attributes & 0x08) != 0 {
+                    max_ts
+                } else {
+                    first_ts.saturating_add(ts_delta)
+                };
                 out.push(KafkaRecord {
                     offset: base_offset.saturating_add(off_delta),
-                    timestamp_ms: first_ts.saturating_add(ts_delta),
+                    timestamp_ms,
                     key,
                     value,
                 });

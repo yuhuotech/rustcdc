@@ -1,7 +1,7 @@
 use super::preprocess::preprocess_mysql_alter_ddl_plan;
 use super::sql_ast::{
     apply_default_expr_to_column, extract_column_from_def, is_any_generated_option,
-    is_virtual_generated_option, split_object_name, unquote_ident,
+    is_virtual_generated_option, split_object_name,
 };
 use crate::types::{ColumnSchema, TableSchema};
 use sqlparser::ast::{AlterTableOperation, ColumnOption, MySQLColumnPosition, Statement};
@@ -12,22 +12,26 @@ fn reposition_column(
     columns: &mut Vec<ColumnSchema>,
     current_idx: usize,
     column_position: Option<MySQLColumnPosition>,
-) {
+) -> bool {
     let Some(pos_spec) = column_position else {
-        return;
+        return true;
     };
     let col = columns.remove(current_idx);
     match pos_spec {
-        MySQLColumnPosition::First => columns.insert(0, col),
+        MySQLColumnPosition::First => {
+            columns.insert(0, col);
+            true
+        }
         MySQLColumnPosition::After(after_ident) => {
-            let after_name = unquote_ident(&after_ident.value);
+            let after_name = &after_ident.value;
             if let Some(pos) = columns
                 .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(&after_name))
+                .position(|c| c.name.eq_ignore_ascii_case(after_name))
             {
                 columns.insert(pos + 1, col);
+                true
             } else {
-                columns.push(col);
+                false
             }
         }
     }
@@ -51,7 +55,8 @@ pub fn evolve_source_schema_from_mysql_ddl(
         return false;
     };
     // Evolve on a working copy so an unresolvable op (e.g. VIRTUAL -> STORED materialization of
-    // an absent column whose ordinal is unknown) returns `false` without leaving `schema` half-mutated.
+    // an absent column, missing AFTER target, or PK/constraint changes) returns `false` without
+    // leaving `schema` half-mutated.
     let mut working = schema.clone();
     let mut changed = false;
     for stmt in stmts {
@@ -66,11 +71,24 @@ pub fn evolve_source_schema_from_mysql_ddl(
         }
         for op in operations {
             match op {
+                AlterTableOperation::AddConstraint { .. }
+                | AlterTableOperation::DropPrimaryKey
+                | AlterTableOperation::DropConstraint { .. } => {
+                    // Constraint / PK mutations require live re-introspection.
+                    return false;
+                }
                 AlterTableOperation::AddColumn {
                     column_def,
                     column_position,
                     ..
                 } => {
+                    if column_def
+                        .options
+                        .iter()
+                        .any(|o| matches!(o.option, ColumnOption::Unique { is_primary: true, .. }))
+                    {
+                        return false;
+                    }
                     // Keep both VIRTUAL and STORED generated columns so cached source_schema
                     // ordinals stay 1:1 aligned with Oracle MySQL / TXSQL Binlog row images.
                     let (col, _) = extract_column_from_def(&column_def);
@@ -80,15 +98,15 @@ pub fn evolve_source_schema_from_mysql_ddl(
                     match column_position {
                         Some(MySQLColumnPosition::First) => working.columns.insert(0, col),
                         Some(MySQLColumnPosition::After(after_ident)) => {
-                            let after_name = unquote_ident(&after_ident.value);
+                            let after_name = &after_ident.value;
                             if let Some(pos) = working
                                 .columns
                                 .iter()
-                                .position(|c| c.name.eq_ignore_ascii_case(&after_name))
+                                .position(|c| c.name.eq_ignore_ascii_case(after_name))
                             {
                                 working.columns.insert(pos + 1, col);
                             } else {
-                                working.columns.push(col);
+                                return false;
                             }
                         }
                         None => working.columns.push(col),
@@ -96,19 +114,19 @@ pub fn evolve_source_schema_from_mysql_ddl(
                     changed = true;
                 }
                 AlterTableOperation::DropColumn { column_name, .. } => {
-                    let cname = unquote_ident(&column_name.value);
+                    let cname = &column_name.value;
                     let before = working.columns.len();
                     working
                         .columns
-                        .retain(|c| !c.name.eq_ignore_ascii_case(&cname));
+                        .retain(|c| !c.name.eq_ignore_ascii_case(cname));
                     working
                         .primary_keys
-                        .retain(|p| !p.eq_ignore_ascii_case(&cname));
+                        .retain(|p| !p.eq_ignore_ascii_case(cname));
                     // CONN-P1-3: Drop any unique key referencing the dropped column so stale or
                     // narrowed non-unique prefixes are never retained.
                     working
                         .unique_keys
-                        .retain(|uk| !uk.iter().any(|k| k.eq_ignore_ascii_case(&cname)));
+                        .retain(|uk| !uk.iter().any(|k| k.eq_ignore_ascii_case(cname)));
                     if working.columns.len() != before {
                         changed = true;
                     }
@@ -117,22 +135,22 @@ pub fn evolve_source_schema_from_mysql_ddl(
                     old_column_name,
                     new_column_name,
                 } => {
-                    let old_c = unquote_ident(&old_column_name.value);
-                    let new_c = unquote_ident(&new_column_name.value);
+                    let old_c = &old_column_name.value;
+                    let new_c = &new_column_name.value;
                     for col in &mut working.columns {
-                        if col.name.eq_ignore_ascii_case(&old_c) {
+                        if col.name.eq_ignore_ascii_case(old_c) {
                             col.name = new_c.clone();
                             changed = true;
                         }
                     }
                     for pk in &mut working.primary_keys {
-                        if pk.eq_ignore_ascii_case(&old_c) {
+                        if pk.eq_ignore_ascii_case(old_c) {
                             *pk = new_c.clone();
                         }
                     }
                     for uk in &mut working.unique_keys {
                         for k in uk.iter_mut() {
-                            if k.eq_ignore_ascii_case(&old_c) {
+                            if k.eq_ignore_ascii_case(old_c) {
                                 *k = new_c.clone();
                             }
                         }
@@ -145,19 +163,29 @@ pub fn evolve_source_schema_from_mysql_ddl(
                     options,
                     column_position,
                 } => {
-                    let old_c = unquote_ident(&old_name.value);
-                    let new_c = unquote_ident(&new_name.value);
+                    if options
+                        .iter()
+                        .any(|o| matches!(o, ColumnOption::Unique { is_primary: true, .. }))
+                    {
+                        return false;
+                    }
+                    let old_c = &old_name.value;
+                    let new_c = &new_name.value;
                     let Some(idx) = working
                         .columns
                         .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(&old_c))
+                        .position(|c| c.name.eq_ignore_ascii_case(old_c))
                     else {
                         return false;
                     };
                     let existing = &working.columns[idx];
                     let mut updated =
                         ColumnSchema::from_raw_type(new_c.clone(), data_type.to_string());
-                    updated.is_primary_key = existing.is_primary_key;
+                    updated.is_primary_key = existing.is_primary_key
+                        || working
+                            .primary_keys
+                            .iter()
+                            .any(|pk| pk.eq_ignore_ascii_case(old_c));
                     updated.pk_ordinal = existing.pk_ordinal;
                     updated.auto_increment = existing.auto_increment;
                     for o in &options {
@@ -175,16 +203,21 @@ pub fn evolve_source_schema_from_mysql_ddl(
                             _ => {}
                         }
                     }
+                    if updated.is_primary_key {
+                        updated.nullable = false;
+                    }
                     working.columns[idx] = updated;
-                    reposition_column(&mut working.columns, idx, column_position);
+                    if !reposition_column(&mut working.columns, idx, column_position) {
+                        return false;
+                    }
                     for pk in &mut working.primary_keys {
-                        if pk.eq_ignore_ascii_case(&old_c) {
+                        if pk.eq_ignore_ascii_case(old_c) {
                             *pk = new_c.clone();
                         }
                     }
                     for uk in &mut working.unique_keys {
                         for k in uk.iter_mut() {
-                            if k.eq_ignore_ascii_case(&old_c) {
+                            if k.eq_ignore_ascii_case(old_c) {
                                 *k = new_c.clone();
                             }
                         }
@@ -197,18 +230,28 @@ pub fn evolve_source_schema_from_mysql_ddl(
                     options,
                     column_position,
                 } => {
-                    let cname = unquote_ident(&col_name.value);
+                    if options
+                        .iter()
+                        .any(|o| matches!(o, ColumnOption::Unique { is_primary: true, .. }))
+                    {
+                        return false;
+                    }
+                    let cname = &col_name.value;
                     let Some(idx) = working
                         .columns
                         .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(&cname))
+                        .position(|c| c.name.eq_ignore_ascii_case(cname))
                     else {
                         return false;
                     };
                     let existing = &working.columns[idx];
                     let mut updated =
                         ColumnSchema::from_raw_type(existing.name.clone(), data_type.to_string());
-                    updated.is_primary_key = existing.is_primary_key;
+                    updated.is_primary_key = existing.is_primary_key
+                        || working
+                            .primary_keys
+                            .iter()
+                            .any(|pk| pk.eq_ignore_ascii_case(cname));
                     updated.pk_ordinal = existing.pk_ordinal;
                     updated.auto_increment = existing.auto_increment;
                     for o in &options {
@@ -226,8 +269,13 @@ pub fn evolve_source_schema_from_mysql_ddl(
                             _ => {}
                         }
                     }
+                    if updated.is_primary_key {
+                        updated.nullable = false;
+                    }
                     working.columns[idx] = updated;
-                    reposition_column(&mut working.columns, idx, column_position);
+                    if !reposition_column(&mut working.columns, idx, column_position) {
+                        return false;
+                    }
                     changed = true;
                 }
                 _ => {}

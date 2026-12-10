@@ -8,13 +8,17 @@
 //!   RustCDC `RealtimeTaskConfig` / `OfflineTaskConfig` draft payloads.
 
 use super::{
-    apply_name_affixes, build_default_realtime_runtime, build_offline_schedule, map_external_engine,
-    parse_host_port_from_url, resolve_mapped_ds, resolve_realtime_cutover, split_table_regex_safe,
-    ConversionOptions, ConvertedTaskPreview, DiscoverInventoryResult, ExternalDataSource,
-    ExternalTaskSummary, MigrationConnectionConfig, MigrationProvider, TestConnectionResult,
+    aliyun_acs3::canonicalize_host_header, apply_name_affixes, build_default_realtime_runtime,
+    build_offline_schedule, fold_selected_tables_into_db_rules, map_external_engine,
+    parse_host_port_from_url, read_response_body_limited, resolve_mapped_ds,
+    resolve_realtime_cutover, split_table_regex_safe, validate_cloud_endpoint,
+    validate_cloud_region, ConversionOptions, ConvertedTaskPreview, DiscoverInventoryResult,
+    ExternalDataSource, ExternalTaskSummary, MigrationConnectionConfig, MigrationProvider,
+    TestConnectionResult, MAX_CLOUD_RESPONSE_BYTES,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
 use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use rustcdc_protocol::{
@@ -23,7 +27,7 @@ use rustcdc_protocol::{
     OfflineChannelConfig, OfflineSourceConfig, OfflineTargetConfig, OfflineTaskConfig,
     RealtimeSourceConfig, RealtimeTargetConfig, RealtimeTaskConfig, ReconcileConfig,
     SelectedTableRef, SystemMetadataConfig, TableMappingOverride, TableScopeMode, TaskType,
-    WriteMode,
+    WriteErrorPolicy, WriteMode,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -65,9 +69,11 @@ pub fn build_tc3_authorization(
         .ok_or_else(|| anyhow!("invalid TC3 timestamp"))?;
     let date = dt.format("%Y-%m-%d").to_string();
 
+    let canonical_host = canonicalize_host_header(host, "https")
+        .unwrap_or_else(|_| host.trim().to_ascii_lowercase());
     let canonical_headers = format!(
         "content-type:application/json; charset=utf-8\nhost:{}\nx-tc-action:{}\n",
-        host.trim().to_ascii_lowercase(),
+        canonical_host,
         action.trim().to_ascii_lowercase()
     );
     let signed_headers = "content-type;host;x-tc-action";
@@ -115,14 +121,19 @@ impl WeDataClient {
         if sid.is_empty() || skey.is_empty() {
             return Err(anyhow!("请填写完整的腾讯云 SecretId 和 SecretKey"));
         }
-        let region = if cfg.region.trim().is_empty() {
-            "ap-shanghai".to_string()
+        let raw_region = if cfg.region.trim().is_empty() {
+            MigrationProvider::TencentWedata.default_region()
         } else {
-            cfg.region.trim().to_string()
+            cfg.region.as_str()
         };
-        let (host, scheme) =
-            super::aliyun_acs3::normalize_host(cfg.endpoint.as_deref(), WEDATA_DEFAULT_HOST);
+        let region = validate_cloud_region(raw_region)?;
+        let (host, scheme) = validate_cloud_endpoint(
+            cfg.endpoint.as_deref(),
+            WEDATA_DEFAULT_HOST,
+            MigrationProvider::TencentWedata.allowed_endpoint_suffixes(),
+        )?;
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -207,17 +218,28 @@ impl WeDataClient {
             .with_context(|| format!("调用腾讯云 WeData {} ({}) 网络失败", action, self.host))?;
 
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
-            json!({
-                "Response": {
-                    "Error": {
-                        "Code": format!("HTTP_{}", status.as_u16()),
-                        "Message": text.chars().take(400).collect::<String>(),
-                    }
-                }
-            })
-        });
+        let text = read_response_body_limited(resp, MAX_CLOUD_RESPONSE_BYTES)
+            .await
+            .with_context(|| format!("读取腾讯云 WeData {} 响应体失败", action))?;
+        let parsed: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(parse_err) => {
+                let preview: String = text.chars().take(400).collect();
+                tracing::debug!(
+                    action = action,
+                    host = %self.host,
+                    status = status.as_u16(),
+                    parse_err = %parse_err,
+                    body_preview = %preview,
+                    "Tencent WeData API returned non-JSON response"
+                );
+                return Err(anyhow!(
+                    "腾讯云 WeData {} 返回非 JSON 响应 (HTTP {})，请检查区域、Endpoint 配置或云端服务状态",
+                    action,
+                    status.as_u16()
+                ));
+            }
+        };
         let inner = parsed.get("Response").cloned().unwrap_or(parsed);
         if let Some(err) = inner.get("Error") {
             let code = err
@@ -299,6 +321,109 @@ fn parse_kv_list(items: Option<&Value>) -> HashMap<String, String> {
         }
     }
     map
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_char_class = false;
+    let mut char_class_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_char_class {
+            if ch == b']'
+                && i > char_class_start
+                && !(i == char_class_start + 1 && bytes.get(char_class_start) == Some(&b'^'))
+            {
+                in_char_class = false;
+            }
+        } else {
+            match ch {
+                b'[' => {
+                    in_char_class = true;
+                    char_class_start = i + 1;
+                }
+                b'(' => paren_depth += 1,
+                b')' if paren_depth > 0 => paren_depth -= 1,
+                b'{' => brace_depth += 1,
+                b'}' if brace_depth > 0 => brace_depth -= 1,
+                b',' if paren_depth == 0 && brace_depth == 0 => {
+                    let seg = input[start..i].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn is_plain_db_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && !s.chars().any(|c| {
+            matches!(
+                c,
+                '^' | '$' | '[' | ']' | '(' | ')' | '{' | '}' | '|' | '+' | '?' | '*' | '\\'
+            )
+        })
+}
+
+fn split_db_and_table_expr<'a>(entry: &'a str, fallback_db: &'a str) -> (&'a str, &'a str) {
+    if let Some((left, right)) = entry.split_once('.') {
+        let d = left.trim();
+        let t = right.trim();
+        let right_starts_quantifier = t.starts_with(['*', '+', '?', '{']);
+        if is_plain_db_identifier(d) && !right_starts_quantifier {
+            return (d, if t.is_empty() { ".*" } else { t });
+        }
+    }
+    (fallback_db, entry)
+}
+
+fn contains_regex_metachar(s: &str) -> bool {
+    s.contains("(?!")
+        || s.contains(".*")
+        || s.chars()
+            .any(|c| matches!(c, '^' | '$' | '[' | '(' | '|' | '+' | '?' | '\\' | '*'))
+}
+
+fn is_opaque_schema_id(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && (t.bytes().all(|b| b.is_ascii_digit()) || uuid::Uuid::parse_str(t).is_ok())
+}
+
+fn collect_schema_map(
+    items: Option<&Value>,
+    out: &mut HashMap<String, (String, Option<String>, Option<String>)>,
+) {
+    let Some(arr) = items.and_then(|v| v.as_array()) else {
+        return;
+    };
+    for it in arr {
+        let Some(id) = val_as_string(it.get("Id").or_else(|| it.get("id"))) else {
+            continue;
+        };
+        let name = str_field(it, &["Name", "name"]).unwrap_or("").to_string();
+        let col_type = str_field(it, &["Type", "type"]).map(ToString::to_string);
+        let val = val_as_string(it.get("Value").or_else(|| it.get("value")));
+        out.insert(id, (name, col_type, val));
+    }
 }
 
 fn has_top_level_pipe(pattern: &str) -> bool {
@@ -434,6 +559,7 @@ async fn fetch_wedata_datasources(
     let mut all = Vec::new();
     let mut page = 1i64;
     let page_size = 100i64;
+    let mut fetched: usize = 0;
     loop {
         let resp = client
             .call_readonly(
@@ -459,12 +585,13 @@ async fn fetch_wedata_datasources(
             .and_then(|v| v.as_i64())
             .unwrap_or(rows.len() as i64);
         let batch_len = rows.len();
+        fetched = fetched.saturating_add(batch_len);
         for item in rows {
             if let Some(ds) = parse_wedata_datasource(&item) {
                 all.push(ds);
             }
         }
-        if batch_len == 0 || (all.len() as i64) >= total || page >= 20 {
+        if batch_len == 0 || (fetched as i64) >= total || page >= 20 {
             break;
         }
         page += 1;
@@ -476,7 +603,7 @@ fn map_wedata_status(raw: Option<&Value>) -> String {
     match raw {
         Some(Value::Number(n)) => match n.as_i64().unwrap_or(-1) {
             0 => "draft".into(),
-            1 | 2 | 3 => "running".into(),
+            1..=3 => "running".into(),
             4 | 5 => "stopped".into(),
             6 => "paused".into(),
             _ => format!("status_{}", n),
@@ -581,33 +708,59 @@ pub async fn discover_inventory(
         _ => vec![(201, "realtime"), (202, "offline")],
     };
 
-    // Fetch live ProductionState=true positions for realtime tasks so we have accurate CurrentSyncPosition
+    // Fetch live ProductionState=true positions for realtime tasks (paginated, PageSize=100)
     let mut prod_positions: HashMap<String, (Option<String>, Option<i64>)> = HashMap::new();
     if task_types.iter().any(|(tt, _)| *tt == 201) {
-        if let Ok(prod_resp) = client
-            .call_readonly(
-                "DescribeIntegrationTasks",
-                json!({
-                    "ProjectId": project_id,
-                    "TaskType": 201,
-                    "PageNumber": 1,
-                    "PageSize": 200,
-                    "Filters": [{ "Name": "ProductionState", "Values": ["true"] }]
-                }),
-            )
-            .await
-        {
-            if let Some(arr) = prod_resp.get("TaskInfoSet").and_then(|v| v.as_array()) {
-                for t in arr {
-                    if let Some(tid) = str_field(t, &["TaskId"]) {
-                        let pos = str_field(t, &["CurrentSyncPosition", "SyncPosition"])
-                            .map(ToString::to_string);
-                        let lat = t
-                            .get("BusinessLatency")
-                            .or_else(|| t.get("Latency"))
-                            .and_then(|v| v.as_i64());
-                        prod_positions.insert(tid.to_string(), (pos, lat));
+        let mut ppage = 1i64;
+        let mut fetched_prod: usize = 0;
+        loop {
+            match client
+                .call_readonly(
+                    "DescribeIntegrationTasks",
+                    json!({
+                        "ProjectId": project_id,
+                        "TaskType": 201,
+                        "PageNumber": ppage,
+                        "PageSize": 100,
+                        "Filters": [{ "Name": "ProductionState", "Values": ["true"] }]
+                    }),
+                )
+                .await
+            {
+                Ok(prod_resp) => {
+                    let arr = prod_resp
+                        .get("TaskInfoSet")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let ptotal = prod_resp
+                        .get("TotalCount")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(arr.len() as i64);
+                    let batch_len = arr.len();
+                    fetched_prod = fetched_prod.saturating_add(batch_len);
+                    for t in arr {
+                        if let Some(tid) = str_field(&t, &["TaskId"]) {
+                            let pos = str_field(&t, &["CurrentSyncPosition", "SyncPosition"])
+                                .map(ToString::to_string);
+                            let lat = t
+                                .get("BusinessLatency")
+                                .or_else(|| t.get("Latency"))
+                                .and_then(|v| v.as_i64());
+                            prod_positions.insert(tid.to_string(), (pos, lat));
+                        }
                     }
+                    if batch_len == 0 || (fetched_prod as i64) >= ptotal || ppage >= 20 {
+                        break;
+                    }
+                    ppage += 1;
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "拉取 WeData 生产运行位点失败（不影响发现任务，切流位点需人工确认）：{}",
+                        e
+                    ));
+                    break;
                 }
             }
         }
@@ -618,10 +771,21 @@ pub async fn discover_inventory(
         .filter(|s| !s.is_empty());
     let mut tasks = Vec::new();
     let cap = limit.clamp(1, 500);
+    let mut cloud_total: usize = 0;
+    let mut truncated = false;
 
     for (tt_code, mode_str) in task_types {
+        if tasks.len() >= cap {
+            truncated = true;
+            break;
+        }
         let mut page = 1i64;
+        let mut fetched_for_type: usize = 0;
         loop {
+            if tasks.len() >= cap {
+                truncated = true;
+                break;
+            }
             let resp = client
                 .call_readonly(
                     "DescribeIntegrationTasks",
@@ -642,9 +806,17 @@ pub async fn discover_inventory(
                 .get("TotalCount")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(list.len() as i64);
+            if page == 1 && total > 0 {
+                cloud_total = cloud_total.saturating_add(total as usize);
+            }
             let batch_len = list.len();
+            fetched_for_type = fetched_for_type.saturating_add(batch_len);
 
             for item in list {
+                if tasks.len() >= cap {
+                    truncated = true;
+                    break;
+                }
                 let Some(tid) = str_field(&item, &["TaskId"]).map(ToString::to_string) else {
                     continue;
                 };
@@ -717,16 +889,32 @@ pub async fn discover_inventory(
                     business_latency_ms: biz_lat,
                     description: str_field(&item, &["Description", "Notes"]).map(ToString::to_string),
                 });
-                if tasks.len() >= cap {
-                    break;
-                }
             }
 
-            if tasks.len() >= cap || batch_len == 0 || (page * 100) >= total || page >= 15 {
+            let more_pages = batch_len > 0 && (fetched_for_type as i64) < total;
+            if tasks.len() >= cap {
+                if more_pages {
+                    truncated = true;
+                }
+                break;
+            }
+            if !more_pages || page >= 15 {
+                if more_pages {
+                    truncated = true;
+                }
                 break;
             }
             page += 1;
         }
+    }
+
+    if truncated || (kw_lower.is_none() && cloud_total > tasks.len()) {
+        warnings.push(format!(
+            "腾讯云 WeData 存在更多任务（云端共 {} 个，当前受单次上限 {} 或分页限制仅展示 {} 个），建议输入关键词缩小范围",
+            cloud_total.max(tasks.len()),
+            cap,
+            tasks.len()
+        ));
     }
 
     let total_tasks = tasks.len();
@@ -904,6 +1092,7 @@ pub fn convert_wedata_task_detail(
             &input_cfg,
             &output_cfg,
             &task_cfg,
+            input_node,
             output_node,
             output_node_detail,
             schedule_detail,
@@ -995,11 +1184,8 @@ pub fn convert_wedata_task_detail(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(".*");
-            for entry in raw_table_names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let (db_name, tbl_expr) = match entry.split_once('.') {
-                    Some((d, t)) => (d.trim(), if t.trim().is_empty() { ".*" } else { t.trim() }),
-                    None => (fallback_db, entry),
-                };
+            for entry in split_top_level_commas(raw_table_names) {
+                let (db_name, tbl_expr) = split_db_and_table_expr(entry, fallback_db);
                 let (inc, exc, mut w) = split_table_regex_safe(tbl_expr);
                 warnings.append(&mut w);
                 if has_top_level_pipe(&inc) {
@@ -1040,7 +1226,10 @@ pub fn convert_wedata_task_detail(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            if tbl_raw.contains("(?!") || tbl_raw.contains(".*") || tbl_raw.is_empty() || tbl_raw == "*" {
+            if tbl_raw.trim().is_empty()
+                || tbl_raw.trim() == "*"
+                || contains_regex_metachar(tbl_raw)
+            {
                 let (inc, exc, mut w) = split_table_regex_safe(tbl_raw);
                 warnings.append(&mut w);
                 if has_top_level_pipe(&inc) {
@@ -1058,11 +1247,7 @@ pub fn convert_wedata_task_detail(
                     });
                 }
             } else {
-                let tbls: Vec<&str> = tbl_raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let tbls = split_top_level_commas(tbl_raw);
                 for tbl in &tbls {
                     if let Some((d, t)) = tbl.split_once('.') {
                         selected_tables.push(SelectedTableRef {
@@ -1087,6 +1272,8 @@ pub fn convert_wedata_task_detail(
     // Also inspect TaskMapping.DatabaseMappings / TableMappings for target overrides
     if let Some(tm) = task_mapping {
         if let Some(tmaps) = tm.get("TableMappings").and_then(|v| v.as_array()) {
+            let populate_from_task_mapping =
+                selected_tables.is_empty() && database_rules.is_empty();
             for m in tmaps {
                 let sdb = str_field(m, &["SourceDatabase", "SourceDb", "sourceDb"]).unwrap_or("");
                 let stbl = str_field(m, &["SourceTable", "sourceTable"]).unwrap_or("");
@@ -1096,7 +1283,7 @@ pub fn convert_wedata_task_detail(
                     target_dbs_seen.insert(td.clone());
                 }
                 if !sdb.is_empty() && !stbl.is_empty() {
-                    if selected_tables.is_empty() && database_rules.is_empty() {
+                    if populate_from_task_mapping {
                         selected_tables.push(SelectedTableRef {
                             data_source_id: None,
                             database: sdb.to_string(),
@@ -1127,6 +1314,7 @@ pub fn convert_wedata_task_detail(
     let scope_mode = if !selected_tables.is_empty() && database_rules.is_empty() {
         TableScopeMode::SelectedTables
     } else if !database_rules.is_empty() {
+        fold_selected_tables_into_db_rules(&mut database_rules, &mut selected_tables);
         TableScopeMode::SelectedDatabases
     } else {
         warnings.push("未能从 WeData 接口提取明确的库表范围，已默认设置为「按库正则（待补充）」，导入后请检查源表配置".to_string());
@@ -1163,7 +1351,7 @@ pub fn convert_wedata_task_detail(
         _ => (NameMatchStrategy::SameAsSource, None),
     };
 
-    // Advanced params: parse WeData multiline `Properties` & convert `multi-table-key-columns` (`db.tbl#col` -> `db.tbl:col`)
+    // Advanced params: parse WeData multiline `Properties` & normalize `multi-table-key-columns` into `src_adv`
     let mut src_adv = BTreeMap::new();
     let mut tgt_adv = BTreeMap::new();
     let mut rt_adv = BTreeMap::new();
@@ -1171,7 +1359,10 @@ pub fn convert_wedata_task_detail(
         if k == "multi-table-key-columns"
             || k == "scan.incremental.snapshot.chunk.multi-table-key-columns"
         {
-            tgt_adv.insert(k.to_string(), v.replace('#', ":"));
+            src_adv.insert(
+                "scan.incremental.snapshot.chunk.multi-table-key-columns".to_string(),
+                v.replace('#', ":"),
+            );
         } else if k.starts_with("scan.")
             || k.starts_with("debezium.")
             || k.starts_with("split-key.")
@@ -1182,14 +1373,29 @@ pub fn convert_wedata_task_detail(
             || k == "server-id"
         {
             src_adv.insert(k.to_string(), v.to_string());
-        } else if k.starts_with("sink.") || k.starts_with("doris.") {
+        } else if k.starts_with("sink.")
+            || k.starts_with("doris.")
+            || matches!(
+                k,
+                "table.buckets"
+                    | "table.replication_num"
+                    | "max_filter_ratio"
+                    | "strict_mode"
+                    | "group_commit"
+            )
+        {
             tgt_adv.insert(k.to_string(), v.to_string());
-        } else if k.starts_with("execution.") || k.starts_with("table.exec.") {
+        } else if k.starts_with("execution.")
+            || k.starts_with("table.exec.")
+            || k.starts_with("taskmanager.")
+        {
             rt_adv.insert(k.to_string(), v.to_string());
         } else if default_bucket == "source" {
             src_adv.insert(k.to_string(), v.to_string());
         } else if default_bucket == "target" {
             tgt_adv.insert(k.to_string(), v.to_string());
+        } else if default_bucket == "runtime" {
+            rt_adv.insert(k.to_string(), v.to_string());
         }
     };
     if let Some(props) = input_cfg.get("Properties") {
@@ -1208,22 +1414,35 @@ pub fn convert_wedata_task_detail(
         }
     }
     for (k, v) in &input_cfg {
-        if k.starts_with("scan.")
+        if k == "multi-table-key-columns"
+            || k.starts_with("scan.")
             || k.starts_with("debezium.")
             || k.starts_with("split-key.")
+            || k.starts_with("chunk-key.")
             || k.starts_with("connect.")
             || k == "heartbeat.interval.ms"
             || k == "use.default.chunk-strategy"
+            || k == "server-id"
         {
             absorb_prop(k, v, "source");
         }
     }
     for (k, v) in output_cfg.iter().chain(task_ext.iter()) {
         if k == "multi-table-key-columns"
+            || k == "scan.incremental.snapshot.chunk.multi-table-key-columns"
             || k.starts_with("sink.")
             || k.starts_with("doris.")
             || k.starts_with("execution.")
             || k.starts_with("table.exec.")
+            || k.starts_with("taskmanager.")
+            || matches!(
+                k.as_str(),
+                "table.buckets"
+                    | "table.replication_num"
+                    | "max_filter_ratio"
+                    | "strict_mode"
+                    | "group_commit"
+            )
         {
             absorb_prop(k, v, "target");
         }
@@ -1236,9 +1455,12 @@ pub fn convert_wedata_task_detail(
         .or_else(|| task_cfg.get("enableProcessingTime"))
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(true);
-    let mut system_metadata = SystemMetadataConfig::default();
-    system_metadata.enabled = enable_meta;
-    system_metadata.include_processing_time = enable_meta;
+    let mut system_metadata = SystemMetadataConfig {
+        enabled: enable_meta,
+        include_processing_time: enable_meta,
+        processing_time_column: "processing_time_wedata_di".to_string(),
+        ..Default::default()
+    };
     if let Some(col_name) = output_cfg
         .get("processingTimeColumn")
         .filter(|s| !s.trim().is_empty())
@@ -1368,6 +1590,9 @@ pub fn convert_wedata_task_detail(
         runtime: {
             let mut rt = build_default_realtime_runtime(parallelism, ddl_policy, rt_adv);
             rt.max_dirty_rows = max_dirty_rows;
+            if max_dirty_rows > 0 {
+                rt.write_error_policy = WriteErrorPolicy::Ignore;
+            }
             rt.column_not_match_policy = col_not_match;
             rt
         },
@@ -1430,6 +1655,7 @@ fn build_wedata_offline_preview(
     input_cfg: &HashMap<String, String>,
     output_cfg: &HashMap<String, String>,
     task_cfg: &HashMap<String, String>,
+    input_node: Option<&Value>,
     output_node: Option<&Value>,
     output_node_detail: Option<&Value>,
     schedule_detail: Option<&Value>,
@@ -1465,32 +1691,128 @@ fn build_wedata_offline_preview(
         warnings.push("未识别到离线源表名，导入草稿后请在向导中补全源库表".to_string());
     }
 
-    // Parse SchemaMappings from DescribeIntegrationNode(OUTPUT) or inline output_node
+    // Parse SchemaMappings from DescribeIntegrationNode(OUTPUT) or inline output_node,
+    // resolving SourceSchemaId / SinkSchemaId via Schema lookup maps instead of writing raw IDs.
     let mut field_mappings: Vec<FieldMappingItem> = Vec::new();
-    let node_mapping = output_node_detail
-        .and_then(|d| d.get("NodeInfo").unwrap_or(d).get("NodeMapping"))
+    let out_detail_info = output_node_detail.map(|d| d.get("NodeInfo").unwrap_or(d));
+    let node_mapping = out_detail_info
+        .and_then(|info| info.get("NodeMapping"))
         .or_else(|| output_node.and_then(|n| n.get("NodeMapping")));
+
+    let mut src_schema_map: HashMap<String, (String, Option<String>, Option<String>)> =
+        HashMap::new();
+    collect_schema_map(input_node.and_then(|n| n.get("Schema")), &mut src_schema_map);
+    collect_schema_map(
+        node_mapping.and_then(|m| m.get("SourceSchema")),
+        &mut src_schema_map,
+    );
+
+    let mut tgt_schema_map: HashMap<String, (String, Option<String>, Option<String>)> =
+        HashMap::new();
+    collect_schema_map(output_node.and_then(|n| n.get("Schema")), &mut tgt_schema_map);
+    collect_schema_map(
+        node_mapping.and_then(|m| m.get("SinkSchema").or_else(|| m.get("TargetSchema"))),
+        &mut tgt_schema_map,
+    );
+    collect_schema_map(
+        out_detail_info.and_then(|info| info.get("Schema")),
+        &mut tgt_schema_map,
+    );
+
+    let mut unresolved_schema_ids: Vec<String> = Vec::new();
     if let Some(smaps) = node_mapping
         .and_then(|m| m.get("SchemaMappings"))
         .and_then(|v| v.as_array())
     {
         for sm in smaps {
-            let src_col = str_field(sm, &["SourceSchemaId", "SourceName", "sourceColumn"])
-                .map(ToString::to_string);
-            let tgt_col = str_field(sm, &["SinkSchemaId", "TargetName", "targetColumn"])
-                .unwrap_or("")
-                .to_string();
-            if !tgt_col.is_empty() {
+            let explicit_src_name =
+                str_field(sm, &["SourceName", "sourceColumn"]).map(ToString::to_string);
+            let explicit_tgt_name =
+                str_field(sm, &["TargetName", "SinkName", "targetColumn"]).map(ToString::to_string);
+            let src_id = val_as_string(sm.get("SourceSchemaId"));
+            let tgt_id = val_as_string(
+                sm.get("SinkSchemaId")
+                    .or_else(|| sm.get("TargetSchemaId")),
+            );
+
+            let src_meta = src_id.as_deref().and_then(|id| src_schema_map.get(id));
+            let tgt_meta = tgt_id.as_deref().and_then(|id| tgt_schema_map.get(id));
+
+            let mut src_col: Option<String> = None;
+            let mut src_type: Option<String> = src_meta.and_then(|m| m.1.clone());
+            let mut constant_expr: Option<String> = None;
+            let mut skip_due_to_opaque_id = false;
+
+            if let Some(name) = explicit_src_name {
+                src_col = Some(name);
+            } else if let Some((name, typ, val)) = src_meta {
+                src_type = typ.clone();
+                if let Some(const_val) = val {
+                    constant_expr = Some(const_val.clone());
+                } else if !name.is_empty() {
+                    src_col = Some(name.clone());
+                }
+            } else if let Some(ref sid) = src_id {
+                if is_opaque_schema_id(sid) {
+                    unresolved_schema_ids.push(format!("SourceSchemaId={}", sid));
+                    skip_due_to_opaque_id = true;
+                } else {
+                    src_col = Some(sid.clone());
+                }
+            }
+
+            let tgt_type: Option<String> = tgt_meta.and_then(|m| m.1.clone());
+            let tgt_col: String = if let Some(name) = explicit_tgt_name {
+                name
+            } else if let Some((name, _, _)) = tgt_meta {
+                if !name.is_empty() {
+                    name.clone()
+                } else if let Some(ref tid) = tgt_id {
+                    if is_opaque_schema_id(tid) {
+                        unresolved_schema_ids.push(format!("SinkSchemaId={}", tid));
+                        skip_due_to_opaque_id = true;
+                        String::new()
+                    } else {
+                        tid.clone()
+                    }
+                } else {
+                    String::new()
+                }
+            } else if let Some(ref tid) = tgt_id {
+                if is_opaque_schema_id(tid) {
+                    unresolved_schema_ids.push(format!("SinkSchemaId={}", tid));
+                    skip_due_to_opaque_id = true;
+                    String::new()
+                } else {
+                    tid.clone()
+                }
+            } else {
+                String::new()
+            };
+
+            if !skip_due_to_opaque_id && !tgt_col.is_empty() {
                 field_mappings.push(FieldMappingItem {
                     source_column: src_col,
-                    source_type: None,
-                    constant_expr: None,
+                    source_type: src_type,
+                    constant_expr,
                     target_column: tgt_col,
-                    target_type: None,
+                    target_type: tgt_type,
                     transform: None,
                 });
             }
         }
+    }
+    if !unresolved_schema_ids.is_empty() {
+        let sample: Vec<&str> = unresolved_schema_ids
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        warnings.push(format!(
+            "跳过 {} 个无法解析为列名的 WeData Schema ID 映射（示例：{}），导入后请在字段映射向导中核对或重新加载字段",
+            unresolved_schema_ids.len(),
+            sample.join(", ")
+        ));
     }
 
     let where_clause = input_cfg
@@ -1528,10 +1850,11 @@ fn build_wedata_offline_preview(
             }
         }
     }
-    let mut truncate_before_write = output_cfg
-        .get("writeMode")
-        .map(|s| s.to_ascii_lowercase().contains("truncate") || s.eq_ignore_ascii_case("overwrite"))
-        .unwrap_or(false)
+    let mut truncate_before_write = swap_table_enabled
+        || output_cfg
+            .get("writeMode")
+            .map(|s| s.to_ascii_lowercase().contains("truncate") || s.eq_ignore_ascii_case("overwrite"))
+            .unwrap_or(false)
         || output_cfg
             .get("overwriteMode")
             .map(|s| s.eq_ignore_ascii_case("table"))
@@ -1579,8 +1902,10 @@ fn build_wedata_offline_preview(
     let schedule = build_offline_schedule(cron_expr, cycle_hint, &mut warnings);
     let sched_val = serde_json::to_value(&schedule).unwrap_or_else(|_| json!({}));
 
-    let mut channel = OfflineChannelConfig::default();
-    channel.concurrency = concurrency;
+    let channel = OfflineChannelConfig {
+        concurrency,
+        ..Default::default()
+    };
 
     let off_cfg = OfflineTaskConfig {
         source: OfflineSourceConfig {
@@ -1659,90 +1984,109 @@ pub async fn preview_tasks(
 ) -> Result<Vec<ConvertedTaskPreview>> {
     let project_id = require_project_id(cfg)?;
     let client = WeDataClient::from_config(cfg)?;
-    let mut results = Vec::with_capacity(external_ids.len());
+    let client_ref = &client;
+    let project_id_ref = &project_id;
 
-    for ext_id in external_ids {
-        let hint = task_hints.get(ext_id);
-        let detail_res = client
-            .call_readonly(
-                "DescribeIntegrationTask",
-                json!({
-                    "ProjectId": project_id,
-                    "TaskId": ext_id,
-                }),
-            )
-            .await;
+    let results = stream::iter(external_ids.iter().cloned())
+        .map(|ext_id| async move {
+            let hint = task_hints.get(&ext_id);
+            let detail_res = client_ref
+                .call_readonly(
+                    "DescribeIntegrationTask",
+                    json!({
+                        "ProjectId": project_id_ref,
+                        "TaskId": &ext_id,
+                    }),
+                )
+                .await;
 
-        let detail = match detail_res {
-            Ok(v) => v.get("TaskInfo").cloned().unwrap_or(v),
-            Err(e) => {
-                let mut err_map = Map::new();
-                err_map.insert("TaskId".into(), json!(ext_id));
-                let mut item = convert_wedata_task_detail(
-                    &Value::Object(err_map),
-                    None,
-                    None,
-                    hint,
-                    opts,
-                );
-                item.errors.push(format!("拉取 WeData 任务详情失败: {}", e));
-                item.can_import = false;
-                results.push(item);
-                continue;
-            }
-        };
+            let detail = match detail_res {
+                Ok(v) => v.get("TaskInfo").cloned().unwrap_or(v),
+                Err(e) => {
+                    let mut err_map = Map::new();
+                    err_map.insert("TaskId".into(), json!(&ext_id));
+                    let mut item = convert_wedata_task_detail(
+                        &Value::Object(err_map),
+                        None,
+                        None,
+                        hint,
+                        opts,
+                    );
+                    item.errors.push(format!("拉取 WeData 任务详情失败: {}", e));
+                    item.can_import = false;
+                    return item;
+                }
+            };
 
-        let is_offline = detail.get("TaskType").and_then(|v| v.as_i64()) == Some(202)
-            || hint.is_some_and(|h| h.sync_mode == "offline");
+            let is_offline = detail.get("TaskType").and_then(|v| v.as_i64()) == Some(202)
+                || hint.is_some_and(|h| h.sync_mode == "offline");
 
-        let mut output_node_detail = None;
-        let mut schedule_detail = None;
+            let mut output_node_detail = None;
+            let mut schedule_detail = None;
+            let mut extra_warnings: Vec<String> = Vec::new();
 
-        if is_offline {
-            if let Some(out_node_id) = detail
-                .get("Nodes")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter().find(|n| {
-                        str_field(n, &["NodeType"])
-                            .map(|s| s.eq_ignore_ascii_case("OUTPUT"))
-                            .unwrap_or(false)
+            if is_offline {
+                if let Some(out_node_id) = detail
+                    .get("Nodes")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find(|n| {
+                            str_field(n, &["NodeType"])
+                                .map(|s| s.eq_ignore_ascii_case("OUTPUT"))
+                                .unwrap_or(false)
+                        })
                     })
-                })
-                .and_then(|n| str_field(n, &["Id", "NodeId"]))
-            {
-                output_node_detail = client
+                    .and_then(|n| str_field(n, &["Id", "NodeId"]))
+                {
+                    match client_ref
+                        .call_readonly(
+                            "DescribeIntegrationNode",
+                            json!({
+                                "ProjectId": project_id_ref,
+                                "Id": out_node_id,
+                                "TaskType": 202,
+                            }),
+                        )
+                        .await
+                    {
+                        Ok(v) => output_node_detail = Some(v),
+                        Err(e) => extra_warnings.push(format!(
+                            "拉取 WeData 离线输出节点 ({}) 详情失败，字段映射可能不完整：{}",
+                            out_node_id, e
+                        )),
+                    }
+                }
+                match client_ref
                     .call_readonly(
-                        "DescribeIntegrationNode",
+                        "DescribeTaskDetail",
                         json!({
-                            "ProjectId": project_id,
-                            "Id": out_node_id,
-                            "TaskType": 202,
+                            "ProjectId": project_id_ref,
+                            "TaskId": &ext_id,
                         }),
                     )
                     .await
-                    .ok();
+                {
+                    Ok(v) => schedule_detail = Some(v),
+                    Err(e) => extra_warnings.push(format!(
+                        "拉取 WeData 离线任务调度详情失败，已采用默认调度配置：{}",
+                        e
+                    )),
+                }
             }
-            schedule_detail = client
-                .call_readonly(
-                    "DescribeTaskDetail",
-                    json!({
-                        "ProjectId": project_id,
-                        "TaskId": ext_id,
-                    }),
-                )
-                .await
-                .ok();
-        }
 
-        results.push(convert_wedata_task_detail(
-            &detail,
-            output_node_detail.as_ref(),
-            schedule_detail.as_ref(),
-            hint,
-            opts,
-        ));
-    }
+            let mut item = convert_wedata_task_detail(
+                &detail,
+                output_node_detail.as_ref(),
+                schedule_detail.as_ref(),
+                hint,
+                opts,
+            );
+            item.warnings.extend(extra_warnings);
+            item
+        })
+        .buffered(6)
+        .collect()
+        .await;
 
     Ok(results)
 }
@@ -1882,10 +2226,460 @@ mod tests {
             Some("tmp_log|bak_orders")
         );
         assert_eq!(
-            parsed.target.advanced_params.get("multi-table-key-columns").map(String::as_str),
+            parsed
+                .source
+                .advanced_params
+                .get("scan.incremental.snapshot.chunk.multi-table-key-columns")
+                .map(String::as_str),
             Some("orders_db.t_order:id")
         );
+        assert!(!parsed.target.advanced_params.contains_key("multi-table-key-columns"));
         assert!(parsed.target.system_metadata.enabled);
+        assert_eq!(
+            parsed.target.system_metadata.processing_time_column,
+            "processing_time_wedata_di"
+        );
         assert_eq!(parsed.source.startup_position.mode, rustcdc_protocol::StartupMode::Timestamp);
+    }
+
+    fn sample_wedata_opts() -> ConversionOptions {
+        let mut ds_map = HashMap::new();
+        ds_map.insert("101".to_string(), 1);
+        ds_map.insert("202".to_string(), 2);
+
+        let mut local_by_id = HashMap::new();
+        local_by_id.insert(
+            1,
+            LocalDataSourceInfo {
+                id: 1,
+                name: "prod_mysql".into(),
+                engine_type: "mysql".into(),
+                allowed_role: "source_only".into(),
+                host: "10.0.0.1".into(),
+                port: 3306,
+                database_name: "orders".into(),
+            },
+        );
+        local_by_id.insert(
+            2,
+            LocalDataSourceInfo {
+                id: 2,
+                name: "prod_doris".into(),
+                engine_type: "doris".into(),
+                allowed_role: "target_only".into(),
+                host: "10.0.0.2".into(),
+                port: 9030,
+                database_name: "ods_orders".into(),
+            },
+        );
+
+        ConversionOptions {
+            ds_mapping: ds_map,
+            local_ds_by_id: local_by_id,
+            cutover: CutoverOptions {
+                mode: "latest".into(),
+                backtrack_minutes: 5,
+                custom_timestamp_ms: None,
+            },
+            resource_group_id: Some(1),
+            name_prefix: "".into(),
+            name_suffix: "".into(),
+            existing_task_names: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn wedata_mig03_mig14_mig22_advanced_params_and_dirty_policy() {
+        let detail = json!({
+            "TaskId": "wd-adv-001",
+            "TaskName": "高级参数路由测试",
+            "TaskType": 201,
+            "SyncType": 1,
+            "Config": [
+                {
+                    "Name": "Properties",
+                    "Value": "custom.rt.flag=yes\ntaskmanager.memory.managed.fraction=0.25\ntable.buckets=16\ntable.replication_num=3\nmax_filter_ratio=0.1\nstrict_mode=false\ngroup_commit=async_mode"
+                },
+                { "Name": "TolerateDirtyData", "Value": "50" }
+            ],
+            "Nodes": [
+                {
+                    "NodeType": "INPUT",
+                    "DatasourceId": "101",
+                    "DataSourceType": "MYSQL",
+                    "Config": [
+                        { "Name": "databaseName", "Value": "orders_db" },
+                        { "Name": "tableName", "Value": ".*" },
+                        { "Name": "multi-table-key-columns", "Value": "orders_db.t1#pk1,orders_db.t2#pk2" },
+                        { "Name": "chunk-key.even-distribution.factor.upper-bound", "Value": "25" },
+                        { "Name": "server-id", "Value": "5400-5410" }
+                    ]
+                },
+                {
+                    "NodeType": "OUTPUT",
+                    "DatasourceId": "202",
+                    "DataSourceType": "DORIS",
+                    "Config": [
+                        { "Name": "databaseName", "Value": "ods_orders" }
+                    ]
+                }
+            ]
+        });
+
+        let preview = convert_wedata_task_detail(&detail, None, None, None, &sample_wedata_opts());
+        let parsed: RealtimeTaskConfig = serde_json::from_value(preview.config).unwrap();
+
+        assert_eq!(
+            parsed
+                .source
+                .advanced_params
+                .get("scan.incremental.snapshot.chunk.multi-table-key-columns")
+                .map(String::as_str),
+            Some("orders_db.t1:pk1,orders_db.t2:pk2")
+        );
+        assert_eq!(
+            parsed
+                .source
+                .advanced_params
+                .get("chunk-key.even-distribution.factor.upper-bound")
+                .map(String::as_str),
+            Some("25")
+        );
+        assert_eq!(
+            parsed.source.advanced_params.get("server-id").map(String::as_str),
+            Some("5400-5410")
+        );
+        assert_eq!(
+            parsed
+                .runtime
+                .advanced_params
+                .get("custom.rt.flag")
+                .map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            parsed
+                .runtime
+                .advanced_params
+                .get("taskmanager.memory.managed.fraction")
+                .map(String::as_str),
+            Some("0.25")
+        );
+        for (k, v) in [
+            ("table.buckets", "16"),
+            ("table.replication_num", "3"),
+            ("max_filter_ratio", "0.1"),
+            ("strict_mode", "false"),
+            ("group_commit", "async_mode"),
+        ] {
+            assert_eq!(
+                parsed.target.advanced_params.get(k).map(String::as_str),
+                Some(v),
+                "expected {} in target.advanced_params",
+                k
+            );
+        }
+        // MIG-22: max_dirty_rows > 0 sets WriteErrorPolicy::Ignore
+        assert_eq!(parsed.runtime.max_dirty_rows, 50);
+        assert_eq!(parsed.runtime.write_error_policy, WriteErrorPolicy::Ignore);
+    }
+
+    #[test]
+    fn wedata_mig04_mig13_offline_schema_id_resolution_and_swap_table() {
+        let detail = json!({
+            "TaskId": "wd-off-001",
+            "TaskName": "离线字段解析与原子换表",
+            "TaskType": 202,
+            "Nodes": [
+                {
+                    "NodeType": "INPUT",
+                    "DatasourceId": "101",
+                    "DataSourceType": "MYSQL",
+                    "Schema": [
+                        { "Id": "10001", "Name": "user_id", "Type": "BIGINT" },
+                        { "Id": "10002", "Name": "biz_dt", "Type": "STRING", "Value": "${bizdate}" }
+                    ],
+                    "Config": [
+                        { "Name": "databaseName", "Value": "crm" },
+                        { "Name": "tableName", "Value": "t_user" }
+                    ]
+                },
+                {
+                    "NodeType": "OUTPUT",
+                    "DatasourceId": "202",
+                    "DataSourceType": "DORIS",
+                    "Config": [
+                        { "Name": "databaseName", "Value": "ods_crm" },
+                        { "Name": "tableName", "Value": "ods_t_user" },
+                        { "Name": "swapTable", "Value": "true" }
+                    ]
+                }
+            ]
+        });
+        let output_node_detail = json!({
+            "NodeInfo": {
+                "Schema": [
+                    { "Id": "20001", "Name": "uid", "Type": "BIGINT" },
+                    { "Id": "20002", "Name": "dt", "Type": "VARCHAR" }
+                ],
+                "NodeMapping": {
+                    "SchemaMappings": [
+                        { "SourceSchemaId": "10001", "SinkSchemaId": "20001" },
+                        { "SourceSchemaId": "10002", "SinkSchemaId": "20002" },
+                        { "SourceSchemaId": "999999", "SinkSchemaId": "550e8400-e29b-41d4-a716-446655440000" }
+                    ]
+                }
+            }
+        });
+
+        let preview = convert_wedata_task_detail(
+            &detail,
+            Some(&output_node_detail),
+            None,
+            None,
+            &sample_wedata_opts(),
+        );
+        let parsed: OfflineTaskConfig = serde_json::from_value(preview.config).unwrap();
+
+        // MIG-04: resolved real column names & constant expression; opaque numeric/UUID IDs skipped with warning
+        assert_eq!(parsed.field_mappings.len(), 2);
+        assert_eq!(parsed.field_mappings[0].source_column.as_deref(), Some("user_id"));
+        assert_eq!(parsed.field_mappings[0].target_column, "uid");
+        assert_eq!(parsed.field_mappings[0].source_type.as_deref(), Some("BIGINT"));
+        assert_eq!(parsed.field_mappings[1].source_column, None);
+        assert_eq!(parsed.field_mappings[1].constant_expr.as_deref(), Some("${bizdate}"));
+        assert_eq!(parsed.field_mappings[1].target_column, "dt");
+        assert!(preview.warnings.iter().any(|w| w.contains("Schema ID")));
+
+        // MIG-13: swapTable=true MUST set truncate_before_write=true + sink.atomic-swap=true
+        assert!(parsed.target.truncate_before_write);
+        assert_eq!(
+            parsed
+                .target
+                .advanced_params
+                .get("sink.atomic-swap")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn wedata_mig06_mig07_mig09_table_mapping_regex_and_mixed_folding() {
+        // MIG-07: TaskMapping with 3 tables imports ALL 3 tables (not just #1)
+        let detail_tm = json!({
+            "TaskId": "wd-tm-3",
+            "TaskName": "三表映射",
+            "TaskType": 201,
+            "SyncType": 1,
+            "Nodes": [
+                { "NodeType": "INPUT", "DatasourceId": "101", "DataSourceType": "MYSQL", "Config": [] },
+                { "NodeType": "OUTPUT", "DatasourceId": "202", "DataSourceType": "DORIS", "Config": [] }
+            ],
+            "TaskMapping": {
+                "TableMappings": [
+                    { "SourceDatabase": "db1", "SourceTable": "t1" },
+                    { "SourceDatabase": "db1", "SourceTable": "t2" },
+                    { "SourceDatabase": "db1", "SourceTable": "t3" }
+                ]
+            }
+        });
+        let p_tm = convert_wedata_task_detail(&detail_tm, None, None, None, &sample_wedata_opts());
+        let rt_tm: RealtimeTaskConfig = serde_json::from_value(p_tm.config).unwrap();
+        assert_eq!(rt_tm.source.scope_mode, TableScopeMode::SelectedTables);
+        assert_eq!(rt_tm.source.selected_tables.len(), 3);
+
+        // MIG-09: top-level commas preserve {1,3}, wildcard `.` not split as db.tbl, fallback detects regex metachars
+        let detail_re = json!({
+            "TaskId": "wd-re-1",
+            "TaskName": "正则量化器与点号测试",
+            "TaskType": 201,
+            "SyncType": 1,
+            "Nodes": [
+                {
+                    "NodeType": "INPUT",
+                    "DatasourceId": "101",
+                    "DataSourceType": "MYSQL",
+                    "Config": [
+                        { "Name": "SourceRule", "Value": "regexMatch" },
+                        { "Name": "Database", "Value": "fallback_db" },
+                        { "Name": "TableNames", "Value": "orders_db.t_order_[0-9]{1,3},orders_db.*,^log_[a-z]+$" }
+                    ]
+                },
+                { "NodeType": "OUTPUT", "DatasourceId": "202", "DataSourceType": "DORIS", "Config": [] }
+            ]
+        });
+        let p_re = convert_wedata_task_detail(&detail_re, None, None, None, &sample_wedata_opts());
+        let rt_re: RealtimeTaskConfig = serde_json::from_value(p_re.config).unwrap();
+        assert_eq!(rt_re.source.database_rules.len(), 3);
+        assert_eq!(rt_re.source.database_rules[0].database, "orders_db");
+        assert_eq!(rt_re.source.database_rules[0].table_regex, "t_order_[0-9]{1,3}");
+        assert_eq!(rt_re.source.database_rules[1].database, "fallback_db");
+        assert_eq!(rt_re.source.database_rules[1].table_regex, "orders_db.*");
+        assert_eq!(rt_re.source.database_rules[2].database, "fallback_db");
+        assert_eq!(rt_re.source.database_rules[2].table_regex, "^log_[a-z]+$");
+
+        // MIG-09 fallback branch: `^order_[0-9]+$` detected as regex -> database_rules (not selected_tables)
+        let detail_fb = json!({
+            "TaskId": "wd-fb-1",
+            "TaskName": "回退正则检测",
+            "TaskType": 201,
+            "SyncType": 1,
+            "Nodes": [
+                {
+                    "NodeType": "INPUT",
+                    "DatasourceId": "101",
+                    "DataSourceType": "MYSQL",
+                    "Config": [
+                        { "Name": "databaseName", "Value": "crm" },
+                        { "Name": "tableName", "Value": "^order_[0-9]+$" }
+                    ]
+                },
+                { "NodeType": "OUTPUT", "DatasourceId": "202", "DataSourceType": "DORIS", "Config": [] }
+            ]
+        });
+        let p_fb = convert_wedata_task_detail(&detail_fb, None, None, None, &sample_wedata_opts());
+        let rt_fb: RealtimeTaskConfig = serde_json::from_value(p_fb.config).unwrap();
+        assert_eq!(rt_fb.source.scope_mode, TableScopeMode::SelectedDatabases);
+        assert_eq!(rt_fb.source.database_rules.len(), 1);
+        assert_eq!(rt_fb.source.database_rules[0].table_regex, "^order_[0-9]+$");
+
+        // MIG-06: mixed dataProxy entries (whole-db regex + explicit tableList) fold selected_tables into database_rules
+        let detail_mix = json!({
+            "TaskId": "wd-mix-1",
+            "TaskName": "混合范围折叠",
+            "TaskType": 201,
+            "SyncType": 1,
+            "Nodes": [
+                {
+                    "NodeType": "INPUT",
+                    "DatasourceId": "101",
+                    "DataSourceType": "MYSQL",
+                    "Config": [
+                        {
+                            "Name": "dataProxy",
+                            "Value": "[{\"databaseName\":\"db_re\",\"tablePattern\":\"ord_.*\"},{\"databaseName\":\"db_sel\",\"tableList\":[\"t1\",\"t2\"]}]"
+                        }
+                    ]
+                },
+                { "NodeType": "OUTPUT", "DatasourceId": "202", "DataSourceType": "DORIS", "Config": [] }
+            ]
+        });
+        let p_mix = convert_wedata_task_detail(&detail_mix, None, None, None, &sample_wedata_opts());
+        let rt_mix: RealtimeTaskConfig = serde_json::from_value(p_mix.config).unwrap();
+        assert_eq!(rt_mix.source.scope_mode, TableScopeMode::SelectedDatabases);
+        assert!(rt_mix.source.selected_tables.is_empty());
+        assert_eq!(rt_mix.source.database_rules.len(), 2);
+        assert_eq!(rt_mix.source.database_rules[1].database, "db_sel");
+        assert_eq!(rt_mix.source.database_rules[1].table_regex, "^(t1|t2)$");
+    }
+
+    #[test]
+    fn wedata_client_rejects_bad_region_and_endpoint_and_canonicalizes_tc3_host() {
+        let auth1 = build_tc3_authorization(
+            "AKIDtest1234",
+            "SecretKey5678",
+            "WeData.TencentCloudAPI.com:443",
+            "wedata",
+            "DescribeIntegrationTasks",
+            r#"{"ProjectId":"p1"}"#,
+            1733788800,
+        )
+        .unwrap();
+        let auth2 = build_tc3_authorization(
+            "AKIDtest1234",
+            "SecretKey5678",
+            "wedata.tencentcloudapi.com",
+            "wedata",
+            "DescribeIntegrationTasks",
+            r#"{"ProjectId":"p1"}"#,
+            1733788800,
+        )
+        .unwrap();
+        assert_eq!(auth1, auth2);
+
+        let bad_cfg = MigrationConnectionConfig {
+            provider: MigrationProvider::TencentWedata,
+            region: "x@169.254.169.254/#".into(),
+            endpoint: None,
+            project_ref: "p1".into(),
+            credentials: crate::services::migration::MigrationCredentials {
+                access_key_id: "ak".into(),
+                access_key_secret: "sk".into(),
+                security_token: None,
+            },
+            extra: json!({}),
+        };
+        assert!(WeDataClient::from_config(&bad_cfg).is_err());
+
+        let bad_ep_cfg = MigrationConnectionConfig {
+            region: "ap-shanghai".into(),
+            endpoint: Some("https://evil.example.com".into()),
+            ..bad_cfg
+        };
+        assert!(WeDataClient::from_config(&bad_ep_cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn wedata_non_json_body_is_not_reflected_and_redirects_are_blocked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                if i == 0 {
+                    let html = "<html>WEDATA_INTERNAL_RAW_HTML_SECRET</html>";
+                    let resp = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = WeDataClient {
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            host: addr.to_string(),
+            scheme: "http",
+            region: "ap-shanghai".into(),
+            secret_id: "AKID_TEST".into(),
+            secret_key: "SECRET_TEST".into(),
+            token: None,
+        };
+
+        let err1 = client
+            .call_readonly("DescribeIntegrationTasks", json!({"ProjectId": "p1"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("非 JSON 响应"), "got: {}", err1);
+        assert!(
+            !err1.contains("WEDATA_INTERNAL_RAW_HTML_SECRET"),
+            "raw HTML leaked: {}",
+            err1
+        );
+
+        let err2 = client
+            .call_readonly("DescribeIntegrationTasks", json!({"ProjectId": "p1"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("HTTP 302"), "redirect should not be followed, got: {}", err2);
+
+        let _ = server.await;
     }
 }

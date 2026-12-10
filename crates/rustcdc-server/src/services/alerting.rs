@@ -1,5 +1,9 @@
 use crate::crypto::CryptoService;
 use crate::db::{iso_before_secs, now_iso, MetaDb};
+use crate::services::http_guard::{
+    notify_semaphore, sanitize_upstream_body, shared_http_client, validate_outbound_host_port,
+    validate_outbound_url,
+};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use lettre::{
@@ -11,15 +15,17 @@ use serde_json::{json, Value};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_REALTIME_RULE_NAME: &str = "RustCDC 实时同步默认告警规则";
 pub const DEFAULT_OFFLINE_RULE_NAME: &str = "RustCDC 离线同步默认告警规则";
 
+type CpuWindowMap = HashMap<i64, (Instant, Instant, u32)>;
+
 /// Tracks sustained high CPU across consecutive heartbeats to suppress transient single-sample spikes.
 #[derive(Clone, Default)]
 pub struct NodeCpuTracker {
-    state: Arc<Mutex<HashMap<i64, (Instant, Instant, u32)>>>,
+    state: Arc<Mutex<CpuWindowMap>>,
 }
 
 impl NodeCpuTracker {
@@ -61,7 +67,7 @@ pub async fn resolve_rule_threshold(
             .fetch_optional(
                 "SELECT metrics_config_json, cooldown_secs FROM alert_rules \
                  WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL) \
-                 ORDER BY project_id DESC, id ASC LIMIT 1",
+                 ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END ASC, id ASC LIMIT 1",
                 vec![scope.into(), pid.into()],
             )
             .await
@@ -70,7 +76,8 @@ pub async fn resolve_rule_threshold(
         None => db
             .fetch_optional(
                 "SELECT metrics_config_json, cooldown_secs FROM alert_rules \
-                 WHERE enabled = 1 AND (scope = ? OR scope = 'all') ORDER BY id ASC LIMIT 1",
+                 WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND project_id IS NULL \
+                 ORDER BY id ASC LIMIT 1",
                 vec![scope.into()],
             )
             .await
@@ -239,9 +246,9 @@ pub async fn emit_alert(
                 }
             }
         }
-        // Update firing incident message and re-notify after cooldown
+        // Update firing incident message and re-notify after cooldown (resetting expired silence)
         db.execute(
-            "UPDATE alert_incidents SET severity = ?, title = ?, message = ?, payload_json = ?, last_notified_at = ? WHERE id = ?",
+            "UPDATE alert_incidents SET status = 'firing', silenced_until = NULL, severity = ?, title = ?, message = ?, payload_json = ?, last_notified_at = ? WHERE id = ?",
             vec![
                 input.severity.clone().into(),
                 input.title.clone().into(),
@@ -260,14 +267,14 @@ pub async fn emit_alert(
     let rule_row = match input.project_id {
         Some(pid) => {
             db.fetch_optional(
-                "SELECT id FROM alert_rules WHERE enabled = 1 AND scope = ? AND (project_id = ? OR project_id IS NULL) ORDER BY project_id DESC, id ASC LIMIT 1",
+                "SELECT id FROM alert_rules WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL) ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END ASC, id ASC LIMIT 1",
                 vec![input.scope.clone().into(), pid.into()],
             )
             .await?
         }
         None => {
             db.fetch_optional(
-                "SELECT id FROM alert_rules WHERE enabled = 1 AND scope = ? ORDER BY id ASC LIMIT 1",
+                "SELECT id FROM alert_rules WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND project_id IS NULL ORDER BY id ASC LIMIT 1",
                 vec![input.scope.clone().into()],
             )
             .await?
@@ -312,6 +319,7 @@ pub async fn emit_alert(
 }
 
 /// Resolves any active firing incident matching the group key and dispatches a recovery notice if enabled.
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_alert_if_firing(
     db: &MetaDb,
     crypto: &CryptoService,
@@ -356,6 +364,7 @@ pub async fn resolve_alert_if_firing(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_notifications(
     db: &MetaDb,
     crypto: &CryptoService,
@@ -379,7 +388,7 @@ async fn dispatch_notifications(
         None => db
             .fetch_all(
                 "SELECT channel_ids_json, notify_on_recovery FROM alert_rules \
-                 WHERE enabled = 1 AND (scope = ? OR scope = 'all')",
+                 WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND project_id IS NULL",
                 vec![scope.into()],
             )
             .await
@@ -426,7 +435,11 @@ async fn dispatch_notifications(
         let title_owned = title.to_string();
         let msg_owned = message.to_string();
         let sev_owned = severity.to_string();
+        let sem = Arc::clone(notify_semaphore());
         tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
             if let Err(e) = send_channel_notification(
                 &ch_type,
                 &cfg,
@@ -469,6 +482,7 @@ pub async fn send_channel_notification(
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow!("Email 渠道缺少 smtp_host"))?;
         let smtp_port = cfg.get("smtp_port").and_then(|v| v.as_u64()).unwrap_or(465) as u16;
+        validate_outbound_host_port(smtp_host, smtp_port).await?;
         let username = cfg.get("smtp_user").and_then(|v| v.as_str()).unwrap_or("");
         let password = cfg.get("smtp_pass").and_then(|v| v.as_str()).unwrap_or("");
         let from_addr = cfg
@@ -550,10 +564,11 @@ pub async fn send_channel_notification(
         }),
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-    let mut req = client.post(webhook_url).json(&body);
+    let validated_url = validate_outbound_url(webhook_url).await?;
+    let mut req = shared_http_client()
+        .post(validated_url)
+        .timeout(Duration::from_secs(10))
+        .json(&body);
     if let Some(secret) = cfg.get("secret").and_then(|v| v.as_str()) {
         if !secret.is_empty() {
             req = req.header("X-RustCDC-Webhook-Secret", secret);
@@ -563,7 +578,8 @@ pub async fn send_channel_notification(
     if !resp.status().is_success() {
         let code = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Webhook 返回 HTTP {}: {}", code, text));
+        let summary = sanitize_upstream_body(&text, 200);
+        return Err(anyhow!("Webhook 返回 HTTP {}: {}", code, summary));
     }
     Ok(())
 }

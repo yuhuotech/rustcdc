@@ -168,7 +168,7 @@ pub async fn run_server_with_state(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let instance_id = format!("srv-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-    tokio::spawn(run_orchestrator_loop(
+    let orchestrator_handle = tokio::spawn(run_orchestrator_loop(
         state.db.clone(),
         state.crypto.clone(),
         instance_id,
@@ -180,12 +180,21 @@ pub async fn run_server_with_state(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("RustCDC control plane listening on http://{}", addr);
 
-    axum::serve(listener, app)
+    let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
             tracing::info!("RustCDC HTTP server shutting down gracefully...");
         })
-        .await?;
+        .await;
+
+    if tokio::time::timeout(std::time::Duration::from_secs(5), orchestrator_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Orchestrator loop did not exit within 5s shutdown grace window");
+    }
+
+    serve_res?;
     Ok(())
 }
 

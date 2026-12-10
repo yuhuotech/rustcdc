@@ -410,7 +410,7 @@ impl MetaDb {
         row.get_str("ver")
     }
 
-    async fn table_exists(&self, table_name: &str) -> Result<bool> {
+    pub async fn table_exists(&self, table_name: &str) -> Result<bool> {
         let sql = match self {
             MetaDb::Sqlite(_) => {
                 "SELECT name AS tbl FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
@@ -497,7 +497,7 @@ impl MetaDb {
                         spec.version,
                         idx + 1,
                         self.dialect().as_str(),
-                        &stmt[..stmt.len().min(140)]
+                        stmt.chars().take(140).collect::<String>()
                     )
                 })?;
             }
@@ -616,6 +616,50 @@ impl MetaDb {
             }
             MetaDb::MySql(p) => {
                 sqlx::query(sql).execute(p).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a batch of parameterized write statements atomically inside a single transaction.
+    pub async fn execute_batch_in_tx(&self, statements: Vec<(String, Vec<DbParam>)>) -> Result<()> {
+        if statements.is_empty() {
+            return Ok(());
+        }
+        match self {
+            MetaDb::Sqlite(pool) => {
+                let mut tx = pool.begin().await?;
+                for (sql, params) in statements {
+                    let mut q = sqlx::query(&sql);
+                    for p in params {
+                        q = bind_sqlite(q, p);
+                    }
+                    q.execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+            }
+            MetaDb::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                for (sql, params) in statements {
+                    let pg_sql = rewrite_placeholders_for_postgres(&sql);
+                    let mut q = sqlx::query(&pg_sql);
+                    for p in params {
+                        q = bind_postgres(q, p);
+                    }
+                    q.execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+            }
+            MetaDb::MySql(pool) => {
+                let mut tx = pool.begin().await?;
+                for (sql, params) in statements {
+                    let mut q = sqlx::query(&sql);
+                    for p in params {
+                        q = bind_mysql(q, p);
+                    }
+                    q.execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
             }
         }
         Ok(())
@@ -856,8 +900,7 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
     let mut stmts = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
-    let mut lines = script.lines().peekable();
-    while let Some(line) = lines.next() {
+    for line in script.lines() {
         let trimmed = line.trim();
         if !in_single && (trimmed.is_empty() || trimmed.starts_with("--")) {
             continue;

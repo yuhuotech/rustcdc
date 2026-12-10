@@ -684,7 +684,7 @@ fn mongodb_nested_schema_flattening_and_dot_path_row_doc_roundtrip() {
             "profile": { "city": "Shenzhen", "level": 5i32 }
         }
     };
-    let types = infer_mongo_field_types(&[sample.clone()]);
+    let types = infer_mongo_field_types(std::slice::from_ref(&sample));
     assert_eq!(types.get("user").map(String::as_str), Some("object"));
     assert_eq!(types.get("user.name").map(String::as_str), Some("string"));
     assert_eq!(types.get("user.profile.city").map(String::as_str), Some("string"));
@@ -719,7 +719,7 @@ fn mongodb_nested_schema_flattening_and_dot_path_row_doc_roundtrip() {
 #[test]
 fn mongodb_parallel_splits_build_gapless_half_open_ranges_and_merge_user_filter() {
     use crate::source::{
-        build_mongo_range_splits, build_mongo_split_filter, pick_evenly_spaced_points,
+        build_mongo_range_splits, build_mongo_split_query, pick_evenly_spaced_points,
         MongoSplitSpec,
     };
     use mongodb::bson::{oid::ObjectId, Bson};
@@ -729,54 +729,286 @@ fn mongodb_parallel_splits_build_gapless_half_open_ranges_and_merge_user_filter(
     assert_eq!(pts.len(), 3);
 
     let res = ResourceId::new("app", "orders");
-    let splits = build_mongo_range_splits(
+    let p0 = Bson::ObjectId(ObjectId::parse_str("650000000000000000000001").unwrap());
+    let p1 = Bson::ObjectId(ObjectId::parse_str("650000000000000000000002").unwrap());
+
+    // M-1 (indexed `_id` / splitVector): uses .hint({ _id: 1 }) + .min / .max, keeping user filter clean
+    let indexed_splits = build_mongo_range_splits(
         &res,
         Some(r#"{"status":"paid"}"#),
         "_id",
-        vec![
-            Bson::ObjectId(ObjectId::parse_str("650000000000000000000001").unwrap()),
-            Bson::ObjectId(ObjectId::parse_str("650000000000000000000002").unwrap()),
-        ],
+        vec![p0.clone(), p1.clone()],
         Some(3000),
+        true,
     )
     .unwrap();
-    assert_eq!(splits.len(), 3);
+    assert_eq!(indexed_splits.len(), 3);
 
-    // Split 0: (-inf, p0) combined with user filter via $and
-    let s0: MongoSplitSpec = serde_json::from_value(splits[0].spec.clone()).unwrap();
-    let f0 = build_mongo_split_filter(&s0).unwrap();
-    let and0 = f0.get_array("$and").unwrap();
+    let s0: MongoSplitSpec = serde_json::from_value(indexed_splits[0].spec.clone()).unwrap();
+    assert!(s0.use_index_bounds);
+    let q0 = build_mongo_split_query(&s0).unwrap();
+    assert_eq!(q0.filter, doc! { "status": "paid" });
+    assert_eq!(q0.hint, Some(doc! { "_id": 1i32 }));
+    assert!(q0.min.is_none());
+    assert_eq!(q0.max, Some(doc! { "_id": p0.clone() }));
+
+    let s1: MongoSplitSpec = serde_json::from_value(indexed_splits[1].spec.clone()).unwrap();
+    let q1 = build_mongo_split_query(&s1).unwrap();
+    assert_eq!(q1.hint, Some(doc! { "_id": 1i32 }));
+    assert_eq!(q1.min, Some(doc! { "_id": p0.clone() }));
+    assert_eq!(q1.max, Some(doc! { "_id": p1.clone() }));
+
+    let s2: MongoSplitSpec = serde_json::from_value(indexed_splits[2].spec.clone()).unwrap();
+    let q2 = build_mongo_split_query(&s2).unwrap();
+    assert_eq!(q2.hint, Some(doc! { "_id": 1i32 }));
+    assert_eq!(q2.min, Some(doc! { "_id": p1.clone() }));
+    assert!(q2.max.is_none());
+
+    // M-1 (unindexed $sample split on nested dotted path): uses $expr with $literal bounds (no type bracketing)
+    let unindexed_splits = build_mongo_range_splits(
+        &res,
+        Some(r#"{"status":"paid"}"#),
+        "user.score",
+        vec![Bson::String("$a".into()), Bson::Int64(100)],
+        Some(3000),
+        false,
+    )
+    .unwrap();
+    assert_eq!(unindexed_splits.len(), 3);
+
+    let u0: MongoSplitSpec = serde_json::from_value(unindexed_splits[0].spec.clone()).unwrap();
+    assert!(!u0.use_index_bounds);
+    let uq0 = build_mongo_split_query(&u0).unwrap();
+    assert!(uq0.hint.is_none() && uq0.min.is_none() && uq0.max.is_none());
+    let and0 = uq0.filter.get_array("$and").unwrap();
     assert_eq!(and0.len(), 2);
-    assert!(and0[1]
-        .as_document()
-        .unwrap()
-        .get_document("_id")
-        .unwrap()
-        .contains_key("$lt"));
-    assert!(!and0[1]
-        .as_document()
-        .unwrap()
-        .get_document("_id")
-        .unwrap()
-        .contains_key("$gte"));
+    let expr0 = and0[1].as_document().unwrap().get_document("$expr").unwrap();
+    let lt0 = expr0.get_array("$lt").unwrap();
+    assert_eq!(lt0[0], Bson::String("$user.score".into()));
+    assert_eq!(lt0[1], Bson::Document(doc! { "$literal": "$a" }));
 
-    // Split 1: [p0, p1)
-    let s1: MongoSplitSpec = serde_json::from_value(splits[1].spec.clone()).unwrap();
-    let f1 = build_mongo_split_filter(&s1).unwrap();
-    let id1 = f1.get_array("$and").unwrap()[1]
+    let u1: MongoSplitSpec = serde_json::from_value(unindexed_splits[1].spec.clone()).unwrap();
+    let uq1 = build_mongo_split_query(&u1).unwrap();
+    let expr1 = uq1.filter.get_array("$and").unwrap()[1]
         .as_document()
         .unwrap()
-        .get_document("_id")
+        .get_document("$expr")
         .unwrap();
-    assert!(id1.contains_key("$gte") && id1.contains_key("$lt"));
+    let expr1_and = expr1.get_array("$and").unwrap();
+    assert_eq!(expr1_and.len(), 2);
+    assert!(expr1_and[0].as_document().unwrap().contains_key("$gte"));
+    assert!(expr1_and[1].as_document().unwrap().contains_key("$lt"));
 
-    // Split 2: [p1, +inf)
-    let s2: MongoSplitSpec = serde_json::from_value(splits[2].spec.clone()).unwrap();
-    let f2 = build_mongo_split_filter(&s2).unwrap();
-    let id2 = f2.get_array("$and").unwrap()[1]
+    let u2: MongoSplitSpec = serde_json::from_value(unindexed_splits[2].spec.clone()).unwrap();
+    let uq2 = build_mongo_split_query(&u2).unwrap();
+    let expr2 = uq2.filter.get_array("$and").unwrap()[1]
         .as_document()
         .unwrap()
-        .get_document("_id")
+        .get_document("$expr")
         .unwrap();
-    assert!(id2.contains_key("$gte") && !id2.contains_key("$lt"));
+    assert!(expr2.contains_key("$gte") && !expr2.contains_key("$lt"));
+
+    // Nested dotted path extraction works for $sample documents
+    let nested_doc = doc! { "_id": 1, "user": { "score": 42i64 } };
+    assert_eq!(get_bson_path(&nested_doc, "user.score"), Some(&Bson::Int64(42)));
+}
+
+#[test]
+fn mongodb_m2_m3_m4_m5_m6_regression_fixes() {
+    use crate::bson_conv::{
+        prepare_mongo_write_doc_with_schema, resolve_mongo_uuid_subtype, row_to_doc_with_schema,
+    };
+    use crate::cdc::{
+        extract_change_stream_event_ts_ms, map_change_stream_event_with_timestamps,
+        parse_mongo_initial_offset,
+    };
+    use crate::sink::is_mongo_bulk_write_isolatable;
+    use mongodb::bson::spec::BinarySubtype;
+    use mongodb::bson::{Binary, DateTime as BsonDateTime, Timestamp};
+
+    // M-2: BulkWrite dirty-isolation MUST NOT swallow top-level fatal error on Error::source
+    let mut bw_err = mongodb::error::BulkWriteError::default();
+    let we: mongodb::error::WriteError = serde_json::from_value(serde_json::json!({
+        "code": 11000,
+        "errmsg": "E11000 duplicate key"
+    }))
+    .unwrap();
+    bw_err.write_errors.insert(0, we);
+    assert!(is_mongo_bulk_write_isolatable(&bw_err, false));
+    assert!(
+        !is_mongo_bulk_write_isolatable(&bw_err, true),
+        "BulkWrite with top-level source error must NEVER be isolated as dirty"
+    );
+
+    // M-3: Schema-guided RFC3339 -> Bson::DateTime and 16-byte/canonical UUID -> BinarySubtype::Uuid
+    let uuid_bytes: Vec<u8> = vec![
+        0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00,
+        0x00,
+    ];
+    let uuid_str = "550e8400-e29b-41d4-a716-446655440000";
+    let inferred = infer_mongo_field_types(&[doc! {
+        "_id": Binary { subtype: BinarySubtype::Uuid, bytes: uuid_bytes.clone() },
+        "created_at": BsonDateTime::from_millis(1_700_000_000_123),
+        "raw": Binary { subtype: BinarySubtype::Generic, bytes: vec![1, 2, 3] },
+    }]);
+    assert_eq!(inferred.get("_id").map(String::as_str), Some("uuid"));
+    assert_eq!(inferred.get("created_at").map(String::as_str), Some("date"));
+    assert_eq!(inferred.get("raw").map(String::as_str), Some("binData"));
+
+    let target_schema = TableSchema {
+        database: "app".into(),
+        table: "events".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("_id", "uuid"),
+            ColumnSchema::from_raw_type("created_at", "date"),
+            ColumnSchema::from_raw_type("trace_id", "binData"),
+            ColumnSchema::from_raw_type("raw_blob", "binData"),
+        ],
+        primary_keys: vec!["_id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("MONGODB".into()),
+    };
+    let row = RowRecord {
+        columns: vec![
+            "_id".into(),
+            "created_at".into(),
+            "trace_id".into(),
+            "raw_blob".into(),
+        ],
+        values: vec![
+            CellValue::Bytes(uuid_bytes.clone()),
+            CellValue::String("2023-11-14T22:13:20.123Z".into()),
+            CellValue::String(uuid_str.into()),
+            CellValue::Bytes(vec![1, 2, 3]),
+        ],
+    };
+    let (doc_guided, key_guided) = prepare_mongo_write_doc_with_schema(
+        &row,
+        &["_id".into()],
+        false,
+        Some(&target_schema),
+        BinarySubtype::Uuid,
+    )
+    .unwrap();
+    assert_eq!(
+        key_guided,
+        Some(Bson::Binary(Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: uuid_bytes.clone()
+        }))
+    );
+    assert_eq!(
+        doc_guided.get("created_at"),
+        Some(&Bson::DateTime(BsonDateTime::from_millis(1_700_000_000_123)))
+    );
+    assert_eq!(
+        doc_guided.get("trace_id"),
+        Some(&Bson::Binary(Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: uuid_bytes.clone()
+        }))
+    );
+    assert_eq!(
+        doc_guided.get("raw_blob"),
+        Some(&Bson::Binary(Binary {
+            subtype: BinarySubtype::Generic,
+            bytes: vec![1, 2, 3]
+        }))
+    );
+
+    let mut cfg_legacy = BTreeMap::new();
+    cfg_legacy.insert("uuid_subtype".into(), serde_json::json!("uuid_old"));
+    assert_eq!(resolve_mongo_uuid_subtype(&cfg_legacy), BinarySubtype::UuidOld);
+    let doc_legacy =
+        row_to_doc_with_schema(&row, Some(&target_schema), BinarySubtype::UuidOld).unwrap();
+    assert_eq!(
+        doc_legacy.get("trace_id"),
+        Some(&Bson::Binary(Binary {
+            subtype: BinarySubtype::UuidOld,
+            bytes: uuid_bytes
+        }))
+    );
+
+    // M-4: Skip Null dotted children when parent is Null or absent, and merge Bson::Document without clobbering
+    let null_parent_row = RowRecord {
+        columns: vec![
+            "_id".into(),
+            "user".into(),
+            "user.age".into(),
+            "missing_parent.city".into(),
+        ],
+        values: vec![
+            CellValue::String("u2".into()),
+            CellValue::Null,
+            CellValue::Null,
+            CellValue::Null,
+        ],
+    };
+    let null_parent_doc = row_to_doc(&null_parent_row).unwrap();
+    assert_eq!(null_parent_doc.get("user"), Some(&Bson::Null));
+    assert!(!null_parent_doc.contains_key("missing_parent"));
+
+    let mut parent_map = BTreeMap::new();
+    parent_map.insert("name".into(), CellValue::String("Alice".into()));
+    let merge_row = RowRecord {
+        columns: vec!["user.age".into(), "user".into()],
+        values: vec![CellValue::Int(30), CellValue::Map(parent_map)],
+    };
+    let merged_doc = row_to_doc(&merge_row).unwrap();
+    let user_sub = merged_doc.get_document("user").unwrap();
+    assert_eq!(user_sub.get_i64("age").unwrap(), 30);
+    assert_eq!(user_sub.get_str("name").unwrap(), "Alice");
+
+    // M-5: Non-object JSON initial offsets MUST be rejected with FATAL_POLICY_ERROR
+    for bad in [
+        serde_json::json!("raw-string"),
+        serde_json::json!(12345),
+        serde_json::json!([1, 2, 3]),
+        serde_json::json!(true),
+    ] {
+        let err = parse_mongo_initial_offset(Some(bad)).unwrap_err();
+        assert!(
+            err.to_string().contains("FATAL_POLICY_ERROR"),
+            "expected FATAL_POLICY_ERROR for non-object offset, got: {}",
+            err
+        );
+    }
+
+    // M-6: event_ts_ms uses wall_time -> cluster_time -> fallback, passed separately from read_ts_ms
+    let wt = BsonDateTime::from_millis(1_700_000_005_678);
+    let ct = Timestamp {
+        time: 1_700_000_001,
+        increment: 4,
+    };
+    assert_eq!(
+        extract_change_stream_event_ts_ms(Some(wt), Some(ct), 9_999),
+        1_700_000_005_678
+    );
+    assert_eq!(
+        extract_change_stream_event_ts_ms(None, Some(ct), 9_999),
+        1_700_000_001_000
+    );
+    assert_eq!(extract_change_stream_event_ts_ms(None, None, 9_999), 9_999);
+
+    let res = ResourceId::new("crm", "orders");
+    let msg = map_change_stream_event_with_timestamps(
+        &OperationType::Insert,
+        &res,
+        Some(doc! { "_id": "o1", "amt": 50i64 }),
+        None,
+        false,
+        1_700_000_001_000,
+        1_700_000_009_000,
+        MissingUpdateLookupPolicy::Skip,
+    )
+    .unwrap()
+    .unwrap();
+    match msg {
+        StreamMessage::Change(ev) => {
+            assert_eq!(ev.event_ts_ms, 1_700_000_001_000);
+            assert_eq!(ev.read_ts_ms, 1_700_000_009_000);
+        }
+        other => panic!("expected Change event, got {:?}", other),
+    }
 }

@@ -145,8 +145,67 @@ pub(crate) fn resolve_generic_initial_checkpoint(
     cp_state.reset = false;
     cp_state.task_id = task_id;
     cp_state.fencing_token = fencing_token;
-    cp_state.phase = TaskPhase::Incremental;
     Ok(cp_state)
+}
+
+/// Determines whether a generic realtime pipeline must run (or resume) the initial snapshot phase
+/// before entering streaming. Triggers whenever `read_mode == FullAndIncremental` on a
+/// `BatchSource`-capable non-Kafka source and either no streaming anchor offset has been persisted
+/// yet OR any table remains in `PendingSnapshot` / `Snapshotting` (regardless of `cp_state.phase`).
+pub(super) fn should_run_generic_initial_snapshot(
+    read_mode: rustcdc_protocol::ReadMode,
+    has_batch_source: bool,
+    source_engine: EngineType,
+    cp_state: &CheckpointState,
+) -> bool {
+    let has_incomplete_snapshot_tables = cp_state
+        .tables
+        .values()
+        .any(|t| matches!(t.stage, TableStage::PendingSnapshot | TableStage::Snapshotting));
+    read_mode == rustcdc_protocol::ReadMode::FullAndIncremental
+        && has_batch_source
+        && source_engine != EngineType::Kafka
+        && (cp_state.source_offset.is_none() || has_incomplete_snapshot_tables)
+}
+
+pub(super) fn generic_table_stage_str(stage: TableStage) -> &'static str {
+    match stage {
+        TableStage::PendingSnapshot => "pending_snapshot",
+        TableStage::Snapshotting => "snapshotting",
+        TableStage::Streaming => "streaming",
+        TableStage::Recovering => "recovering",
+        TableStage::PausedError => "paused_error",
+        TableStage::Failed => "failed",
+    }
+}
+
+pub(super) fn generic_isolate_dirty(policy: WriteErrorPolicy, max_dirty_rows: u64) -> bool {
+    policy == WriteErrorPolicy::Ignore || (policy == WriteErrorPolicy::Restart && max_dirty_rows > 0)
+}
+
+pub(super) fn check_generic_dirty_limit(
+    policy: WriteErrorPolicy,
+    max_dirty_rows: u64,
+    total_dirty: u64,
+    context: &str,
+) -> Result<()> {
+    if !generic_isolate_dirty(policy, max_dirty_rows) {
+        return Err(anyhow!(
+            "通用实时同步脏数据拒绝 ({}, write_error_policy={:?})",
+            context,
+            policy
+        ));
+    }
+    if max_dirty_rows > 0 && total_dirty > max_dirty_rows {
+        return Err(anyhow!(
+            "{} 通用实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（{}）；请在「运维监控 → 脏数据」排查异常行",
+            crate::realtime::FATAL_POLICY_PREFIX,
+            total_dirty,
+            max_dirty_rows,
+            context
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn generic_stop_exit_status(wal_dir: &str, task_id: i64) -> (&'static str, &'static str) {

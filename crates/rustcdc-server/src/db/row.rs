@@ -73,6 +73,28 @@ pub enum DbRow {
     MySql(MySqlRow),
 }
 
+fn parse_numeric_str_to_i64(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<i64>() {
+        return Some(v);
+    }
+    if let Some((int_part, frac_part)) = trimmed.split_once('.') {
+        if frac_part.chars().all(|c| c == '0') {
+            if let Ok(v) = int_part.parse::<i64>() {
+                return Some(v);
+            }
+        }
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .map(|f| f as i64)
+}
+
 impl DbRow {
     pub fn get_i64(&self, col: &str) -> Result<i64> {
         self.get_opt_i64(col)?
@@ -81,19 +103,80 @@ impl DbRow {
 
     pub fn get_opt_i64(&self, col: &str) -> Result<Option<i64>> {
         match self {
-            DbRow::Sqlite(r) => r
-                .try_get::<Option<i64>, _>(col)
-                .or_else(|_| r.try_get::<Option<i32>, _>(col).map(|o| o.map(|v| v as i64)))
-                .map_err(|e| anyhow!("sqlite get_opt_i64({}): {}", col, e)),
-            DbRow::Postgres(r) => r
-                .try_get::<Option<i64>, _>(col)
-                .or_else(|_| r.try_get::<Option<i32>, _>(col).map(|o| o.map(|v| v as i64)))
-                .map_err(|e| anyhow!("postgres get_opt_i64({}): {}", col, e)),
-            DbRow::MySql(r) => r
-                .try_get::<Option<i64>, _>(col)
-                .or_else(|_| r.try_get::<Option<i32>, _>(col).map(|o| o.map(|v| v as i64)))
-                .or_else(|_| r.try_get::<Option<u64>, _>(col).map(|o| o.map(|v| v as i64)))
-                .map_err(|e| anyhow!("mysql get_opt_i64({}): {}", col, e)),
+            DbRow::Sqlite(r) => {
+                if let Ok(v) = r.try_get::<Option<i64>, _>(col) {
+                    return Ok(v);
+                }
+                if let Ok(v) = r.try_get::<Option<i32>, _>(col) {
+                    return Ok(v.map(|x| x as i64));
+                }
+                if let Ok(v) = r.try_get::<Option<String>, _>(col) {
+                    return match v {
+                        None => Ok(None),
+                        Some(s) => parse_numeric_str_to_i64(&s)
+                            .map(Some)
+                            .ok_or_else(|| anyhow!("sqlite get_opt_i64({}): invalid numeric '{}'", col, s)),
+                    };
+                }
+                r.try_get::<Option<f64>, _>(col)
+                    .map(|o| o.map(|v| v as i64))
+                    .map_err(|e| anyhow!("sqlite get_opt_i64({}): {}", col, e))
+            }
+            DbRow::Postgres(r) => {
+                if let Ok(v) = r.try_get::<Option<i64>, _>(col) {
+                    return Ok(v);
+                }
+                if let Ok(v) = r.try_get::<Option<i32>, _>(col) {
+                    return Ok(v.map(|x| x as i64));
+                }
+                if let Ok(v) = r.try_get::<Option<i16>, _>(col) {
+                    return Ok(v.map(|x| x as i64));
+                }
+                if let Ok(v) = r.try_get::<Option<String>, _>(col) {
+                    return match v {
+                        None => Ok(None),
+                        Some(s) => parse_numeric_str_to_i64(&s)
+                            .map(Some)
+                            .ok_or_else(|| anyhow!("postgres get_opt_i64({}): invalid numeric '{}'", col, s)),
+                    };
+                }
+                r.try_get::<Option<f64>, _>(col)
+                    .map(|o| o.map(|v| v as i64))
+                    .map_err(|e| anyhow!("postgres get_opt_i64({}): {}", col, e))
+            }
+            DbRow::MySql(r) => {
+                if let Ok(v) = r.try_get::<Option<i64>, _>(col) {
+                    return Ok(v);
+                }
+                if let Ok(v) = r.try_get::<Option<i32>, _>(col) {
+                    return Ok(v.map(|x| x as i64));
+                }
+                if let Ok(v) = r.try_get::<Option<u64>, _>(col) {
+                    return Ok(v.map(|x| x as i64));
+                }
+                if let Ok(v) = r.try_get::<Option<String>, _>(col) {
+                    return match v {
+                        None => Ok(None),
+                        Some(s) => parse_numeric_str_to_i64(&s)
+                            .map(Some)
+                            .ok_or_else(|| anyhow!("mysql get_opt_i64({}): invalid numeric '{}'", col, s)),
+                    };
+                }
+                if let Ok(v) = r.try_get::<Option<Vec<u8>>, _>(col) {
+                    return match v {
+                        None => Ok(None),
+                        Some(bytes) => {
+                            let s = String::from_utf8_lossy(&bytes);
+                            parse_numeric_str_to_i64(&s)
+                                .map(Some)
+                                .ok_or_else(|| anyhow!("mysql get_opt_i64({}): invalid numeric '{}'", col, s))
+                        }
+                    };
+                }
+                r.try_get::<Option<f64>, _>(col)
+                    .map(|o| o.map(|v| v as i64))
+                    .map_err(|e| anyhow!("mysql get_opt_i64({}): {}", col, e))
+            }
         }
     }
 

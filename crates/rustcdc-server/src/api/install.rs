@@ -1,5 +1,5 @@
 use crate::api::auth::issue_session;
-use crate::api::middleware::extract_client_ip;
+use crate::api::middleware::{extract_client_ip, require_system_perm};
 use crate::api::{build_router, serve_embedded_spa};
 use crate::bootstrap::{
     generate_master_key, mask_database_url, save_persisted_config, DbConnectionInput,
@@ -471,7 +471,6 @@ async fn installed_status(State(state): State<AppState>) -> ApiResult<Json<Value
         "db_dialect": state.db.dialect().as_str(),
         "schema_version": summary.current_version,
         "up_to_date": summary.up_to_date,
-        "config_path": state.config_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         "embedded_agent": state.embedded_agent,
     })))
 }
@@ -482,8 +481,9 @@ async fn install_locked_out() -> ApiError {
 
 async fn get_system_migrations(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> ApiResult<Json<Value>> {
+    require_system_perm(&user, "iam:manage")?;
     let migrations = state.db.list_migrations().await?;
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),

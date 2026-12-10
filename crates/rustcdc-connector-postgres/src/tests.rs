@@ -1,13 +1,15 @@
 use crate::catalog::{PG_COLS_INTROSPECT_SQL, PG_PK_INTROSPECT_SQL, PG_UK_INTROSPECT_SQL};
 use crate::cdc::{
-    build_pg_stream_query, parse_pg_initial_offsets, resolve_pg_stream_meta,
+    build_pg_anchor_sql, build_pg_stream_query, parse_pg_initial_offsets, resolve_pg_stream_meta,
     should_advance_pg_watermark, PgLookbackDedup, PgStreamCursor,
 };
-use crate::decode::decode_pg_raw_by_type;
+use crate::decode::{decode_pg_raw_by_type, uses_pg_raw_bytes_decode};
 use crate::sink::{
-    normalize_pg_pk_value, normalized_pg_pk_tuple, should_reintrospect_pg_target_schema,
+    build_pg_create_staging_sql, build_pg_reown_sequence_sql, build_pg_staging_resource,
+    filter_pg_writable_column_indices, normalize_pg_pk_value, normalized_pg_pk_tuple,
+    should_reintrospect_pg_target_schema, PG_OWNED_SEQUENCES_SQL,
 };
-use crate::source::PgSplitSpec;
+use crate::source::{build_pg_min_max_sql, PgSplitSpec};
 use crate::types::{
     compare_pg_typed_value, format_pg_raw_column_type, parse_pg_qualified_udt,
     parse_pg_timestamp_comparable, PgTimestampOrder,
@@ -763,7 +765,7 @@ fn pg_resolve_schema_tls_disable_pk_norm_stream_fallback_and_binary_decode_error
         extra_config: extra,
     };
     // sslmode=disable overrides protocol=tls and verify_ssl for use_tls
-    assert_eq!(resolve_pg_tls_mode(&ds).0, false);
+    assert!(!resolve_pg_tls_mode(&ds).0);
 
     let conn = PostgresConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
     let mut r_with_schema = ResourceId::new("ns_ignored", "tbl");
@@ -952,8 +954,13 @@ fn pg_geography_ewkt_multidim_json_array_range_validation_and_non_int_splits_wor
         Some(&ts),
     );
     assert!(
-        sql.contains("ST_GeomFromEWKT($2::text)::geography"),
-        "expected ST_GeomFromEWKT placeholder in {}",
+        sql.contains("$2::text::geography"),
+        "expected native ::geography cast in {}",
+        sql
+    );
+    assert!(
+        !sql.contains("ST_GeomFromEWKT"),
+        "must not wrap in ST_GeomFromEWKT: {}",
         sql
     );
 
@@ -1009,4 +1016,229 @@ fn pg_geography_ewkt_multidim_json_array_range_validation_and_non_int_splits_wor
         .as_str()
         .unwrap()
         .contains("2025-01-01 04:00:00.123456"));
+}
+
+#[test]
+fn pg7_through_pg14_regression_tests() {
+    use crate::source::build_pg_string_or_temporal_splits;
+
+    let res = ResourceId::three_part("prod", "analytics", "orders");
+
+    // PG-7: COLLATE "C" on MIN/MAX and range predicates for string & uuid splits
+    let str_mm = build_pg_min_max_sql(r#""analytics"."orders""#, "code", "varchar", None);
+    assert!(str_mm.contains(r#"MIN("code" COLLATE "C")::text"#));
+    assert!(str_mm.contains(r#"MAX("code" COLLATE "C")::text"#));
+    let uuid_mm = build_pg_min_max_sql(r#""analytics"."orders""#, "uid", "uuid", Some("active = true"));
+    assert!(uuid_mm.contains(r#"MIN("uid"::text COLLATE "C")"#));
+    assert!(uuid_mm.contains(r#"WHERE active = true"#));
+
+    let str_splits = build_pg_string_or_temporal_splits(
+        &res,
+        "code",
+        None,
+        "varchar",
+        false,
+        Some(("AAA".into(), "ZZZ".into())),
+        3,
+    )
+    .unwrap();
+    assert!(str_splits[0].spec["where_clause"]
+        .as_str()
+        .unwrap()
+        .contains(r#""code" COLLATE "C" >="#));
+
+    let uuid_splits = build_pg_string_or_temporal_splits(
+        &res,
+        "uid",
+        None,
+        "uuid",
+        false,
+        Some((
+            "00000000-0000-0000-0000-000000000000".into(),
+            "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
+        )),
+        4,
+    )
+    .unwrap();
+    assert!(uuid_splits[0].spec["where_clause"]
+        .as_str()
+        .unwrap()
+        .contains(r#""uid"::text COLLATE "C" >="#));
+
+    // PG-7: normalize PG short timezone offsets (+08 / +00) on timestamptz splits
+    let tz_splits = build_pg_string_or_temporal_splits(
+        &res,
+        "created_at",
+        None,
+        "timestamptz",
+        false,
+        Some((
+            "2026-01-01 08:00:00+08".into(),
+            "2026-01-01 12:00:00+08".into(),
+        )),
+        4,
+    )
+    .unwrap();
+    assert_eq!(tz_splits.len(), 4);
+    for sp in &tz_splits {
+        let wc = sp.spec["where_clause"].as_str().unwrap();
+        assert!(wc.contains("+08:00"), "expected preserved +08:00 offset in {}", wc);
+    }
+
+    // PG-8: atomic swap preserves schema, includes IDENTITY & GENERATED, and re-owns sequences
+    let stg_res = build_pg_staging_resource(&res, 77);
+    assert_eq!(stg_res.namespace, "prod");
+    assert_eq!(stg_res.schema.as_deref(), Some("analytics"));
+    assert_eq!(stg_res.name, "__rcdc_s_77_orders");
+
+    let ddl_gen = build_pg_create_staging_sql("analytics", "orders", &stg_res.name, true);
+    assert!(ddl_gen.contains("INCLUDING IDENTITY INCLUDING GENERATED"));
+    let ddl_nogen = build_pg_create_staging_sql("analytics", "orders", &stg_res.name, false);
+    assert!(ddl_nogen.contains("INCLUDING IDENTITY"));
+    assert!(!ddl_nogen.contains("INCLUDING GENERATED"));
+
+    assert!(PG_OWNED_SEQUENCES_SQL.contains("pg_depend"));
+    assert!(PG_OWNED_SEQUENCES_SQL.contains("d.deptype = 'a'"));
+    assert_eq!(
+        build_pg_reown_sequence_sql("analytics", "orders_id_seq", "analytics", "orders", "id"),
+        r#"ALTER SEQUENCE "analytics"."orders_id_seq" OWNED BY "analytics"."orders"."id""#
+    );
+
+    // PG-9: filter generated columns before building INSERT / ON CONFLICT DO UPDATE SQL
+    let mut gen_col = ColumnSchema::from_raw_type("total", "numeric");
+    gen_col.is_generated = true;
+    let gen_schema = TableSchema {
+        database: "public".into(),
+        table: "items".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "int4"),
+            ColumnSchema::from_raw_type("price", "numeric"),
+            gen_col,
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("POSTGRES".into()),
+    };
+    let all_cols = vec!["id".into(), "price".into(), "total".into()];
+    assert_eq!(
+        filter_pg_writable_column_indices(&all_cols, Some(&gen_schema)),
+        vec![0, 1]
+    );
+    let gen_sql = build_pg_upsert_sql_with_schema(
+        "public",
+        "items",
+        &all_cols,
+        &gen_schema.primary_keys,
+        1,
+        WriteMode::Upsert,
+        Some(&gen_schema),
+    );
+    assert!(!gen_sql.contains("\"total\""));
+    assert!(gen_sql.contains(r#"("id", "price") VALUES ($1::text::int4, $2::text::numeric)"#));
+    assert!(gen_sql.contains(r#"DO UPDATE SET "price" = EXCLUDED."price""#));
+
+    // PG-10: accept both POSTGRES and KINGBASE table_model
+    let mut kb_schema = gen_schema.clone();
+    kb_schema.table_model = Some("KINGBASE".into());
+    assert!(!should_reintrospect_pg_target_schema(Some(&kb_schema)));
+
+    // PG-11: timestamp without tz anchors from MAX(wm) / LOCALTIMESTAMP; bytea uses encode(..., 'hex')
+    let mut ts_col = ColumnSchema::from_raw_type("updated_at", "timestamp");
+    ts_col.data_type = "timestamp".into();
+    let ts_tbl = TableSchema {
+        database: "public".into(),
+        table: "logs".into(),
+        columns: vec![ColumnSchema::from_raw_type("id", "int8"), ts_col],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("POSTGRES".into()),
+    };
+    let ts_meta = resolve_pg_stream_meta(&res, &ts_tbl, "updated_at", &[]).unwrap();
+    let ts_anchor = build_pg_anchor_sql(r#""public"."logs""#, &ts_meta);
+    assert!(ts_anchor.contains(r#"MAX("updated_at")::text"#));
+    assert!(ts_anchor.contains("LOCALTIMESTAMP - INTERVAL '1 second'"));
+    assert!(!ts_anchor.contains("CURRENT_TIMESTAMP"));
+
+    let mut bytea_col = ColumnSchema::from_raw_type("ver", "bytea");
+    bytea_col.data_type = "bytea".into();
+    let bytea_tbl = TableSchema {
+        database: "public".into(),
+        table: "blobs".into(),
+        columns: vec![ColumnSchema::from_raw_type("id", "int8"), bytea_col],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("POSTGRES".into()),
+    };
+    let bytea_meta = resolve_pg_stream_meta(&res, &bytea_tbl, "ver", &[]).unwrap();
+    let bytea_anchor = build_pg_anchor_sql(r#""public"."blobs""#, &bytea_meta);
+    assert!(bytea_anchor.contains(r#"SELECT encode("ver", 'hex')"#));
+
+    // PG-12: geometry placeholder uses native ::text::geometry
+    let mut geom_col = ColumnSchema::from_raw_type("shape", "geometry");
+    geom_col.data_type = "geometry".into();
+    let geom_tbl = TableSchema {
+        database: "public".into(),
+        table: "shapes".into(),
+        columns: vec![ColumnSchema::from_raw_type("id", "int4"), geom_col],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("POSTGRES".into()),
+    };
+    let geom_sql = build_pg_upsert_sql_with_schema(
+        "public",
+        "shapes",
+        &["id".into(), "shape".into()],
+        &["id".into()],
+        1,
+        WriteMode::Upsert,
+        Some(&geom_tbl),
+    );
+    assert!(geom_sql.contains("$2::text::geometry"));
+    assert!(!geom_sql.contains("ST_GeomFromEWKT"));
+
+    // PG-13: non-domain Kind::Enum uses PgRawBytes -> decode_pg_raw_by_type
+    let enum_ty = Type::new(
+        "order_status".into(),
+        91001,
+        Kind::Enum(vec!["pending".into(), "paid".into()]),
+        "public".into(),
+    );
+    assert!(uses_pg_raw_bytes_decode(&enum_ty));
+    assert!(!uses_pg_raw_bytes_decode(&Type::INT4));
+    assert_eq!(
+        decode_pg_raw_by_type("status", &enum_ty, b"paid").unwrap(),
+        CellValue::String("paid".into())
+    );
+
+    // PG-14: query_timeout_secs clamp upper bound raised from 300 to 3600
+    let ds = DataSourceSpec {
+        id: 99,
+        name: "pg".into(),
+        engine_type: EngineType::Postgres,
+        host: "127.0.0.1".into(),
+        port: 5432,
+        http_port: None,
+        username: "u".into(),
+        password: "p".into(),
+        database: "db".into(),
+        protocol: None,
+        verify_ssl: false,
+        extra_config: Default::default(),
+    };
+    let adv_1800 = EffectiveAdvancedParams {
+        query_timeout_secs: 1800,
+        ..Default::default()
+    };
+    let conn_1800 = PostgresConnector::new(&ds, &adv_1800).unwrap();
+    assert_eq!(conn_1800.timeout.as_secs(), 1800);
+    let adv_max = EffectiveAdvancedParams {
+        query_timeout_secs: 9999,
+        ..Default::default()
+    };
+    let conn_max = PostgresConnector::new(&ds, &adv_max).unwrap();
+    assert_eq!(conn_max.timeout.as_secs(), 3600);
 }

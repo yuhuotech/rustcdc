@@ -58,6 +58,19 @@ fn is_partition_drop_or_truncate_clause(clause: &str) -> bool {
     w2.eq_ignore_ascii_case("PARTITION")
 }
 
+fn read_ident_or_quoted_at(s: &str, pos: usize) -> Option<(&str, usize)> {
+    read_sql_ident_at(s, pos).or_else(|| read_quoted_literal_at(s, pos))
+}
+
+fn skip_opt_eq(s: &str, p: usize) -> usize {
+    let i = skip_ws(s, p);
+    if i < s.len() && s.as_bytes()[i] == b'=' {
+        skip_ws(s, i + 1)
+    } else {
+        i
+    }
+}
+
 /// Returns `true` ONLY when the entire `clause` consists exclusively of recognized MySQL
 /// table-level options (`COMMENT=...`, `ENGINE=...`, `AUTO_INCREMENT=...`, `DEFAULT CHARSET=...`,
 /// `CONVERT TO CHARACTER SET ...`, `ROW_FORMAT=...`, `ALGORITHM=...`, `LOCK=...`, etc.).
@@ -67,14 +80,6 @@ pub(super) fn is_pure_table_options_clause(clause: &str) -> bool {
         return false;
     }
     let mut consumed_any = false;
-    let skip_opt_eq = |s: &str, p: usize| -> usize {
-        let i = skip_ws(s, p);
-        if i < s.len() && s.as_bytes()[i] == b'=' {
-            skip_ws(s, i + 1)
-        } else {
-            i
-        }
-    };
 
     while pos < clause.len() {
         let Some((w1, p1)) = read_word_at(clause, pos) else {
@@ -151,7 +156,7 @@ pub(super) fn is_pure_table_options_clause(clause: &str) -> bool {
                 match u2.as_str() {
                     "CHARSET" | "COLLATE" => {
                         let vpos = skip_opt_eq(clause, p2);
-                        let Some((_, end)) = read_sql_ident_at(clause, vpos) else {
+                        let Some((_, end)) = read_ident_or_quoted_at(clause, vpos) else {
                             return false;
                         };
                         end
@@ -164,7 +169,7 @@ pub(super) fn is_pure_table_options_clause(clause: &str) -> bool {
                             return false;
                         }
                         let vpos = skip_opt_eq(clause, p3);
-                        let Some((_, end)) = read_sql_ident_at(clause, vpos) else {
+                        let Some((_, end)) = read_ident_or_quoted_at(clause, vpos) else {
                             return false;
                         };
                         end
@@ -174,7 +179,7 @@ pub(super) fn is_pure_table_options_clause(clause: &str) -> bool {
             }
             "CHARSET" | "COLLATE" => {
                 let vpos = skip_opt_eq(clause, p1);
-                let Some((_, end)) = read_sql_ident_at(clause, vpos) else {
+                let Some((_, end)) = read_ident_or_quoted_at(clause, vpos) else {
                     return false;
                 };
                 end
@@ -187,7 +192,7 @@ pub(super) fn is_pure_table_options_clause(clause: &str) -> bool {
                     return false;
                 }
                 let vpos = skip_opt_eq(clause, p2);
-                let Some((_, end)) = read_sql_ident_at(clause, vpos) else {
+                let Some((_, end)) = read_ident_or_quoted_at(clause, vpos) else {
                     return false;
                 };
                 end
@@ -208,12 +213,12 @@ pub(super) fn is_pure_table_options_clause(clause: &str) -> bool {
                 {
                     return false;
                 }
-                let Some((_, mut end)) = read_sql_ident_at(clause, p4) else {
+                let Some((_, mut end)) = read_ident_or_quoted_at(clause, p4) else {
                     return false;
                 };
                 if let Some((w_col, p_col)) = read_word_at(clause, end) {
                     if w_col.eq_ignore_ascii_case("COLLATE") {
-                        let Some((_, cend)) = read_sql_ident_at(clause, p_col) else {
+                        let Some((_, cend)) = read_ident_or_quoted_at(clause, p_col) else {
                             return false;
                         };
                         end = cend;
@@ -366,15 +371,162 @@ fn try_expand_paren_add_columns(clause: &str) -> Option<Vec<String>> {
     Some(expanded)
 }
 
+/// Reads a balanced `(...)` group starting at `pos` (after skipping whitespace), respecting quotes.
+fn read_paren_group_at(s: &str, pos: usize) -> Option<(&str, usize)> {
+    let start = skip_ws(s, pos);
+    let bytes = s.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'(' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[start..=i], i + 1));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Normalizes the leading SQL column data type and its immediately-following numeric modifiers
+/// (`UNSIGNED`, `SIGNED`, `ZEROFILL`) into `sqlparser-0.52`-compatible SQL, without ever touching
+/// trailing column identifiers such as `AFTER zerofill` or `AFTER signed`.
+fn normalize_leading_column_type(tail: &str) -> (String, &str) {
+    let Some((w1, mut pos)) = read_word_at(tail, 0) else {
+        return (String::new(), tail);
+    };
+    let u1 = w1.to_ascii_uppercase();
+    let mut base_upper = u1.clone();
+    let mut type_raw_end = pos;
+
+    // Recognize multi-word MySQL base types (`DOUBLE PRECISION`, `CHARACTER VARYING`, `CHAR VARYING`)
+    if let Some((w2, p2)) = read_word_at(tail, pos) {
+        let u2 = w2.to_ascii_uppercase();
+        if (u1 == "DOUBLE" && u2 == "PRECISION")
+            || ((u1 == "CHARACTER" || u1 == "CHAR") && u2 == "VARYING")
+        {
+            base_upper = format!("{} {}", u1, u2);
+            pos = p2;
+            type_raw_end = p2;
+        }
+    }
+
+    let paren_opt = if let Some((paren, p_after_paren)) = read_paren_group_at(tail, pos) {
+        pos = p_after_paren;
+        type_raw_end = p_after_paren;
+        Some(paren)
+    } else {
+        None
+    };
+
+    // Consume numeric modifiers (`UNSIGNED`, `SIGNED`, `ZEROFILL`) ONLY immediately after the type token.
+    let mut saw_unsigned = false;
+    let mut saw_signed_or_zerofill = false;
+    while let Some((mod_w, p_mod)) = read_word_at(tail, pos) {
+        let mu = mod_w.to_ascii_uppercase();
+        match mu.as_str() {
+            "UNSIGNED" => {
+                saw_unsigned = true;
+                pos = p_mod;
+            }
+            "SIGNED" | "ZEROFILL" => {
+                saw_signed_or_zerofill = true;
+                pos = p_mod;
+            }
+            _ => break,
+        }
+    }
+
+    let rest = &tail[pos..];
+    match base_upper.as_str() {
+        // `sqlparser 0.52` rejects `FLOAT(M, D)` and `FLOAT UNSIGNED` / `SIGNED` / `ZEROFILL`.
+        "FLOAT" => {
+            let keep_paren = paren_opt.filter(|p| !p.contains(','));
+            let normalized = match keep_paren {
+                Some(p) => format!(" {}{}", w1, p),
+                None => format!(" {}", w1),
+            };
+            (normalized, rest)
+        }
+        // `sqlparser 0.52` rejects `DOUBLE(M, D)`, `DOUBLE PRECISION(M, D)`, `DOUBLE UNSIGNED`, etc.
+        "DOUBLE" | "DOUBLE PRECISION" | "REAL" => {
+            let head = if base_upper == "DOUBLE PRECISION" {
+                "DOUBLE PRECISION"
+            } else {
+                w1
+            };
+            (format!(" {}", head), rest)
+        }
+        // `sqlparser 0.52` rejects `DECIMAL(M, D) UNSIGNED`, `DECIMAL(M) UNSIGNED`, `NUMERIC(...) UNSIGNED`, etc.
+        "DECIMAL" | "NUMERIC" | "DEC" | "FIXED" => {
+            let head = if base_upper == "FIXED" { "DECIMAL" } else { w1 };
+            let normalized = match paren_opt {
+                Some(p) => format!(" {}{}", head, p),
+                None => format!(" {}", head),
+            };
+            (normalized, rest)
+        }
+        // Integer types: keep `UNSIGNED` (supported by `sqlparser 0.52` and needed for widening), strip `SIGNED` / `ZEROFILL`.
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" => {
+            if saw_signed_or_zerofill || saw_unsigned {
+                let mut normalized = format!(" {}", w1);
+                if let Some(p) = paren_opt {
+                    normalized.push_str(p);
+                }
+                if saw_unsigned {
+                    normalized.push_str(" UNSIGNED");
+                }
+                (normalized, rest)
+            } else {
+                (tail[..type_raw_end].to_string(), rest)
+            }
+        }
+        _ => (tail[..type_raw_end].to_string(), &tail[type_raw_end..]),
+    }
+}
+
 /// Rewrites MySQL bit literals `b'...'` and strips online DDL (`ALGORITHM=...`, `LOCK=...`)
-/// and optional column-level `CHARACTER SET <id>`, `CHARSET <id>`, `COLLATE <id>`, `ZEROFILL`
-/// strictly outside single/double quotes (preserving column names and quoted string contents).
+/// and optional column-level `CHARACTER SET <id>`, `CHARSET <id>`, `COLLATE <id>`
+/// strictly outside single/double quotes (preserving column names, `AFTER <col>`, and quoted string contents).
 fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> String {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let mut prev_was_after = false;
 
     let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
@@ -394,6 +546,7 @@ fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> St
                     i += 1;
                 } else {
                     quote = None;
+                    prev_was_after = false;
                 }
             }
             continue;
@@ -414,6 +567,7 @@ fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> St
                 out.push_str(&s[i + 2..j]);
                 out.push_str("')");
                 i = j + 1;
+                prev_was_after = false;
                 continue;
             }
         }
@@ -429,12 +583,22 @@ fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> St
         if at_word_start && (b.is_ascii_alphabetic() || b == b'_') {
             if let Some((word, w_end)) = read_word_at(s, i) {
                 let up = word.to_ascii_uppercase();
+                // Protect the column identifier immediately following `AFTER` (e.g. `AFTER zerofill`, `AFTER collate`).
+                if prev_was_after {
+                    out.push_str(word);
+                    i = w_end;
+                    prev_was_after = false;
+                    continue;
+                }
+                if up == "AFTER" {
+                    out.push_str(word);
+                    i = w_end;
+                    prev_was_after = true;
+                    continue;
+                }
                 // Online DDL clauses: ALGORITHM [=] DEFAULT|INSTANT|INPLACE|COPY, LOCK [=] DEFAULT|NONE|SHARED|EXCLUSIVE
                 if up == "ALGORITHM" || up == "LOCK" {
-                    let mut p = skip_ws(s, w_end);
-                    if p < len && bytes[p] == b'=' {
-                        p = skip_ws(s, p + 1);
-                    }
+                    let p = skip_opt_eq(s, w_end);
                     if let Some((val, v_end)) = read_word_at(s, p) {
                         let vu = val.to_ascii_uppercase();
                         let matched = (up == "ALGORITHM"
@@ -451,15 +615,9 @@ fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> St
                     }
                 }
                 if strip_col_attrs {
-                    if up == "ZEROFILL" {
-                        i = w_end;
-                        if !out.ends_with(' ') {
-                            out.push(' ');
-                        }
-                        continue;
-                    }
                     if up == "COLLATE" || up == "CHARSET" {
-                        if let Some((_, val_end)) = read_sql_ident_at(s, w_end) {
+                        let vpos = skip_opt_eq(s, w_end);
+                        if let Some((_, val_end)) = read_ident_or_quoted_at(s, vpos) {
                             i = val_end;
                             if !out.ends_with(' ') {
                                 out.push(' ');
@@ -470,7 +628,8 @@ fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> St
                     if up == "CHARACTER" {
                         if let Some((w2, p2)) = read_word_at(s, w_end) {
                             if w2.eq_ignore_ascii_case("SET") {
-                                if let Some((_, val_end)) = read_sql_ident_at(s, p2) {
+                                let vpos = skip_opt_eq(s, p2);
+                                if let Some((_, val_end)) = read_ident_or_quoted_at(s, vpos) {
                                     i = val_end;
                                     if !out.ends_with(' ') {
                                         out.push(' ');
@@ -481,10 +640,16 @@ fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> St
                         }
                     }
                 }
+                out.push_str(word);
+                i = w_end;
+                continue;
             }
         }
 
         let ch = s[i..].chars().next().unwrap();
+        if !ch.is_ascii_whitespace() {
+            prev_was_after = false;
+        }
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -492,7 +657,7 @@ fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> St
 }
 
 /// Cleans a kept `ALTER TABLE` sub-clause while protecting column names after `ADD`/`MODIFY`/`CHANGE`
-/// from column-attribute stripping (`CHARACTER SET`, `CHARSET`, `COLLATE`, `ZEROFILL`).
+/// from column-attribute stripping (`CHARACTER SET`, `CHARSET`, `COLLATE`, `ZEROFILL`, `SIGNED`).
 fn clean_alter_subclause(clause: &str) -> String {
     let Some((w1, p1)) = read_word_at(clause, 0) else {
         return strip_unsupported_tokens_outside_quotes(clause, false);
@@ -535,8 +700,9 @@ fn clean_alter_subclause(clause: &str) -> String {
         pos = next_p;
     }
     let prefix = &clause[..pos];
-    let tail = strip_unsupported_tokens_outside_quotes(&clause[pos..], true);
-    format!("{}{}", prefix, tail).trim().to_string()
+    let (norm_type, after_type) = normalize_leading_column_type(&clause[pos..]);
+    let tail = strip_unsupported_tokens_outside_quotes(after_type, true);
+    format!("{}{}{}", prefix, norm_type, tail).trim().to_string()
 }
 
 pub(super) struct PreprocessedAlterPlan {
@@ -587,8 +753,12 @@ pub(super) fn preprocess_mysql_alter_ddl_plan(sql: &str, default_db: &str) -> Pr
             continue;
         }
         // Keep comma-separated partition names attached to their preceding DROP/TRUNCATE PARTITION clause
+        // without absorbing standalone table options like `FORCE` (`DROP PARTITION p1, FORCE`).
         if let Some(prev) = merged_parts.last_mut() {
-            if is_partition_drop_or_truncate_clause(prev) && is_single_sql_ident(t) {
+            if is_partition_drop_or_truncate_clause(prev)
+                && is_single_sql_ident(t)
+                && !is_pure_table_options_clause(t)
+            {
                 prev.push_str(", ");
                 prev.push_str(t);
                 continue;

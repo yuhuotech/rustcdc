@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::debug;
@@ -26,7 +28,47 @@ pub fn escape_sf_ident(name: &str) -> String {
 }
 
 pub fn escape_sf_string(val: &str) -> String {
-    format!("'{}'", val.replace('\'', "''"))
+    format!("'{}'", val.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn is_valid_decimal_literal(raw: &str) -> bool {
+    let s = raw.trim();
+    let rest = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if rest.is_empty() {
+        return false;
+    }
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for b in rest.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits >= 1
+}
+
+fn cell_uses_parse_json(val: &CellValue) -> bool {
+    matches!(
+        val,
+        CellValue::Json(_) | CellValue::Array(_) | CellValue::Map(_)
+    )
+}
+
+fn resolve_sf_col_name<'a>(col: &'a str, schema: Option<&'a TableSchema>) -> &'a str {
+    schema
+        .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
+        .map(|c| c.name.as_str())
+        .unwrap_or(col)
 }
 
 fn format_sf_literal(val: &CellValue) -> String {
@@ -44,10 +86,7 @@ fn format_sf_literal(val: &CellValue) -> String {
         }
         CellValue::Decimal(s) => {
             let t = s.trim();
-            if !t.is_empty()
-                && t.chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
-            {
+            if is_valid_decimal_literal(t) {
                 t.to_string()
             } else {
                 escape_sf_string(s)
@@ -109,6 +148,69 @@ struct SfQueryResult {
     rows: Vec<Vec<Option<String>>>,
 }
 
+fn parse_frac_nanos(frac: &str) -> Option<u32> {
+    if frac.is_empty() {
+        return Some(0);
+    }
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut nanos = 0u32;
+    let mut weight = 100_000_000u32;
+    for b in frac.bytes().take(9) {
+        nanos += ((b - b'0') as u32) * weight;
+        weight /= 10;
+    }
+    Some(nanos)
+}
+
+fn parse_epoch_secs_nanos(raw: &str) -> Option<(i64, u32)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, unsigned) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (unsigned, ""),
+    };
+    let abs_secs = int_part.parse::<i64>().ok()?;
+    let frac_nanos = parse_frac_nanos(frac_part)?;
+    if !neg {
+        Some((abs_secs, frac_nanos))
+    } else if frac_nanos == 0 {
+        Some((-abs_secs, 0))
+    } else {
+        let secs = (-abs_secs).checked_sub(1)?;
+        Some((secs, 1_000_000_000 - frac_nanos))
+    }
+}
+
+fn format_naive_time_from_sf(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (s, ""),
+    };
+    let secs = int_part.parse::<u32>().ok()?;
+    let nanos = parse_frac_nanos(frac_part)?;
+    let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)?;
+    Some(if nanos == 0 {
+        t.format("%H:%M:%S").to_string()
+    } else {
+        t.format("%H:%M:%S%.f").to_string()
+    })
+}
+
 fn decode_sf_cell(raw: Option<String>, rt: Option<&SfRowType>) -> CellValue {
     let Some(s) = raw else {
         return CellValue::Null;
@@ -137,6 +239,74 @@ fn decode_sf_cell(raw: Option<String>, rt: Option<&SfRowType>) -> CellValue {
             .trim()
             .parse::<f64>()
             .map(CellValue::Float)
+            .unwrap_or(CellValue::String(s)),
+        "date" => {
+            if let Some(d) = s
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .and_then(|days| 719_163i32.checked_add(days))
+                .and_then(NaiveDate::from_num_days_from_ce_opt)
+            {
+                CellValue::String(d.format("%Y-%m-%d").to_string())
+            } else {
+                CellValue::String(s)
+            }
+        }
+        "time" => format_naive_time_from_sf(&s)
+            .map(CellValue::String)
+            .unwrap_or(CellValue::String(s)),
+        "timestamp_ntz" => {
+            if let Some((secs, nanos)) = parse_epoch_secs_nanos(&s) {
+                if let Some(dt) = DateTime::from_timestamp(secs, nanos) {
+                    let formatted = if nanos == 0 {
+                        dt.format("%Y-%m-%dT%H:%M:%S").to_string()
+                    } else {
+                        dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+                    };
+                    return CellValue::String(formatted);
+                }
+            }
+            CellValue::String(s)
+        }
+        "timestamp_ltz" => {
+            if let Some((secs, nanos)) = parse_epoch_secs_nanos(&s) {
+                if let Some(dt) = DateTime::from_timestamp(secs, nanos) {
+                    let formatted = if nanos == 0 {
+                        dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+                    } else {
+                        dt.format("%Y-%m-%dT%H:%M:%S%.fZ").to_string()
+                    };
+                    return CellValue::String(formatted);
+                }
+            }
+            CellValue::String(s)
+        }
+        "timestamp_tz" => {
+            if let Some((ts_part, off_part)) = s.trim().split_once(' ') {
+                if let (Some((secs, nanos)), Ok(raw_off_mins)) = (
+                    parse_epoch_secs_nanos(ts_part),
+                    off_part.trim().parse::<i32>(),
+                ) {
+                    let off_secs = (raw_off_mins - 1440).saturating_mul(60);
+                    if let (Some(utc_dt), Some(tz)) = (
+                        DateTime::from_timestamp(secs, nanos),
+                        FixedOffset::east_opt(off_secs),
+                    ) {
+                        let local = utc_dt.with_timezone(&tz);
+                        let formatted = if nanos == 0 {
+                            local.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+                        } else {
+                            local.format("%Y-%m-%dT%H:%M:%S%.f%:z").to_string()
+                        };
+                        return CellValue::String(formatted);
+                    }
+                }
+            }
+            CellValue::String(s)
+        }
+        "binary" => hex::decode(s.trim())
+            .map(CellValue::Bytes)
             .unwrap_or(CellValue::String(s)),
         "variant" | "object" | "array" => serde_json::from_str::<JsonValue>(&s)
             .map(CellValue::Json)
@@ -193,8 +363,10 @@ pub struct SnowflakeConnector {
 impl SnowflakeConnector {
     pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
         let timeout = Duration::from_secs(adv.query_timeout_secs.clamp(15, 600));
+        // Client HTTP timeout must exceed the server statement timeout so server replies aren't cut short
         let http = Client::builder()
-            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(timeout + Duration::from_secs(15))
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
             .context("failed to build Snowflake HTTP client")?;
@@ -293,11 +465,87 @@ impl SnowflakeConnector {
         req
     }
 
-    async fn execute_statement(&self, sql: &str) -> Result<SfQueryResult> {
+    async fn cancel_statement_best_effort(&self, handle: &str) {
+        if handle.trim().is_empty() {
+            return;
+        }
+        let cancel_url = format!("{}/api/v2/statements/{}/cancel", self.base_url, handle);
+        let _ = self
+            .apply_headers(self.http.post(&cancel_url))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+    }
+
+    async fn fetch_partition(
+        &self,
+        handle: &str,
+        partition: usize,
+        deadline: Instant,
+    ) -> Result<SfStatementResponse> {
+        let part_url = format!(
+            "{}/api/v2/statements/{}?partition={}",
+            self.base_url, handle, partition
+        );
+        loop {
+            let part_resp = self
+                .apply_headers(self.http.get(&part_url))
+                .send()
+                .await
+                .with_context(|| {
+                    format!(
+                        "Snowflake partition {} HTTP request failed: {}",
+                        partition, part_url
+                    )
+                })?;
+            let status = part_resp.status();
+            if status == StatusCode::OK {
+                let text = part_resp.text().await.with_context(|| {
+                    format!(
+                        "failed to read Snowflake partition {} response body",
+                        partition
+                    )
+                })?;
+                let parsed: SfStatementResponse = serde_json::from_str(&text).with_context(|| {
+                    format!(
+                        "invalid Snowflake partition {} response: {}",
+                        partition, text
+                    )
+                })?;
+                return Ok(parsed);
+            }
+            if status == StatusCode::ACCEPTED {
+                if Instant::now() >= deadline {
+                    self.cancel_statement_best_effort(handle).await;
+                    return Err(anyhow!(
+                        "Snowflake statement {} partition {} timed out after {}s",
+                        handle,
+                        partition,
+                        self.timeout.as_secs()
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            let err_body = part_resp.text().await.unwrap_or_default();
+            let preview: String = err_body.chars().take(400).collect();
+            return Err(anyhow!(
+                "Snowflake partition {} fetch failed (status={}): {}",
+                partition,
+                status.as_u16(),
+                preview
+            ));
+        }
+    }
+
+    async fn submit_and_await_first_partition(
+        &self,
+        sql: &str,
+    ) -> Result<(SfStatementResponse, Instant)> {
         let url = format!("{}/api/v2/statements", self.base_url);
         let mut body = serde_json::json!({
             "statement": sql,
-            "timeout": self.timeout.as_secs().max(30),
+            "timeout": self.timeout.as_secs(),
             "resultSetMetaData": { "format": "jsonv2" }
         });
         if !self.ds.database.trim().is_empty() {
@@ -317,9 +565,8 @@ impl SnowflakeConnector {
             .await
             .with_context(|| format!("Snowflake SQL API request failed: {}", url))?;
         let mut status = resp.status();
-        let mut text = resp.text().await.unwrap_or_default();
-
         if status != StatusCode::OK && status != StatusCode::ACCEPTED {
+            let text = resp.text().await.unwrap_or_default();
             let preview: String = text.chars().take(400).collect();
             return Err(anyhow!(
                 "Snowflake SQL API error (status={}): {}",
@@ -327,13 +574,25 @@ impl SnowflakeConnector {
                 preview
             ));
         }
+        let mut text = resp
+            .text()
+            .await
+            .context("failed to read Snowflake SQL API response body")?;
         let mut parsed: SfStatementResponse = serde_json::from_str(&text)
             .with_context(|| format!("invalid Snowflake SQL API response: {}", text))?;
 
         // Poll async statement handle if Snowflake returned 202 Accepted
         let deadline = Instant::now() + self.timeout;
         while status == StatusCode::ACCEPTED {
+            if parsed.statement_handle.trim().is_empty() {
+                return Err(anyhow!(
+                    "Snowflake returned 202 Accepted with empty statementHandle: {}",
+                    parsed.message
+                ));
+            }
             if Instant::now() >= deadline {
+                self.cancel_statement_best_effort(&parsed.statement_handle)
+                    .await;
                 return Err(anyhow!(
                     "Snowflake async statement {} timed out after {}s",
                     parsed.statement_handle,
@@ -345,21 +604,33 @@ impl SnowflakeConnector {
                 "{}/api/v2/statements/{}?partition=0",
                 self.base_url, parsed.statement_handle
             );
-            let poll_resp = self.apply_headers(self.http.get(&poll_url)).send().await?;
+            let poll_resp = self
+                .apply_headers(self.http.get(&poll_url))
+                .send()
+                .await
+                .with_context(|| format!("Snowflake poll HTTP request failed: {}", poll_url))?;
             status = poll_resp.status();
-            text = poll_resp.text().await.unwrap_or_default();
             if status != StatusCode::OK && status != StatusCode::ACCEPTED {
-                let preview: String = text.chars().take(400).collect();
+                let err_text = poll_resp.text().await.unwrap_or_default();
+                let preview: String = err_text.chars().take(400).collect();
                 return Err(anyhow!(
                     "Snowflake statement poll error (status={}): {}",
                     status.as_u16(),
                     preview
                 ));
             }
+            text = poll_resp
+                .text()
+                .await
+                .context("failed to read Snowflake statement poll response body")?;
             parsed = serde_json::from_str(&text)
                 .with_context(|| format!("invalid Snowflake poll response: {}", text))?;
         }
+        Ok((parsed, deadline))
+    }
 
+    async fn execute_statement(&self, sql: &str) -> Result<SfQueryResult> {
+        let (parsed, deadline) = self.submit_and_await_first_partition(sql).await?;
         let meta = parsed.result_set_meta_data.unwrap_or(SfResultMeta {
             row_type: Vec::new(),
             partition_info: Vec::new(),
@@ -368,22 +639,9 @@ impl SnowflakeConnector {
         let partition_count = meta.partition_info.len();
         if partition_count > 1 && !parsed.statement_handle.is_empty() {
             for p in 1..partition_count {
-                let part_url = format!(
-                    "{}/api/v2/statements/{}?partition={}",
-                    self.base_url, parsed.statement_handle, p
-                );
-                let part_resp = self.apply_headers(self.http.get(&part_url)).send().await?;
-                if !part_resp.status().is_success() {
-                    let code = part_resp.status().as_u16();
-                    let err_body = part_resp.text().await.unwrap_or_default();
-                    return Err(anyhow!(
-                        "Snowflake partition {} fetch failed (status={}): {}",
-                        p,
-                        code,
-                        err_body
-                    ));
-                }
-                let part_parsed: SfStatementResponse = part_resp.json().await?;
+                let part_parsed = self
+                    .fetch_partition(&parsed.statement_handle, p, deadline)
+                    .await?;
                 all_rows.extend(part_parsed.data);
             }
         }
@@ -606,27 +864,51 @@ impl BatchSource for SnowflakeConnector {
         let base_filter = filter.map(str::trim).filter(|s| !s.is_empty());
         if concurrency > 1 {
             if let Some(k) = split_key.map(str::trim).filter(|s| !s.is_empty()) {
+                let schema = self.introspect_schema(resource).await.ok();
+                let col_nullable = schema
+                    .as_ref()
+                    .and_then(|s| s.column(k))
+                    .map(|c| c.nullable)
+                    .unwrap_or(false);
                 let ki = escape_sf_ident(k);
                 let w = base_filter
                     .map(|f| format!(" WHERE {}", f))
                     .unwrap_or_default();
                 let sql = format!(
-                    "SELECT MIN({k}), MAX({k}), COUNT(*) FROM {fq}{w}",
+                    "SELECT MIN({k}), MAX({k}), COUNT(*), COUNT({k}) FROM {fq}{w}",
                     k = ki,
                     fq = self.fq_table(resource),
                     w = w
                 );
                 if let Ok(res) = self.execute_statement(&sql).await {
                     if let Some(row) = res.rows.first() {
-                        let lo = row.first().and_then(|v| v.as_deref()).and_then(|s| s.parse::<i64>().ok());
-                        let hi = row.get(1).and_then(|v| v.as_deref()).and_then(|s| s.parse::<i64>().ok());
-                        let cnt = row.get(2).and_then(|v| v.as_deref()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                        let lo = row
+                            .first()
+                            .and_then(|v| v.as_deref())
+                            .and_then(|s| s.parse::<i64>().ok());
+                        let hi = row
+                            .get(1)
+                            .and_then(|v| v.as_deref())
+                            .and_then(|s| s.parse::<i64>().ok());
+                        let cnt = row
+                            .get(2)
+                            .and_then(|v| v.as_deref())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        let non_null_cnt = row
+                            .get(3)
+                            .and_then(|v| v.as_deref())
+                            .and_then(|s| s.parse::<u64>().ok());
+                        let has_nulls =
+                            col_nullable || non_null_cnt.is_some_and(|nn| cnt > nn);
                         if let (Some(lo), Some(hi)) = (lo, hi) {
                             if cnt > 0 && hi > lo {
                                 let parts = (concurrency as i128).min((hi as i128 - lo as i128) + 1);
                                 let span = (hi as i128 - lo as i128) + 1;
                                 let step = (span + parts - 1) / parts;
-                                let mut splits = Vec::with_capacity(parts as usize);
+                                let mut splits = Vec::with_capacity(
+                                    parts as usize + usize::from(has_nulls),
+                                );
                                 let mut cur = lo as i128;
                                 for idx in 0..parts {
                                     let end = if idx == parts - 1 {
@@ -651,6 +933,21 @@ impl BatchSource for SnowflakeConnector {
                                     if cur > hi as i128 {
                                         break;
                                     }
+                                }
+                                if has_nulls {
+                                    let null_pred = format!("{} IS NULL", ki);
+                                    let combined = match base_filter {
+                                        Some(f) => format!("({}) AND ({})", f, null_pred),
+                                        None => null_pred,
+                                    };
+                                    splits.push(SplitPlan {
+                                        split_id: splits.len() as u64,
+                                        description: format!("Snowflake {} IS NULL", k),
+                                        spec: serde_json::to_value(SfSplitSpec {
+                                            where_clause: Some(combined),
+                                        })?,
+                                        estimated_rows: non_null_cnt.map(|nn| cnt.saturating_sub(nn)),
+                                    });
                                 }
                                 if !splits.is_empty() {
                                     return Ok(splits);
@@ -704,9 +1001,16 @@ impl BatchSource for SnowflakeConnector {
             .map(|w| format!(" WHERE {}", w))
             .unwrap_or_default();
         let sql = format!("SELECT {} FROM {}{}", cols_sql, self.fq_table(resource), where_sql);
-        let res = self.execute_statement(&sql).await?;
-        let col_names: Vec<String> = if !res.row_types.is_empty() {
-            res.row_types.iter().map(|rt| rt.name.clone()).collect()
+        let (first_part, deadline) = self.submit_and_await_first_partition(&sql).await?;
+        let meta = first_part.result_set_meta_data.unwrap_or(SfResultMeta {
+            row_type: Vec::new(),
+            partition_info: Vec::new(),
+        });
+        let row_types = meta.row_type;
+        let partition_count = meta.partition_info.len();
+        let handle = first_part.statement_handle;
+        let col_names: Vec<String> = if !row_types.is_empty() {
+            row_types.iter().map(|rt| rt.name.clone()).collect()
         } else {
             columns.to_vec()
         };
@@ -714,10 +1018,11 @@ impl BatchSource for SnowflakeConnector {
         let chunk_sz = batch_size.max(1);
         let mut buf = Vec::with_capacity(chunk_sz);
         let mut total = 0u64;
-        for row in res.rows {
+
+        for row in first_part.data {
             let mut vals = Vec::with_capacity(col_names.len());
             for (idx, cell) in row.into_iter().enumerate() {
-                vals.push(decode_sf_cell(cell, res.row_types.get(idx)));
+                vals.push(decode_sf_cell(cell, row_types.get(idx)));
             }
             buf.push(RowRecord {
                 columns: col_names.clone(),
@@ -729,6 +1034,28 @@ impl BatchSource for SnowflakeConnector {
                 on_batch(batch).await?;
             }
         }
+
+        if partition_count > 1 && !handle.is_empty() {
+            for p in 1..partition_count {
+                let part = self.fetch_partition(&handle, p, deadline).await?;
+                for row in part.data {
+                    let mut vals = Vec::with_capacity(col_names.len());
+                    for (idx, cell) in row.into_iter().enumerate() {
+                        vals.push(decode_sf_cell(cell, row_types.get(idx)));
+                    }
+                    buf.push(RowRecord {
+                        columns: col_names.clone(),
+                        values: vals,
+                    });
+                    total += 1;
+                    if buf.len() >= chunk_sz {
+                        let batch = std::mem::replace(&mut buf, Vec::with_capacity(chunk_sz));
+                        on_batch(batch).await?;
+                    }
+                }
+            }
+        }
+
         if !buf.is_empty() {
             on_batch(buf).await?;
         }
@@ -787,33 +1114,59 @@ impl BatchSink for SnowflakeConnector {
                 while pos < events.len() && events[pos].0 == DmlOp::Delete {
                     pos += 1;
                 }
-                if mode == WriteMode::Append || pks.is_empty() {
+                if mode == WriteMode::Append {
                     continue;
                 }
+                if pks.is_empty() {
+                    return Err(anyhow!(
+                        "Snowflake DELETE on {} requires primary key columns in {:?} mode",
+                        fq,
+                        mode
+                    ));
+                }
+                let resolved_pks: Vec<String> = pks
+                    .iter()
+                    .map(|pk| resolve_sf_col_name(pk, eff_schema).to_string())
+                    .collect();
                 let del_run = &events[start..pos];
                 for chunk in del_run.chunks(SF_DELETE_CHUNK_ROWS) {
-                    let pred = if pks.len() == 1 {
-                        let pk = &pks[0];
-                        let vals: Vec<String> = chunk
-                            .iter()
-                            .filter_map(|(_, r)| r.get(pk).map(format_sf_literal))
-                            .collect();
-                        if vals.is_empty() {
-                            continue;
+                    let pred = if resolved_pks.len() == 1 {
+                        let pk = &resolved_pks[0];
+                        let mut vals: Vec<String> = Vec::new();
+                        let mut has_null = false;
+                        for (_, r) in chunk {
+                            match r.get(pk) {
+                                None | Some(CellValue::Null) => has_null = true,
+                                Some(val) => vals.push(format_sf_literal(val)),
+                            }
                         }
-                        format!("{} IN ({})", escape_sf_ident(pk), vals.join(", "))
+                        match (vals.is_empty(), has_null) {
+                            (true, false) => continue,
+                            (true, true) => format!("{} IS NULL", escape_sf_ident(pk)),
+                            (false, false) => {
+                                format!("{} IN ({})", escape_sf_ident(pk), vals.join(", "))
+                            }
+                            (false, true) => format!(
+                                "({k} IN ({v}) OR {k} IS NULL)",
+                                k = escape_sf_ident(pk),
+                                v = vals.join(", ")
+                            ),
+                        }
                     } else {
                         let conds: Vec<String> = chunk
                             .iter()
                             .map(|(_, r)| {
-                                let parts: Vec<String> = pks
+                                let parts: Vec<String> = resolved_pks
                                     .iter()
-                                    .map(|pk| {
-                                        let lit = r
-                                            .get(pk)
-                                            .map(format_sf_literal)
-                                            .unwrap_or_else(|| "NULL".into());
-                                        format!("{} = {}", escape_sf_ident(pk), lit)
+                                    .map(|pk| match r.get(pk) {
+                                        None | Some(CellValue::Null) => {
+                                            format!("{} IS NULL", escape_sf_ident(pk))
+                                        }
+                                        Some(val) => format!(
+                                            "{} = {}",
+                                            escape_sf_ident(pk),
+                                            format_sf_literal(val)
+                                        ),
                                     })
                                     .collect();
                                 format!("({})", parts.join(" AND "))
@@ -838,18 +1191,27 @@ impl BatchSink for SnowflakeConnector {
                 pos += 1;
             }
             let run = &events[start..pos];
+            let resolved_pks: Vec<String> = pks
+                .iter()
+                .map(|pk| resolve_sf_col_name(pk, eff_schema).to_string())
+                .collect();
+            let resolved_cols: Vec<(&String, String)> = run_cols
+                .iter()
+                .map(|c| (c, resolve_sf_col_name(c, eff_schema).to_string()))
+                .collect();
             let use_merge = mode != WriteMode::Append
-                && !pks.is_empty()
-                && pks
+                && !resolved_pks.is_empty()
+                && resolved_pks
                     .iter()
                     .all(|pk| run_cols.iter().any(|c| c.eq_ignore_ascii_case(pk)));
 
             if use_merge {
-                let non_pks: Vec<&String> = run_cols
+                let non_pks: Vec<&str> = resolved_cols
                     .iter()
-                    .filter(|c| !pks.iter().any(|pk| pk.eq_ignore_ascii_case(c)))
+                    .map(|(_, tgt)| tgt.as_str())
+                    .filter(|tgt| !resolved_pks.iter().any(|pk| pk.eq_ignore_ascii_case(tgt)))
                     .collect();
-                let on_clause = pks
+                let on_clause = resolved_pks
                     .iter()
                     .map(|pk| {
                         let id = escape_sf_ident(pk);
@@ -857,14 +1219,14 @@ impl BatchSink for SnowflakeConnector {
                     })
                     .collect::<Vec<_>>()
                     .join(" AND ");
-                let insert_cols = run_cols
+                let insert_cols = resolved_cols
                     .iter()
-                    .map(|c| escape_sf_ident(c))
+                    .map(|(_, tgt)| escape_sf_ident(tgt))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let insert_vals = run_cols
+                let insert_vals = resolved_cols
                     .iter()
-                    .map(|c| format!("S.{}", escape_sf_ident(c)))
+                    .map(|(_, tgt)| format!("S.{}", escape_sf_ident(tgt)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let update_clause = if non_pks.is_empty() {
@@ -872,8 +1234,8 @@ impl BatchSink for SnowflakeConnector {
                 } else {
                     let sets = non_pks
                         .iter()
-                        .map(|c| {
-                            let id = escape_sf_ident(c);
+                        .map(|tgt| {
+                            let id = escape_sf_ident(tgt);
                             format!("T.{id} = S.{id}")
                         })
                         .collect::<Vec<_>>()
@@ -881,17 +1243,27 @@ impl BatchSink for SnowflakeConnector {
                     format!(" WHEN MATCHED THEN UPDATE SET {}", sets)
                 };
                 for chunk in run.chunks(SF_MERGE_CHUNK_ROWS) {
+                    // Deduplicate chunk by PK tuple (keeping latest event) so Snowflake MERGE never fails with duplicate row error
+                    let mut last_idx_by_pk: HashMap<Vec<Option<String>>, usize> =
+                        HashMap::with_capacity(chunk.len());
+                    for (idx, (_, r)) in chunk.iter().enumerate() {
+                        last_idx_by_pk.insert(r.primary_key_tuple(&resolved_pks), idx);
+                    }
                     let union_rows: Vec<String> = chunk
                         .iter()
-                        .map(|(_, r)| {
-                            let exprs: Vec<String> = run_cols
+                        .enumerate()
+                        .filter(|(idx, (_, r))| {
+                            last_idx_by_pk.get(&r.primary_key_tuple(&resolved_pks)) == Some(idx)
+                        })
+                        .map(|(_, (_, r))| {
+                            let exprs: Vec<String> = resolved_cols
                                 .iter()
-                                .map(|c| {
+                                .map(|(src, tgt)| {
                                     let lit = r
-                                        .get(c)
+                                        .get(src)
                                         .map(format_sf_literal)
                                         .unwrap_or_else(|| "NULL".into());
-                                    format!("{} AS {}", lit, escape_sf_ident(c))
+                                    format!("{} AS {}", lit, escape_sf_ident(tgt))
                                 })
                                 .collect();
                             format!("SELECT {}", exprs.join(", "))
@@ -911,27 +1283,55 @@ impl BatchSink for SnowflakeConnector {
                     written += chunk.len() as u64;
                 }
             } else {
-                let cols_sql = run_cols
+                let cols_sql = resolved_cols
                     .iter()
-                    .map(|c| escape_sf_ident(c))
+                    .map(|(_, tgt)| escape_sf_ident(tgt))
                     .collect::<Vec<_>>()
                     .join(", ");
                 for chunk in run.chunks(SF_INSERT_CHUNK_ROWS) {
-                    let tuples: Vec<String> = chunk
-                        .iter()
-                        .map(|(_, r)| {
-                            let vals: Vec<String> = run_cols
-                                .iter()
-                                .map(|c| {
-                                    r.get(c)
-                                        .map(format_sf_literal)
-                                        .unwrap_or_else(|| "NULL".into())
-                                })
-                                .collect();
-                            format!("({})", vals.join(", "))
-                        })
-                        .collect();
-                    let sql = format!("INSERT INTO {} ({}) VALUES {}", fq, cols_sql, tuples.join(", "));
+                    let has_parse_json = chunk.iter().any(|(_, r)| {
+                        resolved_cols
+                            .iter()
+                            .any(|(src, _)| r.get(src).is_some_and(cell_uses_parse_json))
+                    });
+                    let sql = if has_parse_json {
+                        let select_rows: Vec<String> = chunk
+                            .iter()
+                            .map(|(_, r)| {
+                                let vals: Vec<String> = resolved_cols
+                                    .iter()
+                                    .map(|(src, _)| {
+                                        r.get(src)
+                                            .map(format_sf_literal)
+                                            .unwrap_or_else(|| "NULL".into())
+                                    })
+                                    .collect();
+                                format!("SELECT {}", vals.join(", "))
+                            })
+                            .collect();
+                        format!(
+                            "INSERT INTO {} ({}) {}",
+                            fq,
+                            cols_sql,
+                            select_rows.join(" UNION ALL ")
+                        )
+                    } else {
+                        let tuples: Vec<String> = chunk
+                            .iter()
+                            .map(|(_, r)| {
+                                let vals: Vec<String> = resolved_cols
+                                    .iter()
+                                    .map(|(src, _)| {
+                                        r.get(src)
+                                            .map(format_sf_literal)
+                                            .unwrap_or_else(|| "NULL".into())
+                                    })
+                                    .collect();
+                                format!("({})", vals.join(", "))
+                            })
+                            .collect();
+                        format!("INSERT INTO {} ({}) VALUES {}", fq, cols_sql, tuples.join(", "))
+                    };
                     bytes_written += sql.len() as u64;
                     self.execute_statement(&sql).await?;
                     written += chunk.len() as u64;
@@ -1244,5 +1644,499 @@ mod tests {
         assert!(g.statements.iter().any(|s| s.starts_with("MERGE INTO")));
         assert!(g.statements.iter().any(|s| s.starts_with("DELETE FROM")));
         assert_eq!(g.auth_headers[0].as_deref(), Some("Bearer pat-secret-token"));
+    }
+
+    #[test]
+    fn sf1_sf3_sf7_escaping_decimal_and_jsonv2_cell_decoding() {
+        // SF-1: escape backslashes before single quotes
+        assert_eq!(escape_sf_string("a\\b'c\\'"), "'a\\\\b''c\\\\'''");
+
+        // SF-7: strict decimal validation
+        assert_eq!(format_sf_literal(&CellValue::Decimal("12.34".into())), "12.34");
+        assert_eq!(format_sf_literal(&CellValue::Decimal("-0.5".into())), "-0.5");
+        assert_eq!(format_sf_literal(&CellValue::Decimal("--".into())), "'--'");
+        assert_eq!(format_sf_literal(&CellValue::Decimal(".".into())), "'.'");
+        assert_eq!(format_sf_literal(&CellValue::Decimal("1..2".into())), "'1..2'");
+        assert_eq!(format_sf_literal(&CellValue::Decimal("1-2".into())), "'1-2'");
+
+        // SF-3: Snowflake SQL API v2 jsonv2 decoders
+        let rt = |ty: &str| SfRowType {
+            name: "c".into(),
+            col_type: ty.into(),
+            scale: None,
+        };
+        assert_eq!(
+            decode_sf_cell(Some("0".into()), Some(&rt("date"))),
+            CellValue::String("1970-01-01".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("19723".into()), Some(&rt("date"))),
+            CellValue::String("2024-01-01".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("-1".into()), Some(&rt("date"))),
+            CellValue::String("1969-12-31".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("0".into()), Some(&rt("time"))),
+            CellValue::String("00:00:00".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("3661.123000000".into()), Some(&rt("time"))),
+            CellValue::String("01:01:01.123".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("1704067200.123000000".into()), Some(&rt("timestamp_ntz"))),
+            CellValue::String("2024-01-01T00:00:00.123".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("-0.500000000".into()), Some(&rt("timestamp_ntz"))),
+            CellValue::String("1969-12-31T23:59:59.500".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("1704067200.000000000".into()), Some(&rt("timestamp_ltz"))),
+            CellValue::String("2024-01-01T00:00:00Z".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("1704067200.500000000 1920".into()), Some(&rt("timestamp_tz"))),
+            CellValue::String("2024-01-01T08:00:00.500+08:00".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("1704067200.000000000 1140".into()), Some(&rt("timestamp_tz"))),
+            CellValue::String("2023-12-31T19:00:00-05:00".into())
+        );
+        assert_eq!(
+            decode_sf_cell(Some("48656C6C6F".into()), Some(&rt("binary"))),
+            CellValue::Bytes(b"Hello".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn sf2_sf4_sf5_sf7_parse_json_insert_null_split_merge_dedup_and_delete_checks() {
+        #[derive(Default)]
+        struct St {
+            statements: Vec<String>,
+            timeouts_seen: Vec<u64>,
+        }
+
+        async fn post_stmt(
+            State(st): State<Arc<Mutex<St>>>,
+            Json(body): Json<JsonValue>,
+        ) -> (StatusCode, Json<JsonValue>) {
+            let sql = body
+                .get("statement")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut g = st.lock().await;
+            if let Some(t) = body.get("timeout").and_then(|v| v.as_u64()) {
+                g.timeouts_seen.push(t);
+            }
+            g.statements.push(sql.clone());
+            let upper = sql.trim().to_ascii_uppercase();
+            if upper.starts_with("DESCRIBE TABLE") {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "statementHandle": "h-desc",
+                        "resultSetMetaData": {
+                            "rowType": [
+                                {"name":"name","type":"text"},
+                                {"name":"type","type":"text"},
+                                {"name":"kind","type":"text"},
+                                {"name":"null?","type":"text"},
+                                {"name":"default","type":"text"},
+                                {"name":"primary key","type":"text"}
+                            ],
+                            "partitionInfo": [{}]
+                        },
+                        "data": [
+                            ["ID","NUMBER(38,0)","COLUMN","Y",null,"N"],
+                            ["AMOUNT","NUMBER(18,2)","COLUMN","Y",null,"N"],
+                            ["PAYLOAD","VARIANT","COLUMN","Y",null,"N"]
+                        ]
+                    })),
+                );
+            }
+            if upper.starts_with("SELECT MIN(") {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "statementHandle": "h-min",
+                        "resultSetMetaData": { "rowType": [], "partitionInfo": [{}] },
+                        "data": [["1", "100", "10", "8"]]
+                    })),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "statementHandle": "h-ok",
+                    "resultSetMetaData": { "rowType": [], "partitionInfo": [] },
+                    "data": []
+                })),
+            )
+        }
+
+        let st = Arc::new(Mutex::new(St::default()));
+        let app = Router::new()
+            .route("/api/v2/statements", post(post_stmt))
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ds = DataSourceSpec {
+            id: 302,
+            name: "sf_fix".into(),
+            engine_type: EngineType::Snowflake,
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            http_port: Some(addr.port()),
+            username: String::new(),
+            password: "tok".into(),
+            database: "PROD".into(),
+            protocol: Some("http".into()),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let adv = EffectiveAdvancedParams {
+            query_timeout_secs: 15,
+            ..Default::default()
+        };
+        let conn = SnowflakeConnector::new(&ds, &adv).unwrap();
+        let res = ResourceId::new("PUBLIC", "EVENTS");
+
+        // SF-4: nullable split_key appends IS NULL split combined with base_filter
+        let splits = conn
+            .plan_splits(&res, Some("ID"), Some("STATUS = 'A'"), 2)
+            .await
+            .unwrap();
+        assert_eq!(splits.len(), 3);
+        let null_where = splits[2].spec["where_clause"].as_str().unwrap();
+        assert_eq!(null_where, "(STATUS = 'A') AND (\"ID\" IS NULL)");
+
+        let target_schema = TableSchema {
+            database: "PUBLIC".into(),
+            table: "EVENTS".into(),
+            columns: vec![
+                ColumnSchema::from_raw_type("ID", "NUMBER(38,0)"),
+                ColumnSchema::from_raw_type("SUB_ID", "VARCHAR"),
+                ColumnSchema::from_raw_type("PAYLOAD", "VARIANT"),
+            ],
+            primary_keys: vec!["ID".into(), "SUB_ID".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: Some("SNOWFLAKE".into()),
+        };
+
+        // SF-2: INSERT with PARSE_JSON uses SELECT ... UNION ALL SELECT ... (not VALUES)
+        let json_events = vec![
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["id".into(), "payload".into()],
+                    values: vec![
+                        CellValue::Int(1),
+                        CellValue::Json(serde_json::json!({"k": "v"})),
+                    ],
+                },
+            ),
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["id".into(), "payload".into()],
+                    values: vec![
+                        CellValue::Int(2),
+                        CellValue::Array(vec![CellValue::Int(10)]),
+                    ],
+                },
+            ),
+        ];
+        conn.write_batch(
+            &res,
+            &json_events,
+            WriteMode::Append,
+            Some(&target_schema),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // SF-5: MERGE deduplicates by PK tuple (keeping latest) & resolves target column case consistently
+        let merge_events = vec![
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["id".into(), "sub_id".into(), "payload".into()],
+                    values: vec![
+                        CellValue::Int(1),
+                        CellValue::String("a".into()),
+                        CellValue::Json(serde_json::json!({"v": 1})),
+                    ],
+                },
+            ),
+            (
+                DmlOp::Update,
+                RowRecord {
+                    columns: vec!["id".into(), "sub_id".into(), "payload".into()],
+                    values: vec![
+                        CellValue::Int(1),
+                        CellValue::String("a".into()),
+                        CellValue::Json(serde_json::json!({"v": 2})),
+                    ],
+                },
+            ),
+        ];
+        conn.write_batch(
+            &res,
+            &merge_events,
+            WriteMode::Upsert,
+            Some(&target_schema),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // SF-7: Composite PK Delete with NULL emits IS NULL
+        let del_events = vec![(
+            DmlOp::Delete,
+            RowRecord {
+                columns: vec!["id".into(), "sub_id".into()],
+                values: vec![CellValue::Int(7), CellValue::Null],
+            },
+        )];
+        conn.write_batch(
+            &res,
+            &del_events,
+            WriteMode::Upsert,
+            Some(&target_schema),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // SF-7: Delete with empty PKs in non-Append mode returns explicit Err
+        let mut no_pk_schema = target_schema.clone();
+        no_pk_schema.primary_keys.clear();
+        assert!(conn
+            .write_batch(
+                &res,
+                &del_events,
+                WriteMode::Upsert,
+                Some(&no_pk_schema),
+                false
+            )
+            .await
+            .is_err());
+
+        let g = st.lock().await;
+        // SF-6: server timeout matches configured 15s (not forced to 30s)
+        assert!(g.timeouts_seen.iter().all(|&t| t == 15));
+        assert!(g.statements.iter().any(|s| {
+            s.contains("INSERT INTO \"PROD\".\"PUBLIC\".\"EVENTS\" (\"ID\", \"PAYLOAD\") SELECT 1, PARSE_JSON(")
+                && s.contains(" UNION ALL SELECT 2, PARSE_JSON(")
+                && !s.contains("VALUES")
+        }));
+        let merge_sql = g
+            .statements
+            .iter()
+            .find(|s| s.starts_with("MERGE INTO"))
+            .unwrap();
+        assert!(merge_sql.contains("AS \"ID\""));
+        assert!(merge_sql.contains("AS \"SUB_ID\""));
+        assert!(merge_sql.contains("AS \"PAYLOAD\""));
+        assert!(merge_sql.contains("T.\"ID\" = S.\"ID\" AND T.\"SUB_ID\" = S.\"SUB_ID\""));
+        assert!(merge_sql.contains("UPDATE SET T.\"PAYLOAD\" = S.\"PAYLOAD\""));
+        // Only latest event ({"v":2}) present; duplicate ({"v":1}) deduplicated away
+        assert!(!merge_sql.contains("\"v\":1"));
+        assert!(merge_sql.contains("\"v\":2"));
+        assert!(g.statements.iter().any(|s| {
+            s.contains("DELETE FROM \"PROD\".\"PUBLIC\".\"EVENTS\" WHERE (\"ID\" = 7 AND \"SUB_ID\" IS NULL)")
+        }));
+    }
+
+    #[tokio::test]
+    async fn sf6_partition_202_polling_streaming_empty_handle_cancel_and_body_err() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct AsyncSt {
+            part1_calls: usize,
+            cancel_calls: usize,
+        }
+
+        async fn post_stmt(
+            Json(body): Json<JsonValue>,
+        ) -> (StatusCode, Json<JsonValue>) {
+            let sql = body
+                .get("statement")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if sql.contains("EMPTY_HANDLE") {
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "statementHandle": "",
+                        "message": "missing handle"
+                    })),
+                );
+            }
+            if sql.contains("TIMEOUT_QUERY") {
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "statementHandle": "h-timeout",
+                        "message": "still running"
+                    })),
+                );
+            }
+            // Multi-partition immediate partition 0
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "statementHandle": "h-part202",
+                    "resultSetMetaData": {
+                        "rowType": [{"name":"ID","type":"fixed","scale":0}],
+                        "partitionInfo": [{"rowCount":1},{"rowCount":1}]
+                    },
+                    "data": [["10"]]
+                })),
+            )
+        }
+
+        async fn get_stmt(
+            State(st): State<Arc<Mutex<AsyncSt>>>,
+            AxumPath(handle): AxumPath<String>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> (StatusCode, Json<JsonValue>) {
+            if handle == "h-timeout" {
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "statementHandle": "h-timeout",
+                        "message": "still running"
+                    })),
+                );
+            }
+            let part = params
+                .get("partition")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if part == 1 {
+                let mut g = st.lock().await;
+                g.part1_calls += 1;
+                if g.part1_calls == 1 {
+                    return (
+                        StatusCode::ACCEPTED,
+                        Json(serde_json::json!({
+                            "statementHandle": "h-part202",
+                            "message": "partition preparing"
+                        })),
+                    );
+                }
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "statementHandle": "h-part202",
+                        "data": [["20"]]
+                    })),
+                );
+            }
+            (StatusCode::NOT_FOUND, Json(serde_json::json!({})))
+        }
+
+        async fn cancel_stmt(
+            State(st): State<Arc<Mutex<AsyncSt>>>,
+            AxumPath(_handle): AxumPath<String>,
+        ) -> (StatusCode, Json<JsonValue>) {
+            st.lock().await.cancel_calls += 1;
+            (StatusCode::OK, Json(serde_json::json!({"message": "cancelled"})))
+        }
+
+        let st = Arc::new(Mutex::new(AsyncSt::default()));
+        let app = Router::new()
+            .route("/api/v2/statements", post(post_stmt))
+            .route("/api/v2/statements/{handle}", get(get_stmt))
+            .route("/api/v2/statements/{handle}/cancel", post(cancel_stmt))
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ds = DataSourceSpec {
+            id: 303,
+            name: "sf_async".into(),
+            engine_type: EngineType::Snowflake,
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            http_port: Some(addr.port()),
+            username: String::new(),
+            password: "tok".into(),
+            database: "PROD".into(),
+            protocol: Some("http".into()),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let mut conn =
+            SnowflakeConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let res = ResourceId::new("PUBLIC", "T");
+
+        // 1. Partition 1 returning 202 then 200 is polled (never dropped!) & streamed per batch
+        let split = SplitPlan {
+            split_id: 0,
+            description: "s".into(),
+            spec: serde_json::to_value(SfSplitSpec { where_clause: None }).unwrap(),
+            estimated_rows: None,
+        };
+        let batch_log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let bl_c = batch_log.clone();
+        let st_c = st.clone();
+        let mut cb: BatchCallback<'_> = Box::new(move |batch| {
+            let bl = bl_c.clone();
+            let s = st_c.clone();
+            Box::pin(async move {
+                let p1_seen_so_far = s.lock().await.part1_calls;
+                bl.lock().await.push((batch.len(), p1_seen_so_far));
+                Ok(())
+            })
+        });
+        let total = conn.read_split(&res, &[], &split, 1, &mut cb).await.unwrap();
+        assert_eq!(total, 2);
+        // First batch (partition 0) was emitted BEFORE partition 1 was even fetched!
+        assert_eq!(*batch_log.lock().await, vec![(1, 0), (1, 2)]);
+
+        // 2. Empty statementHandle on 202 fails fast
+        assert!(conn.execute_statement("SELECT EMPTY_HANDLE").await.is_err());
+
+        // 3. Timeout triggers best-effort /cancel
+        conn.timeout = Duration::from_millis(300);
+        assert!(conn.execute_statement("SELECT TIMEOUT_QUERY").await.is_err());
+        assert_eq!(st.lock().await.cancel_calls, 1);
+
+        // 4. Truncated 200 OK body propagates Err (never unwrap_or_default)
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = bad_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"partial\":",
+                    )
+                    .await;
+            }
+        });
+        let mut ds_bad = ds.clone();
+        ds_bad.port = bad_port;
+        ds_bad.http_port = Some(bad_port);
+        let conn_bad =
+            SnowflakeConnector::new(&ds_bad, &EffectiveAdvancedParams::default()).unwrap();
+        assert!(conn_bad.execute_statement("SELECT 1").await.is_err());
     }
 }

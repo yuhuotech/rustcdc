@@ -94,9 +94,24 @@ fn decode_jsonb_opaque(col_type: ColumnType, raw: &[u8]) -> Result<serde_json::V
     }
 }
 
+#[cfg(test)]
+pub(crate) const MAX_JSONB_DEPTH: usize = 128;
+#[cfg(not(test))]
+const MAX_JSONB_DEPTH: usize = 128;
+
 /// Recursively converts a MySQL binlog `jsonb::Value` into `serde_json::Value`, explicitly
 /// decoding `Value::Opaque` (DATE/DATETIME/TIME/DECIMAL/binary/string) instead of failing.
 pub fn jsonb_to_serde_value(jb: &jsonb::Value<'_>) -> Result<serde_json::Value> {
+    jsonb_to_serde_value_depth(jb, 0)
+}
+
+pub(crate) fn jsonb_to_serde_value_depth(jb: &jsonb::Value<'_>, depth: usize) -> Result<serde_json::Value> {
+    if depth > MAX_JSONB_DEPTH {
+        return Err(anyhow!(
+            "JSONB nesting depth exceeds maximum limit ({})",
+            MAX_JSONB_DEPTH
+        ));
+    }
     match jb {
         jsonb::Value::Null => Ok(serde_json::Value::Null),
         jsonb::Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
@@ -118,7 +133,7 @@ pub fn jsonb_to_serde_value(jb: &jsonb::Value<'_>) -> Result<serde_json::Value> 
             let mut items = Vec::with_capacity(arr.element_count() as usize);
             for elem in arr.iter() {
                 let v = elem.map_err(|e| anyhow!("Invalid JSONB small array element: {}", e))?;
-                items.push(jsonb_to_serde_value(&v)?);
+                items.push(jsonb_to_serde_value_depth(&v, depth + 1)?);
             }
             Ok(serde_json::Value::Array(items))
         }
@@ -126,7 +141,7 @@ pub fn jsonb_to_serde_value(jb: &jsonb::Value<'_>) -> Result<serde_json::Value> 
             let mut items = Vec::with_capacity(arr.element_count() as usize);
             for elem in arr.iter() {
                 let v = elem.map_err(|e| anyhow!("Invalid JSONB large array element: {}", e))?;
-                items.push(jsonb_to_serde_value(&v)?);
+                items.push(jsonb_to_serde_value_depth(&v, depth + 1)?);
             }
             Ok(serde_json::Value::Array(items))
         }
@@ -138,7 +153,7 @@ pub fn jsonb_to_serde_value(jb: &jsonb::Value<'_>) -> Result<serde_json::Value> 
                 let key = std::str::from_utf8(k.value_raw())
                     .map_err(|e| anyhow!("JSONB object key invalid UTF-8: {}", e))?
                     .to_string();
-                map.insert(key, jsonb_to_serde_value(&v)?);
+                map.insert(key, jsonb_to_serde_value_depth(&v, depth + 1)?);
             }
             Ok(serde_json::Value::Object(map))
         }
@@ -150,7 +165,7 @@ pub fn jsonb_to_serde_value(jb: &jsonb::Value<'_>) -> Result<serde_json::Value> 
                 let key = std::str::from_utf8(k.value_raw())
                     .map_err(|e| anyhow!("JSONB object key invalid UTF-8: {}", e))?
                     .to_string();
-                map.insert(key, jsonb_to_serde_value(&v)?);
+                map.insert(key, jsonb_to_serde_value_depth(&v, depth + 1)?);
             }
             Ok(serde_json::Value::Object(map))
         }
@@ -171,7 +186,13 @@ fn read_jsonb_varlen(buf: &[u8]) -> Result<(usize, usize)> {
     Err(anyhow!("Invalid or truncated JSONB varlen"))
 }
 
-fn decode_raw_jsonb_typed(type_byte: u8, buf: &[u8]) -> Result<serde_json::Value> {
+fn decode_raw_jsonb_typed(type_byte: u8, buf: &[u8], depth: usize) -> Result<serde_json::Value> {
+    if depth > MAX_JSONB_DEPTH {
+        return Err(anyhow!(
+            "JSONB nesting depth exceeds maximum limit ({})",
+            MAX_JSONB_DEPTH
+        ));
+    }
     match type_byte {
         0x00 | 0x01 => {
             // SmallObject (2B offsets) / LargeObject (4B offsets)
@@ -196,8 +217,15 @@ fn decode_raw_jsonb_typed(type_byte: u8, buf: &[u8]) -> Result<serde_json::Value
             let key_entry_sz = ofs_sz + 2;
             let val_entry_sz = ofs_sz + 1;
             let keys_base = ofs_sz * 2;
-            let vals_base = keys_base + elem_cnt * key_entry_sz;
-            if vals_base + elem_cnt * val_entry_sz > obj_buf.len() {
+            let vals_base = elem_cnt
+                .checked_mul(key_entry_sz)
+                .and_then(|n| keys_base.checked_add(n))
+                .ok_or_else(|| anyhow!("JSONB object header overflow"))?;
+            let header_end = elem_cnt
+                .checked_mul(val_entry_sz)
+                .and_then(|n| vals_base.checked_add(n))
+                .ok_or_else(|| anyhow!("JSONB object header overflow"))?;
+            if header_end > obj_buf.len() {
                 return Err(anyhow!("JSONB object header exceeds payload"));
             }
             let mut map = serde_json::Map::with_capacity(elem_cnt);
@@ -207,24 +235,27 @@ fn decode_raw_jsonb_typed(type_byte: u8, buf: &[u8]) -> Result<serde_json::Value
                 let k_len =
                     u16::from_le_bytes(obj_buf[ke + ofs_sz..ke + ofs_sz + 2].try_into().unwrap())
                         as usize;
-                if k_ofs + k_len > obj_buf.len() {
+                let Some(k_end) = k_ofs.checked_add(k_len) else {
+                    return Err(anyhow!("JSONB key offset overflow"));
+                };
+                if k_ofs < header_end || k_end > obj_buf.len() {
                     return Err(anyhow!("JSONB key offset out of bounds"));
                 }
-                let key = std::str::from_utf8(&obj_buf[k_ofs..k_ofs + k_len])
+                let key = std::str::from_utf8(&obj_buf[k_ofs..k_end])
                     .map_err(|e| anyhow!("JSONB object key invalid UTF-8: {}", e))?
                     .to_string();
                 let ve = vals_base + i * val_entry_sz;
                 let v_type = obj_buf[ve];
-                let inlined = matches!(v_type, 0x04 | 0x05 | 0x06)
+                let inlined = matches!(v_type, 0x04..=0x06)
                     || (is_large && matches!(v_type, 0x07 | 0x08));
                 let val = if inlined {
-                    decode_raw_jsonb_typed(v_type, &obj_buf[ve + 1..ve + val_entry_sz])?
+                    decode_raw_jsonb_typed(v_type, &obj_buf[ve + 1..ve + val_entry_sz], depth + 1)?
                 } else {
                     let v_ofs = read_ofs(&obj_buf[ve + 1..ve + 1 + ofs_sz]);
-                    if v_ofs > obj_buf.len() {
+                    if v_ofs < header_end || v_ofs > obj_buf.len() {
                         return Err(anyhow!("JSONB value offset out of bounds"));
                     }
-                    decode_raw_jsonb_typed(v_type, &obj_buf[v_ofs..])?
+                    decode_raw_jsonb_typed(v_type, &obj_buf[v_ofs..], depth + 1)?
                 };
                 map.insert(key, val);
             }
@@ -252,23 +283,27 @@ fn decode_raw_jsonb_typed(type_byte: u8, buf: &[u8]) -> Result<serde_json::Value
             let arr_buf = &buf[..byte_sz];
             let val_entry_sz = ofs_sz + 1;
             let vals_base = ofs_sz * 2;
-            if vals_base + elem_cnt * val_entry_sz > arr_buf.len() {
+            let header_end = elem_cnt
+                .checked_mul(val_entry_sz)
+                .and_then(|n| vals_base.checked_add(n))
+                .ok_or_else(|| anyhow!("JSONB array header overflow"))?;
+            if header_end > arr_buf.len() {
                 return Err(anyhow!("JSONB array header exceeds payload"));
             }
             let mut items = Vec::with_capacity(elem_cnt);
             for i in 0..elem_cnt {
                 let ve = vals_base + i * val_entry_sz;
                 let v_type = arr_buf[ve];
-                let inlined = matches!(v_type, 0x04 | 0x05 | 0x06)
+                let inlined = matches!(v_type, 0x04..=0x06)
                     || (is_large && matches!(v_type, 0x07 | 0x08));
                 let val = if inlined {
-                    decode_raw_jsonb_typed(v_type, &arr_buf[ve + 1..ve + val_entry_sz])?
+                    decode_raw_jsonb_typed(v_type, &arr_buf[ve + 1..ve + val_entry_sz], depth + 1)?
                 } else {
                     let v_ofs = read_ofs(&arr_buf[ve + 1..ve + 1 + ofs_sz]);
-                    if v_ofs > arr_buf.len() {
+                    if v_ofs < header_end || v_ofs > arr_buf.len() {
                         return Err(anyhow!("JSONB array value offset out of bounds"));
                     }
-                    decode_raw_jsonb_typed(v_type, &arr_buf[v_ofs..])?
+                    decode_raw_jsonb_typed(v_type, &arr_buf[v_ofs..], depth + 1)?
                 };
                 items.push(val);
             }
@@ -334,5 +369,5 @@ pub(crate) fn decode_raw_jsonb_bytes(bytes: &[u8]) -> Result<serde_json::Value> 
     if bytes.is_empty() {
         return Ok(serde_json::Value::Null);
     }
-    decode_raw_jsonb_typed(bytes[0], &bytes[1..])
+    decode_raw_jsonb_typed(bytes[0], &bytes[1..], 0)
 }

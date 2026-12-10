@@ -2,12 +2,13 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use futures::StreamExt;
 use mongodb::bson::{doc, Bson, Document};
+use mongodb::options::Hint;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use rustcdc_connector_api::{BatchCallback, BatchSource, CatalogClient, SplitPlan};
 use rustcdc_protocol::ResourceId;
 
-use crate::bson_conv::{doc_to_row, parse_filter_doc};
+use crate::bson_conv::{doc_to_row, get_bson_path, parse_filter_doc};
 use crate::client::MongoDbConnector;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +20,16 @@ pub(crate) struct MongoSplitSpec {
     pub(crate) lower_bound_ejson: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) upper_bound_ejson: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) use_index_bounds: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MongoSplitQuery {
+    pub(crate) filter: Document,
+    pub(crate) hint: Option<Document>,
+    pub(crate) min: Option<Document>,
+    pub(crate) max: Option<Document>,
 }
 
 /// Pure testable builder constructing `split_points.len() + 1` disjoint, gapless half-open
@@ -29,6 +40,7 @@ pub(crate) fn build_mongo_range_splits(
     split_field: &str,
     mut split_points: Vec<Bson>,
     est_total: Option<u64>,
+    use_index_bounds: bool,
 ) -> Result<Vec<SplitPlan>> {
     // Deduplicate adjacent equal split points while preserving order
     split_points.dedup();
@@ -41,6 +53,7 @@ pub(crate) fn build_mongo_range_splits(
                 split_field: None,
                 lower_bound_ejson: None,
                 upper_bound_ejson: None,
+                use_index_bounds: false,
             })?,
             estimated_rows: est_total,
         }]);
@@ -74,6 +87,7 @@ pub(crate) fn build_mongo_range_splits(
                 split_field: Some(split_field.to_string()),
                 lower_bound_ejson: lower,
                 upper_bound_ejson: upper,
+                use_index_bounds,
             })?,
             estimated_rows: est_per_split,
         });
@@ -81,34 +95,89 @@ pub(crate) fn build_mongo_range_splits(
     Ok(splits)
 }
 
-/// Builds the combined MongoDB `find` filter document merging optional user `filter_json`
-/// with a split's half-open `[lower, upper)` bound on `split_field` without clobbering user keys.
-pub(crate) fn build_mongo_split_filter(spec: &MongoSplitSpec) -> Result<Document> {
+/// Builds the MongoDB `find` filter + optional index bounds (`hint`/`min`/`max`) for one split.
+/// - When `spec.use_index_bounds` is true (indexed `_id` or `splitVector` key), uses cursor
+///   `.hint({ field: 1 })` + `.min` / `.max` in total BSON index order (no BSON type bracketing).
+/// - Otherwise (unindexed `$sample` splits), builds `$expr` with `{ "$literal": bound }` in
+///   aggregation total BSON comparison order (covering null/missing and mixed types cleanly).
+pub(crate) fn build_mongo_split_query(spec: &MongoSplitSpec) -> Result<MongoSplitQuery> {
     let base_filter = parse_filter_doc(spec.filter_json.as_deref())?;
     let Some(field) = spec.split_field.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(base_filter);
+        return Ok(MongoSplitQuery {
+            filter: base_filter,
+            hint: None,
+            min: None,
+            max: None,
+        });
     };
-    let mut range_doc = Document::new();
-    if let Some(ref lo_val) = spec.lower_bound_ejson {
-        let lo_bson: Bson = serde_json::from_value(lo_val.clone())
-            .map_err(|e| anyhow!("invalid MongoDB split lower_bound_ejson: {}", e))?;
-        range_doc.insert("$gte", lo_bson);
+    let lo_bson = match spec.lower_bound_ejson {
+        Some(ref lo_val) => Some(
+            serde_json::from_value::<Bson>(lo_val.clone())
+                .map_err(|e| anyhow!("invalid MongoDB split lower_bound_ejson: {}", e))?,
+        ),
+        None => None,
+    };
+    let hi_bson = match spec.upper_bound_ejson {
+        Some(ref hi_val) => Some(
+            serde_json::from_value::<Bson>(hi_val.clone())
+                .map_err(|e| anyhow!("invalid MongoDB split upper_bound_ejson: {}", e))?,
+        ),
+        None => None,
+    };
+    if lo_bson.is_none() && hi_bson.is_none() {
+        return Ok(MongoSplitQuery {
+            filter: base_filter,
+            hint: None,
+            min: None,
+            max: None,
+        });
     }
-    if let Some(ref hi_val) = spec.upper_bound_ejson {
-        let hi_bson: Bson = serde_json::from_value(hi_val.clone())
-            .map_err(|e| anyhow!("invalid MongoDB split upper_bound_ejson: {}", e))?;
-        range_doc.insert("$lt", hi_bson);
+
+    if spec.use_index_bounds {
+        let mut hint_doc = Document::new();
+        hint_doc.insert(field, 1i32);
+        let min_doc = lo_bson.map(|lo| {
+            let mut d = Document::new();
+            d.insert(field, lo);
+            d
+        });
+        let max_doc = hi_bson.map(|hi| {
+            let mut d = Document::new();
+            d.insert(field, hi);
+            d
+        });
+        return Ok(MongoSplitQuery {
+            filter: base_filter,
+            hint: Some(hint_doc),
+            min: min_doc,
+            max: max_doc,
+        });
     }
-    if range_doc.is_empty() {
-        return Ok(base_filter);
-    }
-    let mut bound_filter = Document::new();
-    bound_filter.insert(field, Bson::Document(range_doc));
-    if base_filter.is_empty() {
-        Ok(bound_filter)
+
+    let field_ref = Bson::String(format!("${}", field));
+    let expr_pred = match (lo_bson, hi_bson) {
+        (Some(lo), Some(hi)) => doc! {
+            "$and": [
+                { "$gte": [field_ref.clone(), { "$literal": lo }] },
+                { "$lt": [field_ref, { "$literal": hi }] },
+            ]
+        },
+        (Some(lo), None) => doc! { "$gte": [field_ref, { "$literal": lo }] },
+        (None, Some(hi)) => doc! { "$lt": [field_ref, { "$literal": hi }] },
+        (None, None) => unreachable!(),
+    };
+    let bound_filter = doc! { "$expr": expr_pred };
+    let filter = if base_filter.is_empty() {
+        bound_filter
     } else {
-        Ok(doc! { "$and": [base_filter, bound_filter] })
-    }
+        doc! { "$and": [base_filter, bound_filter] }
+    };
+    Ok(MongoSplitQuery {
+        filter,
+        hint: None,
+        min: None,
+        max: None,
+    })
 }
 
 /// Picks `target_points` evenly spaced quantile split points from a sorted sample vector.
@@ -148,7 +217,7 @@ impl BatchSource for MongoDbConnector {
 
         let parts = concurrency.clamp(1, 256);
         if parts <= 1 || est.is_some_and(|n| n < 100) {
-            return build_mongo_range_splits(resource, filter, "_id", Vec::new(), est);
+            return build_mongo_range_splits(resource, filter, "_id", Vec::new(), est, false);
         }
 
         let client = self.get_client().await?;
@@ -162,6 +231,7 @@ impl BatchSource for MongoDbConnector {
 
         // Strategy 1: Try MongoDB `splitVector` (O(1) B-tree index boundaries, DataX CollectionSplitUtil)
         let mut split_points: Vec<Bson> = Vec::new();
+        let mut split_vector_succeeded = false;
         let ns = format!("{}.{}", db_name, resource.name);
         let mut key_pat = Document::new();
         key_pat.insert(split_field, 1i32);
@@ -194,12 +264,15 @@ impl BatchSource for MongoDbConnector {
                 if let Ok(keys_arr) = reply.get_array("splitKeys") {
                     let all_keys: Vec<Bson> = keys_arr
                         .iter()
-                        .filter_map(|item| item.as_document()?.get(split_field).cloned())
+                        .filter_map(|item| get_bson_path(item.as_document()?, split_field).cloned())
                         .collect();
                     if all_keys.len() > target_points {
                         split_points = pick_evenly_spaced_points(&all_keys, target_points);
                     } else {
                         split_points = all_keys;
+                    }
+                    if !split_points.is_empty() {
+                        split_vector_succeeded = true;
                     }
                     debug!(
                         "MongoDB splitVector produced {} split points for {}.{}",
@@ -248,7 +321,7 @@ impl BatchSource for MongoDbConnector {
                 while let Ok(Some(Ok(d))) =
                     tokio::time::timeout(self.timeout, cur.next()).await
                 {
-                    if let Some(v) = d.get(split_field) {
+                    if let Some(v) = get_bson_path(&d, split_field) {
                         if !matches!(v, Bson::Null | Bson::Undefined) {
                             sampled.push(v.clone());
                         }
@@ -258,13 +331,22 @@ impl BatchSource for MongoDbConnector {
             }
         }
 
-        let splits = build_mongo_range_splits(resource, filter, split_field, split_points, est)?;
+        let use_index_bounds = split_field == "_id" || split_vector_succeeded;
+        let splits = build_mongo_range_splits(
+            resource,
+            filter,
+            split_field,
+            split_points,
+            est,
+            use_index_bounds,
+        )?;
         info!(
-            "Planned {} parallel MongoDB splits on {}.{} (split_field={}, requested={})",
+            "Planned {} parallel MongoDB splits on {}.{} (split_field={}, use_index_bounds={}, requested={})",
             splits.len(),
             db_name,
             resource.name,
             split_field,
+            use_index_bounds,
             parts
         );
         Ok(splits)
@@ -281,9 +363,19 @@ impl BatchSource for MongoDbConnector {
         let client = self.get_client().await?;
         let db_name = self.resolve_db(resource);
         let spec: MongoSplitSpec = serde_json::from_value(split.spec.clone())?;
-        let filter_doc = build_mongo_split_filter(&spec)?;
+        let query = build_mongo_split_query(&spec)?;
         let coll = client.database(&db_name).collection::<Document>(&resource.name);
-        let mut cursor = tokio::time::timeout(self.timeout, coll.find(filter_doc))
+        let mut find = coll.find(query.filter);
+        if let Some(hint) = query.hint {
+            find = find.hint(Hint::Keys(hint));
+        }
+        if let Some(min) = query.min {
+            find = find.min(min);
+        }
+        if let Some(max) = query.max {
+            find = find.max(max);
+        }
+        let mut cursor = tokio::time::timeout(self.timeout, find)
             .await
             .map_err(|_| anyhow!("MongoDB read_split find timed out on {}", resource))??;
 

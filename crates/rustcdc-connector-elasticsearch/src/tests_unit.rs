@@ -305,14 +305,16 @@ fn es_offset_config_watermark_cmp_and_doc_id_pure_helpers() {
     );
 
     // is_es_retryable_status
-    assert!(is_es_retryable_status(429));
-    assert!(is_es_retryable_status(408));
-    assert!(is_es_retryable_status(500));
-    assert!(is_es_retryable_status(503));
-    assert!(!is_es_retryable_status(200));
-    assert!(!is_es_retryable_status(400));
-    assert!(!is_es_retryable_status(403));
-    assert!(!is_es_retryable_status(404));
+    assert!(is_es_retryable_status(429, false));
+    assert!(is_es_retryable_status(408, false));
+    assert!(is_es_retryable_status(500, false));
+    assert!(is_es_retryable_status(503, false));
+    assert!(is_es_retryable_status(409, true));
+    assert!(!is_es_retryable_status(409, false));
+    assert!(!is_es_retryable_status(200, false));
+    assert!(!is_es_retryable_status(400, false));
+    assert!(!is_es_retryable_status(403, false));
+    assert!(!is_es_retryable_status(404, false));
 
     // build_es_doc_id edge cases: empty cols, missing/null value, % and _ escaping
     let row = RowRecord {
@@ -351,4 +353,174 @@ fn es_offset_config_watermark_cmp_and_doc_id_pure_helpers() {
     assert_eq!(root.pointer("/user/profile/city").and_then(|v| v.as_str()), Some("Hangzhou"));
     assert_eq!(root.pointer("/user/name").and_then(|v| v.as_str()), Some("Bob"));
     assert_eq!(root.pointer("/amount").and_then(|v| v.as_f64()), Some(99.5));
+}
+
+#[test]
+fn es_e1_e2_e4_e5_e8_pure_regression_helpers() {
+    use crate::client::ensure_es_shards_complete;
+    use crate::mapping::{build_es_index_properties, extract_es_mapping_columns};
+    use crate::stream::{effective_es_query_wm_kind, handle_es_seen_bucket_overflow};
+    use rustcdc_protocol::EngineType;
+    use rustcdc_schema::{ColumnSchema, CreateTableOptions, TableSchema};
+
+    // E-1: ensure_es_shards_complete rejects timed_out=true and _shards.failed > 0
+    assert!(ensure_es_shards_complete(
+        &serde_json::json!({"timed_out": false, "_shards": {"total": 3, "successful": 3, "failed": 0}}),
+        "test"
+    )
+    .is_ok());
+    assert!(ensure_es_shards_complete(
+        &serde_json::json!({"timed_out": true, "_shards": {"total": 3, "successful": 3, "failed": 0}}),
+        "test"
+    )
+    .is_err());
+    assert!(ensure_es_shards_complete(
+        &serde_json::json!({"timed_out": false, "_shards": {"total": 3, "successful": 2, "failed": 1}}),
+        "test"
+    )
+    .is_err());
+
+    // E-2: unconfirmed non-@timestamp watermark does NOT attach epoch_millis or refresh_delay date bounds
+    assert_eq!(
+        effective_es_query_wm_kind("seq_id", EsWatermarkKind::DateMillis, false),
+        EsWatermarkKind::NonDate
+    );
+    assert_eq!(
+        effective_es_query_wm_kind("@timestamp", EsWatermarkKind::DateMillis, false),
+        EsWatermarkKind::DateMillis
+    );
+    assert_eq!(
+        effective_es_query_wm_kind("updated_at", EsWatermarkKind::DateMillis, true),
+        EsWatermarkKind::DateMillis
+    );
+    let eff_unconfirmed = effective_es_query_wm_kind("seq_id", EsWatermarkKind::DateMillis, false);
+    let q_unconfirmed = build_es_watermark_range_query(
+        "seq_id",
+        Some(&serde_json::json!(100)),
+        eff_unconfirmed,
+        0,
+        5,
+        1_700_000_000_000_000_000,
+    )
+    .unwrap();
+    assert!(q_unconfirmed["range"]["seq_id"].get("format").is_none());
+    assert!(q_unconfirmed["range"]["seq_id"].get("lte").is_none());
+
+    // E-4: introspect_schema iterates ALL backing indices & deduplicates; ensure_resource builds nested properties
+    let multi_idx_mapping = serde_json::json!({
+        "logs-000001": {
+            "mappings": {
+                "properties": {
+                    "host": { "type": "keyword" },
+                    "user": { "properties": { "name": { "type": "keyword" } } }
+                }
+            }
+        },
+        "logs-000002": {
+            "mappings": {
+                "properties": {
+                    "host": { "type": "keyword" },
+                    "latency_ms": { "type": "long" }
+                }
+            }
+        }
+    });
+    let cols = extract_es_mapping_columns(&multi_idx_mapping);
+    let col_names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(col_names.iter().filter(|&&n| n == "host").count(), 1);
+    assert!(col_names.contains(&"user.name"));
+    assert!(col_names.contains(&"latency_ms"));
+
+    let src_schema = TableSchema {
+        database: "app".into(),
+        table: "users".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("_id", "objectId"),
+            ColumnSchema::from_raw_type("user", "object"),
+            ColumnSchema::from_raw_type("user.name", "string"),
+            ColumnSchema::from_raw_type("user.profile", "object"),
+            ColumnSchema::from_raw_type("user.profile.city", "string"),
+            ColumnSchema::from_raw_type("meta", "object"),
+        ],
+        primary_keys: vec!["_id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("MONGODB".into()),
+    };
+    let opts = CreateTableOptions {
+        source_engine: EngineType::Mongodb,
+        target_engine: EngineType::Elasticsearch,
+        target_db: "_default".into(),
+        target_table: "users".into(),
+        case_strategy: rustcdc_protocol::CaseStrategy::KeepSource,
+        system_metadata: rustcdc_protocol::SystemMetadataConfig::default(),
+        doris_buckets: "AUTO".into(),
+        doris_replication_num: None,
+        sync_default_value: false,
+        timestamp_precision_override: None,
+        custom_primary_keys: vec![],
+        column_type_overrides: BTreeMap::new(),
+        excluded_columns: vec![],
+    };
+    let props = build_es_index_properties(&src_schema, &opts);
+    let props_val = JsonValue::Object(props);
+    assert!(props_val.get("_id").is_none());
+    assert!(props_val.get("user.name").is_none(), "dotted key must not be literal top-level property");
+    assert!(props_val.pointer("/user/type").is_none(), "parent object leaf must be skipped when children exist");
+    assert!(props_val.pointer("/user/properties/name/type").is_some());
+    assert!(props_val.pointer("/user/properties/profile/type").is_none());
+    assert!(props_val.pointer("/user/properties/profile/properties/city/type").is_some());
+    assert_eq!(props_val.pointer("/meta/type").and_then(|v| v.as_str()), Some("object"));
+
+    // E-5: build_es_doc_id uses row.get_path and rejects empty single-key values
+    let mut user_map = BTreeMap::new();
+    user_map.insert("id".into(), CellValue::String("u-42".into()));
+    let nested_row = RowRecord {
+        columns: vec!["user".into(), "empty_id".into()],
+        values: vec![CellValue::Map(user_map), CellValue::String(String::new())],
+    };
+    assert_eq!(
+        build_es_doc_id(&["user.id".into()], &nested_row).as_deref(),
+        Some("u-42")
+    );
+    assert_eq!(build_es_doc_id(&["empty_id".into()], &nested_row), None);
+
+    // E-8: EsSeenTracker::insert_protected evicts older buckets but NEVER silently evicts active last_wm bucket
+    let mut tracker = EsSeenTracker::new(2);
+    assert!(!tracker.insert_protected("old1".into(), 100, Some(200)));
+    assert!(!tracker.insert_protected("cur1".into(), 200, Some(200)));
+    // Adding cur2 evicts old1 (100 < 200) cleanly without overflow
+    assert!(!tracker.insert_protected("cur2".into(), 200, Some(200)));
+    assert!(!tracker.contains("old1", 100));
+    assert!(tracker.contains("cur1", 200));
+    assert!(tracker.contains("cur2", 200));
+    // Adding cur3 overflows the active 200 bucket: returns true and preserves cur1, cur2, cur3!
+    assert!(tracker.insert_protected("cur3".into(), 200, Some(200)));
+    assert!(tracker.contains("cur1", 200));
+    assert!(tracker.contains("cur2", 200));
+    assert!(tracker.contains("cur3", 200));
+    assert_eq!(tracker.bucket_len(200), 3);
+
+    // Without tie_breaker_field, overflow returns explicit FATAL_POLICY_ERROR guidance
+    let ov_err = handle_es_seen_bucket_overflow(
+        "orders",
+        "@timestamp",
+        Some(&serde_json::json!(200)),
+        3,
+        2,
+        false,
+    )
+    .unwrap_err();
+    assert!(ov_err.to_string().contains("FATAL_POLICY_ERROR"));
+    assert!(ov_err.to_string().contains("tie_breaker_field"));
+    // With tie_breaker_field (lookback mode), warns without fatal abort
+    assert!(handle_es_seen_bucket_overflow(
+        "orders",
+        "@timestamp",
+        Some(&serde_json::json!(200)),
+        3,
+        2,
+        true,
+    )
+    .is_ok());
 }

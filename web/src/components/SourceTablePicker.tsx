@@ -369,20 +369,20 @@ export const SourceTablePicker: React.FC<SourceTablePickerProps> = ({
     }
     let added = 0;
     let skippedDisabled = 0;
-    setSelectedTables((prev) => {
-      const next = [...prev];
-      for (const tbl of rawNames) {
-        if (isTableDisabled(dbVal, tbl)) {
-          skippedDisabled += 1;
-          continue;
-        }
-        if (!next.some((s) => s.database === dbVal && s.table === tbl)) {
-          next.push({ database: dbVal, table: tbl });
-          added += 1;
-        }
+    const next = [...selectedTables];
+    for (const tbl of rawNames) {
+      if (isTableDisabled(dbVal, tbl)) {
+        skippedDisabled += 1;
+        continue;
       }
-      return next;
-    });
+      if (!next.some((s) => s.database === dbVal && s.table === tbl)) {
+        next.push({ database: dbVal, table: tbl });
+        added += 1;
+      }
+    }
+    if (added > 0) {
+      setSelectedTables(next);
+    }
     setManualTableName("");
     if (added > 0) {
       message.success(

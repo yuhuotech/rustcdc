@@ -1,5 +1,13 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
-import { api, clearTokens, getAccessToken, getSavedProjectId, saveProjectId } from "../api/client";
+import {
+  api,
+  clearTokens,
+  getAccessToken,
+  getRefreshToken,
+  getSavedProjectId,
+  saveProjectId,
+  setOnUnauthorized,
+} from "../api/client";
 
 export interface ProjectSummary {
   id: number;
@@ -32,6 +40,8 @@ interface AuthContextValue {
   setCurrentProjectId: (pid: number) => void;
   refreshAuth: () => Promise<void>;
   logout: () => Promise<void>;
+  hasSystemPerm: (code: string) => boolean;
+  hasProjectPerm: (code: string, projectId?: number | null) => boolean;
 }
 
 const AuthContext = createContext<AuthContextValue>({
@@ -46,6 +56,8 @@ const AuthContext = createContext<AuthContextValue>({
   setCurrentProjectId: () => {},
   refreshAuth: async () => {},
   logout: async () => {},
+  hasSystemPerm: () => false,
+  hasProjectPerm: () => false,
 });
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -106,18 +118,48 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   useEffect(() => {
+    setOnUnauthorized(() => setUser(null));
+    return () => setOnUnauthorized(null);
+  }, []);
+
+  useEffect(() => {
     refreshAuth();
   }, [refreshAuth]);
 
   const logout = useCallback(async () => {
     try {
-      await api.post("/api/v1/auth/logout", {});
+      const rt = getRefreshToken();
+      await api.post("/api/v1/auth/logout", rt ? { refresh_token: rt } : null);
     } catch {
       // ignore
     }
     clearTokens();
     setUser(null);
   }, []);
+
+  const hasSystemPerm = useCallback(
+    (code: string) => {
+      if (!user) return false;
+      if (user.is_super_admin) return true;
+      const perms = user.system_permissions || [];
+      return perms.includes("*") || perms.includes(code);
+    },
+    [user],
+  );
+
+  const hasProjectPerm = useCallback(
+    (code: string, projectId?: number | null) => {
+      if (!user) return false;
+      if (hasSystemPerm(code)) return true;
+      const pid = projectId ?? currentProjectId;
+      if (!pid) return false;
+      const proj = (user.projects || []).find((p) => p.id === pid);
+      if (!proj) return false;
+      const perms = proj.permissions || [];
+      return perms.includes("*") || perms.includes(code);
+    },
+    [user, currentProjectId, hasSystemPerm],
+  );
 
   return (
     <AuthContext.Provider
@@ -133,6 +175,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setCurrentProjectId,
         refreshAuth,
         logout,
+        hasSystemPerm,
+        hasProjectPerm,
       }}
     >
       {children}

@@ -44,8 +44,10 @@ pub use lifecycle::{
 };
 pub(crate) use lifecycle::{
     can_retry_split, check_dirty_threshold, check_offline_lease_and_fencing,
-    is_transient_split_error, SharedCounters,
+    is_target_write_idempotent, is_transient_split_error, resolve_offline_read_columns,
+    AbortOnDropGuard, SharedCounters,
 };
+pub(crate) use pipeline::is_single_target_truncate_sql;
 pub use sink_helpers::{is_same_physical_instance, normalize_endpoint_host, validate_offline_safety};
 pub(crate) use sink_helpers::{
     build_doris_special_column_exprs, project_schema_for_field_mappings,

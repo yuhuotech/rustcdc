@@ -106,17 +106,224 @@ pub(crate) fn is_transient_split_error(err: &anyhow::Error) -> bool {
     false
 }
 
+/// Determines whether writing to `target_schema` under `write_mode` on `target_engine`
+/// is idempotent (safe for duplicate batch replay without duplicating rows).
+pub(crate) fn is_target_write_idempotent(
+    write_mode: rustcdc_protocol::WriteMode,
+    target_engine: EngineType,
+    target_schema: &TableSchema,
+) -> bool {
+    matches!(
+        write_mode,
+        rustcdc_protocol::WriteMode::Upsert | rustcdc_protocol::WriteMode::Replace
+    ) && !target_schema.primary_keys.is_empty()
+        && (target_engine != EngineType::Doris || target_schema.is_doris_unique())
+}
+
 /// Determines whether retrying a failed split is safe without introducing duplicate rows.
-/// Always safe if no batches were committed yet, or if the target write mode is idempotent (`Upsert`/`Replace`).
+/// Always safe if no batches were committed yet; once batches have been written, retry is
+/// ONLY safe when the target write mode and target schema are truly idempotent (ENG-13).
 pub(crate) fn can_retry_split(
     batches_written_in_attempt: u64,
     write_mode: rustcdc_protocol::WriteMode,
+    target_is_idempotent: bool,
 ) -> bool {
     batches_written_in_attempt == 0
-        || matches!(
-            write_mode,
-            rustcdc_protocol::WriteMode::Upsert | rustcdc_protocol::WriteMode::Replace
-        )
+        || (target_is_idempotent
+            && matches!(
+                write_mode,
+                rustcdc_protocol::WriteMode::Upsert | rustcdc_protocol::WriteMode::Replace
+            ))
+}
+
+/// Deterministic Doris Stream Load label per `(task_id, run_id, split_idx, batch_idx)` so
+/// ambiguous-timeout retries on the same split are deduplicated by Doris instead of duplicating rows.
+pub(crate) fn deterministic_offline_doris_label(
+    task_id: i64,
+    run_id: i64,
+    split_idx: usize,
+    batch_idx: u64,
+) -> String {
+    format!("xsync_off_{}_{}_s{}_b{}", task_id, run_id, split_idx, batch_idx)
+}
+
+/// Guard that aborts a spawned child task on drop unless disarmed via `into_inner()` before normal
+/// awaiting, preventing detached orphan writers when parent `JoinSet::abort_all()` fires (ENG-19).
+pub(crate) struct AbortOnDropGuard<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDropGuard<T> {
+    pub(crate) fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(crate) fn into_inner(mut self) -> tokio::task::JoinHandle<T> {
+        self.0
+            .take()
+            .expect("AbortOnDropGuard handle already taken")
+    }
+}
+
+impl<T> Drop for AbortOnDropGuard<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Computes source columns to project for an offline read, falling back to all source columns
+/// whenever `field_mappings` is empty, `row_filter` is configured, OR any mapping uses `template:`
+/// (in `constant_expr` or `transform`) so template placeholders `${col}` are always populated (ENG-20).
+/// Also extracts top-level root column names for nested JSON/document paths on non-ES sources.
+pub(crate) fn resolve_offline_read_columns(
+    src_schema: &TableSchema,
+    field_mappings: &[rustcdc_protocol::FieldMappingItem],
+    has_row_filter: bool,
+    source_engine: EngineType,
+) -> Vec<String> {
+    let has_template = field_mappings.iter().any(|m| {
+        m.constant_expr
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|e| e.starts_with("template:"))
+            || m.transform.as_deref().is_some_and(|tf| {
+                tf.trim_start().starts_with("template:") || tf.contains("template:")
+            })
+    });
+    if field_mappings.is_empty() || has_row_filter || has_template {
+        return src_schema.columns.iter().map(|c| c.name.clone()).collect();
+    }
+    let mut set = Vec::new();
+    for m in field_mappings {
+        if let Some(sc) = m
+            .source_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let is_nested_path = sc.contains('.') || sc.contains('[') || sc.starts_with('$');
+            let col_to_read = if is_nested_path && source_engine != EngineType::Elasticsearch {
+                rustcdc_protocol::extract_root_column_name(sc)
+            } else {
+                sc.strip_prefix("$.")
+                    .or_else(|| sc.strip_prefix('$'))
+                    .unwrap_or(sc)
+            };
+            if !col_to_read.is_empty()
+                && !set
+                    .iter()
+                    .any(|x: &String| x.eq_ignore_ascii_case(col_to_read))
+            {
+                set.push(col_to_read.to_string());
+            }
+        }
+    }
+    if set.is_empty() {
+        src_schema.columns.iter().map(|c| c.name.clone()).collect()
+    } else {
+        set
+    }
+}
+
+/// Decision for post-offline reconciliation (ENG-24).
+#[derive(Debug, Clone)]
+pub(crate) enum PostOfflineReconcilePlan {
+    Skip(&'static str),
+    Run(ReconcileTablePair),
+}
+
+pub(crate) fn build_post_offline_reconcile_plan(
+    config: &OfflineTaskConfig,
+    rendered_where: Option<&str>,
+    biz_date: &str,
+    scheduled_for: Option<&str>,
+    timezone: &str,
+    target_primary_keys: &[String],
+) -> PostOfflineReconcilePlan {
+    if config
+        .source
+        .custom_sql
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return PostOfflineReconcilePlan::Skip(
+            "源端使用了自定义查询 SQL (custom_sql)，跳过离线后置单表对账",
+        );
+    }
+    let is_sharded = match expand_db_table_patterns(&config.source.database, &config.source.table) {
+        Ok(pairs) => {
+            pairs.len() > 1
+                || pairs.first().is_some_and(|(d, t)| {
+                    d != &config.source.database || t != &config.source.table
+                })
+        }
+        Err(_) => {
+            config.source.database.contains(',')
+                || config.source.table.contains(',')
+                || config.source.database.contains('[')
+                || config.source.table.contains('[')
+        }
+    };
+    if is_sharded {
+        return PostOfflineReconcilePlan::Skip(
+            "源端使用了分库分表通配模式，跳过离线后置单表对账",
+        );
+    }
+
+    let rendered_row_filter = config
+        .source
+        .row_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|rf| {
+            render_schedule_macros_at_tz(
+                rf,
+                biz_date,
+                scheduled_for,
+                &config.schedule_params,
+                timezone,
+            )
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let combined_where = match (
+        rendered_where.map(str::trim).filter(|s| !s.is_empty()),
+        rendered_row_filter.as_deref(),
+    ) {
+        (Some(w), Some(rf)) => Some(format!("({}) AND ({})", w, rf)),
+        (Some(w), None) => Some(w.to_string()),
+        (None, Some(rf)) => Some(rf.to_string()),
+        (None, None) => None,
+    };
+
+    // Only apply source WHERE clause to target if table was not truncated and mappings did not rename columns
+    // (constant_expr columns with empty/None source_column do not rename existing source columns).
+    let mappings_preserve_names = config.field_mappings.is_empty()
+        || config.field_mappings.iter().all(|m| {
+            !m.source_column
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|sc| !sc.eq_ignore_ascii_case(&m.target_column))
+        });
+
+    PostOfflineReconcilePlan::Run(ReconcileTablePair {
+        source_db: config.source.database.clone(),
+        source_table: config.source.table.clone(),
+        target_db: config.target.database.clone(),
+        target_table: config.target.table.clone(),
+        where_clause: combined_where.clone(),
+        target_where_clause: if config.target.truncate_before_write || !mappings_preserve_names {
+            None
+        } else {
+            combined_where
+        },
+        primary_keys: target_primary_keys.to_vec(),
+        mode_override: None,
+    })
 }
 
 #[derive(Clone)]
@@ -157,7 +364,6 @@ pub(crate) struct SharedCounters {
     pub(crate) wait_reader_ms: Arc<AtomicU64>,
     pub(crate) wait_writer_ms: Arc<AtomicU64>,
     pub(crate) split_retries: Arc<AtomicU64>,
-    pub(super) seq: Arc<AtomicU64>,
     last_logged_rows: Arc<AtomicU64>,
     throughput: Arc<std::sync::Mutex<ThroughputWindow>>,
     started_at: std::time::Instant,
@@ -179,7 +385,6 @@ impl SharedCounters {
             wait_reader_ms: Arc::new(AtomicU64::new(0)),
             wait_writer_ms: Arc::new(AtomicU64::new(0)),
             split_retries: Arc::new(AtomicU64::new(0)),
-            seq: Arc::new(AtomicU64::new(0)),
             last_logged_rows: Arc::new(AtomicU64::new(0)),
             throughput: Arc::new(std::sync::Mutex::new(ThroughputWindow::new(60))),
             started_at: std::time::Instant::now(),
@@ -867,73 +1072,67 @@ pub async fn run_offline_task_with_wal(
 
     // 8. Post-success reconciliation (WeData behavior: runs only on success, never fails sync status)
     if config.reconcile.enabled {
-        // Only apply source WHERE clause to target if table was not truncated and mappings did not rename columns
-        // (constant_expr columns with empty/None source_column do not rename existing source columns).
-        let mappings_preserve_names = config.field_mappings.is_empty()
-            || config.field_mappings.iter().all(|m| {
-                !m.source_column
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|sc| !sc.eq_ignore_ascii_case(&m.target_column))
-            });
-        let pair = ReconcileTablePair {
-            source_db: config.source.database.clone(),
-            source_table: config.source.table.clone(),
-            target_db: config.target.database.clone(),
-            target_table: config.target.table.clone(),
-            where_clause: rendered_where.clone(),
-            target_where_clause: if config.target.truncate_before_write || !mappings_preserve_names {
-                None
-            } else {
-                rendered_where.clone()
-            },
-            primary_keys: target_schema.primary_keys.clone(),
-            mode_override: None,
-        };
-        match run_reconciliation_full_with_tz(
-            None,
-            task_id,
-            Some(run_id),
-            "post_offline_run",
-            config.reconcile.mode,
-            2,
-            0,
-            source_ds,
-            target_ds,
-            &[pair],
-            &adv_all,
+        match build_post_offline_reconcile_plan(
+            config,
+            rendered_where.as_deref(),
+            biz_date,
+            scheduled_for,
             &timezone,
-        )
-        .await
-        {
-            Ok(rep) => {
+            &target_schema.primary_keys,
+        ) {
+            PostOfflineReconcilePlan::Skip(reason) => {
+                info!("Post-offline reconciliation skipped task={} run={}: {}", task_id, run_id, reason);
                 if let Some(cp) = control_plane {
-                    cp.report_log_line(
-                        task_id,
-                        run_id,
-                        fencing_token,
-                        if rep.diff_tables > 0 { "WARN" } else { "INFO" },
-                        format!(
-                            "离线对账完成: status={}, matched={}/{}",
-                            rep.status, rep.matched_tables, rep.total_tables
-                        ),
-                    )
-                    .await;
-                    let _ = cp.report_reconcile(&rep).await;
+                    cp.report_log_line(task_id, run_id, fencing_token, "INFO", reason)
+                        .await;
                 }
             }
-            Err(e) => {
-                warn!("Post-offline reconciliation failed (non-fatal): {}", e);
-                if let Some(cp) = control_plane {
-                    cp.report_log_line(
-                        task_id,
-                        run_id,
-                        fencing_token,
-                        "WARN",
-                        format!("离线后置对账异常(不影响任务成功状态): {}", e),
-                    )
-                    .await;
+            PostOfflineReconcilePlan::Run(pair) => {
+                match run_reconciliation_full_with_tz(
+                    None,
+                    task_id,
+                    Some(run_id),
+                    "post_offline_run",
+                    config.reconcile.mode,
+                    2,
+                    0,
+                    source_ds,
+                    target_ds,
+                    &[pair],
+                    &adv_all,
+                    &timezone,
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        if let Some(cp) = control_plane {
+                            cp.report_log_line(
+                                task_id,
+                                run_id,
+                                fencing_token,
+                                if rep.diff_tables > 0 { "WARN" } else { "INFO" },
+                                format!(
+                                    "离线对账完成: status={}, matched={}/{}",
+                                    rep.status, rep.matched_tables, rep.total_tables
+                                ),
+                            )
+                            .await;
+                            let _ = cp.report_reconcile(&rep).await;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Post-offline reconciliation failed (non-fatal): {}", e);
+                        if let Some(cp) = control_plane {
+                            cp.report_log_line(
+                                task_id,
+                                run_id,
+                                fencing_token,
+                                "WARN",
+                                format!("离线后置对账异常(不影响任务成功状态): {}", e),
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
         }

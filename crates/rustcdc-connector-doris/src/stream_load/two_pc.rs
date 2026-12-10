@@ -157,7 +157,26 @@ impl DorisStreamLoader {
             };
 
             let status_code = final_resp.status();
-            let text = final_resp.text().await.unwrap_or_default();
+            let text = match final_resp.text().await {
+                Ok(t) => t,
+                Err(e) if attempt < max_attempts => {
+                    warn!(
+                        "Doris 2PC {} response read error for {}={} (http={}, attempt {}/{}): {}; retrying in {}s",
+                        op, id_header_name, id_header_val, status_code, attempt, max_attempts, e, backoff_secs
+                    );
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(10);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Doris 2PC {} response read failed for {}={} (http={})",
+                            op, id_header_name, id_header_val, status_code
+                        )
+                    });
+                }
+            };
             if status_code.is_server_error() && attempt < max_attempts {
                 warn!(
                     "Doris 2PC {} HTTP {} for {}={} (attempt {}/{}), retrying in {}s",
@@ -232,7 +251,9 @@ pub(super) fn parse_2pc_response(text: &str, status_code: u16, txn_id: i64, op: 
             return Ok(());
         }
     }
-    if text.contains("\"status\":\"Success\"") || text.contains("\"Status\":\"Success\"") {
+    if (200..300).contains(&status_code)
+        && (text.contains("\"status\":\"Success\"") || text.contains("\"Status\":\"Success\""))
+    {
         return Ok(());
     }
     Err(anyhow!(

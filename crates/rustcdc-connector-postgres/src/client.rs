@@ -95,13 +95,13 @@ impl PostgresConnector {
     pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
         Ok(Self {
             ds: ds.clone(),
-            timeout: Duration::from_secs(adv.query_timeout_secs.clamp(10, 300)),
+            timeout: Duration::from_secs(adv.query_timeout_secs.clamp(10, 3600)),
             write_client_pool: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
     pub(crate) async fn apply_statement_timeout(&self, client: &Client) -> Result<()> {
-        let stmt_timeout_ms = self.timeout.as_millis().clamp(1_000, 300_000);
+        let stmt_timeout_ms = self.timeout.as_millis().clamp(1_000, 3_600_000);
         tokio::time::timeout(
             self.timeout,
             client.batch_execute(&format!("SET statement_timeout = '{}ms'", stmt_timeout_ms)),
@@ -225,14 +225,21 @@ impl PostgresConnector {
         let (use_tls, verify_cert) = resolve_pg_tls_mode(&self.ds);
         if use_tls {
             cfg.ssl_mode(SslMode::Require);
+            #[allow(deprecated)] // Workspace Cargo.toml explicitly enables rustls `ring`.
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+            let builder = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow!("PostgreSQL TLS config error: {}", e))?;
             let tls_cfg = if verify_cert {
                 let mut roots = rustls::RootCertStore::empty();
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                rustls::ClientConfig::builder()
+                builder
                     .with_root_certificates(roots)
                     .with_no_client_auth()
             } else {
-                rustls::ClientConfig::builder()
+                builder
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(PgNoCertVerifier))
                     .with_no_client_auth()

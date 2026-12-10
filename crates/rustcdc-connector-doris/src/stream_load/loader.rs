@@ -5,7 +5,7 @@ use super::url_label::{
     build_probe_label, build_retry_label, redact_url_credentials, rewrite_be_url_with_base,
     sanitize_doris_label, truncate_chars,
 };
-use super::encoding::unescape_doris_delimiter;
+use super::encoding::{format_doris_delimiter_header, unescape_doris_delimiter};
 use super::{validate_partial_columns_homogeneous_refs, DorisStreamLoader};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -15,6 +15,32 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, warn};
 use rustcdc_protocol::{CellValue, WriteMode};
+
+fn probe_response_has_unexpected_2pc(probe_text: &str, parsed: &StreamLoadResponse) -> bool {
+    if parsed
+        .existing_job_status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("PRECOMMITTED"))
+    {
+        return true;
+    }
+    if parsed.message.to_ascii_lowercase().contains("precommit") {
+        return true;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(probe_text) {
+        if let Some(tpc) = v
+            .get("TwoPhaseCommit")
+            .or_else(|| v.get("two_phase_commit"))
+        {
+            if tpc.as_bool() == Some(true)
+                || tpc.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub(super) fn is_confirmed_direct_be_probe_response(parsed: &StreamLoadResponse) -> bool {
     parsed.status.eq_ignore_ascii_case("Success")
@@ -105,6 +131,15 @@ pub(super) fn classify_doris_retry(
         }
         return RetryAction::None;
     }
+    // D-2: Uncertain outcome errors MUST retry with the SAME label so Doris label idempotency
+    // prevents duplicate commits if the prior attempt actually succeeded on the server.
+    if lower_msg.contains("service unavailable")
+        || lower_msg.contains("connection reset")
+        || lower_msg.contains("broken pipe")
+        || lower_msg.contains("timed out")
+    {
+        return RetryAction::SameLabel;
+    }
     if lower_msg.contains("too many versions")
         || lower_msg.contains("-235")
         || lower_msg.contains("too many tablet versions")
@@ -112,10 +147,6 @@ pub(super) fn classify_doris_retry(
         || lower_msg.contains("memory limit exceeded")
         || lower_msg.contains("execute again after enough memory")
         || lower_msg.contains("process has no memory available")
-        || lower_msg.contains("service unavailable")
-        || lower_msg.contains("connection reset")
-        || lower_msg.contains("broken pipe")
-        || lower_msg.contains("timed out")
     {
         return RetryAction::FreshLabel;
     }
@@ -137,6 +168,8 @@ const RESERVED_STREAM_LOAD_HEADERS: &[&str] = &[
     "column_separator",
     "line_delimiter",
     "row_delimiter",
+    "enclose",
+    "escape",
     "compress_type",
     "two_phase_commit",
     "columns",
@@ -377,17 +410,22 @@ impl DorisStreamLoader {
             .sum();
         let use_gzip = rows.len() >= 100 || est_bytes >= 64 * 1024;
 
-        let use_csv = self
-            .extra_props
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("format"))
-            .map(|(_, v)| v.trim().eq_ignore_ascii_case("csv"))
-            .unwrap_or(false);
+        // D-5: COPY INTO always declares `'file.type' = 'json'`; force JSON encoding whenever
+        // COPY INTO is active so payload format never mismatches `file.type`.
+        let use_copy_into_path = self.use_copy_into && !two_phase_commit;
+        let use_csv = !use_copy_into_path
+            && self
+                .extra_props
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("format"))
+                .map(|(_, v)| v.trim().eq_ignore_ascii_case("csv"))
+                .unwrap_or(false);
+        // D-4: Never `.trim()` delimiter strings so raw `"\t"`, `" "`, `"\n"` are preserved.
         let csv_col_sep_raw = self
             .extra_props
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("column_separator"))
-            .map(|(_, v)| v.trim().to_string())
+            .map(|(_, v)| v.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "\\x01".to_string());
         let csv_row_delim_raw = self
@@ -396,7 +434,7 @@ impl DorisStreamLoader {
             .find(|(k, _)| {
                 k.eq_ignore_ascii_case("line_delimiter") || k.eq_ignore_ascii_case("row_delimiter")
             })
-            .map(|(_, v)| v.trim().to_string())
+            .map(|(_, v)| v.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "\\x02".to_string());
 
@@ -463,7 +501,7 @@ impl DorisStreamLoader {
         )?;
 
         let base_label = sanitize_doris_label(label);
-        if self.use_copy_into && !two_phase_commit {
+        if use_copy_into_path {
             return self
                 .execute_copy_into(
                     database,
@@ -485,17 +523,23 @@ impl DorisStreamLoader {
             headers.insert("label", HeaderValue::from_str(&base_label)?);
         }
         if use_csv {
+            let col_sep_hdr = format_doris_delimiter_header(&csv_col_sep_raw);
+            let row_delim_hdr = format_doris_delimiter_header(&csv_row_delim_raw);
             headers.insert("format", HeaderValue::from_static("csv"));
             headers.insert(
                 "column_separator",
-                HeaderValue::from_bytes(csv_col_sep_raw.as_bytes())
-                    .with_context(|| format!("invalid Doris CSV column_separator: {}", csv_col_sep_raw))?,
+                HeaderValue::from_bytes(col_sep_hdr.as_bytes()).with_context(|| {
+                    format!("invalid Doris CSV column_separator: {}", col_sep_hdr)
+                })?,
             );
             headers.insert(
                 "line_delimiter",
-                HeaderValue::from_bytes(csv_row_delim_raw.as_bytes())
-                    .with_context(|| format!("invalid Doris CSV line_delimiter: {}", csv_row_delim_raw))?,
+                HeaderValue::from_bytes(row_delim_hdr.as_bytes()).with_context(|| {
+                    format!("invalid Doris CSV line_delimiter: {}", row_delim_hdr)
+                })?,
             );
+            headers.insert("enclose", HeaderValue::from_static("\""));
+            headers.insert("escape", HeaderValue::from_static("\\"));
         } else {
             headers.insert("format", HeaderValue::from_static("json"));
             headers.insert("read_json_by_line", HeaderValue::from_static("true"));
@@ -699,6 +743,9 @@ impl DorisStreamLoader {
                 // can never mistake a finished 0-row probe for a committed business batch (P0-7).
                 let probe_label = build_probe_label(&attempt_label);
                 let mut probe_headers = attempt_headers.clone();
+                // D-1: Strip `two_phase_commit` from the empty FE redirect probe so a direct BE or
+                // proxy never opens an orphaned PRECOMMITTED transaction on the probe label.
+                probe_headers.remove("two_phase_commit");
                 if !group_commit_enabled {
                     probe_headers.insert("label", HeaderValue::from_str(&probe_label)?);
                 }
@@ -780,8 +827,26 @@ impl DorisStreamLoader {
                     // with a direct BE/proxy endpoint.
                     let probe_status = first_resp.status();
                     let probe_text = first_resp.text().await.unwrap_or_default();
-                    let confirmed_direct = serde_json::from_str::<StreamLoadResponse>(&probe_text)
-                        .ok()
+                    let probe_parsed = serde_json::from_str::<StreamLoadResponse>(&probe_text).ok();
+                    // D-1: Best-effort abort if a direct BE / proxy ever unexpectedly returned a
+                    // 2PC PRECOMMITTED transaction on the empty redirect probe.
+                    if let Some(ref pp) = probe_parsed {
+                        if probe_response_has_unexpected_2pc(&probe_text, pp) {
+                            if pp.txn_id > 0 {
+                                let _ = self.finish_2pc(database, pp.txn_id, false).await;
+                            } else if !group_commit_enabled {
+                                let lbl = if !pp.label.is_empty() {
+                                    pp.label.as_str()
+                                } else {
+                                    probe_label.as_str()
+                                };
+                                let _ = self
+                                    .finish_2pc_by_label_for_table(database, table, lbl, false)
+                                    .await;
+                            }
+                        }
+                    }
+                    let confirmed_direct = probe_parsed
                         .as_ref()
                         .is_some_and(is_confirmed_direct_be_probe_response);
                     if confirmed_direct {
@@ -984,7 +1049,7 @@ impl DorisStreamLoader {
         body: Bytes,
         bytes_sent: u64,
         use_gzip: bool,
-        _deadline_at: Option<tokio::time::Instant>,
+        deadline_at: Option<tokio::time::Instant>,
     ) -> Result<StreamLoadOutcome> {
         let upload_url = self.build_root_url(&["copy", "upload"])?;
         let commit_url = self.build_root_url(&["copy", "query"])?;
@@ -995,6 +1060,13 @@ impl DorisStreamLoader {
         };
 
         // Step 1: Request 307 pre-signed stage upload redirect from FE
+        let step1_timeout = compute_remaining_deadline_secs(
+            deadline_at,
+            self.timeout_secs,
+            database,
+            table,
+            label,
+        )?;
         let mut stage_headers = HeaderMap::new();
         stage_headers.insert(AUTHORIZATION, self.auth_header_value());
         stage_headers.insert("fileName", HeaderValue::from_str(&file_name)?);
@@ -1002,6 +1074,7 @@ impl DorisStreamLoader {
             .http
             .put(&upload_url)
             .headers(stage_headers)
+            .timeout(Duration::from_secs(step1_timeout))
             .send()
             .await
             .with_context(|| format!("Doris COPY INTO /copy/upload failed ({})", upload_url))?;
@@ -1012,16 +1085,12 @@ impl DorisStreamLoader {
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| anyhow!("Doris COPY INTO 307 redirect missing Location header"))?;
-            if self.redirect_host_override.is_some() {
-                rewrite_be_url_with_base(
-                    loc,
-                    Some(&upload_url),
-                    &self.ds.host,
-                    self.redirect_host_override.as_deref(),
-                )?
-            } else {
-                loc.to_string()
-            }
+            rewrite_be_url_with_base(
+                loc,
+                Some(&upload_url),
+                &self.ds.host,
+                self.redirect_host_override.as_deref(),
+            )?
         } else {
             let txt = stage_resp.text().await.unwrap_or_default();
             return Err(anyhow!(
@@ -1032,9 +1101,17 @@ impl DorisStreamLoader {
         };
 
         // Step 2: Upload serialized batch payload directly to the redirected stage URL
+        let step2_timeout = compute_remaining_deadline_secs(
+            deadline_at,
+            self.timeout_secs,
+            database,
+            table,
+            label,
+        )?;
         let put_resp = self
             .http
             .put(&target_put_url)
+            .timeout(Duration::from_secs(step2_timeout))
             .body(body)
             .send()
             .await
@@ -1085,9 +1162,17 @@ impl DorisStreamLoader {
             props.join(", ")
         );
         let commit_payload = serde_json::json!({ "sql": copy_sql });
+        let step3_timeout = compute_remaining_deadline_secs(
+            deadline_at,
+            self.timeout_secs,
+            database,
+            table,
+            label,
+        )?;
         let commit_resp = self
             .http
             .post(&commit_url)
+            .timeout(Duration::from_secs(step3_timeout))
             .header(AUTHORIZATION, self.auth_header_value())
             .json(&commit_payload)
             .send()

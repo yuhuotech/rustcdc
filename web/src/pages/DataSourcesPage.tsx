@@ -134,6 +134,36 @@ const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
   redis: ["db", "data_structure", "key_template", "ttl_secs"],
 };
 
+const ENGINE_DEFAULT_FIELDS: Record<string, Record<string, any>> = {
+  mysql: { ex_charset: "utf8mb4" },
+  doris: { http_port: 8030, ex_dialect: "doris", ex_stream_load_format: "json" },
+  postgres: { ex_cdc_mode: "pgoutput" },
+  kingbase: { ex_cdc_mode: "pgoutput", ex_replication_plugin: "syslogical_output" },
+  oceanbase: { ex_charset: "utf8mb4" },
+  sqlserver: {
+    ex_cdc_mode: "cdc",
+    ex_encrypt: "optional",
+    ex_trust_server_certificate: true,
+  },
+  clickhouse: { protocol: "http", ex_table_engine: "ReplacingMergeTree", ex_compress: true },
+  hdfs: {
+    protocol: "http",
+    ex_base_path: "/user/hive/warehouse",
+    ex_file_format: "parquet",
+    ex_hive_style: true,
+    ex_parse_hive_partitions: true,
+    ex_auth_mode: "simple",
+  },
+  snowflake: { ex_schema: "PUBLIC", ex_token_type: "PROGRAMMATIC_ACCESS_TOKEN" },
+  elasticsearch: { protocol: "http" },
+  kafka: { ex_codec: "json" },
+  mongodb: { ex_auth_source: "admin" },
+  cos: { ex_format: "parquet" },
+  file: { protocol: "local", ex_base_path: "/data/exports", ex_file_format: "csv" },
+  stream: { ex_row_count: 1000, ex_seed: 42, ex_print_sample_rows: 10 },
+  redis: { ex_db: 0, ex_data_structure: "hash", ex_key_template: "{table}:{id}", ex_ttl_secs: 0 },
+};
+
 function buildExtraConfigFromForm(engine: string, vals: any, baseExtra: Record<string, any>) {
   const out: Record<string, any> = { ...baseExtra };
   const keys = MANAGED_EXTRA_KEYS[engine] || [];
@@ -149,7 +179,8 @@ function buildExtraConfigFromForm(engine: string, vals: any, baseExtra: Record<s
 }
 
 export const DataSourcesPage: React.FC = () => {
-  const { currentProjectId } = useAuth();
+  const { currentProjectId, hasProjectPerm } = useAuth();
+  const canWriteDs = hasProjectPerm("datasource:write");
   const { notifyDataChanged } = useTabs();
   const { t } = useI18n();
   const { message, modal } = AntdApp.useApp();
@@ -158,6 +189,8 @@ export const DataSourcesPage: React.FC = () => {
   const [engineFilter, setEngineFilter] = useState<string>("");
   const [roleFilter, setRoleFilter] = useState<string>("");
   const [keyword, setKeyword] = useState("");
+  const [debouncedKeyword, setDebouncedKeyword] = useState("");
+  const loadSeqRef = useRef(0);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<any | null>(null);
   const [saving, setSaving] = useState(false);
@@ -188,6 +221,7 @@ export const DataSourcesPage: React.FC = () => {
   const [nodeTesting, setNodeTesting] = useState(false);
   const [nodeCmdResult, setNodeCmdResult] = useState<any | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const pollGenRef = useRef(0);
 
   // Batch Import / Export Modals
   const [importOpen, setImportOpen] = useState(false);
@@ -195,6 +229,7 @@ export const DataSourcesPage: React.FC = () => {
   const [importing, setImporting] = useState(false);
 
   const stopPolling = () => {
+    pollGenRef.current += 1;
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -205,24 +240,36 @@ export const DataSourcesPage: React.FC = () => {
     return () => stopPolling();
   }, []);
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(keyword);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+
   const load = useCallback(async () => {
     if (!currentProjectId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const qs = new URLSearchParams();
       if (engineFilter) qs.set("engine_type", engineFilter);
       if (roleFilter) qs.set("allowed_role", roleFilter);
-      if (keyword) qs.set("keyword", keyword);
+      if (debouncedKeyword) qs.set("keyword", debouncedKeyword);
       const res = await api.get(
         `/api/v1/projects/${currentProjectId}/data-sources?${qs.toString()}`,
       );
+      if (seq !== loadSeqRef.current) return;
       setItems(res.items || []);
     } catch (e: any) {
+      if (seq !== loadSeqRef.current) return;
       message.error(e.message || "加载数据源失败");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [currentProjectId, engineFilter, roleFilter, keyword, message]);
+  }, [currentProjectId, engineFilter, roleFilter, debouncedKeyword, message]);
 
   useEffect(() => {
     load();
@@ -237,29 +284,7 @@ export const DataSourcesPage: React.FC = () => {
       allowed_role: "both",
       port: 3306,
       verify_ssl: false,
-      ex_charset: "utf8mb4",
-      ex_dialect: "doris",
-      ex_cdc_mode: "pgoutput",
-      ex_replication_plugin: "syslogical_output",
-      ex_encrypt: "optional",
-      ex_trust_server_certificate: true,
-      ex_stream_load_format: "json",
-      ex_codec: "json",
-      ex_auth_source: "admin",
-      ex_format: "parquet",
-      ex_db: 0,
-      ex_data_structure: "hash",
-      ex_key_template: "{table}:{id}",
-      ex_ttl_secs: 0,
-      ex_table_engine: "ReplacingMergeTree",
-      ex_compress: true,
-      ex_base_path: "/user/hive/warehouse",
-      ex_file_format: "parquet",
-      ex_hive_style: true,
-      ex_parse_hive_partitions: true,
-      ex_auth_mode: "simple",
-      ex_schema: "PUBLIC",
-      ex_token_type: "PROGRAMMATIC_ACCESS_TOKEN",
+      ...ENGINE_DEFAULT_FIELDS.mysql,
       extra_config_text: "{}",
     });
     setModalOpen(true);
@@ -282,6 +307,7 @@ export const DataSourcesPage: React.FC = () => {
     }
     form.setFieldsValue({
       ...rec,
+      password: "",
       ...structuredFields,
       extra_config_text: JSON.stringify(customExtra, null, 2),
     });
@@ -290,10 +316,16 @@ export const DataSourcesPage: React.FC = () => {
 
   const handleSave = async () => {
     if (!currentProjectId) return;
-    const vals = await form.validateFields();
-    let baseExtra: Record<string, any> = {};
+    let vals: any;
     try {
-      baseExtra = vals.extra_config_text?.trim() ? JSON.parse(vals.extra_config_text) : {};
+      vals = await form.validateFields();
+    } catch {
+      return;
+    }
+    let baseExtra: Record<string, any> = {};
+    const rawExtraText = vals.extra_config_text ?? form.getFieldValue("extra_config_text");
+    try {
+      baseExtra = rawExtraText?.trim() ? JSON.parse(rawExtraText) : {};
     } catch {
       message.error("自定义扩展 JSON 格式非法");
       return;
@@ -310,7 +342,10 @@ export const DataSourcesPage: React.FC = () => {
       http_port: vals.http_port || null,
       database_name: vals.database_name || "",
       username: vals.username || "",
-      password: vals.password,
+      password:
+        editing && (!vals.password || vals.password === "********")
+          ? undefined
+          : vals.password,
       verify_ssl: Boolean(vals.verify_ssl),
       extra_config,
       description: vals.description || null,
@@ -390,18 +425,22 @@ export const DataSourcesPage: React.FC = () => {
       return;
     }
     stopPolling();
+    const gen = pollGenRef.current;
     setNodeTesting(true);
     setNodeCmdResult({ status: "pending", message: "正在下发跨节点测通指令..." });
     try {
       const res = await api.post(`/api/v1/nodes/${selectedNodeId}/test-datasource`, {
         data_source_id: nodeTestDs.id,
       });
+      if (gen !== pollGenRef.current) return;
       const cmdId = res.command_id;
       let attempts = 0;
       const poll = async () => {
+        if (gen !== pollGenRef.current) return;
         attempts += 1;
         try {
           const st = await api.get(`/api/v1/commands/${cmdId}`);
+          if (gen !== pollGenRef.current) return;
           setNodeCmdResult(st);
           if (st.status === "done" || st.status === "failed") {
             setNodeTesting(false);
@@ -418,12 +457,14 @@ export const DataSourcesPage: React.FC = () => {
           }
           pollTimerRef.current = window.setTimeout(poll, 1000);
         } catch (err: any) {
+          if (gen !== pollGenRef.current) return;
           setNodeTesting(false);
           setNodeCmdResult({ status: "failed", message: err.message || "查询指令结果失败" });
         }
       };
       pollTimerRef.current = window.setTimeout(poll, 600);
     } catch (e: any) {
+      if (gen !== pollGenRef.current) return;
       setNodeTesting(false);
       setNodeCmdResult({ status: "failed", message: e.message || "下发指令失败" });
     }
@@ -1461,7 +1502,10 @@ export const DataSourcesPage: React.FC = () => {
               style={{ width: 230 }}
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
-              onSearch={load}
+              onSearch={(val) => {
+                setKeyword(val);
+                setDebouncedKeyword(val);
+              }}
               allowClear
             />
             <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
@@ -1475,10 +1519,10 @@ export const DataSourcesPage: React.FC = () => {
             <Button icon={<DownloadOutlined />} onClick={handleExportAll}>
               {t("datasources.exportTemplate")}
             </Button>
-            <Button icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>
+            <Button icon={<UploadOutlined />} disabled={!canWriteDs} onClick={() => setImportOpen(true)}>
               {t("datasources.batchImport")}
             </Button>
-            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+            <Button type="primary" icon={<PlusOutlined />} disabled={!canWriteDs} onClick={openCreate}>
               {t("datasources.createBtn")}
             </Button>
           </Space>
@@ -1565,7 +1609,7 @@ export const DataSourcesPage: React.FC = () => {
                     {t("datasources.catalogBtn")}
                   </Button>
                   <Divider type="vertical" style={{ margin: "0 2px" }} />
-                  <Button type="link" size="small" onClick={() => openEdit(r)}>
+                  <Button type="link" size="small" disabled={!canWriteDs} onClick={() => openEdit(r)}>
                     {t("common.edit")}
                   </Button>
                   <Divider type="vertical" style={{ margin: "0 2px" }} />
@@ -1577,6 +1621,7 @@ export const DataSourcesPage: React.FC = () => {
                           key: "clone",
                           icon: <CopyOutlined />,
                           label: "一键克隆",
+                          disabled: !canWriteDs,
                           onClick: () => handleClone(r),
                         },
                         {
@@ -1597,6 +1642,7 @@ export const DataSourcesPage: React.FC = () => {
                           icon: <DeleteOutlined />,
                           label: t("datasources.deleteItem"),
                           danger: true,
+                          disabled: !canWriteDs,
                           onClick: () => {
                             modal.confirm({
                               title: t("datasources.deleteConfirmTitle", { name: r.name }),
@@ -1655,8 +1701,12 @@ export const DataSourcesPage: React.FC = () => {
                     onChange={(val) => {
                       const opt = ENGINE_OPTIONS.find((o) => o.value === val);
                       if (opt && !editing) {
-                        form.setFieldValue("port", opt.defaultPort);
-                        if (val === "doris") form.setFieldValue("http_port", 8030);
+                        form.setFieldsValue({
+                          port: opt.defaultPort,
+                          http_port: undefined,
+                          protocol: undefined,
+                          ...(ENGINE_DEFAULT_FIELDS[val] || {}),
+                        });
                       }
                     }}
                   />
@@ -1688,7 +1738,7 @@ export const DataSourcesPage: React.FC = () => {
               </Col>
               <Col span={selectedEngine === "doris" ? 6 : 8}>
                 <Form.Item name="port" label="端口" rules={[{ required: true, message: "必填" }]}>
-                  <InputNumber min={1} max={65535} style={{ width: "100%" }} />
+                  <InputNumber min={selectedEngine === "stream" ? 0 : 1} max={65535} style={{ width: "100%" }} />
                 </Form.Item>
               </Col>
               {selectedEngine === "doris" && (
@@ -1747,6 +1797,7 @@ export const DataSourcesPage: React.FC = () => {
             items={[
               {
                 key: "raw_extra",
+                forceRender: true,
                 label: "高级自定义扩展参数 (JSON)",
                 children: (
                   <Form.Item name="extra_config_text" style={{ marginBottom: 0 }}>

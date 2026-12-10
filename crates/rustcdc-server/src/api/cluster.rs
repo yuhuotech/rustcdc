@@ -1,4 +1,6 @@
-use crate::api::middleware::{extract_client_ip, require_system_perm};
+use crate::api::middleware::{
+    extract_client_ip, require_cluster_read_perm, require_resource_perm, require_system_perm,
+};
 use crate::crypto::CryptoService;
 use crate::db::{now_iso, DbRow};
 use crate::domain::rbac::AuthUser;
@@ -35,12 +37,26 @@ pub fn router() -> Router<AppState> {
 
 async fn list_resource_groups(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> ApiResult<Json<Value>> {
-    let rows = state
-        .db
-        .fetch_all("SELECT * FROM resource_groups ORDER BY id ASC", vec![])
-        .await?;
+    require_cluster_read_perm(&state.db, &user).await?;
+    let rows = if user.has_system_perm("cluster:read") {
+        state
+            .db
+            .fetch_all("SELECT * FROM resource_groups ORDER BY id ASC", vec![])
+            .await?
+    } else {
+        state
+            .db
+            .fetch_all(
+                "SELECT * FROM resource_groups \
+                 WHERE project_id IS NULL \
+                    OR project_id IN (SELECT project_id FROM project_members WHERE user_id = ?) \
+                 ORDER BY id ASC",
+                vec![user.id.into()],
+            )
+            .await?
+    };
     let mut items = Vec::with_capacity(rows.len());
     for r in rows {
         let rg_id = r.get_i64("id")?;
@@ -192,7 +208,8 @@ fn serialize_node(r: &DbRow) -> Value {
     })
 }
 
-async fn list_nodes(State(state): State<AppState>, _user: AuthUser) -> ApiResult<Json<Value>> {
+async fn list_nodes(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
+    require_cluster_read_perm(&state.db, &user).await?;
     let rows = state
         .db
         .fetch_all("SELECT * FROM agent_nodes ORDER BY id ASC", vec![])
@@ -417,6 +434,30 @@ async fn node_test_datasource(
     Path(node_id): Path<i64>,
     Json(body): Json<NodeTestDsIn>,
 ) -> ApiResult<Json<Value>> {
+    state
+        .db
+        .fetch_optional("SELECT id FROM agent_nodes WHERE id = ?", vec![node_id.into()])
+        .await?
+        .ok_or_else(|| ApiError::not_found("节点不存在"))?;
+    let ds_row = state
+        .db
+        .fetch_optional(
+            "SELECT project_id FROM data_sources WHERE id = ?",
+            vec![body.data_source_id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("数据源不存在"))?;
+    let ds_pid = ds_row.get_i64("project_id")?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        ds_pid,
+        "datasource",
+        body.data_source_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let cmd_id = enqueue_command(
         &state.db,
         node_id,
@@ -432,7 +473,7 @@ async fn node_test_datasource(
 
 async fn get_command_status(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let row = state
@@ -440,6 +481,55 @@ async fn get_command_status(
         .fetch_optional("SELECT * FROM agent_commands WHERE id = ?", vec![id.into()])
         .await?
         .ok_or_else(|| ApiError::not_found("指令不存在"))?;
+
+    if let Some(task_id) = row.get_opt_i64("task_id")? {
+        if let Some(trow) = state
+            .db
+            .fetch_optional(
+                "SELECT project_id FROM sync_tasks WHERE id = ?",
+                vec![task_id.into()],
+            )
+            .await?
+        {
+            let task_pid = trow.get_i64("project_id")?;
+            require_resource_perm(&state.db, &user, task_pid, "task", task_id, "read", "task:read")
+                .await?;
+        } else {
+            require_system_perm(&user, "cluster:read")?;
+        }
+    } else if row.get_opt_i64("created_by")? == Some(user.id) {
+        // Still enforce PAT project/scope boundaries on commands created by this user
+        let payload = row.get_json("payload_json");
+        if let Some(ds_id) = payload.get("data_source_id").and_then(|v| v.as_i64()) {
+            if let Some(ds_row) = state
+                .db
+                .fetch_optional(
+                    "SELECT project_id FROM data_sources WHERE id = ?",
+                    vec![ds_id.into()],
+                )
+                .await?
+            {
+                let ds_pid = ds_row.get_i64("project_id")?;
+                require_resource_perm(
+                    &state.db,
+                    &user,
+                    ds_pid,
+                    "datasource",
+                    ds_id,
+                    "read",
+                    "datasource:read",
+                )
+                .await?;
+            } else {
+                require_system_perm(&user, "cluster:read")?;
+            }
+        } else if user.is_api_token {
+            require_system_perm(&user, "cluster:read")?;
+        }
+    } else {
+        require_system_perm(&user, "cluster:read")?;
+    }
+
     Ok(Json(json!({
         "id": row.get_i64("id")?,
         "node_id": row.get_i64("node_id")?,

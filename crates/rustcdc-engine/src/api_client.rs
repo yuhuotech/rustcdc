@@ -96,9 +96,10 @@ pub struct ControlPlaneClient {
     uploaded_schema_versions: Arc<StdMutex<HashMap<String, (u64, u64)>>>,
     /// Tracks last successfully uploaded table statuses + full-reconcile timestamp so periodic
     /// active `/status` heartbeats only send changed tables (with full reconciliation every 60s).
-    last_table_status_state:
-        Arc<StdMutex<(Option<Instant>, HashMap<(String, String), TableStatusReportItem>)>>,
+    last_table_status_state: Arc<StdMutex<LastTableStatusState>>,
 }
+
+type LastTableStatusState = (Option<Instant>, HashMap<(String, String), TableStatusReportItem>);
 
 /// Threshold above which compressible control-plane JSON POST bodies (`/checkpoint`, `/status`)
 /// are GZIP-compressed (`Content-Encoding: gzip`) so 500+ table whole-DB checkpoints (~2.4 MB JSON
@@ -302,9 +303,10 @@ impl ControlPlaneClient {
                             .await
                         {
                             Ok(v) => return Ok(v),
-                            Err(ControlPlaneError::Http { status, .. })
-                                if matches!(status, 400 | 415 | 422) =>
-                            {
+                            Err(ControlPlaneError::Http {
+                                status: 400 | 415 | 422,
+                                ..
+                            }) => {
                                 // Rolling upgrade compatibility: older control plane rejected gzip
                             }
                             Err(e) => return Err(e),

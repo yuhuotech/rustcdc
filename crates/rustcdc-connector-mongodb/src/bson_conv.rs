@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
-use mongodb::bson::{doc, Bson, Document};
+use mongodb::bson::spec::BinarySubtype;
+use mongodb::bson::{doc, Binary, Bson, Document};
 use std::collections::BTreeMap;
 use rustcdc_protocol::{CellValue, RowRecord};
 use rustcdc_schema::TableSchema;
@@ -116,8 +117,8 @@ pub fn cell_to_bson(val: &CellValue) -> Result<Bson> {
             .map(Bson::Decimal128)
             .unwrap_or_else(|_| Bson::String(s.clone()))),
         CellValue::String(s) => Ok(Bson::String(s.clone())),
-        CellValue::Bytes(b) => Ok(Bson::Binary(mongodb::bson::Binary {
-            subtype: mongodb::bson::spec::BinarySubtype::Generic,
+        CellValue::Bytes(b) => Ok(Bson::Binary(Binary {
+            subtype: BinarySubtype::Generic,
             bytes: b.clone(),
         })),
         CellValue::Json(j) => json_value_to_bson(j),
@@ -136,6 +137,120 @@ pub fn cell_to_bson(val: &CellValue) -> Result<Bson> {
             Ok(Bson::Document(d))
         }
     }
+}
+
+/// Resolves the BSON binary subtype used when writing UUID values into MongoDB target fields.
+/// Defaults to standard RFC 4122 `BinarySubtype::Uuid` (0x04); accepts `extra_config["uuid_subtype"]`
+/// (`"uuid"`/`"standard"`/`"4"`, `"uuid_old"`/`"legacy"`/`"3"`, `"generic"`/`"0"`).
+pub fn resolve_mongo_uuid_subtype(
+    extra_config: &BTreeMap<String, serde_json::Value>,
+) -> BinarySubtype {
+    let Some(val) = extra_config.get("uuid_subtype") else {
+        return BinarySubtype::Uuid;
+    };
+    if let Some(n) = val.as_u64() {
+        return match n {
+            0 => BinarySubtype::Generic,
+            3 => BinarySubtype::UuidOld,
+            _ => BinarySubtype::Uuid,
+        };
+    }
+    if let Some(s) = val.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "generic" | "0" | "0x00" => BinarySubtype::Generic,
+            "uuid_old" | "uuidold" | "legacy" | "3" | "0x03" => BinarySubtype::UuidOld,
+            _ => BinarySubtype::Uuid,
+        };
+    }
+    BinarySubtype::Uuid
+}
+
+/// Parses a canonical hyphenated 36-character UUID (`8-4-4-4-12`) into its 16 raw bytes.
+pub(crate) fn parse_canonical_uuid_bytes(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    let hex_chars: Vec<u8> = b.iter().copied().filter(|&c| c != b'-').collect();
+    if hex_chars.len() != 32 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(16);
+    for &[h, l] in hex_chars.as_chunks::<2>().0 {
+        let hi = (h as char).to_digit(16)?;
+        let lo = (l as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn target_col_type<'a>(target_schema: Option<&'a TableSchema>, col_name: &str) -> Option<&'a str> {
+    target_schema.and_then(|ts| ts.column(col_name)).map(|c| {
+        if !c.raw_column_type.trim().is_empty() {
+            c.raw_column_type.as_str()
+        } else {
+            c.data_type.as_str()
+        }
+    })
+}
+
+/// Schema-guided `CellValue` -> `Bson` conversion:
+/// - Parses RFC3339 strings into `Bson::DateTime` for target `"date"`/`"datetime"`/`"timestamp"` columns.
+/// - Preserves `uuid_subtype` (default `BinarySubtype::Uuid`) when writing 16-byte binaries or canonical
+///   UUID strings into target `"uuid"`/`"binData"`/`"binary"` columns.
+/// - Recurses into `CellValue::Map` using dotted field paths (`prefix.key`) when `target_schema` is provided.
+pub fn cell_to_bson_with_schema(
+    val: &CellValue,
+    col_path: &str,
+    target_schema: Option<&TableSchema>,
+    uuid_subtype: BinarySubtype,
+) -> Result<Bson> {
+    if let CellValue::Map(map) = val {
+        let mut d = Document::new();
+        for (k, v) in map {
+            let child_path = if col_path.is_empty() {
+                k.clone()
+            } else {
+                format!("{}.{}", col_path, k)
+            };
+            d.insert(
+                k.clone(),
+                cell_to_bson_with_schema(v, &child_path, target_schema, uuid_subtype)?,
+            );
+        }
+        return Ok(Bson::Document(d));
+    }
+    if let Some(raw_ty) = target_col_type(target_schema, col_path) {
+        let ty = raw_ty.trim().to_ascii_lowercase();
+        if matches!(ty.as_str(), "date" | "datetime" | "timestamp") {
+            if let CellValue::String(s) = val {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
+                    return Ok(Bson::DateTime(mongodb::bson::DateTime::from_millis(
+                        dt.timestamp_millis(),
+                    )));
+                }
+            }
+        } else if matches!(ty.as_str(), "uuid" | "bindata" | "binary") {
+            match val {
+                CellValue::Bytes(b) if b.len() == 16 => {
+                    return Ok(Bson::Binary(Binary {
+                        subtype: uuid_subtype,
+                        bytes: b.clone(),
+                    }));
+                }
+                CellValue::String(s) => {
+                    if let Some(bytes) = parse_canonical_uuid_bytes(s.trim()) {
+                        return Ok(Bson::Binary(Binary {
+                            subtype: uuid_subtype,
+                            bytes,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cell_to_bson(val)
 }
 
 /// Resolves whether 24-hex string `_id` values should be coerced into `Bson::ObjectId`.
@@ -193,6 +308,17 @@ pub fn build_mongo_doc_id(
     primary_keys: &[String],
     parse_object_id: bool,
 ) -> Result<Option<Bson>> {
+    build_mongo_doc_id_with_schema(row, primary_keys, parse_object_id, None, BinarySubtype::Uuid)
+}
+
+/// Schema-guided variant of `build_mongo_doc_id` preserving `DateTime`/`Uuid` `_id` types when `target_schema` is provided.
+pub fn build_mongo_doc_id_with_schema(
+    row: &RowRecord,
+    primary_keys: &[String],
+    parse_object_id: bool,
+    target_schema: Option<&TableSchema>,
+    uuid_subtype: BinarySubtype,
+) -> Result<Option<Bson>> {
     if primary_keys.len() > 1 {
         let mut id_doc = Document::new();
         let mut any_non_null = false;
@@ -201,7 +327,10 @@ pub fn build_mongo_doc_id(
             if !val.is_null() {
                 any_non_null = true;
             }
-            id_doc.insert(pk.clone(), cell_to_bson(val)?);
+            id_doc.insert(
+                pk.clone(),
+                cell_to_bson_with_schema(val, pk, target_schema, uuid_subtype)?,
+            );
         }
         return Ok(if any_non_null {
             Some(Bson::Document(id_doc))
@@ -215,7 +344,28 @@ pub fn build_mongo_doc_id(
         .filter(|v| !v.is_null())
         .or_else(|| row.get("_id").filter(|v| !v.is_null()));
     match cell {
-        Some(v) => Ok(Some(cell_to_mongo_id_bson(v, parse_object_id)?)),
+        Some(v) => {
+            if parse_object_id {
+                if let CellValue::String(s) = v {
+                    if s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        if let Ok(oid) = mongodb::bson::oid::ObjectId::parse_str(s) {
+                            return Ok(Some(Bson::ObjectId(oid)));
+                        }
+                    }
+                }
+            }
+            let schema_col = if target_schema.and_then(|ts| ts.column(single_pk)).is_some() {
+                single_pk
+            } else {
+                "_id"
+            };
+            Ok(Some(cell_to_bson_with_schema(
+                v,
+                schema_col,
+                target_schema,
+                uuid_subtype,
+            )?))
+        }
         None => Ok(None),
     }
 }
@@ -228,8 +378,32 @@ pub fn prepare_mongo_write_doc(
     primary_keys: &[String],
     parse_object_id: bool,
 ) -> Result<(Document, Option<Bson>)> {
-    let key_val = build_mongo_doc_id(row, primary_keys, parse_object_id)?;
-    let mut doc = row_to_doc(row)?;
+    prepare_mongo_write_doc_with_schema(
+        row,
+        primary_keys,
+        parse_object_id,
+        None,
+        BinarySubtype::Uuid,
+    )
+}
+
+/// Schema-guided variant of `prepare_mongo_write_doc` that applies target column BSON types
+/// (`DateTime`, `BinarySubtype::Uuid`, etc.) when `target_schema` is provided.
+pub fn prepare_mongo_write_doc_with_schema(
+    row: &RowRecord,
+    primary_keys: &[String],
+    parse_object_id: bool,
+    target_schema: Option<&TableSchema>,
+    uuid_subtype: BinarySubtype,
+) -> Result<(Document, Option<Bson>)> {
+    let key_val = build_mongo_doc_id_with_schema(
+        row,
+        primary_keys,
+        parse_object_id,
+        target_schema,
+        uuid_subtype,
+    )?;
+    let mut doc = row_to_doc_with_schema(row, target_schema, uuid_subtype)?;
     match &key_val {
         Some(kv) => {
             doc.insert("_id", kv.clone());
@@ -264,16 +438,60 @@ pub fn get_bson_path<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
     None
 }
 
+fn merge_bson_documents(target: &mut Document, src: Document) {
+    for (k, v) in src {
+        match (target.get_mut(&k), v) {
+            (Some(Bson::Document(existing_sub)), Bson::Document(src_sub)) => {
+                merge_bson_documents(existing_sub, src_sub);
+            }
+            (Some(Bson::Document(_)), Bson::Null) => {
+                // Keep populated nested document rather than wiping it with a trailing parent Null
+            }
+            (_, other) => {
+                target.insert(k, other);
+            }
+        }
+    }
+}
+
+fn insert_or_merge_bson_leaf(target: &mut Document, key: &str, val: Bson) {
+    match (target.get_mut(key), val) {
+        (Some(Bson::Document(existing)), Bson::Document(src)) => {
+            merge_bson_documents(existing, src);
+        }
+        (Some(Bson::Document(_)), Bson::Null) => {
+            // Preserve previously populated child sub-document keys
+        }
+        (_, other) => {
+            target.insert(key.to_string(), other);
+        }
+    }
+}
+
 /// Inserts a BSON value into a nested document structure when `path` contains dots (e.g. `user.name`).
+/// - Skips inserting `Bson::Null` for dotted child paths whose parent is absent or `Null`/non-document
+///   (so `"user": null` is never corrupted into `"user": { "age": null }`).
+/// - Merges `Bson::Document` values into any existing sub-document at the same path instead of clobbering.
 pub fn insert_nested_bson_path(doc: &mut Document, path: &str, val: Bson) {
     if !path.contains('.') {
-        doc.insert(path.to_string(), val);
+        insert_or_merge_bson_leaf(doc, path, val);
         return;
     }
     let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
     if parts.len() <= 1 {
-        doc.insert(path.to_string(), val);
+        insert_or_merge_bson_leaf(doc, path, val);
         return;
+    }
+    if matches!(val, Bson::Null) {
+        // Only insert Null into an already-existing parent Document; never materialize
+        // a phantom sub-object when the parent is Null or absent.
+        let mut cur_ro: &Document = doc;
+        for seg in &parts[..parts.len() - 1] {
+            match cur_ro.get(*seg) {
+                Some(Bson::Document(sub)) => cur_ro = sub,
+                _ => return,
+            }
+        }
     }
     let mut cur = doc;
     for seg in &parts[..parts.len() - 1] {
@@ -287,7 +505,7 @@ pub fn insert_nested_bson_path(doc: &mut Document, path: &str, val: Bson) {
             return;
         }
     }
-    cur.insert(parts[parts.len() - 1].to_string(), val);
+    insert_or_merge_bson_leaf(cur, parts[parts.len() - 1], val);
 }
 
 pub fn doc_to_row(doc: &Document, columns: &[String]) -> RowRecord {
@@ -314,9 +532,18 @@ pub fn doc_to_row(doc: &Document, columns: &[String]) -> RowRecord {
 }
 
 pub fn row_to_doc(row: &RowRecord) -> Result<Document> {
+    row_to_doc_with_schema(row, None, BinarySubtype::Uuid)
+}
+
+pub fn row_to_doc_with_schema(
+    row: &RowRecord,
+    target_schema: Option<&TableSchema>,
+    uuid_subtype: BinarySubtype,
+) -> Result<Document> {
     let mut d = Document::new();
     for (c, v) in row.columns.iter().zip(row.values.iter()) {
-        insert_nested_bson_path(&mut d, c, cell_to_bson(v)?);
+        let bson_val = cell_to_bson_with_schema(v, c, target_schema, uuid_subtype)?;
+        insert_nested_bson_path(&mut d, c, bson_val);
     }
     Ok(d)
 }
@@ -330,6 +557,14 @@ fn bson_type_name(val: &Bson) -> &'static str {
         Bson::Decimal128(_) => "decimal",
         Bson::ObjectId(_) => "objectId",
         Bson::DateTime(_) => "date",
+        Bson::Binary(bin)
+            if matches!(
+                bin.subtype,
+                BinarySubtype::Uuid | BinarySubtype::UuidOld
+            ) =>
+        {
+            "uuid"
+        }
         Bson::Binary(_) => "binData",
         Bson::Array(_) => "array",
         Bson::Document(_) => "object",

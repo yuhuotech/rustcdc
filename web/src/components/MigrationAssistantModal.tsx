@@ -340,6 +340,7 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
   const [previewItems, setPreviewItems] = useState<ConvertedPreviewItem[]>([]);
   const [editedNames, setEditedNames] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
+  const [importIssues, setImportIssues] = useState<string[]>([]);
 
   const providerMeta = PROVIDER_META[provider];
 
@@ -359,9 +360,17 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
     }
   }, [projectId, message]);
 
-  // Reset wizard when opened
+  // Reset wizard when opened/closed or project switched
   useEffect(() => {
-    if (open && projectId) {
+    if (!open) {
+      setAdhocAk("");
+      setAdhocSk("");
+      setAdhocToken("");
+      setResourceGroupId(undefined);
+      setImportIssues([]);
+      return;
+    }
+    if (projectId) {
       setStep(0);
       setTaskModeFilter(defaultSyncMode);
       setTestResult(null);
@@ -369,6 +378,11 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
       setSelectedTaskIds([]);
       setPreviewItems([]);
       setEditedNames({});
+      setAdhocAk("");
+      setAdhocSk("");
+      setAdhocToken("");
+      setResourceGroupId(undefined);
+      setImportIssues([]);
       loadProfiles();
     }
   }, [open, projectId, defaultSyncMode, loadProfiles]);
@@ -396,7 +410,7 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
       setOverrideRegion(PROVIDER_META[provider].defaultRegion);
       setOverrideProjectRef("");
     }
-  }, [provider, providerProfiles.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [provider, providerProfiles]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSelectProfile = (prof: MigrationProfile) => {
     setSelectedProfileId(prof.id);
@@ -524,7 +538,12 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
 
   const handleSaveProfile = async () => {
     if (!projectId) return;
-    const vals = await profileForm.validateFields();
+    let vals: any;
+    try {
+      vals = await profileForm.validateFields();
+    } catch {
+      return;
+    }
     setProfileSaving(true);
     try {
       if (editingProfile) {
@@ -769,6 +788,7 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
         initialNames[it.external_id] = it.name;
       }
       setEditedNames(initialNames);
+      setImportIssues([]);
       setStep(3);
     } catch (e: any) {
       message.error(`生成转换预览失败：${e?.message || e}`);
@@ -793,6 +813,7 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
   const handleImportDrafts = async () => {
     if (!projectId || readyPreviewItems.length === 0) return;
     setImporting(true);
+    setImportIssues([]);
     try {
       const tasksPayload = readyPreviewItems.map((it) => ({
         external_id: it.external_id,
@@ -821,11 +842,31 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
             res.skipped_count > 0 ? `（跳过 ${res.skipped_count} 个）` : ""
           }`,
         );
+        onImported(res);
+        onClose();
       } else {
-        message.warning("未导入任何任务，请检查报错详情");
+        const issues: string[] = [];
+        if (Array.isArray(res.skipped)) {
+          for (const item of res.skipped) {
+            if (typeof item === "string") {
+              issues.push(item);
+            } else if (item && typeof item === "object") {
+              const label = item.name || item.external_id || "未命名任务";
+              issues.push(`${label}：${item.reason || item.error || "校验未通过"}`);
+            }
+          }
+        }
+        if (Array.isArray(res.errors)) {
+          for (const err of res.errors) {
+            issues.push(typeof err === "string" ? err : JSON.stringify(err));
+          }
+        }
+        if (issues.length === 0) {
+          issues.push("所有待导入任务均未通过服务端校验，请调整配置后重试");
+        }
+        setImportIssues(issues);
+        message.warning("未导入任何任务，请查看下方跳过/报错原因");
       }
-      onImported(res);
-      onClose();
     } catch (e: any) {
       message.error(`导入草稿失败：${e?.message || e}`);
     } finally {
@@ -1333,6 +1374,7 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
               pagination={{ pageSize: 20, showSizeChanger: true, size: "small" }}
               rowSelection={{
                 selectedRowKeys: selectedTaskIds,
+                preserveSelectedRowKeys: true,
                 onChange: (keys) => setSelectedTaskIds(keys.map(String)),
               }}
               columns={[
@@ -1475,30 +1517,39 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
                   },
                   {
                     title: "映射到 RustCDC 本地数据源",
-                    render: (_: any, d) => (
-                      <Select
-                        style={{ width: "100%" }}
-                        showSearch
-                        allowClear
-                        placeholder="选择本地数据源…"
-                        optionFilterProp="label"
-                        value={dsMapping[d.external_id]}
-                        onChange={(val) =>
-                          setDsMapping((prev) => {
-                            const next = { ...prev };
-                            if (val) next[d.external_id] = val;
-                            else delete next[d.external_id];
-                            return next;
-                          })
-                        }
-                        options={localDataSources.map((ld) => ({
-                          value: ld.id,
-                          label: `${ld.name} [${ld.engine_type}] (${ld.host}:${ld.port} · ${
-                            ROLE_LABELS[ld.allowed_role] || ld.allowed_role
-                          })`,
-                        }))}
-                      />
-                    ),
+                    render: (_: any, d) => {
+                      const needsSource = d.roles.includes("source");
+                      const needsTarget = d.roles.includes("target");
+                      const compatibleLocalDs = localDataSources.filter((ld) => {
+                        if (needsSource && ld.allowed_role === "target_only") return false;
+                        if (needsTarget && ld.allowed_role === "source_only") return false;
+                        return true;
+                      });
+                      return (
+                        <Select
+                          style={{ width: "100%" }}
+                          showSearch
+                          allowClear
+                          placeholder="选择本地数据源…"
+                          optionFilterProp="label"
+                          value={dsMapping[d.external_id]}
+                          onChange={(val) =>
+                            setDsMapping((prev) => {
+                              const next = { ...prev };
+                              if (val) next[d.external_id] = val;
+                              else delete next[d.external_id];
+                              return next;
+                            })
+                          }
+                          options={compatibleLocalDs.map((ld) => ({
+                            value: ld.id,
+                            label: `${ld.name} [${ld.engine_type}] (${ld.host}:${ld.port} · ${
+                              ROLE_LABELS[ld.allowed_role] || ld.allowed_role
+                            })`,
+                          }))}
+                        />
+                      );
+                    },
                   },
                 ]}
               />
@@ -1595,6 +1646,22 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
         {/* ==================== STEP 3: PREVIEW & IMPORT ==================== */}
         {step === 3 && (
           <Space direction="vertical" size={12} style={{ width: "100%" }}>
+            {importIssues.length > 0 && (
+              <Alert
+                type="error"
+                showIcon
+                closable
+                onClose={() => setImportIssues([])}
+                message={`导入未成功：以下 ${importIssues.length} 项被跳过或报错`}
+                description={
+                  <ul style={{ margin: "4px 0 0 18px", padding: 0, fontSize: 12 }}>
+                    {importIssues.map((issue, idx) => (
+                      <li key={idx}>{issue}</li>
+                    ))}
+                  </ul>
+                }
+              />
+            )}
             <Row gutter={12}>
               <Col span={8}>
                 <Card size="small">

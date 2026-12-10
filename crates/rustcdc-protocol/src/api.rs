@@ -45,7 +45,11 @@ fn redact_uri_creds(raw: &str) -> String {
         let after_scheme = scheme_pos + 3;
         out.push_str(&rest[..after_scheme]);
         let tail = &rest[after_scheme..];
-        let auth_end = tail.find('/').unwrap_or(tail.len());
+        let delim_end = tail
+            .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
+            .unwrap_or(tail.len());
+        let next_scheme_end = tail.find("://").unwrap_or(tail.len());
+        let auth_end = delim_end.min(next_scheme_end);
         let authority = &tail[..auth_end];
         if let Some(at_pos) = authority.rfind('@') {
             let userinfo = &authority[..at_pos];
@@ -86,6 +90,9 @@ fn redact_json_value(v: &serde_json::Value, force_secret: bool) -> serde_json::V
                 out.insert(k.clone(), redact_json_value(val, child_secret));
             }
             serde_json::Value::Object(out)
+        }
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) if force_secret => {
+            serde_json::Value::String("********".into())
         }
         other => other.clone(),
     }
@@ -159,14 +166,16 @@ pub struct WorkerBootstrapPayload {
 
 impl fmt::Debug for WorkerBootstrapPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_api_base_url = redact_uri_creds(&self.api_base_url);
         f.debug_struct("WorkerBootstrapPayload")
-            .field("api_base_url", &self.api_base_url)
+            .field("api_base_url", &safe_api_base_url)
             .field("node_key", &self.node_key)
             .field("node_secret", &"***REDACTED***")
             .field("task_id", &self.task_id)
             .field("task_name", &self.task_name)
             .field("run_id", &self.run_id)
             .field("fencing_token", &self.fencing_token)
+            .field("lease_ttl_secs", &self.lease_ttl_secs)
             .field("sync_mode", &self.sync_mode)
             .field("wal_dir", &self.wal_dir)
             .field("source_ds", &self.source_ds)
@@ -624,5 +633,109 @@ mod tests {
         assert!(!dbg.contains("NESTED_KEY_ABC"));
         assert!(!dbg.contains("NESTED_OBJ_DEF"));
         assert!(dbg.contains("REDACTED"));
+    }
+
+    #[test]
+    fn redact_uri_creds_handles_multi_uri_and_delimiters() {
+        assert_eq!(
+            redact_uri_creds("redis://:PASS1@h1:6379,redis://:PASS2@h2:6379/0"),
+            "redis://:***REDACTED***@h1:6379,redis://:***REDACTED***@h2:6379/0"
+        );
+        assert_eq!(
+            redact_uri_creds("redis://:PASS1@h1:6379,redis://:PASS2@h2:6379"),
+            "redis://:***REDACTED***@h1:6379,redis://:***REDACTED***@h2:6379"
+        );
+        assert_eq!(
+            redact_uri_creds("http://user:SECRET@host:8080?email=a:b@c.com#frag@x"),
+            "http://user:***REDACTED***@host:8080?email=a:b@c.com#frag@x"
+        );
+        assert_eq!(
+            redact_uri_creds("http://u1:P1@h1\thttp://u2:P2@h2\nhttp://u3:P3@h3"),
+            "http://u1:***REDACTED***@h1\thttp://u2:***REDACTED***@h2\nhttp://u3:***REDACTED***@h3"
+        );
+        assert_eq!(
+            redact_uri_creds("mongodb://admin:MONGO_PASS@h1:27017,h2:27017/app"),
+            "mongodb://admin:***REDACTED***@h1:27017,h2:27017/app"
+        );
+    }
+
+    #[test]
+    fn redact_json_value_redacts_secret_primitives_without_touching_normal_values() {
+        let input = serde_json::json!({
+            "pin_secret": 987654,
+            "token_flag": true,
+            "empty_token": null,
+            "api_keys": [12345, false, "RAW_KEY"],
+            "timeout_secs": 30,
+            "verify_tls": true
+        });
+        let redacted = redact_json_value(&input, false);
+        assert_eq!(redacted["pin_secret"], serde_json::json!("********"));
+        assert_eq!(redacted["token_flag"], serde_json::json!("********"));
+        assert_eq!(redacted["empty_token"], serde_json::Value::Null);
+        assert_eq!(
+            redacted["api_keys"],
+            serde_json::json!(["********", "********", "***REDACTED***"])
+        );
+        assert_eq!(redacted["timeout_secs"], serde_json::json!(30));
+        assert_eq!(redacted["verify_tls"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn worker_bootstrap_debug_includes_lease_ttl_and_redacts_api_base_url() {
+        let ds = DataSourceSpec {
+            id: 1,
+            name: "ds".to_string(),
+            engine_type: EngineType::Mysql,
+            protocol: None,
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            http_port: None,
+            database: "app".to_string(),
+            username: "root".to_string(),
+            password: "DS_PASSWORD".to_string(),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let payload = WorkerBootstrapPayload {
+            api_base_url: "https://worker:CONTROL_PLANE_SECRET@cp.internal:8080/api".to_string(),
+            node_key: "node-1".to_string(),
+            node_secret: "NODE_SECRET_XYZ".to_string(),
+            task_id: 10,
+            task_name: "t1".to_string(),
+            run_id: 20,
+            fencing_token: 3,
+            lease_ttl_secs: 90,
+            sync_mode: SyncMode::Offline,
+            wal_dir: "/tmp/wal".to_string(),
+            source_ds: ds.clone(),
+            extra_source_ds: Vec::new(),
+            target_ds: ds,
+            spec: TaskRuntimeSpec::Offline {
+                config: serde_json::from_value(serde_json::json!({
+                    "source": {
+                        "engine_type": "mysql",
+                        "data_source_id": 1,
+                        "database": "app",
+                        "table": "orders"
+                    },
+                    "target": {
+                        "engine_type": "mysql",
+                        "data_source_id": 1,
+                        "database": "ods",
+                        "table": "orders"
+                    }
+                }))
+                .unwrap(),
+                biz_date: "2026-12-10".to_string(),
+                scheduled_for: None,
+            },
+        };
+        let dbg = format!("{:?}", payload);
+        assert!(dbg.contains("lease_ttl_secs: 90"));
+        assert!(!dbg.contains("CONTROL_PLANE_SECRET"));
+        assert!(!dbg.contains("NODE_SECRET_XYZ"));
+        assert!(!dbg.contains("DS_PASSWORD"));
+        assert!(dbg.contains("https://worker:***REDACTED***@cp.internal:8080/api"));
     }
 }

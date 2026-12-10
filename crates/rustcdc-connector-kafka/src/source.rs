@@ -110,9 +110,9 @@ impl BatchSource for KafkaConnector {
     ) -> Result<u64> {
         let spec: KafkaSplitSpec = serde_json::from_value(split.spec.clone())
             .context("invalid Kafka split spec")?;
-        let mut conn = self
-            .connect_broker(&spec.leader_host, spec.leader_port)
-            .await?;
+        let mut leader_host = spec.leader_host.clone();
+        let mut leader_port = spec.leader_port;
+        let mut conn: Option<KafkaConn> = None;
         let mut cursor = spec.start_offset;
         let mut total = 0u64;
         let mut buf: Vec<RowRecord> = Vec::with_capacity(batch_size.clamp(1, 10_000));
@@ -120,9 +120,97 @@ impl BatchSource for KafkaConnector {
         let mut empty_fetches_at_max: u32 = 0;
 
         while cursor < spec.end_offset {
-            let res = conn
-                .fetch(&spec.topic, spec.partition, cursor, 1000, fetch_max_bytes)
-                .await?;
+            let res = {
+                const MAX_FETCH_ATTEMPTS: u32 = 5;
+                let mut attempt = 0u32;
+                loop {
+                    attempt += 1;
+                    if conn.is_none() {
+                        match self.connect_broker(&leader_host, leader_port).await {
+                            Ok(c) => conn = Some(c),
+                            Err(e)
+                                if attempt < MAX_FETCH_ATTEMPTS
+                                    && classify_kafka_error(&e)
+                                        == KafkaErrorClass::RetryableLeaderOrNetwork =>
+                            {
+                                warn!(
+                                    "Kafka read_split leader connect {}:{} failed for {}[p{}] (attempt {}/{}): {}; refreshing metadata",
+                                    leader_host,
+                                    leader_port,
+                                    spec.topic,
+                                    spec.partition,
+                                    attempt,
+                                    MAX_FETCH_ATTEMPTS,
+                                    e
+                                );
+                                tokio::time::sleep(Duration::from_millis(150 * attempt as u64))
+                                    .await;
+                                if let Ok(meta) = self.get_topic_metadata(&spec.topic, true).await {
+                                    if let Some(p) = meta
+                                        .topics
+                                        .iter()
+                                        .find(|t| t.name == spec.topic)
+                                        .and_then(|tm| {
+                                            tm.partitions.iter().find(|p| {
+                                                p.partition_id == spec.partition && p.is_healthy()
+                                            })
+                                        })
+                                    {
+                                        let (lh, lp) = self.resolve_leader_addr(&meta, p.leader);
+                                        leader_host = lh;
+                                        leader_port = lp;
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    match conn
+                        .as_mut()
+                        .unwrap()
+                        .fetch(&spec.topic, spec.partition, cursor, 1000, fetch_max_bytes)
+                        .await
+                    {
+                        Ok(r) => break r,
+                        Err(e)
+                            if attempt < MAX_FETCH_ATTEMPTS
+                                && classify_kafka_error(&e)
+                                    == KafkaErrorClass::RetryableLeaderOrNetwork =>
+                        {
+                            warn!(
+                                "Kafka read_split fetch failed for {}[p{}]@{} (attempt {}/{}): {}; refreshing metadata & reconnecting",
+                                spec.topic,
+                                spec.partition,
+                                cursor,
+                                attempt,
+                                MAX_FETCH_ATTEMPTS,
+                                e
+                            );
+                            conn = None;
+                            tokio::time::sleep(Duration::from_millis(150 * attempt as u64)).await;
+                            if let Ok(meta) = self.get_topic_metadata(&spec.topic, true).await {
+                                if let Some(p) = meta
+                                    .topics
+                                    .iter()
+                                    .find(|t| t.name == spec.topic)
+                                    .and_then(|tm| {
+                                        tm.partitions.iter().find(|p| {
+                                            p.partition_id == spec.partition && p.is_healthy()
+                                        })
+                                    })
+                                {
+                                    let (lh, lp) = self.resolve_leader_addr(&meta, p.leader);
+                                    leader_host = lh;
+                                    leader_port = lp;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
             let readable_end = if res.last_stable_offset >= 0 {
                 res.last_stable_offset.min(spec.end_offset)
             } else {
@@ -637,9 +725,9 @@ impl StreamingSource for KafkaConnector {
             }
 
             if need_meta_refresh {
-                let prev_known: std::collections::HashSet<(String, i32)> = targets
+                let prev_discovered: std::collections::HashMap<(String, i32), bool> = targets
                     .iter()
-                    .map(|t| (t.topic.clone(), t.partition_id))
+                    .map(|t| ((t.topic.clone(), t.partition_id), t.discovered_after_start))
                     .collect();
                 let mut still_unhealthy = false;
                 match self.connect_any_bootstrap().await {
@@ -649,13 +737,18 @@ impl StreamingSource for KafkaConnector {
                             let mut had_new_part_init_failure = false;
                             for res in resources {
                                 let topic = self.topic_name(res);
-                                if let Some(tmeta) =
-                                    new_meta.topics.iter().find(|t| t.name == topic)
+                                if let Some(tmeta) = new_meta
+                                    .topics
+                                    .iter()
+                                    .find(|t| t.name == topic && !t.partitions.is_empty())
                                 {
                                     let mut parts = tmeta.partitions.clone();
                                     parts.sort_by_key(|p| p.partition_id);
                                     for p in &parts {
-                                        let is_new = !prev_known.contains(&(topic.to_string(), p.partition_id));
+                                        let is_new = prev_discovered
+                                            .get(&(topic.to_string(), p.partition_id))
+                                            .copied()
+                                            .unwrap_or(true);
                                         if !p.is_healthy() {
                                             warn!(
                                                 "Kafka partition {}[p{}] still leaderless (leader={}, err={}); retaining in targets for fast retry",
@@ -690,6 +783,19 @@ impl StreamingSource for KafkaConnector {
                                                     Ok(start_off) => {
                                                         e.insert(start_off);
                                                     }
+                                                    Err(err)
+                                                        if classify_kafka_error(&err)
+                                                            == KafkaErrorClass::Fatal =>
+                                                    {
+                                                        return Err(if err
+                                                            .to_string()
+                                                            .contains("FATAL_POLICY_ERROR")
+                                                        {
+                                                            err
+                                                        } else {
+                                                            anyhow!("FATAL_POLICY_ERROR: {}", err)
+                                                        });
+                                                    }
                                                     Err(err) => {
                                                         warn!(
                                                             "Kafka partition {}[p{}] list_offsets failed (will retry): {}",
@@ -706,6 +812,19 @@ impl StreamingSource for KafkaConnector {
                                                         continue;
                                                     }
                                                 },
+                                                Err(err)
+                                                    if classify_kafka_error(&err)
+                                                        == KafkaErrorClass::Fatal =>
+                                                {
+                                                    return Err(if err
+                                                        .to_string()
+                                                        .contains("FATAL_POLICY_ERROR")
+                                                    {
+                                                        err
+                                                    } else {
+                                                        anyhow!("FATAL_POLICY_ERROR: {}", err)
+                                                    });
+                                                }
                                                 Err(err) => {
                                                     warn!(
                                                         "Kafka partition {}[p{}] leader connect failed (will retry): {}",
@@ -728,7 +847,22 @@ impl StreamingSource for KafkaConnector {
                                             topic: topic.to_string(),
                                             partition_id: p.partition_id,
                                             leader: Some((lh, lp)),
-                                            discovered_after_start: is_new,
+                                            discovered_after_start: false,
+                                        });
+                                    }
+                                } else {
+                                    warn!(
+                                        "Kafka metadata refresh omitted subscribed topic '{}'; marking unhealthy and preserving existing targets with leader=None",
+                                        topic
+                                    );
+                                    still_unhealthy = true;
+                                    for prev in targets.iter().filter(|t| t.topic == topic) {
+                                        refreshed.push(StreamTarget {
+                                            res: prev.res.clone(),
+                                            topic: prev.topic.clone(),
+                                            partition_id: prev.partition_id,
+                                            leader: None,
+                                            discovered_after_start: prev.discovered_after_start,
                                         });
                                     }
                                 }

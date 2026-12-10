@@ -2,9 +2,9 @@
 //! and crash-safe `peek -> downstream flush -> advance` slot consumer.
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value as JsonValue};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -12,10 +12,77 @@ use rustcdc_connector_api::{StreamCallback, StreamMessage};
 use rustcdc_protocol::{CellValue, ChangeEvent, DmlOp, EngineType, ResourceId, RowRecord};
 
 use crate::client::PostgresConnector;
-use crate::types::escape_pg_ident;
+use crate::types::{escape_pg_ident, normalize_pg_timestamptz_offset};
 
 /// PostgreSQL epoch: 2000-01-01T00:00:00Z in Unix microseconds.
 const PG_EPOCH_UNIX_US: i64 = 946_684_800_000_000;
+
+pub(crate) const PG_SLOT_LOOKUP_SQL: &str = "\
+SELECT confirmed_flush_lsn::text, restart_lsn::text \
+FROM pg_replication_slots \
+WHERE slot_name = $1 AND database = current_database() AND slot_type = 'logical'";
+
+pub(crate) const PGOUTPUT_SESSION_INIT_SQL: &str =
+    "SET bytea_output = 'hex'; SET DateStyle = 'ISO, MDY';";
+
+const DEFAULT_MAX_CHANGES_PER_PEEK: i32 = 4096;
+const MAX_EXPANDED_PEEK_CHANGES: i32 = 1_048_576;
+
+pub fn format_pg_lsn(lsn: u64) -> String {
+    format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF)
+}
+
+pub fn parse_pg_lsn(raw: &str) -> Option<u64> {
+    let (hi_s, lo_s) = raw.trim().split_once('/')?;
+    let hi = u32::from_str_radix(hi_s, 16).ok()?;
+    let lo = u32::from_str_radix(lo_s, 16).ok()?;
+    Some(((hi as u64) << 32) | (lo as u64))
+}
+
+pub(crate) fn resolve_commit_lsn(row_lsn: &str, end_lsn: u64) -> String {
+    match (parse_pg_lsn(row_lsn), end_lsn != 0) {
+        (Some(row_val), true) => format_pg_lsn(row_val.max(end_lsn)),
+        (None, true) => format_pg_lsn(end_lsn),
+        (_, false) => row_lsn.to_string(),
+    }
+}
+
+pub(crate) fn format_pgoutput_publication_names(pub_name: &str) -> String {
+    escape_pg_ident(pub_name)
+}
+
+pub(crate) fn find_missing_publication_tables(
+    resources: &[(String, String)],
+    existing_pub_tables: &[(String, String)],
+) -> Vec<(String, String)> {
+    let existing: HashSet<(String, String)> = existing_pub_tables
+        .iter()
+        .map(|(s, t)| (s.to_ascii_lowercase(), t.to_ascii_lowercase()))
+        .collect();
+    resources
+        .iter()
+        .filter(|(s, t)| !existing.contains(&(s.to_ascii_lowercase(), t.to_ascii_lowercase())))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn build_alter_publication_add_tables_sql(
+    pub_name: &str,
+    missing: &[(String, String)],
+) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let tbl_list: Vec<String> = missing
+        .iter()
+        .map(|(s, t)| format!("{}.{}", escape_pg_ident(s), escape_pg_ident(t)))
+        .collect();
+    Some(format!(
+        "ALTER PUBLICATION {} ADD TABLE {}",
+        escape_pg_ident(pub_name),
+        tbl_list.join(", ")
+    ))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgOutputColumn {
@@ -62,6 +129,7 @@ pub enum PgOutputMessage {
     Update {
         rel_id: u32,
         old_tuple: Option<Vec<PgTupleField>>,
+        old_is_key_only: bool,
         new_tuple: Vec<PgTupleField>,
     },
     Delete {
@@ -256,16 +324,30 @@ pub fn decode_pgoutput_message(data: &[u8]) -> Result<PgOutputMessage> {
         b'U' => {
             let rel_id = cur.read_u32()?;
             let marker = cur.read_u8()?;
-            let (old_tuple, new_tuple) = match marker {
-                b'K' | b'O' => {
+            let (old_tuple, old_is_key_only, new_tuple) = match marker {
+                b'K' => {
                     let old = cur.read_tuple_data()?;
                     let next = cur.read_u8()?;
                     if next != b'N' {
-                        return Err(anyhow!("expected 'N' after old tuple in Update, got {}", next));
+                        return Err(anyhow!(
+                            "expected 'N' after old key tuple in Update, got {}",
+                            next
+                        ));
                     }
-                    (Some(old), cur.read_tuple_data()?)
+                    (Some(old), true, cur.read_tuple_data()?)
                 }
-                b'N' => (None, cur.read_tuple_data()?),
+                b'O' => {
+                    let old = cur.read_tuple_data()?;
+                    let next = cur.read_u8()?;
+                    if next != b'N' {
+                        return Err(anyhow!(
+                            "expected 'N' after old tuple in Update, got {}",
+                            next
+                        ));
+                    }
+                    (Some(old), false, cur.read_tuple_data()?)
+                }
+                b'N' => (None, false, cur.read_tuple_data()?),
                 other => {
                     return Err(anyhow!("unexpected marker in Update: 0x{:02x}", other));
                 }
@@ -273,6 +355,7 @@ pub fn decode_pgoutput_message(data: &[u8]) -> Result<PgOutputMessage> {
             Ok(PgOutputMessage::Update {
                 rel_id,
                 old_tuple,
+                old_is_key_only,
                 new_tuple,
             })
         }
@@ -325,28 +408,36 @@ pub fn pgoutput_text_to_cell(type_oid: u32, text: &str) -> CellValue {
                 .unwrap_or_else(|_| CellValue::String(text.to_string()))
         }
         17 => {
-            // BYTEA ("\xdeadbeef")
-            if let Some(hex_str) = text.strip_prefix("\\x") {
+            // BYTEA: prefer hex format ("\xdeadbeef"), falling back to PostgreSQL escape format.
+            if let Some(hex_str) = text.strip_prefix("\\x").or_else(|| text.strip_prefix("\\X")) {
                 if let Ok(bytes) = decode_hex_bytes(hex_str) {
                     return CellValue::Bytes(bytes);
                 }
             }
-            CellValue::Bytes(text.as_bytes().to_vec())
+            CellValue::Bytes(decode_pg_bytea_escape(text))
         }
-        1082 => {
-            // DATE
-            if NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok() {
-                CellValue::String(text.to_string())
-            } else {
-                CellValue::String(text.to_string())
-            }
+        1082 | 1114 => {
+            // DATE / TIMESTAMP (without time zone)
+            CellValue::String(text.to_string())
         }
-        1114 | 1184 => {
-            // TIMESTAMP / TIMESTAMPTZ
-            if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
-                CellValue::String(dt.with_timezone(&Utc).format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+        1184 => {
+            // TIMESTAMPTZ: normalize PG short offsets (+00 / +08) and preserve explicit +00:00 UTC offset
+            // matching `decode_pg_timestamptz_binary`.
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("infinity") {
+                CellValue::String("infinity".to_string())
+            } else if trimmed.eq_ignore_ascii_case("-infinity") {
+                CellValue::String("-infinity".to_string())
             } else {
-                CellValue::String(text.to_string())
+                let norm = normalize_pg_timestamptz_offset(trimmed);
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&norm) {
+                    CellValue::String(
+                        dt.with_timezone(&Utc)
+                            .to_rfc3339_opts(SecondsFormat::Micros, false),
+                    )
+                } else {
+                    CellValue::String(text.to_string())
+                }
             }
         }
         _ => CellValue::String(text.to_string()),
@@ -354,7 +445,7 @@ pub fn pgoutput_text_to_cell(type_oid: u32, text: &str) -> CellValue {
 }
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(anyhow!("odd hex length"));
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
@@ -367,6 +458,37 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Decodes PostgreSQL `bytea_output = 'escape'` text (`\\` and `\ooo` octal sequences) into raw bytes.
+pub(crate) fn decode_pg_bytea_escape(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'\\' {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
+            if i + 3 < bytes.len()
+                && (b'0'..=b'3').contains(&bytes[i + 1])
+                && (b'0'..=b'7').contains(&bytes[i + 2])
+                && (b'0'..=b'7').contains(&bytes[i + 3])
+            {
+                let val = ((bytes[i + 1] - b'0') << 6)
+                    | ((bytes[i + 2] - b'0') << 3)
+                    | (bytes[i + 3] - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
 pub fn tuple_to_row_record(
     rel: &PgOutputRelation,
     tuple: &[PgTupleField],
@@ -375,22 +497,243 @@ pub fn tuple_to_row_record(
     let mut columns = Vec::with_capacity(rel.columns.len());
     let mut values = Vec::with_capacity(rel.columns.len());
     for (idx, col) in rel.columns.iter().enumerate() {
-        columns.push(col.name.clone());
         let field = tuple.get(idx).unwrap_or(&PgTupleField::Null);
         let cell = match field {
             PgTupleField::Null => CellValue::Null,
             PgTupleField::Text(s) => pgoutput_text_to_cell(col.type_oid, s),
             PgTupleField::UnchangedToast => {
-                // Preserve previous column value if PostgreSQL sent old tuple (REPLICA IDENTITY FULL)
+                // Preserve previous column value only if PostgreSQL sent a full old tuple (`b'O'`).
+                // Otherwise OMIT the column so downstream UPDATE never overwrites TOAST data with NULL.
                 match fallback_old.and_then(|o| o.get(idx)) {
                     Some(PgTupleField::Text(s)) => pgoutput_text_to_cell(col.type_oid, s),
-                    _ => CellValue::Null,
+                    _ => continue,
                 }
             }
         };
+        columns.push(col.name.clone());
         values.push(cell);
     }
     RowRecord { columns, values }
+}
+
+pub(crate) fn key_columns_changed(
+    rel: &PgOutputRelation,
+    old_tuple: &[PgTupleField],
+    new_tuple: &[PgTupleField],
+) -> bool {
+    for (idx, col) in rel.columns.iter().enumerate() {
+        if (col.flags & 1) == 0 {
+            continue;
+        }
+        let old_f = old_tuple.get(idx).unwrap_or(&PgTupleField::Null);
+        let new_f = new_tuple.get(idx).unwrap_or(&PgTupleField::Null);
+        if matches!(old_f, PgTupleField::UnchangedToast)
+            || matches!(new_f, PgTupleField::UnchangedToast)
+        {
+            continue;
+        }
+        let old_cell = match old_f {
+            PgTupleField::Text(s) => pgoutput_text_to_cell(col.type_oid, s),
+            PgTupleField::Null => CellValue::Null,
+            PgTupleField::UnchangedToast => continue,
+        };
+        let new_cell = match new_f {
+            PgTupleField::Text(s) => pgoutput_text_to_cell(col.type_oid, s),
+            PgTupleField::Null => CellValue::Null,
+            PgTupleField::UnchangedToast => continue,
+        };
+        if old_cell != new_cell {
+            return true;
+        }
+    }
+    false
+}
+
+/// Processes a single peeked batch of `(lsn, data)` pgoutput frames.
+/// Buffers each transaction's events until `Commit` so partial/uncommitted transactions are never
+/// emitted and `last_committed_lsn` advances ONLY on completed `Commit` boundaries.
+pub(crate) async fn process_pgoutput_peek_batch(
+    frames: Vec<(String, Vec<u8>)>,
+    relations: &mut HashMap<u32, PgOutputRelation>,
+    subscribed: &BTreeMap<(String, String), ResourceId>,
+    current_commit_ts_ms: &mut i64,
+    on_message: &mut StreamCallback<'_>,
+    stop_rx: &watch::Receiver<bool>,
+) -> Result<Option<String>> {
+    let mut last_committed_lsn: Option<String> = None;
+    let mut pending_tx_messages: Vec<StreamMessage> = Vec::new();
+
+    for (lsn, data) in frames {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let msg = decode_pgoutput_message(&data)
+            .with_context(|| format!("Failed to decode pgoutput message at lsn={}", lsn))?;
+        let now_ms = Utc::now().timestamp_millis();
+        match msg {
+            PgOutputMessage::Begin { commit_ts_ms, .. } => {
+                *current_commit_ts_ms = commit_ts_ms;
+                pending_tx_messages.clear();
+            }
+            PgOutputMessage::Relation(rel) => {
+                relations.insert(rel.rel_id, rel);
+            }
+            PgOutputMessage::Insert { rel_id, new_tuple } => {
+                if let Some(rel) = relations.get(&rel_id) {
+                    let key = (
+                        rel.namespace.to_ascii_lowercase(),
+                        rel.name.to_ascii_lowercase(),
+                    );
+                    if let Some(res) = subscribed.get(&key) {
+                        let rec = tuple_to_row_record(rel, &new_tuple, None);
+                        pending_tx_messages.push(StreamMessage::Change(ChangeEvent {
+                            source_db: res.namespace.clone(),
+                            source_table: res.name.clone(),
+                            op: DmlOp::Insert,
+                            row: rec,
+                            before_row: None,
+                            event_ts_ms: *current_commit_ts_ms,
+                            read_ts_ms: now_ms,
+                        }));
+                    }
+                }
+            }
+            PgOutputMessage::Update {
+                rel_id,
+                old_tuple,
+                old_is_key_only,
+                new_tuple,
+            } => {
+                if let Some(rel) = relations.get(&rel_id) {
+                    let key = (
+                        rel.namespace.to_ascii_lowercase(),
+                        rel.name.to_ascii_lowercase(),
+                    );
+                    if let Some(res) = subscribed.get(&key) {
+                        let fallback_old = if old_is_key_only {
+                            None
+                        } else {
+                            old_tuple.as_deref()
+                        };
+                        let new_row = tuple_to_row_record(rel, &new_tuple, fallback_old);
+                        if let Some(old) = old_tuple.as_deref() {
+                            if key_columns_changed(rel, old, &new_tuple) {
+                                let old_key_row = tuple_to_row_record(rel, old, None);
+                                pending_tx_messages.push(StreamMessage::Change(ChangeEvent {
+                                    source_db: res.namespace.clone(),
+                                    source_table: res.name.clone(),
+                                    op: DmlOp::Delete,
+                                    row: old_key_row,
+                                    before_row: None,
+                                    event_ts_ms: *current_commit_ts_ms,
+                                    read_ts_ms: now_ms,
+                                }));
+                                pending_tx_messages.push(StreamMessage::Change(ChangeEvent {
+                                    source_db: res.namespace.clone(),
+                                    source_table: res.name.clone(),
+                                    op: DmlOp::Insert,
+                                    row: new_row,
+                                    before_row: None,
+                                    event_ts_ms: *current_commit_ts_ms,
+                                    read_ts_ms: now_ms,
+                                }));
+                                continue;
+                            }
+                        }
+                        // Only attach `before_row` when PostgreSQL sent a full pre-image (`b'O'`).
+                        let before_row = if old_is_key_only {
+                            None
+                        } else {
+                            old_tuple
+                                .as_deref()
+                                .map(|o| tuple_to_row_record(rel, o, None))
+                        };
+                        pending_tx_messages.push(StreamMessage::Change(ChangeEvent {
+                            source_db: res.namespace.clone(),
+                            source_table: res.name.clone(),
+                            op: DmlOp::Update,
+                            row: new_row,
+                            before_row,
+                            event_ts_ms: *current_commit_ts_ms,
+                            read_ts_ms: now_ms,
+                        }));
+                    }
+                }
+            }
+            PgOutputMessage::Delete { rel_id, old_tuple } => {
+                if let Some(rel) = relations.get(&rel_id) {
+                    let key = (
+                        rel.namespace.to_ascii_lowercase(),
+                        rel.name.to_ascii_lowercase(),
+                    );
+                    if let Some(res) = subscribed.get(&key) {
+                        let rec = tuple_to_row_record(rel, &old_tuple, None);
+                        pending_tx_messages.push(StreamMessage::Change(ChangeEvent {
+                            source_db: res.namespace.clone(),
+                            source_table: res.name.clone(),
+                            op: DmlOp::Delete,
+                            row: rec,
+                            before_row: None,
+                            event_ts_ms: *current_commit_ts_ms,
+                            read_ts_ms: now_ms,
+                        }));
+                    }
+                }
+            }
+            PgOutputMessage::Truncate { rel_ids } => {
+                for rel_id in rel_ids {
+                    if let Some(rel) = relations.get(&rel_id) {
+                        let key = (
+                            rel.namespace.to_ascii_lowercase(),
+                            rel.name.to_ascii_lowercase(),
+                        );
+                        if let Some(res) = subscribed.get(&key) {
+                            warn!(
+                                "PostgreSQL logical replication received TRUNCATE on subscribed table {}.{} at lsn={}",
+                                rel.namespace, rel.name, lsn
+                            );
+                            pending_tx_messages.push(StreamMessage::Dirty {
+                                resource: res.clone(),
+                                reason: format!(
+                                    "TRUNCATE on subscribed PostgreSQL table {}.{} at lsn={} is not applied automatically by row-level pgoutput stream",
+                                    rel.namespace, rel.name, lsn
+                                ),
+                                raw_sample: Some(json!({
+                                    "op": "TRUNCATE",
+                                    "schema": rel.namespace,
+                                    "table": rel.name,
+                                    "rel_id": rel_id,
+                                    "lsn": lsn,
+                                })),
+                            });
+                        }
+                    } else {
+                        warn!(
+                            "PostgreSQL logical replication received TRUNCATE for unknown rel_id={} at lsn={}",
+                            rel_id, lsn
+                        );
+                    }
+                }
+            }
+            PgOutputMessage::Commit { end_lsn, .. } => {
+                let mut completed_tx = true;
+                for pending in pending_tx_messages.drain(..) {
+                    if *stop_rx.borrow() {
+                        completed_tx = false;
+                        break;
+                    }
+                    on_message(pending).await?;
+                }
+                if !completed_tx {
+                    break;
+                }
+                last_committed_lsn = Some(resolve_commit_lsn(&lsn, end_lsn));
+            }
+            PgOutputMessage::Other(_) => {}
+        }
+    }
+
+    Ok(last_committed_lsn)
 }
 
 impl PostgresConnector {
@@ -521,24 +864,30 @@ impl PostgresConnector {
         pub_name: &str,
         auto_create_slot: bool,
     ) -> Result<String> {
-        if auto_create_slot {
-            let pub_exists = client
-                .query_opt(
-                    "SELECT 1 FROM pg_publication WHERE pubname = $1",
-                    &[&pub_name],
-                )
-                .await?
-                .is_some();
-            if !pub_exists {
-                let tbl_list: Vec<String> = resources
+        if resources.is_empty() {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: cannot configure pgoutput publication '{}' with an empty resource list",
+                pub_name
+            ));
+        }
+
+        let subscribed_pairs: Vec<(String, String)> = resources
+            .iter()
+            .map(|r| (self.resolve_schema(r), r.name.clone()))
+            .collect();
+
+        let pub_row = client
+            .query_opt(
+                "SELECT puballtables FROM pg_publication WHERE pubname = $1",
+                &[&pub_name],
+            )
+            .await?;
+
+        match pub_row {
+            None if auto_create_slot => {
+                let tbl_list: Vec<String> = subscribed_pairs
                     .iter()
-                    .map(|r| {
-                        format!(
-                            "{}.{}",
-                            escape_pg_ident(&self.resolve_schema(r)),
-                            escape_pg_ident(&r.name)
-                        )
-                    })
+                    .map(|(s, t)| format!("{}.{}", escape_pg_ident(s), escape_pg_ident(t)))
                     .collect();
                 let create_pub_sql = format!(
                     "CREATE PUBLICATION {} FOR TABLE {}",
@@ -551,13 +900,71 @@ impl PostgresConnector {
                     .with_context(|| format!("failed to auto-create publication '{}'", pub_name))?;
                 info!("Auto-created publication '{}'", pub_name);
             }
+            Some(row) => {
+                let pub_all_tables: bool = row.try_get(0).unwrap_or(false);
+                if !pub_all_tables {
+                    let pub_tbl_rows = client
+                        .query(
+                            "SELECT schemaname::text, tablename::text FROM pg_publication_tables WHERE pubname = $1",
+                            &[&pub_name],
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to inspect pg_publication_tables for publication '{}'",
+                                pub_name
+                            )
+                        })?;
+                    let existing_tables: Vec<(String, String)> = pub_tbl_rows
+                        .into_iter()
+                        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                        .collect();
+                    let missing =
+                        find_missing_publication_tables(&subscribed_pairs, &existing_tables);
+                    if let Some(alter_sql) =
+                        build_alter_publication_add_tables_sql(pub_name, &missing)
+                    {
+                        if auto_create_slot {
+                            match client.batch_execute(&alter_sql).await {
+                                Ok(()) => {
+                                    info!(
+                                        "Added {} missing subscribed table(s) to publication '{}'",
+                                        missing.len(),
+                                        pub_name
+                                    );
+                                }
+                                Err(e)
+                                    if e.code()
+                                        .is_some_and(|c| c.code() == "42501") =>
+                                {
+                                    warn!(
+                                        "Lacking privilege to alter publication '{}' for missing tables {:?} ({}); run manually: {}",
+                                        pub_name, missing, e, alter_sql
+                                    );
+                                }
+                                Err(e) => {
+                                    return Err(anyhow::Error::from(e)).with_context(|| {
+                                        format!(
+                                            "failed to add missing tables {:?} to publication '{}'",
+                                            missing, pub_name
+                                        )
+                                    });
+                                }
+                            }
+                        } else {
+                            warn!(
+                                "Existing publication '{}' is missing subscribed tables {:?} (auto_create_slot=false); run: {}",
+                                pub_name, missing, alter_sql
+                            );
+                        }
+                    }
+                }
+            }
+            None => {}
         }
 
         let existing_slot = client
-            .query_opt(
-                "SELECT confirmed_flush_lsn::text, restart_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
-                &[&slot_name],
-            )
+            .query_opt(PG_SLOT_LOOKUP_SQL, &[&slot_name])
             .await?;
 
         if let Some(row) = existing_slot {
@@ -676,6 +1083,12 @@ impl PostgresConnector {
 
         let client = self.connect().await?;
         self.apply_statement_timeout(&client).await?;
+        tokio::time::timeout(
+            self.timeout,
+            client.batch_execute(PGOUTPUT_SESSION_INIT_SQL),
+        )
+        .await
+        .map_err(|_| anyhow!("PostgreSQL pgoutput session SET options timed out"))??;
 
         // Build subscribed table lookup set
         let mut subscribed: BTreeMap<(String, String), ResourceId> = BTreeMap::new();
@@ -687,35 +1100,61 @@ impl PostgresConnector {
             );
         }
 
-        self.ensure_pgoutput_publication_and_slot(
-            &client,
-            resources,
-            &slot_name,
-            &pub_name,
-            auto_create_slot,
-        )
-        .await?;
+        let slot_lsn = self
+            .ensure_pgoutput_publication_and_slot(
+                &client,
+                resources,
+                &slot_name,
+                &pub_name,
+                auto_create_slot,
+            )
+            .await?;
 
         // If we resumed with a confirmed LSN in checkpoint, advance slot up to already-committed LSN
+        // only when it is strictly ahead of the slot's current position, logging/propagating errors explicitly.
         if let Some(confirmed_lsn) = initial_offset
             .as_ref()
             .and_then(|v| v.get("lsn"))
             .and_then(|v| v.as_str())
         {
-            let _ = self
+            let already_ahead = match (parse_pg_lsn(confirmed_lsn), parse_pg_lsn(&slot_lsn)) {
+                (Some(chk), Some(cur)) => cur >= chk,
+                _ => false,
+            };
+            if already_ahead {
+                info!(
+                    "PostgreSQL logical slot '{}' is already at/ahead of checkpoint LSN {} (slot_lsn={}); skipping initial advance",
+                    slot_name, confirmed_lsn, slot_lsn
+                );
+            } else if let Err(e) = self
                 .advance_logical_slot(&client, &slot_name, confirmed_lsn)
-                .await;
+                .await
+            {
+                let msg_lower = e.to_string().to_ascii_lowercase();
+                if msg_lower.contains("cannot move")
+                    || msg_lower.contains("minimum is")
+                    || msg_lower.contains("backwards")
+                {
+                    warn!(
+                        "PostgreSQL logical slot '{}' already ahead of checkpoint LSN {} (slot_lsn={}): {}",
+                        slot_name, confirmed_lsn, slot_lsn, e
+                    );
+                } else {
+                    return Err(e);
+                }
+            }
         }
 
+        let quoted_pub_name = format_pgoutput_publication_names(&pub_name);
         let mut relations: HashMap<u32, PgOutputRelation> = HashMap::new();
         let mut current_commit_ts_ms: i64 = Utc::now().timestamp_millis();
-        const MAX_CHANGES_PER_PEEK: i32 = 4096;
+        let mut current_peek_limit: i32 = DEFAULT_MAX_CHANGES_PER_PEEK;
 
         while !*stop_rx.borrow() {
             let rows = match client
                 .query(
                     "SELECT lsn::text, xid::text, data FROM pg_logical_slot_peek_binary_changes($1, NULL, $2, 'proto_version', '1', 'publication_names', $3)",
-                    &[&slot_name, &MAX_CHANGES_PER_PEEK, &pub_name],
+                    &[&slot_name, &current_peek_limit, &quoted_pub_name],
                 )
                 .await
             {
@@ -723,7 +1162,7 @@ impl PostgresConnector {
                 Err(e) if self.ds.engine_type == EngineType::Kingbase => client
                     .query(
                         "SELECT lsn::text, xid::text, data FROM sys_logical_slot_peek_binary_changes($1, NULL, $2, 'proto_version', '1', 'publication_names', $3)",
-                        &[&slot_name, &MAX_CHANGES_PER_PEEK, &pub_name],
+                        &[&slot_name, &current_peek_limit, &quoted_pub_name],
                     )
                     .await
                     .with_context(|| {
@@ -742,114 +1181,23 @@ impl PostgresConnector {
                 }
             };
 
-            let batch_full = rows.len() >= MAX_CHANGES_PER_PEEK as usize;
-            let mut last_lsn: Option<String> = None;
+            let batch_full = rows.len() >= current_peek_limit as usize;
+            let frames: Vec<(String, Vec<u8>)> = rows
+                .into_iter()
+                .map(|row| (row.get::<_, String>(0), row.get::<_, Vec<u8>>(2)))
+                .collect();
 
-            for row in rows {
-                if *stop_rx.borrow() {
-                    break;
-                }
-                let lsn: String = row.get(0);
-                let data: Vec<u8> = row.get(2);
-                last_lsn = Some(lsn.clone());
+            let last_committed_lsn = process_pgoutput_peek_batch(
+                frames,
+                &mut relations,
+                &subscribed,
+                &mut current_commit_ts_ms,
+                on_message,
+                &stop_rx,
+            )
+            .await?;
 
-                let msg = match decode_pgoutput_message(&data) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        warn!("Failed to decode pgoutput message at lsn={}: {}", lsn, e);
-                        continue;
-                    }
-                };
-                let now_ms = Utc::now().timestamp_millis();
-                match msg {
-                    PgOutputMessage::Begin { commit_ts_ms, .. } => {
-                        current_commit_ts_ms = commit_ts_ms;
-                    }
-                    PgOutputMessage::Relation(rel) => {
-                        relations.insert(rel.rel_id, rel);
-                    }
-                    PgOutputMessage::Insert { rel_id, new_tuple } => {
-                        if let Some(rel) = relations.get(&rel_id) {
-                            let key = (
-                                rel.namespace.to_ascii_lowercase(),
-                                rel.name.to_ascii_lowercase(),
-                            );
-                            if let Some(res) = subscribed.get(&key) {
-                                let rec = tuple_to_row_record(rel, &new_tuple, None);
-                                on_message(StreamMessage::Change(ChangeEvent {
-                                    source_db: res.namespace.clone(),
-                                    source_table: res.name.clone(),
-                                    op: DmlOp::Insert,
-                                    row: rec,
-                                    before_row: None,
-                                    event_ts_ms: current_commit_ts_ms,
-                                    read_ts_ms: now_ms,
-                                }))
-                                .await?;
-                            }
-                        }
-                    }
-                    PgOutputMessage::Update {
-                        rel_id,
-                        old_tuple,
-                        new_tuple,
-                    } => {
-                        if let Some(rel) = relations.get(&rel_id) {
-                            let key = (
-                                rel.namespace.to_ascii_lowercase(),
-                                rel.name.to_ascii_lowercase(),
-                            );
-                            if let Some(res) = subscribed.get(&key) {
-                                let before_row = old_tuple
-                                    .as_deref()
-                                    .map(|o| tuple_to_row_record(rel, o, None));
-                                let rec =
-                                    tuple_to_row_record(rel, &new_tuple, old_tuple.as_deref());
-                                on_message(StreamMessage::Change(ChangeEvent {
-                                    source_db: res.namespace.clone(),
-                                    source_table: res.name.clone(),
-                                    op: DmlOp::Update,
-                                    row: rec,
-                                    before_row,
-                                    event_ts_ms: current_commit_ts_ms,
-                                    read_ts_ms: now_ms,
-                                }))
-                                .await?;
-                            }
-                        }
-                    }
-                    PgOutputMessage::Delete { rel_id, old_tuple } => {
-                        if let Some(rel) = relations.get(&rel_id) {
-                            let key = (
-                                rel.namespace.to_ascii_lowercase(),
-                                rel.name.to_ascii_lowercase(),
-                            );
-                            if let Some(res) = subscribed.get(&key) {
-                                let rec = tuple_to_row_record(rel, &old_tuple, None);
-                                on_message(StreamMessage::Change(ChangeEvent {
-                                    source_db: res.namespace.clone(),
-                                    source_table: res.name.clone(),
-                                    op: DmlOp::Delete,
-                                    row: rec,
-                                    before_row: None,
-                                    event_ts_ms: current_commit_ts_ms,
-                                    read_ts_ms: now_ms,
-                                }))
-                                .await?;
-                            }
-                        }
-                    }
-                    PgOutputMessage::Truncate { rel_ids } => {
-                        warn!(
-                            "PostgreSQL logical replication received TRUNCATE for rel_ids={:?} at lsn={}",
-                            rel_ids, lsn
-                        );
-                    }
-                    PgOutputMessage::Commit { .. } | PgOutputMessage::Other(_) => {}
-                }
-            }
-
-            if let Some(ref confirmed_lsn) = last_lsn {
+            if let Some(ref confirmed_lsn) = last_committed_lsn {
                 on_message(StreamMessage::Offset(json!({
                     "mode": "pgoutput",
                     "slot": slot_name,
@@ -859,6 +1207,23 @@ impl PostgresConnector {
                 .await?;
                 self.advance_logical_slot(&client, &slot_name, confirmed_lsn)
                     .await?;
+                current_peek_limit = DEFAULT_MAX_CHANGES_PER_PEEK;
+            } else if batch_full && !*stop_rx.borrow() {
+                if current_peek_limit >= MAX_EXPANDED_PEEK_CHANGES {
+                    return Err(anyhow!(
+                        "PostgreSQL logical replication single transaction exceeded max peek window ({} frames) on slot '{}'",
+                        MAX_EXPANDED_PEEK_CHANGES,
+                        slot_name
+                    ));
+                }
+                current_peek_limit = current_peek_limit
+                    .saturating_mul(2)
+                    .min(MAX_EXPANDED_PEEK_CHANGES);
+                continue;
+            }
+
+            if *stop_rx.borrow() {
+                break;
             }
 
             on_message(StreamMessage::Heartbeat {
@@ -966,5 +1331,393 @@ mod tests {
             }
             other => panic!("expected Delete, got {:?}", other),
         }
+    }
+
+    fn build_begin_frame(final_lsn: u64, xid: u32) -> Vec<u8> {
+        let mut buf = vec![b'B'];
+        buf.extend_from_slice(&final_lsn.to_be_bytes());
+        buf.extend_from_slice(&1_000_000i64.to_be_bytes());
+        buf.extend_from_slice(&xid.to_be_bytes());
+        buf
+    }
+
+    fn build_commit_frame(commit_lsn: u64, end_lsn: u64) -> Vec<u8> {
+        let mut buf = vec![b'C', 0u8];
+        buf.extend_from_slice(&commit_lsn.to_be_bytes());
+        buf.extend_from_slice(&end_lsn.to_be_bytes());
+        buf.extend_from_slice(&1_000_000i64.to_be_bytes());
+        buf
+    }
+
+    fn build_test_relation_frame(rel_id: u32, name: &str) -> Vec<u8> {
+        let mut rel_buf = vec![b'R'];
+        rel_buf.extend_from_slice(&rel_id.to_be_bytes());
+        push_cstr(&mut rel_buf, "public");
+        push_cstr(&mut rel_buf, name);
+        rel_buf.push(b'd');
+        rel_buf.extend_from_slice(&3i16.to_be_bytes());
+        // col 0: id (PK flag=1, int8=20)
+        rel_buf.push(1);
+        push_cstr(&mut rel_buf, "id");
+        rel_buf.extend_from_slice(&20u32.to_be_bytes());
+        rel_buf.extend_from_slice(&(-1i32).to_be_bytes());
+        // col 1: title (flag=0, text=25)
+        rel_buf.push(0);
+        push_cstr(&mut rel_buf, "title");
+        rel_buf.extend_from_slice(&25u32.to_be_bytes());
+        rel_buf.extend_from_slice(&(-1i32).to_be_bytes());
+        // col 2: body (flag=0, text=25, TOAST candidate)
+        rel_buf.push(0);
+        push_cstr(&mut rel_buf, "body");
+        rel_buf.extend_from_slice(&25u32.to_be_bytes());
+        rel_buf.extend_from_slice(&(-1i32).to_be_bytes());
+        rel_buf
+    }
+
+    #[test]
+    fn pg2_unchanged_toast_omits_column_without_full_old_tuple_and_preserves_with_full_old() {
+        let rel = match decode_pgoutput_message(&build_test_relation_frame(10, "docs")).unwrap() {
+            PgOutputMessage::Relation(r) => r,
+            _ => unreachable!(),
+        };
+        let new_tup = vec![
+            PgTupleField::Text("1".into()),
+            PgTupleField::Text("new title".into()),
+            PgTupleField::UnchangedToast,
+        ];
+        // No old tuple -> omit TOAST column instead of emitting NULL
+        let omitted = tuple_to_row_record(&rel, &new_tup, None);
+        assert_eq!(omitted.columns, vec!["id", "title"]);
+        assert_eq!(
+            omitted.values,
+            vec![CellValue::Int(1), CellValue::String("new title".into())]
+        );
+
+        // Old tuple has Null for non-key slot (like b'K') -> still omit TOAST column
+        let key_only_old = vec![
+            PgTupleField::Text("1".into()),
+            PgTupleField::Null,
+            PgTupleField::Null,
+        ];
+        let omitted2 = tuple_to_row_record(&rel, &new_tup, Some(&key_only_old));
+        assert_eq!(omitted2.columns, vec!["id", "title"]);
+
+        // Full old tuple has Text -> preserve old TOAST value
+        let full_old = vec![
+            PgTupleField::Text("1".into()),
+            PgTupleField::Text("old title".into()),
+            PgTupleField::Text("huge toast body".into()),
+        ];
+        let preserved = tuple_to_row_record(&rel, &new_tup, Some(&full_old));
+        assert_eq!(preserved.columns, vec!["id", "title", "body"]);
+        assert_eq!(
+            preserved.values[2],
+            CellValue::String("huge toast body".into())
+        );
+    }
+
+    #[test]
+    fn pg4_distinguishes_key_only_vs_full_old_tuple_in_update() {
+        let mut upd_k = vec![b'U'];
+        upd_k.extend_from_slice(&10u32.to_be_bytes());
+        upd_k.push(b'K');
+        upd_k.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut upd_k, "1");
+        upd_k.push(b'n');
+        upd_k.push(b'n');
+        upd_k.push(b'N');
+        upd_k.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut upd_k, "2");
+        push_text_col(&mut upd_k, "renamed");
+        upd_k.push(b'u');
+
+        match decode_pgoutput_message(&upd_k).unwrap() {
+            PgOutputMessage::Update {
+                old_tuple,
+                old_is_key_only,
+                ..
+            } => {
+                assert!(old_tuple.is_some());
+                assert!(old_is_key_only);
+            }
+            other => panic!("expected Update, got {:?}", other),
+        }
+
+        let mut upd_o = vec![b'U'];
+        upd_o.extend_from_slice(&10u32.to_be_bytes());
+        upd_o.push(b'O');
+        upd_o.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut upd_o, "1");
+        push_text_col(&mut upd_o, "old");
+        push_text_col(&mut upd_o, "body");
+        upd_o.push(b'N');
+        upd_o.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut upd_o, "1");
+        push_text_col(&mut upd_o, "new");
+        upd_o.push(b'u');
+
+        match decode_pgoutput_message(&upd_o).unwrap() {
+            PgOutputMessage::Update {
+                old_tuple,
+                old_is_key_only,
+                ..
+            } => {
+                assert!(old_tuple.is_some());
+                assert!(!old_is_key_only);
+            }
+            other => panic!("expected Update, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn pg1_pg3_pg4_pg5_batch_processing_commit_lsn_pk_change_stop_decode_err_and_truncate() {
+        let res = ResourceId::three_part("db", "public", "docs");
+        let mut subscribed = BTreeMap::new();
+        subscribed.insert(("public".to_string(), "docs".to_string()), res.clone());
+
+        let rel_frame = build_test_relation_frame(10, "docs");
+
+        // Build Update(b'K') changing PK 1 -> 2 with UnchangedToast body
+        let mut pk_change_upd = vec![b'U'];
+        pk_change_upd.extend_from_slice(&10u32.to_be_bytes());
+        pk_change_upd.push(b'K');
+        pk_change_upd.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut pk_change_upd, "1");
+        pk_change_upd.push(b'n');
+        pk_change_upd.push(b'n');
+        pk_change_upd.push(b'N');
+        pk_change_upd.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut pk_change_upd, "2");
+        push_text_col(&mut pk_change_upd, "moved");
+        pk_change_upd.push(b'u');
+
+        // Build Update(b'O') keeping PK=2 with full old tuple
+        let mut full_old_upd = vec![b'U'];
+        full_old_upd.extend_from_slice(&10u32.to_be_bytes());
+        full_old_upd.push(b'O');
+        full_old_upd.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut full_old_upd, "2");
+        push_text_col(&mut full_old_upd, "moved");
+        push_text_col(&mut full_old_upd, "toast_v1");
+        full_old_upd.push(b'N');
+        full_old_upd.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut full_old_upd, "2");
+        push_text_col(&mut full_old_upd, "edited");
+        full_old_upd.push(b'u');
+
+        // Build Insert for uncommitted trailing tx2
+        let mut tx2_ins = vec![b'I'];
+        tx2_ins.extend_from_slice(&10u32.to_be_bytes());
+        tx2_ins.push(b'N');
+        tx2_ins.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut tx2_ins, "3");
+        push_text_col(&mut tx2_ins, "uncommitted");
+        push_text_col(&mut tx2_ins, "b");
+
+        let frames = vec![
+            ("0/100".to_string(), build_begin_frame(0x150, 100)),
+            ("0/100".to_string(), rel_frame.clone()),
+            ("0/110".to_string(), pk_change_upd),
+            ("0/120".to_string(), full_old_upd),
+            ("0/160".to_string(), build_commit_frame(0x150, 0x160)),
+            // Second tx without Commit must NOT emit or advance LSN
+            ("0/200".to_string(), build_begin_frame(0x250, 101)),
+            ("0/210".to_string(), tx2_ins),
+        ];
+
+        let mut relations = HashMap::new();
+        let mut commit_ts = 0i64;
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<StreamMessage>::new()));
+        let collected_cb = collected.clone();
+        let mut cb: StreamCallback<'_> = Box::new(move |msg| {
+            let collected_cb = collected_cb.clone();
+            Box::pin(async move {
+                collected_cb.lock().unwrap().push(msg);
+                Ok(())
+            })
+        });
+
+        let committed_lsn = process_pgoutput_peek_batch(
+            frames,
+            &mut relations,
+            &subscribed,
+            &mut commit_ts,
+            &mut cb,
+            &stop_rx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(committed_lsn.as_deref(), Some("0/160"));
+        {
+            let msgs = collected.lock().unwrap();
+            assert_eq!(msgs.len(), 3);
+            // 1 & 2: PK-change update split into Delete(1) + Insert(2, without TOAST col)
+            match &msgs[0] {
+                StreamMessage::Change(ev) => {
+                    assert_eq!(ev.op, DmlOp::Delete);
+                    assert_eq!(ev.row.get("id"), Some(&CellValue::Int(1)));
+                    assert!(ev.before_row.is_none());
+                }
+                other => panic!("expected Delete, got {:?}", other),
+            }
+            match &msgs[1] {
+                StreamMessage::Change(ev) => {
+                    assert_eq!(ev.op, DmlOp::Insert);
+                    assert_eq!(ev.row.columns, vec!["id", "title"]);
+                    assert_eq!(ev.row.get("id"), Some(&CellValue::Int(2)));
+                }
+                other => panic!("expected Insert, got {:?}", other),
+            }
+            // 3: Full old tuple update attaches before_row and preserves TOAST value
+            match &msgs[2] {
+                StreamMessage::Change(ev) => {
+                    assert_eq!(ev.op, DmlOp::Update);
+                    assert!(ev.before_row.is_some());
+                    assert_eq!(
+                        ev.row.get("body"),
+                        Some(&CellValue::String("toast_v1".into()))
+                    );
+                }
+                other => panic!("expected Update, got {:?}", other),
+            }
+        }
+
+        // Corrupt frame returns Err instead of silently skipping & advancing LSN
+        let corrupt_frames = vec![
+            ("0/300".to_string(), build_begin_frame(0x350, 102)),
+            ("0/310".to_string(), vec![b'I', 0, 0]), // truncated
+            ("0/360".to_string(), build_commit_frame(0x350, 0x360)),
+        ];
+        let mut cb_noop: StreamCallback<'_> = Box::new(|_| Box::pin(async { Ok(()) }));
+        assert!(process_pgoutput_peek_batch(
+            corrupt_frames,
+            &mut relations,
+            &subscribed,
+            &mut commit_ts,
+            &mut cb_noop,
+            &stop_rx,
+        )
+        .await
+        .is_err());
+
+        // Mid-batch stop after tx1 commit returns ONLY tx1's commit LSN
+        let (stop_tx2, stop_rx2) = watch::channel(false);
+        let mut ins1 = vec![b'I'];
+        ins1.extend_from_slice(&10u32.to_be_bytes());
+        ins1.push(b'N');
+        ins1.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut ins1, "10");
+        push_text_col(&mut ins1, "a");
+        push_text_col(&mut ins1, "b");
+        let frames_stop = vec![
+            ("0/400".to_string(), build_begin_frame(0x410, 103)),
+            ("0/405".to_string(), ins1.clone()),
+            ("0/420".to_string(), build_commit_frame(0x410, 0x420)),
+            ("0/500".to_string(), build_begin_frame(0x510, 104)),
+            ("0/505".to_string(), ins1),
+            ("0/520".to_string(), build_commit_frame(0x510, 0x520)),
+        ];
+        let stop_tx_cb = stop_tx2.clone();
+        let mut cb_stop: StreamCallback<'_> = Box::new(move |_| {
+            let _ = stop_tx_cb.send(true);
+            Box::pin(async { Ok(()) })
+        });
+        let stop_lsn = process_pgoutput_peek_batch(
+            frames_stop,
+            &mut relations,
+            &subscribed,
+            &mut commit_ts,
+            &mut cb_stop,
+            &stop_rx2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stop_lsn.as_deref(), Some("0/420"));
+
+        // Truncate on subscribed table emits StreamMessage::Dirty (no silent data loss)
+        let mut trunc = vec![b'T'];
+        trunc.extend_from_slice(&1u32.to_be_bytes());
+        trunc.push(0u8);
+        trunc.extend_from_slice(&10u32.to_be_bytes());
+        let trunc_frames = vec![
+            ("0/600".to_string(), build_begin_frame(0x610, 105)),
+            ("0/605".to_string(), trunc),
+            ("0/620".to_string(), build_commit_frame(0x610, 0x620)),
+        ];
+        let trunc_msgs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<StreamMessage>::new()));
+        let trunc_msgs_cb = trunc_msgs.clone();
+        let mut cb_trunc: StreamCallback<'_> = Box::new(move |msg| {
+            let trunc_msgs_cb = trunc_msgs_cb.clone();
+            Box::pin(async move {
+                trunc_msgs_cb.lock().unwrap().push(msg);
+                Ok(())
+            })
+        });
+        let trunc_lsn = process_pgoutput_peek_batch(
+            trunc_frames,
+            &mut relations,
+            &subscribed,
+            &mut commit_ts,
+            &mut cb_trunc,
+            &stop_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(trunc_lsn.as_deref(), Some("0/620"));
+        assert!(matches!(
+            trunc_msgs.lock().unwrap().first(),
+            Some(StreamMessage::Dirty { reason, .. }) if reason.contains("TRUNCATE")
+        ));
+    }
+
+    #[test]
+    fn pg5_and_pg6_slot_sql_pub_quoting_missing_tables_bytea_escape_and_timestamptz() {
+        // PG-5: slot lookup filters by current_database() and logical slot_type
+        assert!(PG_SLOT_LOOKUP_SQL.contains("database = current_database()"));
+        assert!(PG_SLOT_LOOKUP_SQL.contains("slot_type = 'logical'"));
+        assert_eq!(
+            format_pgoutput_publication_names("MyMixedPub"),
+            r#""MyMixedPub""#
+        );
+        let missing = find_missing_publication_tables(
+            &[
+                ("public".into(), "orders".into()),
+                ("app".into(), "Items".into()),
+            ],
+            &[("public".into(), "orders".into())],
+        );
+        assert_eq!(missing, vec![("app".into(), "Items".into())]);
+        assert_eq!(
+            build_alter_publication_add_tables_sql("MyPub", &missing).as_deref(),
+            Some(r#"ALTER PUBLICATION "MyPub" ADD TABLE "app"."Items""#)
+        );
+
+        // PG-6: session init SQL, bytea hex & escape fallback, TIMESTAMPTZ +00:00 preservation
+        assert!(PGOUTPUT_SESSION_INIT_SQL.contains("bytea_output = 'hex'"));
+        assert!(PGOUTPUT_SESSION_INIT_SQL.contains("DateStyle = 'ISO, MDY'"));
+        assert_eq!(
+            pgoutput_text_to_cell(17, "\\xdeadbeef"),
+            CellValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert_eq!(
+            pgoutput_text_to_cell(17, r#"a\\b\000\377"#),
+            CellValue::Bytes(vec![b'a', b'\\', b'b', 0x00, 0xff])
+        );
+        assert_eq!(
+            pgoutput_text_to_cell(1184, "2026-01-01 20:34:56.123456+08"),
+            CellValue::String("2026-01-01T12:34:56.123456+00:00".into())
+        );
+        assert_eq!(
+            pgoutput_text_to_cell(1184, "2026-01-01 12:34:56+00"),
+            CellValue::String("2026-01-01T12:34:56.000000+00:00".into())
+        );
+        assert_eq!(
+            pgoutput_text_to_cell(1114, "2026-01-01 12:34:56"),
+            CellValue::String("2026-01-01 12:34:56".into())
+        );
+        assert_eq!(format_pg_lsn(0x0000_0001_00AB_CDEF), "1/ABCDEF");
+        assert_eq!(parse_pg_lsn("1/ABCDEF"), Some(0x0000_0001_00AB_CDEF));
     }
 }

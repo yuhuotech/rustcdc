@@ -28,6 +28,15 @@ struct LineageQuery {
     keyword: Option<String>,
 }
 
+struct RawLineageLink {
+    source_ds_id: i64,
+    source_db: String,
+    source_table: Option<String>,
+    target_db: String,
+    target_table: Option<String>,
+    field_mappings: Vec<LineageFieldEdge>,
+}
+
 fn to_field_edges(items: &[FieldMappingItem]) -> Vec<LineageFieldEdge> {
     items
         .iter()
@@ -141,14 +150,7 @@ async fn get_project_lineage(
             .cloned()
             .unwrap_or_else(|| (format!("ds#{}", tgt_ds_id), tgt_eng_fallback));
 
-        let mut raw_links: Vec<(
-            i64,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Vec<LineageFieldEdge>,
-        )> = Vec::new();
+        let mut raw_links: Vec<RawLineageLink> = Vec::new();
 
         if sync_mode == "realtime" {
             if let Ok(rt_cfg) = serde_json::from_value::<RealtimeTaskConfig>(cfg_val) {
@@ -171,14 +173,14 @@ async fn get_project_lineage(
                             let fms = ov
                                 .map(|o| to_field_edges(&o.field_mappings))
                                 .unwrap_or_default();
-                            raw_links.push((
-                                *s_ds,
-                                st.database.clone(),
-                                Some(st.table.clone()),
-                                tdb,
-                                Some(ttbl),
-                                fms,
-                            ));
+                            raw_links.push(RawLineageLink {
+                                source_ds_id: *s_ds,
+                                source_db: st.database.clone(),
+                                source_table: Some(st.table.clone()),
+                                target_db: tdb,
+                                target_table: Some(ttbl),
+                                field_mappings: fms,
+                            });
                         }
                     }
                 } else if !rt_cfg.source.database_rules.is_empty() {
@@ -186,18 +188,25 @@ async fn get_project_lineage(
                         for rule in &rt_cfg.source.database_rules {
                             let (tdb, _) =
                                 resolve_target_names(&rule.database, "_", &rt_cfg.target);
-                            raw_links.push((*s_ds, rule.database.clone(), None, tdb, None, vec![]));
+                            raw_links.push(RawLineageLink {
+                                source_ds_id: *s_ds,
+                                source_db: rule.database.clone(),
+                                source_table: None,
+                                target_db: tdb,
+                                target_table: None,
+                                field_mappings: vec![],
+                            });
                         }
                     }
                 } else {
-                    raw_links.push((
-                        src_ds_id,
-                        "default".to_string(),
-                        None,
-                        "default".to_string(),
-                        None,
-                        vec![],
-                    ));
+                    raw_links.push(RawLineageLink {
+                        source_ds_id: src_ds_id,
+                        source_db: "default".to_string(),
+                        source_table: None,
+                        target_db: "default".to_string(),
+                        target_table: None,
+                        field_mappings: vec![],
+                    });
                 }
             }
         } else if let Ok(off_cfg) = serde_json::from_value::<OfflineTaskConfig>(cfg_val) {
@@ -218,25 +227,33 @@ async fn get_project_lineage(
                 off_cfg.source.table.clone()
             };
             let fms = to_field_edges(&off_cfg.field_mappings);
-            raw_links.push((
-                src_ds_id,
-                sdb,
-                if stbl.trim().is_empty() {
+            raw_links.push(RawLineageLink {
+                source_ds_id: src_ds_id,
+                source_db: sdb,
+                source_table: if stbl.trim().is_empty() {
                     None
                 } else {
                     Some(stbl)
                 },
-                off_cfg.target.database.clone(),
-                if off_cfg.target.table.trim().is_empty() {
+                target_db: off_cfg.target.database.clone(),
+                target_table: if off_cfg.target.table.trim().is_empty() {
                     None
                 } else {
                     Some(off_cfg.target.table.clone())
                 },
-                fms,
-            ));
+                field_mappings: fms,
+            });
         }
 
-        for (s_ds_id, sdb, stbl, tdb, ttbl, fms) in raw_links {
+        for RawLineageLink {
+            source_ds_id: s_ds_id,
+            source_db: sdb,
+            source_table: stbl,
+            target_db: tdb,
+            target_table: ttbl,
+            field_mappings: fms,
+        } in raw_links
+        {
             let (s_ds_name, s_eng) = ds_map
                 .get(&s_ds_id)
                 .cloned()

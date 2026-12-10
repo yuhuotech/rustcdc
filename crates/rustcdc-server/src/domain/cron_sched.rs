@@ -4,6 +4,142 @@ use chrono_tz::Asia::Shanghai;
 use cron::Schedule;
 use std::str::FromStr;
 
+/// Returns today's business date (`YYYY-MM-DD`) in `Asia/Shanghai` (UTC+8).
+pub fn shanghai_today_biz_date() -> String {
+    Utc::now()
+        .with_timezone(&Shanghai)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn shanghai_start_of_day(d: NaiveDate) -> DateTime<chrono_tz::Tz> {
+    let midnight = d.and_hms_opt(0, 0, 0).expect("valid midnight");
+    Shanghai
+        .from_local_datetime(&midnight)
+        .earliest()
+        .or_else(|| {
+            // Handle 1986-1991 China DST spring-forward dates where 00:00:00 did not exist
+            let one_am = d.and_hms_opt(1, 0, 0).expect("valid 01:00:00");
+            Shanghai.from_local_datetime(&one_am).earliest()
+        })
+        .expect("01:00:00 is always representable in Asia/Shanghai")
+}
+
+fn shanghai_end_of_day(d: NaiveDate) -> DateTime<chrono_tz::Tz> {
+    let end = d.and_hms_opt(23, 59, 59).expect("valid 23:59:59");
+    Shanghai
+        .from_local_datetime(&end)
+        .latest()
+        .or_else(|| {
+            let prev = d.and_hms_opt(22, 59, 59).expect("valid 22:59:59");
+            Shanghai.from_local_datetime(&prev).latest()
+        })
+        .expect("22:59:59 is always representable in Asia/Shanghai")
+}
+
+fn map_unix_dow_num(n: u8) -> Result<u8> {
+    match n {
+        0 | 7 => Ok(1),
+        1..=6 => Ok(n + 1),
+        _ => Err(anyhow!("无效的 Unix 星期值 '{}'", n)),
+    }
+}
+
+/// Translates 5-field standard Unix day-of-week numeric tokens (`0|7` = Sun, `1..=6` = Mon..Sat)
+/// to Quartz day-of-week numbers (`1` = Sun, `2..=7` = Mon..Sat) expected by `cron` 0.13.
+fn translate_unix_dow_to_quartz(dow: &str) -> Result<String> {
+    if dow == "*" || dow == "?" {
+        return Ok(dow.to_string());
+    }
+    let mut out_parts = Vec::new();
+    for item in dow.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (base, step_opt) = match item.split_once('/') {
+            Some((b, s)) => (b, Some(s)),
+            None => (item, None),
+        };
+        if base == "*" || base == "?" {
+            match step_opt {
+                Some(s) => out_parts.push(format!("{}/{}", base, s)),
+                None => out_parts.push(base.to_string()),
+            }
+            continue;
+        }
+        if let Some((a_s, b_s)) = base.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a_s.parse::<u8>(), b_s.parse::<u8>()) {
+                if a > 7 || b > 7 {
+                    return Err(anyhow!("无效的星期范围 '{}'", item));
+                }
+                if (a == 0 && b == 7) || (a == 1 && b == 7) || (a == 0 && b == 6) {
+                    let mapped = match step_opt {
+                        Some(s) => format!("1-7/{}", s),
+                        None => "1-7".to_string(),
+                    };
+                    out_parts.push(mapped);
+                } else if a <= b && b <= 6 {
+                    let qa = map_unix_dow_num(a)?;
+                    let qb = map_unix_dow_num(b)?;
+                    let mapped = match step_opt {
+                        Some(s) => format!("{}-{}/{}", qa, qb, s),
+                        None => format!("{}-{}", qa, qb),
+                    };
+                    out_parts.push(mapped);
+                } else if a == 7 && b == 7 {
+                    out_parts.push("1".to_string());
+                } else {
+                    // Wrap-around ranges like `5-7` (Fri..Sun) or `5-0`: expand cleanly
+                    let step: usize = step_opt
+                        .map(|s| {
+                            s.parse::<usize>()
+                                .map_err(|_| anyhow!("无效的步长 '{}'", s))
+                                .and_then(|v| {
+                                    if v == 0 {
+                                        Err(anyhow!("步长不能为 0"))
+                                    } else {
+                                        Ok(v)
+                                    }
+                                })
+                        })
+                        .transpose()?
+                        .unwrap_or(1);
+                    let start = a % 7;
+                    let end = b % 7;
+                    let mut cur = start;
+                    let mut seq = Vec::new();
+                    for _ in 0..8 {
+                        seq.push(cur);
+                        if cur == end {
+                            break;
+                        }
+                        cur = (cur + 1) % 7;
+                    }
+                    for d in seq.into_iter().step_by(step) {
+                        out_parts.push(map_unix_dow_num(d)?.to_string());
+                    }
+                }
+            } else {
+                // Named range like MON-FRI
+                out_parts.push(item.to_string());
+            }
+            continue;
+        }
+        if let Ok(n) = base.parse::<u8>() {
+            let q = map_unix_dow_num(n)?;
+            match step_opt {
+                Some(s) => out_parts.push(format!("{}/{}", q, s)),
+                None => out_parts.push(q.to_string()),
+            }
+        } else {
+            // Named day like MON, SUN, etc.
+            out_parts.push(item.to_string());
+        }
+    }
+    Ok(out_parts.join(","))
+}
+
 /// Normalizes 5-field standard Unix cron or 6/7-field Quartz cron into the 6/7-field format expected by `cron` crate.
 pub fn normalize_cron_expr(expr: &str) -> Result<String> {
     let parts: Vec<&str> = expr.split_whitespace().collect();
@@ -12,16 +148,19 @@ pub fn normalize_cron_expr(expr: &str) -> Result<String> {
             // min hour dom month dow -> 0 min hour dom month dow *
             let dom = parts[2];
             let dow = if parts[4] == "*" && dom == "*" {
-                "?"
+                "?".to_string()
             } else {
-                parts[4]
+                translate_unix_dow_to_quartz(parts[4])?
             };
             let dom_norm = if dom == "*" && dow != "*" && dow != "?" {
                 "?"
             } else {
                 dom
             };
-            Ok(format!("0 {} {} {} {} {} *", parts[0], parts[1], dom_norm, parts[3], dow))
+            Ok(format!(
+                "0 {} {} {} {} {} *",
+                parts[0], parts[1], dom_norm, parts[3], dow
+            ))
         }
         6 => Ok(format!("{} *", parts.join(" "))),
         7 => Ok(parts.join(" ")),
@@ -81,10 +220,7 @@ pub fn compute_next_run_at(
 
     if let Some(start_s) = sched.get("effective_start_date").and_then(|v| v.as_str()) {
         if let Ok(d) = NaiveDate::parse_from_str(start_s.trim(), "%Y-%m-%d") {
-            let start_dt = Shanghai
-                .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
-                .earliest()
-                .unwrap();
+            let start_dt = shanghai_start_of_day(d);
             if next_opt.is_some_and(|n| n < start_dt) {
                 next_opt = schedule.after(&(start_dt - chrono::Duration::seconds(1))).next();
             }
@@ -92,10 +228,7 @@ pub fn compute_next_run_at(
     }
     if let Some(end_s) = sched.get("effective_end_date").and_then(|v| v.as_str()) {
         if let Ok(d) = NaiveDate::parse_from_str(end_s.trim(), "%Y-%m-%d") {
-            let end_dt = Shanghai
-                .from_local_datetime(&d.and_hms_opt(23, 59, 59).unwrap())
-                .latest()
-                .unwrap();
+            let end_dt = shanghai_end_of_day(d);
             if next_opt.is_some_and(|n| n > end_dt) {
                 return Ok(None);
             }
@@ -125,14 +258,8 @@ pub fn expand_backfill_occurrences(
     let schedule = Schedule::from_str(&normalized)
         .map_err(|e| anyhow!("Cron 表达式 '{}' 解析失败: {}", raw, e))?;
 
-    let start_local = Shanghai
-        .from_local_datetime(&sd.and_hms_opt(0, 0, 0).unwrap())
-        .earliest()
-        .unwrap();
-    let end_local = Shanghai
-        .from_local_datetime(&ed.and_hms_opt(23, 59, 59).unwrap())
-        .latest()
-        .unwrap();
+    let start_local = shanghai_start_of_day(sd);
+    let end_local = shanghai_end_of_day(ed);
 
     let mut out = Vec::new();
     for dt in schedule.after(&(start_local - chrono::Duration::seconds(1))) {
@@ -169,5 +296,41 @@ mod tests {
         assert_eq!(runs.len(), 5);
         assert_eq!(runs[0].0, "2026-12-01");
         assert_eq!(runs[4].0, "2026-12-05");
+    }
+
+    #[test]
+    fn unix_dow_translation_and_shanghai_dst_safety() {
+        use chrono::Datelike;
+
+        // 5-field Unix dow: 0|7 -> Sunday(1), 1 -> Monday(2), 1-5 -> 2-6, 5-7 -> 6,7,1
+        assert_eq!(normalize_cron_expr("0 2 * * 0").unwrap(), "0 0 2 ? * 1 *");
+        assert_eq!(normalize_cron_expr("0 2 * * 7").unwrap(), "0 0 2 ? * 1 *");
+        assert_eq!(normalize_cron_expr("0 2 * * 1").unwrap(), "0 0 2 ? * 2 *");
+        assert_eq!(normalize_cron_expr("0 2 * * 1-5").unwrap(), "0 0 2 ? * 2-6 *");
+        assert_eq!(normalize_cron_expr("0 2 * * 5-7").unwrap(), "0 0 2 ? * 6,7,1 *");
+        assert_eq!(
+            normalize_cron_expr("0 2 * * MON-FRI").unwrap(),
+            "0 0 2 ? * MON-FRI *"
+        );
+
+        // Verify parsed schedule actually fires on Sunday for `0 2 * * 0` and Monday for `0 2 * * 1`
+        let sun_sched = Schedule::from_str(&normalize_cron_expr("0 2 * * 0").unwrap()).unwrap();
+        let sun_next = sun_sched.upcoming(Shanghai).next().unwrap();
+        assert_eq!(sun_next.weekday(), chrono::Weekday::Sun);
+        let mon_sched = Schedule::from_str(&normalize_cron_expr("0 2 * * 1").unwrap()).unwrap();
+        let mon_next = mon_sched.upcoming(Shanghai).next().unwrap();
+        assert_eq!(mon_next.weekday(), chrono::Weekday::Mon);
+
+        // 1986-05-04 midnight did not exist in Asia/Shanghai (DST spring-forward): must not panic
+        let sched = serde_json::json!({
+            "schedule_type": "periodic",
+            "cycle": "day",
+            "execution_time": "03:00"
+        });
+        let dst_runs =
+            expand_backfill_occurrences(&sched, "1986-05-04", "1986-05-05", 10).unwrap();
+        assert_eq!(dst_runs.len(), 2);
+        assert_eq!(dst_runs[0].0, "1986-05-04");
+        assert_eq!(dst_runs[1].0, "1986-05-05");
     }
 }

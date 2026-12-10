@@ -9,8 +9,8 @@ use rustcdc_connector_api::{BatchSink, SinkWriteOutcome};
 use rustcdc_protocol::{DmlOp, ResourceId, RowRecord, WriteMode};
 use rustcdc_schema::TableSchema;
 
-pub(crate) fn is_es_retryable_status(status: u16) -> bool {
-    status == 429 || status == 408 || status >= 500
+pub(crate) fn is_es_retryable_status(status: u16, is_update: bool) -> bool {
+    status == 429 || status == 408 || status >= 500 || (is_update && status == 409)
 }
 
 /// Returns true for ES `_bulk` item errors that indicate cluster/auth/index infrastructure faults
@@ -80,13 +80,17 @@ const DEFAULT_BULK_MAX_BYTES: usize = 5 * 1024 * 1024;
 pub(crate) fn build_es_doc_id(id_cols: &[String], row: &RowRecord) -> Option<String> {
     let parts: Vec<String> = id_cols
         .iter()
-        .filter_map(|c| row.get(c).and_then(|v| v.to_display_string()))
+        .filter_map(|c| row.get_path(c).and_then(|v| v.to_display_string()))
         .collect();
     if parts.len() != id_cols.len() || parts.is_empty() {
         return None;
     }
     if parts.len() == 1 {
-        return parts.into_iter().next();
+        let s = parts.into_iter().next()?;
+        if s.is_empty() {
+            return None;
+        }
+        return Some(s);
     }
     let escaped: Vec<String> = parts
         .iter()
@@ -291,23 +295,24 @@ impl BatchSink for ElasticsearchConnector {
                 insert_nested_json_path(&mut doc, c, v.to_json_value());
             }
 
-            if partial_update && *op == DmlOp::Update && doc_id.is_some() {
-                let id = doc_id.as_ref().unwrap();
-                let meta = serde_json::json!({ "update": { "_index": index, "_id": id } });
-                let mut chunk = serde_json::to_string(&meta)?;
-                chunk.push('\n');
-                let body = serde_json::json!({
-                    "doc": JsonValue::Object(doc),
-                    "doc_as_upsert": true
-                });
-                chunk.push_str(&serde_json::to_string(&body)?);
-                chunk.push('\n');
-                to_send.push(BulkPendingItem {
-                    event_idx: orig_idx,
-                    doc_id,
-                    ndjson_chunk: chunk,
-                });
-                continue;
+            if partial_update && *op == DmlOp::Update {
+                if let Some(id) = doc_id.as_ref() {
+                    let meta = serde_json::json!({ "update": { "_index": index, "_id": id } });
+                    let mut chunk = serde_json::to_string(&meta)?;
+                    chunk.push('\n');
+                    let body = serde_json::json!({
+                        "doc": JsonValue::Object(doc),
+                        "doc_as_upsert": true
+                    });
+                    chunk.push_str(&serde_json::to_string(&body)?);
+                    chunk.push('\n');
+                    to_send.push(BulkPendingItem {
+                        event_idx: orig_idx,
+                        doc_id,
+                        ndjson_chunk: chunk,
+                    });
+                    continue;
+                }
             }
 
             let meta = match &doc_id {
@@ -377,19 +382,62 @@ impl BatchSink for ElasticsearchConnector {
                     payload.push_str(&it.ndjson_chunk);
                 }
 
-                let resp = self
+                let all_have_doc_id = sub_batch.iter().all(|it| it.doc_id.is_some());
+                let resp = match self
                     .http
                     .post(self.url(&bulk_path))
                     .headers(self.base_headers("application/x-ndjson"))
                     .body(payload)
                     .send()
                     .await
-                    .with_context(|| format!("ES _bulk request failed on '{}'", index))?;
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let transient = e.is_connect() || e.is_timeout() || e.is_request();
+                        let safe_to_retry = e.is_connect() || all_have_doc_id;
+                        if transient && safe_to_retry && attempt < max_retries {
+                            let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                            warn!(
+                                "ES _bulk transport error on '{}' (attempt {}/{}): {}; retrying in {}ms",
+                                index,
+                                attempt + 1,
+                                max_retries,
+                                e,
+                                delay
+                            );
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(anyhow::Error::from(e))
+                            .with_context(|| format!("ES _bulk request failed on '{}'", index));
+                    }
+                };
                 let st = resp.status();
-                let body_text = resp.text().await.unwrap_or_default();
+                let body_text = match resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if all_have_doc_id && attempt < max_retries {
+                            let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                            warn!(
+                                "ES _bulk response read error on '{}' (attempt {}/{}): {}; retrying in {}ms",
+                                index,
+                                attempt + 1,
+                                max_retries,
+                                e,
+                                delay
+                            );
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(anyhow::Error::from(e))
+                            .with_context(|| format!("ES _bulk response read failed on '{}'", index));
+                    }
+                };
 
                 if !st.is_success() {
-                    if is_es_retryable_status(st.as_u16()) && attempt < max_retries {
+                    if is_es_retryable_status(st.as_u16(), false) && attempt < max_retries {
                         let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
                         warn!(
                             "ES _bulk HTTP {} on '{}' (attempt {}/{}); retrying in {}ms",
@@ -445,24 +493,42 @@ impl BatchSink for ElasticsearchConnector {
                             item_idx + 1
                         ));
                     };
-                    let action_obj = item
+                    let (action_name, action_obj) = item
                         .get("index")
-                        .or_else(|| item.get("delete"))
-                        .or_else(|| item.get("create"))
-                        .or_else(|| item.get("update"));
+                        .map(|v| ("index", v))
+                        .or_else(|| item.get("delete").map(|v| ("delete", v)))
+                        .or_else(|| item.get("create").map(|v| ("create", v)))
+                        .or_else(|| item.get("update").map(|v| ("update", v)))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "ES _bulk response item {} missing action object on '{}': {}",
+                                item_idx,
+                                index,
+                                item
+                            )
+                        })?;
                     let item_status = action_obj
-                        .and_then(|o| o.get("status"))
+                        .get("status")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(200) as u16;
-                    let err_val = action_obj.and_then(|o| o.get("error"));
+                        .and_then(|s| u16::try_from(s).ok())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "ES _bulk response item {} ({}) missing numeric status on '{}': {}",
+                                item_idx,
+                                action_name,
+                                index,
+                                item
+                            )
+                        })?;
+                    let err_val = action_obj.get("error");
 
                     let is_idempotent_delete_not_found =
-                        item.get("delete").is_some() && item_status == 404 && err_val.is_none();
+                        action_name == "delete" && item_status == 404 && err_val.is_none();
 
                     if is_idempotent_delete_not_found {
                         written += 1;
                         bytes_written += pending_item.ndjson_chunk.len() as u64;
-                    } else if is_es_retryable_status(item_status) {
+                    } else if is_es_retryable_status(item_status, action_name == "update") {
                         last_retryable_reason = err_val
                             .map(|e| e.to_string())
                             .unwrap_or_else(|| format!("HTTP status {}", item_status));

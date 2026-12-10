@@ -393,7 +393,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
         };
 
     // Pre-extract saved point-in-time historical schemas from checkpoint in 1 lock pass
-    let mut prep_inputs: Vec<(
+    type PrepTableInput = (
         String,
         String,
         String,
@@ -401,7 +401,8 @@ pub(super) async fn run_mysql_realtime_pipeline(
         Option<TableSchema>,
         bool,
         Option<BinlogPosition>,
-    )> = Vec::with_capacity(total_matched);
+    );
+    let mut prep_inputs: Vec<PrepTableInput> = Vec::with_capacity(total_matched);
     let mut has_legacy_missing_schema = false;
     let (global_binlog_pos, is_resumed_incremental, skipped_new_tables_on_resume) = {
         let cp = checkpoint.lock().await;
@@ -489,18 +490,17 @@ pub(super) async fn run_mysql_realtime_pipeline(
 
     let prep_conc = if total_matched > 1 { 6usize } else { 1usize };
     let prep_sem = Arc::new(Semaphore::new(prep_conc));
-    let mut prep_set: tokio::task::JoinSet<
-        Result<(
-            String,
-            String,
-            String,
-            String,
-            TableRuntimeMeta,
-            bool,
-            bool,
-            Option<BinlogPosition>,
-        )>,
-    > = tokio::task::JoinSet::new();
+    type PrepTableOutput = (
+        String,
+        String,
+        String,
+        String,
+        TableRuntimeMeta,
+        bool,
+        bool,
+        Option<BinlogPosition>,
+    );
+    let mut prep_set: tokio::task::JoinSet<Result<PrepTableOutput>> = tokio::task::JoinSet::new();
     let mut next_spawn_idx = 0usize;
     let mut ready_count = 0usize;
     let mut last_init_report = Instant::now();
@@ -1282,6 +1282,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
                     &sink_dyn,
                     &cfg_dyn,
                     &adv_dyn,
+                    &row_img_dyn,
                     &schemas_dyn,
                     &buffers_dyn,
                     &row_skip_dyn,
@@ -1546,7 +1547,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
                 }
                 tick_count += 1;
                 // Periodically (~every 5 min) return freed allocator pages after catch-up bursts / resnapshots.
-                if tick_count % 60 == 0 {
+                if tick_count.is_multiple_of(60) {
                     release_unused_heap_to_os();
                 }
                 let should_probe = if tick_count == 1 {

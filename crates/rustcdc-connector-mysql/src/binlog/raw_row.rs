@@ -104,7 +104,7 @@ pub(super) fn read_lenenc_u64(buf: &[u8]) -> Result<(u64, usize)> {
     }
 }
 
-fn decode_raw_binlog_cell(
+pub(super) fn decode_raw_binlog_cell(
     mut col_type: ColumnType,
     col_meta: &[u8],
     is_partial_json: bool,
@@ -140,32 +140,33 @@ fn decode_raw_binlog_cell(
 
     match col_type {
         MYSQL_TYPE_TINY => {
-            let b = need(1)?[0];
-            Ok((BinlogValue::Value(Value::UInt(b as u64)), 1))
+            let b = need(1)?[0] as i8;
+            Ok((BinlogValue::Value(Value::Int(b as i64)), 1))
         }
         MYSQL_TYPE_SHORT => {
             let b = need(2)?;
             Ok((
-                BinlogValue::Value(Value::UInt(u16::from_le_bytes(b.try_into().unwrap()) as u64)),
+                BinlogValue::Value(Value::Int(i16::from_le_bytes(b.try_into().unwrap()) as i64)),
                 2,
             ))
         }
         MYSQL_TYPE_INT24 => {
             let b = need(3)?;
-            let v = (b[0] as u64) | ((b[1] as u64) << 8) | ((b[2] as u64) << 16);
-            Ok((BinlogValue::Value(Value::UInt(v)), 3))
+            let raw = (b[0] as i32) | ((b[1] as i32) << 8) | ((b[2] as i32) << 16);
+            let signed = (raw << 8) >> 8;
+            Ok((BinlogValue::Value(Value::Int(signed as i64)), 3))
         }
         MYSQL_TYPE_LONG => {
             let b = need(4)?;
             Ok((
-                BinlogValue::Value(Value::UInt(u32::from_le_bytes(b.try_into().unwrap()) as u64)),
+                BinlogValue::Value(Value::Int(i32::from_le_bytes(b.try_into().unwrap()) as i64)),
                 4,
             ))
         }
         MYSQL_TYPE_LONGLONG => {
             let b = need(8)?;
             Ok((
-                BinlogValue::Value(Value::UInt(u64::from_le_bytes(b.try_into().unwrap()))),
+                BinlogValue::Value(Value::Int(i64::from_le_bytes(b.try_into().unwrap()))),
                 8,
             ))
         }
@@ -287,11 +288,15 @@ fn decode_raw_binlog_cell(
             Ok((BinlogValue::Value(val), n))
         }
         MYSQL_TYPE_YEAR => {
-            let y = need(1)?[0] as i32;
-            Ok((
-                BinlogValue::Value(Value::Bytes((1900 + y).to_string().into_bytes())),
-                1,
-            ))
+            let y = need(1)?[0];
+            if y == 0 {
+                Ok((BinlogValue::Value(Value::Int(0)), 1))
+            } else {
+                Ok((
+                    BinlogValue::Value(Value::Bytes((1900 + y as i32).to_string().into_bytes())),
+                    1,
+                ))
+            }
         }
         MYSQL_TYPE_NEWDATE | MYSQL_TYPE_DATE => {
             let b = need(3)?;
@@ -306,7 +311,7 @@ fn decode_raw_binlog_cell(
                 return Err(anyhow!("Missing MYSQL_TYPE_BIT metadata"));
             }
             let nbits = (col_meta[1] as usize) * 8 + (col_meta[0] as usize);
-            let nbytes = (nbits + 7) / 8;
+            let nbytes = nbits.div_ceil(8);
             let b = need(nbytes)?;
             Ok((BinlogValue::Value(Value::Bytes(b.to_vec())), nbytes))
         }
@@ -427,7 +432,7 @@ fn decode_raw_single_row(
         *data = &data[used..];
         if (value_options & 1) != 0 {
             let json_cnt = tme.json_column_count();
-            let p_len = (json_cnt + 7) / 8;
+            let p_len = json_cnt.div_ceil(8);
             if data.len() < p_len {
                 return Err(anyhow!("Truncated PARTIAL_JSON bitmap in RowsEvent"));
             }
@@ -439,7 +444,7 @@ fn decode_raw_single_row(
         }
     }
 
-    let null_len = (ordinals.len() + 7) / 8;
+    let null_len = ordinals.len().div_ceil(8);
     if data.len() < null_len {
         return Err(anyhow!("Truncated row null bitmap in RowsEvent"));
     }

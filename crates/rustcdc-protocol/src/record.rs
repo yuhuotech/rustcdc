@@ -185,11 +185,7 @@ impl RowRecord {
         if let Some(v) = self.get(trimmed) {
             return Some(v.clone());
         }
-        let normalized = trimmed
-            .strip_prefix("$.")
-            .or_else(|| trimmed.strip_prefix('$'))
-            .unwrap_or(trimmed)
-            .trim_start_matches('.');
+        let normalized = strip_jsonpath_root(trimmed);
         if normalized.is_empty() {
             return None;
         }
@@ -248,8 +244,19 @@ fn parse_path_tokens(path: &str) -> Vec<PathToken> {
                     }
                     idx_buf.push(inner);
                 }
-                let trimmed = idx_buf.trim().trim_matches('\'').trim_matches('"');
-                if let Ok(idx) = trimmed.parse::<usize>() {
+                let trimmed = idx_buf.trim();
+                let quoted = (trimmed.starts_with('\'')
+                    && trimmed.ends_with('\'')
+                    && trimmed.len() >= 2)
+                    || (trimmed.starts_with('"')
+                        && trimmed.ends_with('"')
+                        && trimmed.len() >= 2);
+                if quoted {
+                    let key = &trimmed[1..trimmed.len() - 1];
+                    if !key.is_empty() {
+                        out.push(PathToken::Key(key.to_string()));
+                    }
+                } else if let Ok(idx) = trimmed.parse::<usize>() {
                     out.push(PathToken::Index(idx));
                 } else if !trimmed.is_empty() {
                     out.push(PathToken::Key(trimmed.to_string()));
@@ -312,15 +319,32 @@ fn descend_cell(cell: CellValue, tok: &PathToken) -> Option<CellValue> {
     }
 }
 
+fn strip_jsonpath_root(trimmed: &str) -> &str {
+    if let Some(rest) = trimmed.strip_prefix("$.") {
+        rest.trim_start_matches('.')
+    } else if trimmed.starts_with("$[") {
+        &trimmed[1..]
+    } else {
+        trimmed.trim_start_matches('.')
+    }
+}
+
 /// Extracts the top-level root column name from a potentially nested path expression
-/// (e.g. `$.user.profile.city` -> `user`, `items[0].sku` -> `items`).
+/// (e.g. `$.user.profile.city` -> `user`, `items[0].sku` -> `items`, `$['user.name'].id` -> `user.name`).
 pub fn extract_root_column_name(path: &str) -> &str {
-    let trimmed = path.trim();
-    let stripped = trimmed
-        .strip_prefix("$.")
-        .or_else(|| trimmed.strip_prefix('$'))
-        .unwrap_or(trimmed)
-        .trim_start_matches('.');
+    let stripped = strip_jsonpath_root(path.trim());
+    if let Some(after_open) = stripped.strip_prefix('[') {
+        if let Some(close_idx) = after_open.find(']') {
+            let inner = after_open[..close_idx].trim();
+            let quoted = (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+                || (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2);
+            return if quoted {
+                &inner[1..inner.len() - 1]
+            } else {
+                inner
+            };
+        }
+    }
     match stripped.find(['.', '[']) {
         Some(idx) if idx > 0 => &stripped[..idx],
         _ => stripped,
@@ -374,6 +398,71 @@ mod tests {
         assert_eq!(extract_root_column_name("$.user.addr.city"), "user");
         assert_eq!(extract_root_column_name("items[0].sku"), "items");
         assert_eq!(extract_root_column_name("_id"), "_id");
+    }
+
+    #[test]
+    fn quoted_numeric_keys_and_dollar_prefixed_or_bracketed_roots_are_preserved() {
+        assert_eq!(
+            parse_path_tokens(r#"stats["0"]['2026'][1]"#),
+            vec![
+                PathToken::Key("stats".into()),
+                PathToken::Key("0".into()),
+                PathToken::Key("2026".into()),
+                PathToken::Index(1),
+            ]
+        );
+
+        let mut yearly = BTreeMap::new();
+        yearly.insert("2026".to_string(), CellValue::Int(1200));
+        yearly.insert("0".to_string(), CellValue::String("zero-key".into()));
+
+        let mut meta = BTreeMap::new();
+        meta.insert("city".to_string(), CellValue::String("Shenzhen".into()));
+
+        let row = RowRecord {
+            columns: vec![
+                "stats".into(),
+                "json_obj".into(),
+                "$price".into(),
+                "$meta".into(),
+                "flat.dotted".into(),
+            ],
+            values: vec![
+                CellValue::Map(yearly),
+                CellValue::Json(serde_json::json!({"0": {"v": 7}, "2026": {"v": 9}})),
+                CellValue::Int(88),
+                CellValue::Map(meta),
+                CellValue::String("ok".into()),
+            ],
+        };
+
+        // Quoted numeric indices must resolve as object/map keys, not array indices
+        assert_eq!(row.get_path("stats['2026']"), Some(CellValue::Int(1200)));
+        assert_eq!(
+            row.get_path(r#"stats["0"]"#),
+            Some(CellValue::String("zero-key".into()))
+        );
+        assert_eq!(row.get_path(r#"$.json_obj["0"].v"#), Some(CellValue::Int(7)));
+        assert_eq!(row.get_path("$.json_obj['2026'].v"), Some(CellValue::Int(9)));
+
+        // Genuine leading `$` column names and bracketed root expressions
+        assert_eq!(row.get_path("$price"), Some(CellValue::Int(88)));
+        assert_eq!(
+            row.get_path("$meta.city"),
+            Some(CellValue::String("Shenzhen".into()))
+        );
+        assert_eq!(
+            row.get_path(r#"$["flat.dotted"]"#),
+            Some(CellValue::String("ok".into()))
+        );
+        assert_eq!(row.get_path("$['stats']['2026']"), Some(CellValue::Int(1200)));
+
+        assert_eq!(extract_root_column_name("$price"), "$price");
+        assert_eq!(extract_root_column_name("$meta.city"), "$meta");
+        assert_eq!(extract_root_column_name("$['user'].addr.city"), "user");
+        assert_eq!(extract_root_column_name(r#"$["user.name"].id"#), "user.name");
+        assert_eq!(extract_root_column_name("$['2026'].total"), "2026");
+        assert_eq!(extract_root_column_name("['raw_col'].x"), "raw_col");
     }
 }
 

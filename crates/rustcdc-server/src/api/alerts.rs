@@ -1,10 +1,11 @@
 use crate::api::middleware::{extract_client_ip, require_project_perm};
-use crate::crypto::{mask_json_secrets, merge_masked_json_secrets};
+use crate::crypto::{mask_json_secrets, merge_masked_json_secrets, REDACTED_MASK};
 use crate::db::{iso_after_secs, now_iso};
 use crate::domain::rbac::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::services::alerting::send_channel_notification;
 use crate::services::audit::record_audit;
+use crate::services::http_guard::validate_url_syntax_and_literal_host;
 use crate::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -96,6 +97,46 @@ struct ChannelUpsertIn {
     enabled: Option<bool>,
 }
 
+fn validate_channel_config_urls(channel_type: &str, cfg: &Value) -> ApiResult<()> {
+    if channel_type.eq_ignore_ascii_case("email") {
+        return Ok(());
+    }
+    if let Some(raw_url) = cfg
+        .get("webhook_url")
+        .or_else(|| cfg.get("url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != REDACTED_MASK)
+    {
+        validate_url_syntax_and_literal_host(raw_url)
+            .map_err(|e| ApiError::bad_request(format!("告警 Webhook URL 非法: {}", e)))?;
+    }
+    Ok(())
+}
+
+async fn validate_rule_channel_ids(
+    db: &crate::db::MetaDb,
+    pid: i64,
+    channel_ids: &[i64],
+) -> ApiResult<()> {
+    for &cid in channel_ids {
+        let ok = db
+            .fetch_optional(
+                "SELECT id FROM alert_channels WHERE id = ? AND (project_id = ? OR project_id IS NULL)",
+                vec![cid.into(), pid.into()],
+            )
+            .await?
+            .is_some();
+        if !ok {
+            return Err(ApiError::bad_request(format!(
+                "告警渠道 #{} 不存在或不属于当前项目",
+                cid
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn create_channel(
     State(state): State<AppState>,
     user: AuthUser,
@@ -114,6 +155,7 @@ async fn create_channel(
             ch_type
         )));
     }
+    validate_channel_config_urls(&ch_type, &body.config)?;
     let cfg_enc = state
         .crypto
         .encrypt_secret(&serde_json::to_string(&body.config)?)?;
@@ -157,14 +199,35 @@ async fn update_channel(
     Json(body): Json<ChannelUpsertIn>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "alert:write").await?;
-    let existing = state
-        .db
-        .fetch_optional(
-            "SELECT * FROM alert_channels WHERE id = ? AND (project_id = ? OR project_id IS NULL)",
-            vec![id.into(), pid.into()],
-        )
-        .await?
-        .ok_or_else(|| ApiError::not_found("告警渠道不存在"))?;
+    let can_modify_global = user.has_system_perm("alert:write");
+    let existing = if can_modify_global {
+        state
+            .db
+            .fetch_optional(
+                "SELECT * FROM alert_channels WHERE id = ? AND (project_id = ? OR project_id IS NULL)",
+                vec![id.into(), pid.into()],
+            )
+            .await?
+    } else {
+        state
+            .db
+            .fetch_optional(
+                "SELECT * FROM alert_channels WHERE id = ? AND project_id = ?",
+                vec![id.into(), pid.into()],
+            )
+            .await?
+    }
+    .ok_or_else(|| ApiError::not_found("告警渠道不存在或无权修改全局渠道"))?;
+    let ch_type = body.channel_type.trim().to_ascii_lowercase();
+    if !matches!(
+        ch_type.as_str(),
+        "feishu" | "dingtalk" | "wecom" | "slack" | "webhook" | "email"
+    ) {
+        return Err(ApiError::bad_request(format!(
+            "不支持的告警渠道类型: {}",
+            ch_type
+        )));
+    }
     let prev_raw = existing.get_str("config_encrypted")?;
     let prev_plain = if prev_raw.starts_with("v1:") {
         state
@@ -176,19 +239,26 @@ async fn update_channel(
     };
     let prev_val: Value = serde_json::from_str(&prev_plain).unwrap_or(json!({}));
     let merged = merge_masked_json_secrets(&body.config, &prev_val);
+    validate_channel_config_urls(&ch_type, &merged)?;
     let enc = state.crypto.encrypt_secret(&serde_json::to_string(&merged)?)?;
 
+    let update_sql = if can_modify_global {
+        "UPDATE alert_channels SET name = ?, channel_type = ?, config_encrypted = ?, enabled = ?, updated_at = ? WHERE id = ? AND (project_id = ? OR project_id IS NULL)"
+    } else {
+        "UPDATE alert_channels SET name = ?, channel_type = ?, config_encrypted = ?, enabled = ?, updated_at = ? WHERE id = ? AND project_id = ?"
+    };
     state
         .db
         .execute(
-            "UPDATE alert_channels SET name = ?, channel_type = ?, config_encrypted = ?, enabled = ?, updated_at = ? WHERE id = ?",
+            update_sql,
             vec![
                 body.name.trim().into(),
-                body.channel_type.trim().to_ascii_lowercase().into(),
+                ch_type.into(),
                 enc.into(),
                 body.enabled.unwrap_or(true).into(),
                 now_iso().into(),
                 id.into(),
+                pid.into(),
             ],
         )
         .await?;
@@ -201,13 +271,15 @@ async fn delete_channel(
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "alert:write").await?;
-    state
-        .db
-        .execute(
-            "DELETE FROM alert_channels WHERE id = ? AND (project_id = ? OR project_id IS NULL)",
-            vec![id.into(), pid.into()],
-        )
-        .await?;
+    let sql = if user.has_system_perm("alert:write") {
+        "DELETE FROM alert_channels WHERE id = ? AND (project_id = ? OR project_id IS NULL)"
+    } else {
+        "DELETE FROM alert_channels WHERE id = ? AND project_id = ?"
+    };
+    let deleted = state.db.execute(sql, vec![id.into(), pid.into()]).await?;
+    if deleted == 0 {
+        return Err(ApiError::not_found("告警渠道不存在或无权删除全局渠道"));
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -304,6 +376,7 @@ async fn create_rule(
     Json(body): Json<RuleUpsertIn>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "alert:write").await?;
+    validate_rule_channel_ids(&state.db, pid, &body.channel_ids).await?;
     let now = now_iso();
     let id = state
         .db
@@ -335,11 +408,18 @@ async fn update_rule(
     Json(body): Json<RuleUpsertIn>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "alert:write").await?;
-    state
+    validate_rule_channel_ids(&state.db, pid, &body.channel_ids).await?;
+    let sql = if user.has_system_perm("alert:write") {
+        "UPDATE alert_rules SET name = ?, scope = ?, enabled = ?, metrics_config_json = ?, channel_ids_json = ?, cooldown_secs = ?, notify_on_recovery = ?, updated_at = ? \
+         WHERE id = ? AND (project_id = ? OR project_id IS NULL)"
+    } else {
+        "UPDATE alert_rules SET name = ?, scope = ?, enabled = ?, metrics_config_json = ?, channel_ids_json = ?, cooldown_secs = ?, notify_on_recovery = ?, updated_at = ? \
+         WHERE id = ? AND project_id = ?"
+    };
+    let updated = state
         .db
         .execute(
-            "UPDATE alert_rules SET name = ?, scope = ?, enabled = ?, metrics_config_json = ?, channel_ids_json = ?, cooldown_secs = ?, notify_on_recovery = ?, updated_at = ? \
-             WHERE id = ? AND (project_id = ? OR project_id IS NULL)",
+            sql,
             vec![
                 body.name.trim().into(),
                 body.scope.unwrap_or_else(|| "realtime".into()).into(),
@@ -354,6 +434,9 @@ async fn update_rule(
             ],
         )
         .await?;
+    if updated == 0 {
+        return Err(ApiError::not_found("告警规则不存在或无权修改全局规则"));
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -363,13 +446,15 @@ async fn delete_rule(
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "alert:write").await?;
-    state
-        .db
-        .execute(
-            "DELETE FROM alert_rules WHERE id = ? AND is_default = 0 AND (project_id = ? OR project_id IS NULL)",
-            vec![id.into(), pid.into()],
-        )
-        .await?;
+    let sql = if user.has_system_perm("alert:write") {
+        "DELETE FROM alert_rules WHERE id = ? AND is_default = 0 AND (project_id = ? OR project_id IS NULL)"
+    } else {
+        "DELETE FROM alert_rules WHERE id = ? AND is_default = 0 AND project_id = ?"
+    };
+    let deleted = state.db.execute(sql, vec![id.into(), pid.into()]).await?;
+    if deleted == 0 {
+        return Err(ApiError::not_found("告警规则不存在、为默认规则或无权删除全局规则"));
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -387,21 +472,33 @@ async fn list_incidents(
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "alert:read").await?;
     let lim = q.limit.unwrap_or(100).clamp(1, 500);
-    let rows = state
-        .db
-        .fetch_all(
-            "SELECT * FROM alert_incidents WHERE project_id = ? OR project_id IS NULL ORDER BY id DESC LIMIT ?",
-            vec![pid.into(), lim.into()],
-        )
-        .await?;
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rows = match status_filter {
+        Some(st) => {
+            state
+                .db
+                .fetch_all(
+                    "SELECT * FROM alert_incidents WHERE (project_id = ? OR project_id IS NULL) AND status = ? ORDER BY id DESC LIMIT ?",
+                    vec![pid.into(), st.into(), lim.into()],
+                )
+                .await?
+        }
+        None => {
+            state
+                .db
+                .fetch_all(
+                    "SELECT * FROM alert_incidents WHERE project_id = ? OR project_id IS NULL ORDER BY id DESC LIMIT ?",
+                    vec![pid.into(), lim.into()],
+                )
+                .await?
+        }
+    };
     let items: Vec<Value> = rows
         .into_iter()
-        .filter(|r| {
-            q.status
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_none_or(|st| r.get_str("status").unwrap_or_default() == st)
-        })
         .map(|r| {
             json!({
                 "id": r.get_i64("id").unwrap_or(0),
@@ -437,13 +534,18 @@ async fn silence_incident(
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "alert:write").await?;
     let until = iso_after_secs(body.minutes.clamp(5, 10_080) * 60);
-    state
+    let sql = if user.has_system_perm("alert:write") {
+        "UPDATE alert_incidents SET status = 'silenced', silenced_until = ? WHERE id = ? AND (project_id = ? OR project_id IS NULL)"
+    } else {
+        "UPDATE alert_incidents SET status = 'silenced', silenced_until = ? WHERE id = ? AND project_id = ?"
+    };
+    let updated = state
         .db
-        .execute(
-            "UPDATE alert_incidents SET status = 'silenced', silenced_until = ? WHERE id = ?",
-            vec![until.clone().into(), id.into()],
-        )
+        .execute(sql, vec![until.clone().into(), id.into(), pid.into()])
         .await?;
+    if updated == 0 {
+        return Err(ApiError::not_found("告警事件不存在或无权操作全局告警事件"));
+    }
     Ok(Json(json!({ "ok": true, "silenced_until": until })))
 }
 
@@ -453,12 +555,17 @@ async fn resolve_incident(
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "alert:write").await?;
-    state
+    let sql = if user.has_system_perm("alert:write") {
+        "UPDATE alert_incidents SET status = 'resolved', resolved_at = ? WHERE id = ? AND (project_id = ? OR project_id IS NULL)"
+    } else {
+        "UPDATE alert_incidents SET status = 'resolved', resolved_at = ? WHERE id = ? AND project_id = ?"
+    };
+    let updated = state
         .db
-        .execute(
-            "UPDATE alert_incidents SET status = 'resolved', resolved_at = ? WHERE id = ?",
-            vec![now_iso().into(), id.into()],
-        )
+        .execute(sql, vec![now_iso().into(), id.into(), pid.into()])
         .await?;
+    if updated == 0 {
+        return Err(ApiError::not_found("告警事件不存在或无权操作全局告警事件"));
+    }
     Ok(Json(json!({ "ok": true })))
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -138,9 +138,22 @@ export const RealtimeMergeModal: React.FC<RealtimeMergeModalProps> = ({
   const [startupModeChoice, setStartupModeChoice] = useState<string>("auto_earliest");
   const [customTimestampMs, setCustomTimestampMs] = useState<number | null>(null);
 
+  const previewSeqRef = useRef(0);
+  const nameTouchedRef = useRef(false);
+  const descTouchedRef = useRef(false);
+  const rgTouchedRef = useRef(false);
+  nameTouchedRef.current = nameTouched;
+  descTouchedRef.current = descTouched;
+
+  const taskIdsKey = taskIds.join(",");
+
   // Reset form state whenever modal opens with a new selection
   useEffect(() => {
     if (!open) return;
+    previewSeqRef.current += 1;
+    nameTouchedRef.current = false;
+    descTouchedRef.current = false;
+    rgTouchedRef.current = false;
     setBaseTaskId(undefined);
     setName("");
     setNameTouched(false);
@@ -152,10 +165,11 @@ export const RealtimeMergeModal: React.FC<RealtimeMergeModalProps> = ({
     setCustomTimestampMs(null);
     setPlan(null);
     setFetchError(null);
-  }, [open, taskIds.join(",")]);
+  }, [open, taskIdsKey]);
 
   const fetchPreview = useCallback(async () => {
     if (!open || !projectId || taskIds.length < 2) return;
+    const seq = ++previewSeqRef.current;
     setLoading(true);
     setFetchError(null);
     try {
@@ -164,43 +178,29 @@ export const RealtimeMergeModal: React.FC<RealtimeMergeModalProps> = ({
         {
           task_ids: taskIds,
           base_task_id: baseTaskId,
-          name: nameTouched ? name : undefined,
-          description: descTouched ? description : undefined,
-          resource_group_id: resourceGroupId,
           resolutions,
           startup_mode_choice: startupModeChoice,
           custom_timestamp_ms:
             startupModeChoice === "custom_timestamp" ? customTimestampMs : undefined,
         },
       );
+      if (seq !== previewSeqRef.current) return;
       setPlan(res);
-      if (!nameTouched) setName(res.suggested_name || "");
-      if (!descTouched) setDescription(res.suggested_description || "");
-      if (resourceGroupId === undefined && res.suggested_resource_group_id) {
+      if (!nameTouchedRef.current) setName(res.suggested_name || "");
+      if (!descTouchedRef.current) setDescription(res.suggested_description || "");
+      if (!rgTouchedRef.current && res.suggested_resource_group_id) {
         setResourceGroupId(res.suggested_resource_group_id);
       }
-      if (baseTaskId === undefined && res.base_task_id) {
-        setBaseTaskId(res.base_task_id);
-      }
     } catch (e: any) {
+      if (seq !== previewSeqRef.current) return;
       setFetchError(e?.message || "加载合并预检失败");
     } finally {
-      setLoading(false);
+      if (seq === previewSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [
-    open,
-    projectId,
-    taskIds,
-    baseTaskId,
-    name,
-    nameTouched,
-    description,
-    descTouched,
-    resourceGroupId,
-    resolutions,
-    startupModeChoice,
-    customTimestampMs,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, projectId, taskIdsKey, baseTaskId, resolutions, startupModeChoice, customTimestampMs]);
 
   useEffect(() => {
     if (!open) return;
@@ -408,7 +408,10 @@ export const RealtimeMergeModal: React.FC<RealtimeMergeModalProps> = ({
                       allowClear
                       style={{ width: "100%" }}
                       value={resourceGroupId}
-                      onChange={(val) => setResourceGroupId(val)}
+                      onChange={(val) => {
+                        rgTouchedRef.current = true;
+                        setResourceGroupId(val);
+                      }}
                       placeholder="默认沿用基准任务资源组"
                       options={resourceGroups.map((rg) => ({
                         value: rg.id,

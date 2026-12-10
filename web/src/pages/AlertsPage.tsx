@@ -80,7 +80,8 @@ function getDefaultMetricsForScope(scope: string): MetricThresholdRow[] {
 }
 
 export const AlertsPage: React.FC = () => {
-  const { currentProjectId } = useAuth();
+  const { currentProjectId, hasProjectPerm } = useAuth();
+  const canWriteAlert = hasProjectPerm("alert:write");
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [incidents, setIncidents] = useState<any[]>([]);
@@ -141,7 +142,12 @@ export const AlertsPage: React.FC = () => {
 
   const saveChannel = async () => {
     if (!currentProjectId) return;
-    const v = await chForm.validateFields();
+    let v: any;
+    try {
+      v = await chForm.validateFields();
+    } catch {
+      return;
+    }
     const config =
       v.channel_type === "email"
         ? {
@@ -215,7 +221,12 @@ export const AlertsPage: React.FC = () => {
 
   const saveRule = async () => {
     if (!currentProjectId) return;
-    const v = await ruleForm.validateFields();
+    let v: any;
+    try {
+      v = await ruleForm.validateFields();
+    } catch {
+      return;
+    }
     const payload = {
       name: v.name,
       scope: v.scope,
@@ -293,13 +304,18 @@ export const AlertsPage: React.FC = () => {
                           <Space size={4}>
                             <Button
                               size="small"
+                              disabled={!canWriteAlert}
                               onClick={async () => {
-                                await api.post(
-                                  `/api/v1/projects/${currentProjectId}/alert-incidents/${r.id}/silence`,
-                                  { minutes: 60 },
-                                );
-                                message.success(t("alerts.silencedMsg"));
-                                load();
+                                try {
+                                  await api.post(
+                                    `/api/v1/projects/${currentProjectId}/alert-incidents/${r.id}/silence`,
+                                    { minutes: 60 },
+                                  );
+                                  message.success(t("alerts.silencedMsg"));
+                                  load();
+                                } catch (e: any) {
+                                  message.error(e?.message || "静默告警失败");
+                                }
                               }}
                             >
                               {t("alerts.silence1h")}
@@ -309,12 +325,17 @@ export const AlertsPage: React.FC = () => {
                               type="primary"
                               ghost
                               icon={<CheckCircleOutlined />}
+                              disabled={!canWriteAlert}
                               onClick={async () => {
-                                await api.post(
-                                  `/api/v1/projects/${currentProjectId}/alert-incidents/${r.id}/resolve`,
-                                );
-                                message.success(t("alerts.resolvedMsg"));
-                                load();
+                                try {
+                                  await api.post(
+                                    `/api/v1/projects/${currentProjectId}/alert-incidents/${r.id}/resolve`,
+                                  );
+                                  message.success(t("alerts.resolvedMsg"));
+                                  load();
+                                } catch (e: any) {
+                                  message.error(e?.message || "标记已恢复失败");
+                                }
                               }}
                             >
                               {t("alerts.resolveBtn")}
@@ -334,7 +355,12 @@ export const AlertsPage: React.FC = () => {
               children: (
                 <Space direction="vertical" style={{ width: "100%" }}>
                   <div style={{ textAlign: "right" }}>
-                    <Button type="primary" icon={<PlusOutlined />} onClick={() => openRuleModal()}>
+                    <Button
+                      type="primary"
+                      icon={<PlusOutlined />}
+                      disabled={!canWriteAlert}
+                      onClick={() => openRuleModal()}
+                    >
                       {t("alerts.newRule")}
                     </Button>
                   </div>
@@ -385,18 +411,28 @@ export const AlertsPage: React.FC = () => {
                         width: 140,
                         render: (_: any, r: any) => (
                           <Space size={4}>
-                            <Button size="small" icon={<EditOutlined />} onClick={() => openRuleModal(r)}>
+                            <Button
+                              size="small"
+                              icon={<EditOutlined />}
+                              disabled={!canWriteAlert}
+                              onClick={() => openRuleModal(r)}
+                            >
                               {t("alerts.configBtn")}
                             </Button>
                             {!r.is_default && (
                               <Popconfirm
                                 title={t("alerts.deleteRuleConfirm")}
+                                disabled={!canWriteAlert}
                                 onConfirm={async () => {
-                                  await api.delete(`/api/v1/projects/${currentProjectId}/alert-rules/${r.id}`);
-                                  load();
+                                  try {
+                                    await api.delete(`/api/v1/projects/${currentProjectId}/alert-rules/${r.id}`);
+                                    load();
+                                  } catch (e: any) {
+                                    message.error(e?.message || "删除告警规则失败");
+                                  }
                                 }}
                               >
-                                <Button size="small" danger icon={<DeleteOutlined />} />
+                                <Button size="small" danger icon={<DeleteOutlined />} disabled={!canWriteAlert} />
                               </Popconfirm>
                             )}
                           </Space>
@@ -413,7 +449,12 @@ export const AlertsPage: React.FC = () => {
               children: (
                 <Space direction="vertical" style={{ width: "100%" }}>
                   <div style={{ textAlign: "right" }}>
-                    <Button type="primary" icon={<PlusOutlined />} onClick={() => openChannelModal()}>
+                    <Button
+                      type="primary"
+                      icon={<PlusOutlined />}
+                      disabled={!canWriteAlert}
+                      onClick={() => openChannelModal()}
+                    >
                       {t("alerts.newChannel")}
                     </Button>
                   </div>
@@ -443,25 +484,40 @@ export const AlertsPage: React.FC = () => {
                             <Button
                               size="small"
                               icon={<SendOutlined />}
+                              disabled={!canWriteAlert}
                               onClick={async () => {
-                                const res = await api.post(
-                                  `/api/v1/projects/${currentProjectId}/alert-channels/${r.id}/test`,
-                                );
-                                if (res.ok) message.success(res.message);
-                                else message.error(res.message);
+                                try {
+                                  const res = await api.post(
+                                    `/api/v1/projects/${currentProjectId}/alert-channels/${r.id}/test`,
+                                  );
+                                  if (res.ok) message.success(res.message);
+                                  else message.error(res.message);
+                                } catch (e: any) {
+                                  message.error(e?.message || "测试发送失败");
+                                }
                               }}
                             >
                               {t("alerts.testSend")}
                             </Button>
-                            <Button size="small" icon={<EditOutlined />} onClick={() => openChannelModal(r)} />
+                            <Button
+                              size="small"
+                              icon={<EditOutlined />}
+                              disabled={!canWriteAlert}
+                              onClick={() => openChannelModal(r)}
+                            />
                             <Popconfirm
                               title={t("alerts.deleteChannelConfirm")}
+                              disabled={!canWriteAlert}
                               onConfirm={async () => {
-                                await api.delete(`/api/v1/projects/${currentProjectId}/alert-channels/${r.id}`);
-                                load();
+                                try {
+                                  await api.delete(`/api/v1/projects/${currentProjectId}/alert-channels/${r.id}`);
+                                  load();
+                                } catch (e: any) {
+                                  message.error(e?.message || "删除通知渠道失败");
+                                }
                               }}
                             >
-                              <Button size="small" danger icon={<DeleteOutlined />} />
+                              <Button size="small" danger icon={<DeleteOutlined />} disabled={!canWriteAlert} />
                             </Popconfirm>
                           </Space>
                         ),
@@ -498,6 +554,9 @@ export const AlertsPage: React.FC = () => {
               </Form.Item>
               <Form.Item name="smtp_user" label="发件人账号">
                 <Input />
+              </Form.Item>
+              <Form.Item name="from" label="发件人邮箱 (From)">
+                <Input placeholder="可选，留空默认使用发件人账号" />
               </Form.Item>
               <Form.Item name="smtp_pass" label="授权码 / 密码">
                 <Input.Password />

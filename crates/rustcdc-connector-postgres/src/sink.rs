@@ -54,9 +54,28 @@ pub fn build_pg_upsert_sql(
     build_pg_upsert_sql_with_schema(schema, table, columns, primary_keys, row_count, mode, None)
 }
 
+/// Returns indices of columns that are writable in PostgreSQL (excluding `GENERATED ALWAYS AS (...) STORED`
+/// columns which PostgreSQL rejects with `SQLSTATE 428C9` if supplied in `INSERT` / `UPDATE`).
+pub fn filter_pg_writable_column_indices(
+    columns: &[String],
+    target_schema: Option<&TableSchema>,
+) -> Vec<usize> {
+    columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            !target_schema
+                .and_then(|ts| ts.column(c))
+                .is_some_and(|col| col.is_generated)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Schema-aware PostgreSQL UPSERT/INSERT SQL builder that casts text parameters explicitly to each
 /// target column's real PostgreSQL type (`$1::text::int4`, `$2::text::numeric`, `$3::text::uuid`, etc.)
 /// so `tokio-postgres` never rejects `Option<String>` against strict typed columns.
+/// Generated columns (`col.is_generated == true`) are automatically omitted.
 pub fn build_pg_upsert_sql_with_schema(
     schema: &str,
     table: &str,
@@ -66,13 +85,16 @@ pub fn build_pg_upsert_sql_with_schema(
     mode: WriteMode,
     target_schema: Option<&TableSchema>,
 ) -> String {
+    let writable_indices = filter_pg_writable_column_indices(columns, target_schema);
+    let writable_cols: Vec<&String> = writable_indices.iter().map(|&i| &columns[i]).collect();
+
     let fq = format!("{}.{}", escape_pg_ident(schema), escape_pg_ident(table));
-    let cols_sql = columns
+    let cols_sql = writable_cols
         .iter()
         .map(|c| escape_pg_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
-    let col_casts: Vec<Option<Cow<'static, str>>> = columns
+    let col_casts: Vec<Option<Cow<'static, str>>> = writable_cols
         .iter()
         .map(|c| {
             target_schema
@@ -83,7 +105,7 @@ pub fn build_pg_upsert_sql_with_schema(
     let mut rows_sql = Vec::with_capacity(row_count);
     let mut idx = 1usize;
     for _ in 0..row_count {
-        let mut phs = Vec::with_capacity(columns.len());
+        let mut phs = Vec::with_capacity(writable_cols.len());
         for cast in &col_casts {
             phs.push(pg_param_placeholder(idx, cast.as_deref()));
             idx += 1;
@@ -91,7 +113,7 @@ pub fn build_pg_upsert_sql_with_schema(
         rows_sql.push(format!("({})", phs.join(", ")));
     }
     let needs_overriding_system_value = target_schema.is_some_and(|ts| {
-        columns
+        writable_cols
             .iter()
             .any(|c| ts.column(c).is_some_and(|col| col.identity_always))
     });
@@ -115,8 +137,8 @@ pub fn build_pg_upsert_sql_with_schema(
         .map(|k| escape_pg_ident(k))
         .collect::<Vec<_>>()
         .join(", ");
-    let non_pks: Vec<&String> = columns
-        .iter()
+    let non_pks: Vec<&String> = writable_cols
+        .into_iter()
         .filter(|c| !primary_keys.iter().any(|pk| pk.eq_ignore_ascii_case(c)))
         .collect();
     if non_pks.is_empty() {
@@ -254,9 +276,15 @@ pub(crate) fn normalized_pg_pk_tuple(
         .collect()
 }
 
+pub(crate) fn is_pg_compatible_table_model(model: Option<&str>) -> bool {
+    matches!(model, Some("POSTGRES" | "KINGBASE"))
+}
+
 pub(crate) fn should_reintrospect_pg_target_schema(target_schema: Option<&TableSchema>) -> bool {
     match target_schema {
-        Some(ts) => ts.columns.is_empty() || ts.table_model.as_deref() != Some("POSTGRES"),
+        Some(ts) => {
+            ts.columns.is_empty() || !is_pg_compatible_table_model(ts.table_model.as_deref())
+        }
         None => true,
     }
 }
@@ -291,6 +319,66 @@ pub fn build_pg_old_table_name(staging_table: &str) -> String {
         }
         format!("{}{}", prefix, base)
     }
+}
+
+pub(crate) fn build_pg_staging_resource(target: &ResourceId, run_id: i64) -> ResourceId {
+    ResourceId {
+        namespace: target.namespace.clone(),
+        schema: target.schema.clone(),
+        name: build_pg_staging_table_name(&target.name, run_id),
+    }
+}
+
+/// Builds the staging table `CREATE TABLE ... (LIKE ...)` DDL for PostgreSQL atomic swap.
+/// Includes `INCLUDING IDENTITY` and (on PG 12+) `INCLUDING GENERATED`.
+pub fn build_pg_create_staging_sql(
+    schema: &str,
+    target_table: &str,
+    staging_table: &str,
+    include_generated: bool,
+) -> String {
+    let sc = escape_pg_ident(schema);
+    let stg = escape_pg_ident(staging_table);
+    let tgt = escape_pg_ident(target_table);
+    if include_generated {
+        format!(
+            "DROP TABLE IF EXISTS {sc}.{stg}; CREATE TABLE {sc}.{stg} (LIKE {sc}.{tgt} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES INCLUDING IDENTITY INCLUDING GENERATED);"
+        )
+    } else {
+        format!(
+            "DROP TABLE IF EXISTS {sc}.{stg}; CREATE TABLE {sc}.{stg} (LIKE {sc}.{tgt} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES INCLUDING IDENTITY);"
+        )
+    }
+}
+
+/// Finds `SERIAL`/`BIGSERIAL` (`deptype = 'a'`) sequences owned by `old_table` so they can be
+/// transferred to the newly swapped target table before `DROP TABLE old_table`.
+pub(crate) const PG_OWNED_SEQUENCES_SQL: &str = "\
+SELECT sn.nspname::text, sc.relname::text, a.attname::text \
+FROM pg_depend d \
+JOIN pg_class sc ON sc.oid = d.objid AND sc.relkind = 'S' \
+JOIN pg_namespace sn ON sn.oid = sc.relnamespace \
+JOIN pg_class tc ON tc.oid = d.refobjid \
+JOIN pg_namespace tn ON tn.oid = tc.relnamespace \
+JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
+WHERE d.deptype = 'a' AND tn.nspname = $1 AND tc.relname = $2";
+
+/// Builds an `ALTER SEQUENCE ... OWNED BY ...` statement to transfer sequence ownership during swap.
+pub fn build_pg_reown_sequence_sql(
+    seq_schema: &str,
+    seq_name: &str,
+    target_schema: &str,
+    target_table: &str,
+    col_name: &str,
+) -> String {
+    format!(
+        "ALTER SEQUENCE {}.{} OWNED BY {}.{}.{}",
+        escape_pg_ident(seq_schema),
+        escape_pg_ident(seq_name),
+        escape_pg_ident(target_schema),
+        escape_pg_ident(target_table),
+        escape_pg_ident(col_name),
+    )
 }
 
 /// Builds the transactional DDL statements for PostgreSQL atomic table swap.
@@ -358,7 +446,7 @@ impl BatchSink for PostgresConnector {
             None
         };
         let eff_schema: Option<&TableSchema> = fetched_schema.as_ref().or_else(|| {
-            target_schema.filter(|ts| ts.table_model.as_deref() == Some("POSTGRES"))
+            target_schema.filter(|ts| is_pg_compatible_table_model(ts.table_model.as_deref()))
         });
         let pks: Vec<String> = eff_schema
             .map(|s| s.primary_keys.clone())
@@ -498,9 +586,17 @@ impl BatchSink for PostgresConnector {
                 pos += 1;
             }
             let upsert_run = &events[start..pos];
-            let col_count = run_cols.len().max(1);
+            let writable_indices = filter_pg_writable_column_indices(run_cols, eff_schema);
+            if writable_indices.is_empty() {
+                continue;
+            }
+            let writable_cols: Vec<String> = writable_indices
+                .iter()
+                .map(|&i| run_cols[i].clone())
+                .collect();
+            let col_count = writable_cols.len().max(1);
             let max_rows = (PG_MAX_PARAMS_PER_BATCH / col_count).max(1);
-            let col_casts: Vec<Option<Cow<'static, str>>> = run_cols
+            let col_casts: Vec<Option<Cow<'static, str>>> = writable_cols
                 .iter()
                 .map(|c| {
                     eff_schema
@@ -532,16 +628,17 @@ impl BatchSink for PostgresConnector {
                 let sql = build_pg_upsert_sql_with_schema(
                     &schema,
                     &resource.name,
-                    run_cols,
+                    &writable_cols,
                     &pks,
                     chunk.len(),
                     mode,
                     eff_schema,
                 );
                 let mut str_vals: Vec<Option<String>> =
-                    Vec::with_capacity(chunk.len() * run_cols.len());
+                    Vec::with_capacity(chunk.len() * writable_cols.len());
                 for (_, row) in chunk {
-                    for (v, cast) in row.values.iter().zip(col_casts.iter()) {
+                    for (&col_idx, cast) in writable_indices.iter().zip(col_casts.iter()) {
+                        let v = row.values.get(col_idx).unwrap_or(&CellValue::Null);
                         let encoded = cell_to_pg_param(v, cast.as_deref());
                         if let (Some(c), Some(ref s)) = (cast.as_deref(), &encoded) {
                             if is_pg_range_cast(Some(c)) {
@@ -572,18 +669,23 @@ impl BatchSink for PostgresConnector {
                                 let single_sql = build_pg_upsert_sql_with_schema(
                                     &schema,
                                     &resource.name,
-                                    run_cols,
+                                    &writable_cols,
                                     &pks,
                                     1,
                                     mode,
                                     eff_schema,
                                 );
                                 for (_, row) in chunk {
-                                    let row_vals: Vec<Option<String>> = row
-                                        .values
+                                    let row_vals: Vec<Option<String>> = writable_indices
                                         .iter()
                                         .zip(col_casts.iter())
-                                        .map(|(v, cast)| cell_to_pg_param(v, cast.as_deref()))
+                                        .map(|(&col_idx, cast)| {
+                                            let v = row
+                                                .values
+                                                .get(col_idx)
+                                                .unwrap_or(&CellValue::Null);
+                                            cell_to_pg_param(v, cast.as_deref())
+                                        })
                                         .collect();
                                     let row_params: Vec<&(dyn ToSql + Sync)> = row_vals
                                         .iter()
@@ -624,7 +726,7 @@ impl BatchSink for PostgresConnector {
                             let single_sql = build_pg_upsert_sql_with_schema(
                                 &schema,
                                 &resource.name,
-                                run_cols,
+                                &writable_cols,
                                 &pks,
                                 1,
                                 mode,
@@ -632,11 +734,14 @@ impl BatchSink for PostgresConnector {
                             );
                             for (_, row) in chunk {
                                 let row_sp = tx.savepoint("xsync_ins_row").await?;
-                                let row_vals: Vec<Option<String>> = row
-                                    .values
+                                let row_vals: Vec<Option<String>> = writable_indices
                                     .iter()
                                     .zip(col_casts.iter())
-                                    .map(|(v, cast)| cell_to_pg_param(v, cast.as_deref()))
+                                    .map(|(&col_idx, cast)| {
+                                        let v =
+                                            row.values.get(col_idx).unwrap_or(&CellValue::Null);
+                                        cell_to_pg_param(v, cast.as_deref())
+                                    })
                                     .collect();
                                 let row_params: Vec<&(dyn ToSql + Sync)> = row_vals
                                     .iter()
@@ -719,17 +824,28 @@ impl BatchSink for PostgresConnector {
                 .map_err(|_| anyhow!("PostgreSQL pre_sql timed out"))??;
         }
         let schema = self.resolve_schema(target);
-        let staging_name = build_pg_staging_table_name(&target.name, run_id);
-        let sc = escape_pg_ident(&schema);
-        let stg = escape_pg_ident(&staging_name);
-        let tgt = escape_pg_ident(&target.name);
-        let ddl = format!(
-            "DROP TABLE IF EXISTS {sc}.{stg}; CREATE TABLE {sc}.{stg} (LIKE {sc}.{tgt} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES);",
-        );
-        tokio::time::timeout(self.timeout, client.batch_execute(&ddl))
+        let staging_res = build_pg_staging_resource(target, run_id);
+        let staging_name = &staging_res.name;
+        let ddl = build_pg_create_staging_sql(&schema, &target.name, staging_name, true);
+        let first_res = tokio::time::timeout(self.timeout, client.batch_execute(&ddl))
             .await
-            .map_err(|_| anyhow!("PostgreSQL atomic swap CREATE staging table timed out"))??;
-        Ok(ResourceId::new(&target.namespace, &staging_name))
+            .map_err(|_| anyhow!("PostgreSQL atomic swap CREATE staging table timed out"))?;
+        if let Err(err) = first_res {
+            // PostgreSQL < 12 does not support `INCLUDING GENERATED` in `CREATE TABLE ... (LIKE ...)`.
+            let is_pg_lt_12_syntax = err.code().is_some_and(|c| c.code() == "42601");
+            if is_pg_lt_12_syntax {
+                let fallback_ddl =
+                    build_pg_create_staging_sql(&schema, &target.name, staging_name, false);
+                tokio::time::timeout(self.timeout, client.batch_execute(&fallback_ddl))
+                    .await
+                    .map_err(|_| {
+                        anyhow!("PostgreSQL atomic swap CREATE staging table fallback timed out")
+                    })??;
+            } else {
+                return Err(err.into());
+            }
+        }
+        Ok(staging_res)
     }
 
     async fn commit_atomic_swap(
@@ -740,11 +856,46 @@ impl BatchSink for PostgresConnector {
     ) -> Result<()> {
         let mut client = self.connect().await?;
         let schema = self.resolve_schema(target);
+        let old_table = build_pg_old_table_name(&staging.name);
         let stmts = build_pg_atomic_swap_sql(&schema, &target.name, &staging.name);
         let tx = tokio::time::timeout(self.timeout, client.transaction())
             .await
             .map_err(|_| anyhow!("PostgreSQL atomic swap BEGIN timed out"))??;
-        for sql in &stmts {
+        // 1. DROP IF EXISTS old, RENAME tgt -> old, RENAME stg -> tgt
+        for sql in &stmts[..3] {
+            tokio::time::timeout(self.timeout, tx.batch_execute(sql))
+                .await
+                .map_err(|_| anyhow!("PostgreSQL atomic swap statement timed out: {}", sql))??;
+        }
+        // 2. Re-own SERIAL/BIGSERIAL sequences from old -> tgt before dropping old
+        let seq_rows = tokio::time::timeout(
+            self.timeout,
+            tx.query(PG_OWNED_SEQUENCES_SQL, &[&schema, &old_table]),
+        )
+        .await
+        .map_err(|_| anyhow!("PostgreSQL atomic swap sequence ownership lookup timed out"))??;
+        for row in seq_rows {
+            let seq_schema: String = row.get(0);
+            let seq_name: String = row.get(1);
+            let col_name: String = row.get(2);
+            let alter_seq = build_pg_reown_sequence_sql(
+                &seq_schema,
+                &seq_name,
+                &schema,
+                &target.name,
+                &col_name,
+            );
+            tokio::time::timeout(self.timeout, tx.batch_execute(&alter_seq))
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "PostgreSQL atomic swap ALTER SEQUENCE OWNED BY timed out: {}",
+                        alter_seq
+                    )
+                })??;
+        }
+        // 3. DROP old table now that dependent sequences belong to the new target table
+        for sql in &stmts[3..] {
             tokio::time::timeout(self.timeout, tx.batch_execute(sql))
                 .await
                 .map_err(|_| anyhow!("PostgreSQL atomic swap statement timed out: {}", sql))??;

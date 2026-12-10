@@ -151,3 +151,123 @@ fn generic_resource_key_and_stop_status_helpers_behave_accurately() {
     std::fs::write(dir.path().join("task_42.stop"), "stop").unwrap();
     assert_eq!(generic_stop_exit_status(&wal_dir, 42).0, "paused");
 }
+
+#[test]
+fn eng_01_resume_preserves_snapshot_phase_and_triggers_incomplete_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("task_101.checkpoint.json");
+    let store = LocalCheckpointStore::new(&wal_path);
+
+    let mut snap_cp = CheckpointState::new(101, 7);
+    snap_cp.phase = TaskPhase::Snapshot;
+    snap_cp.source_offset = Some(serde_json::json!({"lsn": "0/1A00"}));
+    snap_cp.tables.insert(
+        "public.t1".into(),
+        TableCheckpointState {
+            source_db: "public".into(),
+            source_table: "t1".into(),
+            stage: TableStage::Streaming,
+            ..Default::default()
+        },
+    );
+    snap_cp.tables.insert(
+        "public.t2".into(),
+        TableCheckpointState {
+            source_db: "public".into(),
+            source_table: "t2".into(),
+            stage: TableStage::Snapshotting,
+            ..Default::default()
+        },
+    );
+    store.save(&snap_cp).unwrap();
+
+    // Resuming an existing Snapshot checkpoint MUST preserve TaskPhase::Snapshot
+    let resolved = resolve_generic_initial_checkpoint(&wal_path, 101, 8, None).unwrap();
+    assert_eq!(resolved.phase, TaskPhase::Snapshot);
+    assert!(should_run_generic_initial_snapshot(
+        rustcdc_protocol::ReadMode::FullAndIncremental,
+        true,
+        EngineType::Postgres,
+        &resolved,
+    ));
+
+    // Even if phase were already Incremental (e.g. legacy WAL), incomplete snapshot tables MUST still trigger resume
+    let mut legacy_inc = resolved.clone();
+    legacy_inc.phase = TaskPhase::Incremental;
+    assert!(should_run_generic_initial_snapshot(
+        rustcdc_protocol::ReadMode::FullAndIncremental,
+        true,
+        EngineType::Postgres,
+        &legacy_inc,
+    ));
+
+    // Once all tables are Streaming and offset is present, snapshot is skipped
+    legacy_inc.tables.get_mut("public.t2").unwrap().stage = TableStage::Streaming;
+    assert!(!should_run_generic_initial_snapshot(
+        rustcdc_protocol::ReadMode::FullAndIncremental,
+        true,
+        EngineType::Postgres,
+        &legacy_inc,
+    ));
+}
+
+#[test]
+fn eng_09_atomic_swap_skips_live_truncate_and_expands_table_to_staging() {
+    let stg = ResourceId::new("public", "_xs_s_deadbeef_99");
+    assert_eq!(
+        super::offline::resolve_atomic_swap_staging_pre_sql(
+            Some("TRUNCATE TABLE @table;"),
+            EngineType::Postgres,
+            "public",
+            "orders",
+            &stg,
+        ),
+        None
+    );
+    assert_eq!(
+        super::offline::resolve_atomic_swap_staging_pre_sql(
+            Some("TRUNCATE public.orders"),
+            EngineType::Postgres,
+            "public",
+            "orders",
+            &stg,
+        ),
+        None
+    );
+    let expanded = super::offline::resolve_atomic_swap_staging_pre_sql(
+        Some("ANALYZE @table"),
+        EngineType::Postgres,
+        "public",
+        "orders",
+        &stg,
+    )
+    .expect("non-truncate pre_sql must run on staging");
+    assert!(
+        expanded.contains("_xs_s_deadbeef_99") && !expanded.contains("\"orders\""),
+        "expected @table expanded to staging table, got: {}",
+        expanded
+    );
+}
+
+#[test]
+fn eng_22_generic_dirty_limit_and_stage_string_helpers() {
+    assert_eq!(generic_table_stage_str(TableStage::PendingSnapshot), "pending_snapshot");
+    assert_eq!(generic_table_stage_str(TableStage::Snapshotting), "snapshotting");
+    assert_eq!(generic_table_stage_str(TableStage::Streaming), "streaming");
+
+    // Restart with max_dirty_rows == 0 rejects immediately
+    assert!(!generic_isolate_dirty(WriteErrorPolicy::Restart, 0));
+    assert!(check_generic_dirty_limit(WriteErrorPolicy::Restart, 0, 1, "test").is_err());
+
+    // Restart with max_dirty_rows > 0 tolerates up to cap and fails with FATAL_POLICY_ERROR above cap
+    assert!(generic_isolate_dirty(WriteErrorPolicy::Restart, 5));
+    assert!(check_generic_dirty_limit(WriteErrorPolicy::Restart, 5, 5, "test").is_ok());
+    let err = check_generic_dirty_limit(WriteErrorPolicy::Restart, 5, 6, "test").unwrap_err();
+    assert!(err.to_string().contains(crate::realtime::FATAL_POLICY_PREFIX));
+
+    // Ignore with max_dirty_rows > 0 enforces cap too
+    assert!(check_generic_dirty_limit(WriteErrorPolicy::Ignore, 3, 3, "test").is_ok());
+    assert!(check_generic_dirty_limit(WriteErrorPolicy::Ignore, 3, 4, "test").is_err());
+    // Ignore with max_dirty_rows == 0 allows unlimited dirty rows
+    assert!(check_generic_dirty_limit(WriteErrorPolicy::Ignore, 0, 9999, "test").is_ok());
+}

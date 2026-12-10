@@ -595,10 +595,40 @@ fn cell_as_f64(cell: &CellValue) -> Option<f64> {
         CellValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         CellValue::Int(i) => Some(*i as f64),
         CellValue::UInt(u) => Some(*u as f64),
-        CellValue::Float(f) => Some(*f),
-        CellValue::Decimal(s) | CellValue::String(s) => s.trim().parse::<f64>().ok(),
+        CellValue::Float(f) => f.is_finite().then_some(*f),
+        CellValue::Decimal(s) | CellValue::String(s) => {
+            s.trim().parse::<f64>().ok().filter(|f| f.is_finite())
+        }
         _ => None,
     }
+}
+
+/// Parses ISO 8601 date / datetime / RFC3339 strings into UTC microseconds for chronological
+/// ordering (avoiding lexicographical bugs on fractional seconds, `T` vs space, or timezone offsets).
+fn parse_iso_temporal_micros(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 10 || s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_micros());
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(ndt.and_utc().timestamp_micros());
+        }
+    }
+    if s.len() == 10 {
+        if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            return nd.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().timestamp_micros());
+        }
+    }
+    None
 }
 
 fn compare_cell_to_lit(cell: &CellValue, lit: &FilterLit) -> Option<std::cmp::Ordering> {
@@ -633,17 +663,27 @@ fn compare_cell_to_lit(cell: &CellValue, lit: &FilterLit) -> Option<std::cmp::Or
         FilterLit::Float(fv) => cell_as_f64(cell)?.partial_cmp(fv),
         FilterLit::Str(rs) => {
             // Align with MySQL SQL semantics: comparing a numeric column against a numeric string
-            // literal (e.g. `10 > '9'`) performs numeric comparison instead of lexicographical (ENG-P1-8).
+            // literal (e.g. `10 > '9'`) performs numeric comparison instead of lexicographical (ENG-P1-8 / ENG-18).
             if is_numeric_cell(cell) {
                 if let (Some(lv), Some(rv)) = (cell_as_exact_decimal(cell), ExactDecimal::parse(rs))
                 {
                     return Some(lv.cmp(&rv));
                 }
                 if let (Some(lf), Ok(rf)) = (cell_as_f64(cell), rs.trim().parse::<f64>()) {
-                    return lf.partial_cmp(&rf);
+                    if lf.is_finite() && rf.is_finite() {
+                        return lf.partial_cmp(&rf);
+                    }
                 }
+                // Reject non-finite ("inf", "infinity", "nan") and non-numeric strings against
+                // numeric cells without falling back to lexicographical ordering.
+                return None;
             }
             let ls = cell.to_display_string()?;
+            if let (Some(lt), Some(rt)) =
+                (parse_iso_temporal_micros(&ls), parse_iso_temporal_micros(rs))
+            {
+                return Some(lt.cmp(&rt));
+            }
             // Align with MySQL default case-insensitive collation (`_ci`) so snapshot SQL
             // filtering and in-memory incremental filtering evaluate identically (P0-8).
             Some(ls.to_lowercase().cmp(&rs.to_lowercase()))

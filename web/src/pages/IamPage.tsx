@@ -36,9 +36,11 @@ import { useAuth } from "../context/AuthContext";
 import { useI18n } from "../i18n";
 
 export const IamPage: React.FC = () => {
-  const { currentProjectId, refreshAuth } = useAuth();
+  const { currentProjectId, refreshAuth, hasSystemPerm, hasProjectPerm } = useAuth();
+  const canManageIam = hasSystemPerm("iam:manage");
+  const canManageProject = hasProjectPerm("project:manage");
   const { t } = useI18n();
-  const { message } = AntdApp.useApp();
+  const { message, modal } = AntdApp.useApp();
   const [users, setUsers] = useState<any[]>([]);
   const [roles, setRoles] = useState<any[]>([]);
   const [permissions, setPermissions] = useState<any[]>([]);
@@ -236,7 +238,12 @@ export const IamPage: React.FC = () => {
             children: (
               <Space direction="vertical" style={{ width: "100%" }}>
                 <div style={{ textAlign: "right" }}>
-                  <Button type="primary" icon={<UserAddOutlined />} onClick={() => openUserModal()}>
+                  <Button
+                    type="primary"
+                    icon={<UserAddOutlined />}
+                    disabled={!canManageIam}
+                    onClick={() => openUserModal()}
+                  >
                     {t("iam.createUser")}
                   </Button>
                 </div>
@@ -287,12 +294,18 @@ export const IamPage: React.FC = () => {
                         const isLocked = r.locked_until && r.locked_until > new Date().toISOString();
                         return (
                           <Space size={4} wrap>
-                            <Button size="small" icon={<EditOutlined />} onClick={() => openUserModal(r)}>
+                            <Button
+                              size="small"
+                              icon={<EditOutlined />}
+                              disabled={!canManageIam}
+                              onClick={() => openUserModal(r)}
+                            >
                               {t("common.edit")}
                             </Button>
                             <Button
                               size="small"
                               icon={<KeyOutlined />}
+                              disabled={!canManageIam}
                               onClick={() => {
                                 setResetPwdUser(r);
                                 resetPwdForm.resetFields();
@@ -305,10 +318,15 @@ export const IamPage: React.FC = () => {
                               <Button
                                 size="small"
                                 icon={<UnlockOutlined />}
+                                disabled={!canManageIam}
                                 onClick={async () => {
-                                  await api.put(`/api/v1/users/${r.id}`, { unlock: true });
-                                  message.success(t("iam.unlockedMsg"));
-                                  load();
+                                  try {
+                                    await api.put(`/api/v1/users/${r.id}`, { unlock: true });
+                                    message.success(t("iam.unlockedMsg"));
+                                    load();
+                                  } catch (e: any) {
+                                    message.error(e?.message || "解锁账号失败");
+                                  }
                                 }}
                               >
                                 {t("iam.unlock")}
@@ -316,6 +334,7 @@ export const IamPage: React.FC = () => {
                             )}
                             <Popconfirm
                               title={t("iam.deleteUserConfirm")}
+                              disabled={!canManageIam}
                               onConfirm={async () => {
                                 try {
                                   await api.delete(`/api/v1/users/${r.id}`);
@@ -326,7 +345,7 @@ export const IamPage: React.FC = () => {
                                 }
                               }}
                             >
-                              <Button size="small" danger icon={<DeleteOutlined />} />
+                              <Button size="small" danger icon={<DeleteOutlined />} disabled={!canManageIam} />
                             </Popconfirm>
                           </Space>
                         );
@@ -344,7 +363,12 @@ export const IamPage: React.FC = () => {
               <Space direction="vertical" size={16} style={{ width: "100%" }}>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
                   <Typography.Text strong>{t("iam.allProjects")}</Typography.Text>
-                  <Button type="primary" icon={<PlusOutlined />} onClick={() => openProjectModal()}>
+                  <Button
+                    type="primary"
+                    icon={<PlusOutlined />}
+                    disabled={!canManageIam}
+                    onClick={() => openProjectModal()}
+                  >
                     {t("iam.createProject")}
                   </Button>
                 </div>
@@ -363,32 +387,53 @@ export const IamPage: React.FC = () => {
                     {
                       title: t("common.actions"),
                       width: 130,
-                      render: (_: any, r: any) => (
-                        <Space size={4}>
-                          <Button size="small" icon={<EditOutlined />} onClick={() => openProjectModal(r)} />
-                          <Popconfirm
-                            title={t("iam.deleteProjectConfirm")}
-                            onConfirm={async () => {
-                              try {
-                                await api.delete(`/api/v1/projects/${r.id}`);
-                                message.success(t("iam.projectDeleted"));
-                                await refreshAuth();
-                                load();
-                              } catch (e: any) {
-                                message.error(e.message || t("common.failed"));
-                              }
-                            }}
-                          >
-                            <Button size="small" danger icon={<DeleteOutlined />} disabled={r.code === "default"} />
-                          </Popconfirm>
-                        </Space>
-                      ),
+                      render: (_: any, r: any) => {
+                        const canEditProj = hasProjectPerm("project:manage", r.id);
+                        return (
+                          <Space size={4}>
+                            <Button
+                              size="small"
+                              icon={<EditOutlined />}
+                              disabled={!canEditProj}
+                              onClick={() => openProjectModal(r)}
+                            />
+                            <Popconfirm
+                              title={t("iam.deleteProjectConfirm")}
+                              disabled={!canManageIam || r.code === "default"}
+                              onConfirm={async () => {
+                                try {
+                                  await api.delete(`/api/v1/projects/${r.id}`);
+                                  message.success(t("iam.projectDeleted"));
+                                  await refreshAuth();
+                                  load();
+                                } catch (e: any) {
+                                  message.error(e.message || t("common.failed"));
+                                }
+                              }}
+                            >
+                              <Button
+                                size="small"
+                                danger
+                                icon={<DeleteOutlined />}
+                                disabled={!canManageIam || r.code === "default"}
+                              />
+                            </Popconfirm>
+                          </Space>
+                        );
+                      },
                     },
                   ]}
                 />
                 <div style={{ display: "flex", justifyContent: "space-between", marginTop: 12 }}>
                   <Typography.Text strong>{t("iam.currentProjectMembers")}</Typography.Text>
-                  <Button icon={<UserAddOutlined />} onClick={() => setMemberOpen(true)}>
+                  <Button
+                    icon={<UserAddOutlined />}
+                    disabled={!canManageProject}
+                    onClick={() => {
+                      memberForm.resetFields();
+                      setMemberOpen(true);
+                    }}
+                  >
                     {t("iam.addMember")}
                   </Button>
                 </div>
@@ -411,12 +456,17 @@ export const IamPage: React.FC = () => {
                       render: (_: any, r: any) => (
                         <Popconfirm
                           title={t("iam.removeMemberConfirm")}
+                          disabled={!canManageProject}
                           onConfirm={async () => {
-                            await api.delete(`/api/v1/projects/${currentProjectId}/members/${r.user_id}`);
-                            load();
+                            try {
+                              await api.delete(`/api/v1/projects/${currentProjectId}/members/${r.user_id}`);
+                              load();
+                            } catch (e: any) {
+                              message.error(e?.message || "移除成员失败");
+                            }
                           }}
                         >
-                          <Button size="small" danger icon={<DeleteOutlined />} />
+                          <Button size="small" danger icon={<DeleteOutlined />} disabled={!canManageProject} />
                         </Popconfirm>
                       ),
                     },
@@ -431,7 +481,12 @@ export const IamPage: React.FC = () => {
             children: (
               <Space direction="vertical" style={{ width: "100%" }}>
                 <div style={{ textAlign: "right" }}>
-                  <Button type="primary" icon={<PlusOutlined />} onClick={() => openRoleModal()}>
+                  <Button
+                    type="primary"
+                    icon={<PlusOutlined />}
+                    disabled={!canManageIam}
+                    onClick={() => openRoleModal()}
+                  >
                     {t("iam.createRole")}
                   </Button>
                 </div>
@@ -467,9 +522,15 @@ export const IamPage: React.FC = () => {
                       render: (_: any, r: any) =>
                         !r.is_builtin ? (
                           <Space size={4}>
-                            <Button size="small" icon={<EditOutlined />} onClick={() => openRoleModal(r)} />
+                            <Button
+                              size="small"
+                              icon={<EditOutlined />}
+                              disabled={!canManageIam}
+                              onClick={() => openRoleModal(r)}
+                            />
                             <Popconfirm
                               title={t("iam.deleteRoleConfirm")}
+                              disabled={!canManageIam}
                               onConfirm={async () => {
                                 try {
                                   await api.delete(`/api/v1/roles/${r.id}`);
@@ -480,7 +541,7 @@ export const IamPage: React.FC = () => {
                                 }
                               }}
                             >
-                              <Button size="small" danger icon={<DeleteOutlined />} />
+                              <Button size="small" danger icon={<DeleteOutlined />} disabled={!canManageIam} />
                             </Popconfirm>
                           </Space>
                         ) : (
@@ -506,6 +567,7 @@ export const IamPage: React.FC = () => {
                   <Button
                     type="primary"
                     icon={<PlusOutlined />}
+                    disabled={!canManageProject}
                     onClick={() => {
                       aclForm.resetFields();
                       aclForm.setFieldsValue({
@@ -567,13 +629,18 @@ export const IamPage: React.FC = () => {
                       render: (_: any, r: any) => (
                         <Popconfirm
                           title={t("iam.deleteAclConfirm")}
+                          disabled={!canManageProject}
                           onConfirm={async () => {
-                            await api.delete(`/api/v1/projects/${currentProjectId}/acls/${r.id}`);
-                            message.success(t("cluster.deleted"));
-                            load();
+                            try {
+                              await api.delete(`/api/v1/projects/${currentProjectId}/acls/${r.id}`);
+                              message.success(t("cluster.deleted"));
+                              load();
+                            } catch (e: any) {
+                              message.error(e?.message || "删除 ACL 规则失败");
+                            }
                           }}
                         >
-                          <Button size="small" danger icon={<DeleteOutlined />} />
+                          <Button size="small" danger icon={<DeleteOutlined />} disabled={!canManageProject} />
                         </Popconfirm>
                       ),
                     },
@@ -591,7 +658,12 @@ export const IamPage: React.FC = () => {
                   <Typography.Text type="secondary">
                     {t("iam.ssoHint")}
                   </Typography.Text>
-                  <Button type="primary" icon={<SafetyOutlined />} onClick={() => openSsoModal()}>
+                  <Button
+                    type="primary"
+                    icon={<SafetyOutlined />}
+                    disabled={!canManageIam}
+                    onClick={() => openSsoModal()}
+                  >
                     {t("iam.createSso")}
                   </Button>
                 </div>
@@ -626,16 +698,26 @@ export const IamPage: React.FC = () => {
                       width: 130,
                       render: (_: any, r: any) => (
                         <Space size={4}>
-                          <Button size="small" icon={<EditOutlined />} onClick={() => openSsoModal(r)} />
+                          <Button
+                            size="small"
+                            icon={<EditOutlined />}
+                            disabled={!canManageIam}
+                            onClick={() => openSsoModal(r)}
+                          />
                           <Popconfirm
                             title={t("iam.deleteSsoConfirm")}
+                            disabled={!canManageIam}
                             onConfirm={async () => {
-                              await api.delete(`/api/v1/sso-providers/${r.id}`);
-                              message.success(t("cluster.deleted"));
-                              load();
+                              try {
+                                await api.delete(`/api/v1/sso-providers/${r.id}`);
+                                message.success(t("cluster.deleted"));
+                                load();
+                              } catch (e: any) {
+                                message.error(e?.message || "删除 SSO 提供商失败");
+                              }
                             }}
                           >
-                            <Button size="small" danger icon={<DeleteOutlined />} />
+                            <Button size="small" danger icon={<DeleteOutlined />} disabled={!canManageIam} />
                           </Popconfirm>
                         </Space>
                       ),
@@ -680,8 +762,12 @@ export const IamPage: React.FC = () => {
                           <Popconfirm
                             title={t("iam.revokeTokenConfirm")}
                             onConfirm={async () => {
-                              await api.delete(`/api/v1/api-tokens/${r.id}`);
-                              load();
+                              try {
+                                await api.delete(`/api/v1/api-tokens/${r.id}`);
+                                load();
+                              } catch (e: any) {
+                                message.error(e?.message || "吊销令牌失败");
+                              }
                             }}
                           >
                             <Button size="small" danger>
@@ -704,7 +790,12 @@ export const IamPage: React.FC = () => {
         open={userOpen}
         onCancel={() => setUserOpen(false)}
         onOk={async () => {
-          const v = await userForm.validateFields();
+          let v: any;
+          try {
+            v = await userForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             if (editingUser) {
               await api.put(`/api/v1/users/${editingUser.id}`, {
@@ -772,7 +863,12 @@ export const IamPage: React.FC = () => {
         open={resetPwdOpen}
         onCancel={() => setResetPwdOpen(false)}
         onOk={async () => {
-          const v = await resetPwdForm.validateFields();
+          let v: any;
+          try {
+            v = await resetPwdForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             await api.post(`/api/v1/users/${resetPwdUser.id}/reset-password`, {
               new_password: v.new_password,
@@ -802,7 +898,12 @@ export const IamPage: React.FC = () => {
         open={roleOpen}
         onCancel={() => setRoleOpen(false)}
         onOk={async () => {
-          const v = await roleForm.validateFields();
+          let v: any;
+          try {
+            v = await roleForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             if (editingRole) {
               await api.put(`/api/v1/roles/${editingRole.id}`, v);
@@ -825,6 +926,9 @@ export const IamPage: React.FC = () => {
           </Form.Item>
           <Form.Item name="name" label="角色名称" rules={[{ required: true }]}>
             <Input />
+          </Form.Item>
+          <Form.Item name="description" label="描述">
+            <Input placeholder="角色职责与权限范围说明" />
           </Form.Item>
           <Form.Item name="scope" label="作用域">
             <Select
@@ -849,7 +953,12 @@ export const IamPage: React.FC = () => {
         open={projOpen}
         onCancel={() => setProjOpen(false)}
         onOk={async () => {
-          const v = await projForm.validateFields();
+          let v: any;
+          try {
+            v = await projForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             if (editingProj) {
               await api.put(`/api/v1/projects/${editingProj.id}`, v);
@@ -886,7 +995,12 @@ export const IamPage: React.FC = () => {
         open={memberOpen}
         onCancel={() => setMemberOpen(false)}
         onOk={async () => {
-          const v = await memberForm.validateFields();
+          let v: any;
+          try {
+            v = await memberForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             await api.post(`/api/v1/projects/${currentProjectId}/members`, v);
             message.success("成员角色已更新");
@@ -924,7 +1038,12 @@ export const IamPage: React.FC = () => {
         open={aclOpen}
         onCancel={() => setAclOpen(false)}
         onOk={async () => {
-          const v = await aclForm.validateFields();
+          let v: any;
+          try {
+            v = await aclForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             await api.post(`/api/v1/projects/${currentProjectId}/acls`, v);
             message.success("资源 ACL 规则已生效");
@@ -1005,7 +1124,12 @@ export const IamPage: React.FC = () => {
         width={680}
         onCancel={() => setSsoOpen(false)}
         onOk={async () => {
-          const v = await ssoForm.validateFields();
+          let v: any;
+          try {
+            v = await ssoForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             if (editingSso) {
               await api.put(`/api/v1/sso-providers/${editingSso.id}`, v);
@@ -1112,7 +1236,12 @@ export const IamPage: React.FC = () => {
         open={tokOpen}
         onCancel={() => setTokOpen(false)}
         onOk={async () => {
-          const v = await tokForm.validateFields();
+          let v: any;
+          try {
+            v = await tokForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             const res = await api.post("/api/v1/api-tokens", {
               name: v.name,
@@ -1122,7 +1251,7 @@ export const IamPage: React.FC = () => {
             setTokOpen(false);
             tokForm.resetFields();
             load();
-            Modal.success({
+            modal.success({
               title: "API Token 签发成功（仅显示一次，请立即复制）",
               content: <div className="code-block">{res.token}</div>,
             });

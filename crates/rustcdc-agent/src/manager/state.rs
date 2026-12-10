@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::process::Child;
 use tokio::sync::{watch, Mutex as TokioMutex};
-use rustcdc_protocol::{SyncMode, WorkerBootstrapPayload};
+use rustcdc_protocol::SyncMode;
 
 pub(super) struct ManagedWorker {
     pub(super) task_id: i64,
@@ -20,7 +20,6 @@ pub(super) struct ManagedWorker {
     pub(super) backoff_secs: u64,
     pub(super) next_restart_at: Option<Instant>,
     pub(super) intentionally_stopped: bool,
-    pub(super) bootstrap: WorkerBootstrapPayload,
     pub(super) child: Option<Child>,
     pub(super) pid: u32,
 }
@@ -32,16 +31,24 @@ pub(super) fn worker_key(sync_mode: SyncMode, task_id: i64, run_id: i64) -> (i64
     }
 }
 
-/// Checks whether a Pause/Stop command targets `worker` (enforcing `run_id` match for Realtime too
-/// so a late Stop for an older run_id never kills a newly restarted worker).
+/// Checks whether a Pause/Stop command targets `worker`, enforcing both `fencing_token`
+/// (refusing to stop a newer lease holder where `worker_fencing_token > cmd_fencing_token`)
+/// and `run_id` match so stale Pause/Stop commands never kill a newly restarted worker.
 pub(super) fn stop_command_matches_worker(
     worker_task_id: i64,
     worker_run_id: i64,
+    worker_fencing_token: i64,
     cmd_task_id: i64,
     cmd_run_id: Option<i64>,
+    cmd_fencing_token: Option<i64>,
 ) -> bool {
     if worker_task_id != cmd_task_id {
         return false;
+    }
+    if let Some(cmd_ftok) = cmd_fencing_token.filter(|t| *t > 0) {
+        if worker_fencing_token > cmd_ftok {
+            return false;
+        }
     }
     match cmd_run_id.filter(|rid| *rid > 0) {
         Some(target_run) => worker_run_id == target_run,
@@ -49,8 +56,14 @@ pub(super) fn stop_command_matches_worker(
     }
 }
 
+/// Computes local self-fence cutoff strictly shorter than server `TASK_LEASE_TTL_SECS` (75s -> 55s)
+/// so a ~17s heartbeat failure cadence + 5s fast SIGKILL drain completes before failover.
+pub(super) fn self_fence_cutoff(lease_ttl_secs: u64) -> Duration {
+    Duration::from_secs(lease_ttl_secs.saturating_sub(20).max(15))
+}
+
 /// Graceful worker drain/stop timeout before escalating to SIGKILL.
-/// Defaults to 45s (matching systemd `TimeoutStopSec=60`), overridable via `RUSTCDC_DRAIN_TIMEOUT_SECS`.
+/// Defaults to 120s (matching systemd `TimeoutStopSec=150`), overridable via `RUSTCDC_DRAIN_TIMEOUT_SECS`.
 pub(super) fn graceful_stop_timeout() -> Duration {
     let secs = std::env::var("RUSTCDC_DRAIN_TIMEOUT_SECS")
         .ok()
@@ -83,14 +96,28 @@ pub(super) async fn pace_worker_spawn(spawn_pacer: &Arc<TokioMutex<Option<Instan
     *last = Some(Instant::now());
 }
 
-/// Maps worker key `(task_id, key_run_id)` -> `(actual_run_id, done_watch_rx)`.
+#[derive(Clone)]
+pub(super) struct StoppingWorkerEntry {
+    pub(super) run_id: i64,
+    pub(super) fencing_token: i64,
+    pub(super) done_rx: watch::Receiver<bool>,
+}
+
+#[derive(Clone)]
+pub(super) struct StartingWorkerEntry {
+    pub(super) run_id: i64,
+    pub(super) fencing_token: i64,
+    pub(super) done_rx: watch::Receiver<bool>,
+    pub(super) cancel_flag: Arc<AtomicBool>,
+}
+
+/// Maps worker key `(task_id, key_run_id)` -> stopping barrier metadata.
 /// Using `std::sync::Mutex` (never held across `.await`) enables synchronous RAII cleanup guards
 /// even when background tasks panic or are cancelled.
-pub(super) type StoppingWorkersMap = Arc<StdMutex<HashMap<(i64, i64), (i64, watch::Receiver<bool>)>>>;
+pub(super) type StoppingWorkersMap = Arc<StdMutex<HashMap<(i64, i64), StoppingWorkerEntry>>>;
 
-/// Maps worker key `(task_id, key_run_id)` -> `(actual_run_id, done_watch_rx, cancel_flag)`.
-pub(super) type StartingWorkersMap =
-    Arc<StdMutex<HashMap<(i64, i64), (i64, watch::Receiver<bool>, Arc<AtomicBool>)>>>;
+/// Maps worker key `(task_id, key_run_id)` -> in-flight Start/Restart metadata.
+pub(super) type StartingWorkersMap = Arc<StdMutex<HashMap<(i64, i64), StartingWorkerEntry>>>;
 
 /// Lock-protected handoff queue for freshly spawned/rescheduled workers.
 /// Lock order across shared maps is strictly: `stopping_workers` -> `starting_workers` -> `pending_spawned`.
@@ -118,7 +145,7 @@ impl Drop for StoppingWorkersGuard {
         for (k, tx) in self.senders.drain(..) {
             if smap
                 .get(&k)
-                .is_some_and(|(_, rx)| rx.same_channel(&tx.subscribe()))
+                .is_some_and(|entry| entry.done_rx.same_channel(&tx.subscribe()))
             {
                 smap.remove(&k);
             }
@@ -167,7 +194,7 @@ impl StartingWorkerGuard {
         if let Some(tx) = self.tx.take() {
             if stmap
                 .get(&self.key)
-                .is_some_and(|(_, rx, _)| rx.same_channel(&tx.subscribe()))
+                .is_some_and(|entry| entry.done_rx.same_channel(&tx.subscribe()))
             {
                 stmap.remove(&self.key);
             }
@@ -183,7 +210,7 @@ impl Drop for StartingWorkerGuard {
             let mut stmap = self.map.lock().unwrap_or_else(|e| e.into_inner());
             if stmap
                 .get(&self.key)
-                .is_some_and(|(_, rx, _)| rx.same_channel(&tx.subscribe()))
+                .is_some_and(|entry| entry.done_rx.same_channel(&tx.subscribe()))
             {
                 stmap.remove(&self.key);
             }
@@ -196,12 +223,20 @@ pub(super) fn take_matching_pending_spawned(
     pending_spawned: &PendingSpawnedQueue,
     task_id: i64,
     cmd_run_id: Option<i64>,
+    cmd_fencing_token: Option<i64>,
 ) -> Vec<((i64, i64), ManagedWorker)> {
     let mut q = pending_spawned.lock().unwrap_or_else(|e| e.into_inner());
     let mut matched = Vec::new();
     let mut keep = Vec::with_capacity(q.len());
     for (k, mut w) in q.drain(..) {
-        if stop_command_matches_worker(w.task_id, w.run_id, task_id, cmd_run_id) {
+        if stop_command_matches_worker(
+            w.task_id,
+            w.run_id,
+            w.fencing_token,
+            task_id,
+            cmd_run_id,
+            cmd_fencing_token,
+        ) {
             w.intentionally_stopped = true;
             matched.push((k, w));
         } else {
@@ -246,8 +281,9 @@ pub(super) fn count_occupied_slots(
     keys.len() as u32
 }
 
-pub(super) async fn drain_spawned_workers(
+pub(super) fn drain_spawned_workers(
     workers: &mut HashMap<(i64, i64), ManagedWorker>,
+    stopping_workers: &StoppingWorkersMap,
     pending_spawned: &PendingSpawnedQueue,
     wal_dir: &Path,
 ) {
@@ -258,7 +294,28 @@ pub(super) async fn drain_spawned_workers(
     for (k, w) in incoming {
         if let Some(mut prev) = workers.insert(k, w) {
             prev.intentionally_stopped = true;
-            stop_worker_process(&mut prev, wal_dir, false).await;
+            if prev.child.is_some() {
+                let stop_key = (prev.task_id, prev.run_id);
+                let (tx, rx) = watch::channel(false);
+                {
+                    let mut smap = stopping_workers.lock().unwrap_or_else(|e| e.into_inner());
+                    smap.insert(
+                        stop_key,
+                        StoppingWorkerEntry {
+                            run_id: prev.run_id,
+                            fencing_token: prev.fencing_token,
+                            done_rx: rx,
+                        },
+                    );
+                }
+                let stop_guard =
+                    StoppingWorkersGuard::new(stopping_workers.clone(), vec![(stop_key, tx)]);
+                let wd = wal_dir.to_path_buf();
+                tokio::spawn(async move {
+                    let _stop_guard = stop_guard;
+                    stop_worker_process(&mut prev, &wd, false).await;
+                });
+            }
         }
     }
 }

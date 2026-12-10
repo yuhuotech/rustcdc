@@ -102,7 +102,7 @@ export const enUSMessages: Messages = {
   "header.newPassword": "New Password",
   "header.newPasswordPlaceholder": "At least 6 characters",
   "header.newPasswordRequired": "Password must be at least 6 characters",
-  "header.pwdSuccess": "Password updated",
+  "header.pwdSuccess": "Password updated, please sign in again",
   "header.pwdFailed": "Failed to update password",
 
   // Multi-Tab Bar
@@ -197,6 +197,7 @@ export const enUSMessages: Messages = {
   "overview.status.running_snapshot": "Snapshot",
   "overview.status.running": "Running",
   "overview.status.starting": "Starting",
+  "overview.status.pausing": "Pausing",
   "overview.status.paused": "Paused",
   "overview.status.stopped": "Stopped",
   "overview.status.failed": "Failed",

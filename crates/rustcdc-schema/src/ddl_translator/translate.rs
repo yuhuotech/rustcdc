@@ -1,4 +1,6 @@
-use super::lexer::{strip_leading_sql_comments, truncate_chars};
+use super::lexer::{
+    read_word_at, strip_leading_sql_comments, strip_non_conditional_comments, truncate_chars,
+};
 use super::partition_rename::{
     strip_rename_table_prefix, translate_rename_table, try_translate_partition_ddl,
 };
@@ -6,9 +8,11 @@ use super::preprocess::preprocess_mysql_alter_ddl_plan;
 use super::sql_ast::{
     apply_default_expr_to_column, escape_ident, escape_ident_for_engine, extract_column_from_def,
     extract_fallback_ddl_target, format_alter_comment, format_mysql_alter_default,
-    format_postgres_rename_table_sql, split_object_name, unquote_ident, unwrap_xsync_bit_expr,
+    format_postgres_rename_table_sql, format_sqlserver_rename_column_sql, split_object_name,
+    unwrap_xsync_bit_expr,
 };
 use super::{DdlEventKind, TranslatedDdlOp};
+use crate::ddl_builder::format_clickhouse_column_type;
 use crate::mapper::map_column_type;
 use crate::naming::{apply_case, resolve_target_names};
 use crate::types::ColumnSchema;
@@ -65,9 +69,14 @@ pub fn translate_mysql_ddl_with_context(
     if trimmed.is_empty() {
         return Vec::new();
     }
+    let comment_stripped = strip_non_conditional_comments(trimmed);
+    let uncommented = comment_stripped.trim();
+    if uncommented.is_empty() {
+        return Vec::new();
+    }
 
-    // Handle MySQL `RENAME TABLE a TO b, c TO d` directly (supports comments, newlines, multi-pair)
-    if let Some(rename_body) = strip_rename_table_prefix(trimmed) {
+    // Handle MySQL `RENAME TABLE a TO b, c TO d` directly (supports mid-statement comments, newlines, multi-pair)
+    if let Some(rename_body) = strip_rename_table_prefix(uncommented) {
         return translate_rename_table(
             rename_body,
             default_source_db,
@@ -81,7 +90,7 @@ pub fn translate_mysql_ddl_with_context(
 
     // Preprocess ALTER TABLE (strip online DDL, COLLATE/CHARSET/ZEROFILL, benign index/FK/table
     // option clauses; expand parenthesized ADD COLUMN; separate partition clauses from column clauses).
-    let plan = preprocess_mysql_alter_ddl_plan(trimmed, default_source_db);
+    let plan = preprocess_mysql_alter_ddl_plan(uncommented, default_source_db);
 
     if let Some((sdb, stbl)) = plan.benign_noop_target {
         return vec![TranslatedDdlOp {
@@ -146,11 +155,13 @@ pub fn translate_mysql_ddl_with_context(
 
     let dialect = MySqlDialect {};
     let Ok(stmts) = Parser::parse_sql(&dialect, &cleaned) else {
-        let (fallback_db, fallback_tbl) = extract_fallback_ddl_target(trimmed, default_source_db)
-            .unwrap_or_else(|| (default_source_db.to_string(), target_table.to_string()));
+        let (fallback_db, fallback_tbl) =
+            extract_fallback_ddl_target(uncommented, default_source_db)
+                .unwrap_or_else(|| (default_source_db.to_string(), target_table.to_string()));
         // Mark unparsed ALTER TABLE with `UnparsedAlter` so the runtime engine NEVER silently
         // reports it as `applied` while leaving source column ordinals drifted.
-        let is_schema_mutating = cleaned.to_ascii_uppercase().starts_with("ALTER ");
+        let is_schema_mutating =
+            read_word_at(&cleaned, 0).is_some_and(|(w, _)| w.eq_ignore_ascii_case("ALTER"));
         out.push(TranslatedDdlOp {
             kind: if is_schema_mutating {
                 DdlEventKind::UnparsedAlter
@@ -207,7 +218,9 @@ pub fn translate_mysql_ddl_with_context(
                 for name in names {
                     let (sdb, stbl) = split_object_name(&name, default_source_db);
                     let (tdb, ttbl) = resolve_pair(&sdb, &stbl);
-                    let target_sql = if policy.drop_table == DdlAction::AutoApply {
+                    let target_sql = if policy.drop_table == DdlAction::AutoApply
+                        && target_engine.is_relational_sql()
+                    {
                         Some(format!(
                             "DROP TABLE IF EXISTS {}.{}",
                             escape_ident_for_engine(&tdb, target_engine),
@@ -231,7 +244,9 @@ pub fn translate_mysql_ddl_with_context(
                 for t in table_names {
                     let (sdb, stbl) = split_object_name(&t.name, default_source_db);
                     let (tdb, ttbl) = resolve_pair(&sdb, &stbl);
-                    let target_sql = if policy.truncate_table == DdlAction::AutoApply {
+                    let target_sql = if policy.truncate_table == DdlAction::AutoApply
+                        && target_engine.is_relational_sql()
+                    {
                         Some(format!(
                             "TRUNCATE TABLE {}.{}",
                             escape_ident_for_engine(&tdb, target_engine),
@@ -309,21 +324,34 @@ fn translate_alter_op(
                 ts_prec_override,
             );
             let tcol = apply_case(&col.name, case_strategy);
-            let target_sql = if policy.add_column == DdlAction::AutoApply {
+            let target_sql = if policy.add_column == DdlAction::AutoApply
+                && target_engine.is_relational_sql()
+            {
                 match target_engine {
-                    EngineType::Postgres | EngineType::Kingbase => Some(format!(
-                        "ALTER TABLE {} ADD COLUMN {} {}",
-                        target_fq,
-                        escape_ident_for_engine(&tcol, target_engine),
-                        mapped.sql_type
-                    )),
+                    EngineType::Postgres | EngineType::Kingbase | EngineType::Snowflake => {
+                        Some(format!(
+                            "ALTER TABLE {} ADD COLUMN {} {}",
+                            target_fq,
+                            escape_ident_for_engine(&tcol, target_engine),
+                            mapped.sql_type
+                        ))
+                    }
                     EngineType::Sqlserver => Some(format!(
                         "ALTER TABLE {} ADD {} {} NULL;",
                         target_fq,
                         escape_ident_for_engine(&tcol, target_engine),
                         mapped.sql_type
                     )),
-                    _ => {
+                    EngineType::Clickhouse => {
+                        let ch_ty = format_clickhouse_column_type(&mapped.sql_type, col.nullable, false);
+                        Some(format!(
+                            "ALTER TABLE {} ADD COLUMN {} {}",
+                            target_fq,
+                            escape_ident_for_engine(&tcol, target_engine),
+                            ch_ty
+                        ))
+                    }
+                    EngineType::Doris | EngineType::Mysql | EngineType::Oceanbase => {
                         // Doris ADD COLUMN requires NULL or a default value; force NULL for safety on existing rows.
                         // MySQL/OceanBase preserve NOT NULL + DEFAULT so non-empty tables under strict mode succeed.
                         let (null_clause, def_clause) = match target_engine {
@@ -335,7 +363,11 @@ fn translate_alter_op(
                                     "NOT NULL"
                                 };
                                 let dc = if policy.sync_default_value == DdlAction::AutoApply {
-                                    format_mysql_alter_default(&col, default_is_sql_null)
+                                    format_mysql_alter_default(
+                                        &col,
+                                        default_is_sql_null,
+                                        &mapped.sql_type,
+                                    )
                                 } else {
                                     String::new()
                                 };
@@ -354,6 +386,7 @@ fn translate_alter_op(
                             cmt
                         ))
                     }
+                    _ => None,
                 }
             } else {
                 None
@@ -369,8 +402,10 @@ fn translate_alter_op(
             });
         }
         AlterTableOperation::DropColumn { column_name, .. } => {
-            let tcol = apply_case(&unquote_ident(&column_name.value), case_strategy);
-            let target_sql = if policy.drop_column == DdlAction::AutoApply {
+            let tcol = apply_case(&column_name.value, case_strategy);
+            let target_sql = if policy.drop_column == DdlAction::AutoApply
+                && target_engine.is_relational_sql()
+            {
                 Some(format!(
                     "ALTER TABLE {} DROP COLUMN {}",
                     target_fq,
@@ -393,24 +428,37 @@ fn translate_alter_op(
             old_column_name,
             new_column_name,
         } => {
-            let old_c = apply_case(&unquote_ident(&old_column_name.value), case_strategy);
-            let new_c = apply_case(&unquote_ident(&new_column_name.value), case_strategy);
-            let target_sql = if policy.rename_column == DdlAction::AutoApply {
-                Some(format!(
-                    "ALTER TABLE {} RENAME COLUMN {} {}",
-                    target_fq,
-                    escape_ident_for_engine(&old_c, target_engine),
-                    match target_engine {
-                        EngineType::Doris => escape_ident(&new_c),
-                        EngineType::Mysql
-                        | EngineType::Oceanbase
-                        | EngineType::Postgres
-                        | EngineType::Kingbase => {
-                            format!("TO {}", escape_ident_for_engine(&new_c, target_engine))
-                        }
-                        _ => escape_ident(&new_c),
-                    }
-                ))
+            let old_c = apply_case(&old_column_name.value, case_strategy);
+            let new_c = apply_case(&new_column_name.value, case_strategy);
+            let target_sql = if policy.rename_column == DdlAction::AutoApply
+                && target_engine.is_relational_sql()
+            {
+                match target_engine {
+                    EngineType::Doris => Some(format!(
+                        "ALTER TABLE {} RENAME COLUMN {} {}",
+                        target_fq,
+                        escape_ident(&old_c),
+                        escape_ident(&new_c)
+                    )),
+                    EngineType::Mysql
+                    | EngineType::Oceanbase
+                    | EngineType::Postgres
+                    | EngineType::Kingbase
+                    | EngineType::Clickhouse
+                    | EngineType::Snowflake => Some(format!(
+                        "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                        target_fq,
+                        escape_ident_for_engine(&old_c, target_engine),
+                        escape_ident_for_engine(&new_c, target_engine)
+                    )),
+                    EngineType::Sqlserver => Some(format_sqlserver_rename_column_sql(
+                        target_db,
+                        target_table,
+                        &old_c,
+                        &new_c,
+                    )),
+                    _ => None,
+                }
             } else {
                 None
             };
@@ -431,10 +479,10 @@ fn translate_alter_op(
             options,
             ..
         } => {
-            let raw_old = unquote_ident(&old_name.value);
-            let raw_new = unquote_ident(&new_name.value);
-            let old_c = apply_case(&raw_old, case_strategy);
-            let new_c = apply_case(&raw_new, case_strategy);
+            let raw_old = &old_name.value;
+            let raw_new = &new_name.value;
+            let old_c = apply_case(raw_old, case_strategy);
+            let new_c = apply_case(raw_new, case_strategy);
             let mut col = ColumnSchema::from_raw_type(new_c.clone(), data_type.to_string());
             let mut default_is_sql_null = false;
             for o in options {
@@ -450,7 +498,7 @@ fn translate_alter_op(
             }
             let is_key_col = key_columns
                 .iter()
-                .any(|k| k.eq_ignore_ascii_case(&raw_old) || k.eq_ignore_ascii_case(&old_c));
+                .any(|k| k.eq_ignore_ascii_case(raw_old) || k.eq_ignore_ascii_case(&old_c));
             let mapped = map_column_type(
                 EngineType::Mysql,
                 target_engine,
@@ -461,18 +509,27 @@ fn translate_alter_op(
             let def_clause = if target_engine.is_mysql_protocol()
                 && policy.sync_default_value == DdlAction::AutoApply
             {
-                format_mysql_alter_default(&col, default_is_sql_null)
+                format_mysql_alter_default(&col, default_is_sql_null, &mapped.sql_type)
             } else {
                 String::new()
             };
             let cmt = format_alter_comment(col.comment.as_deref(), target_engine);
-            let renamed = !old_c.eq_ignore_ascii_case(&new_c);
+            let renamed = match target_engine {
+                EngineType::Postgres
+                | EngineType::Kingbase
+                | EngineType::Clickhouse
+                | EngineType::Snowflake => old_c != new_c,
+                _ => !old_c.eq_ignore_ascii_case(&new_c),
+            };
             let mysql_combined_change = target_engine.is_mysql_protocol()
                 && renamed
                 && policy.rename_column == DdlAction::AutoApply
                 && policy.modify_column_type == DdlAction::AutoApply;
+            let mut rename_emitted = false;
             if renamed {
-                let rename_sql = if policy.rename_column == DdlAction::AutoApply {
+                let rename_sql = if policy.rename_column == DdlAction::AutoApply
+                    && target_engine.is_relational_sql()
+                {
                     match target_engine {
                         EngineType::Doris => Some(format!(
                             "ALTER TABLE {} RENAME COLUMN {} {}",
@@ -505,18 +562,27 @@ fn translate_alter_op(
                                 DdlAction::ErrorStop => None,
                             }
                         }
-                        EngineType::Postgres | EngineType::Kingbase => Some(format!(
-                            "ALTER TABLE \"{}\".\"{}\" RENAME COLUMN \"{}\" TO \"{}\"",
-                            target_db.replace('"', "\"\""),
-                            target_table.replace('"', "\"\""),
-                            old_c.replace('"', "\"\""),
-                            new_c.replace('"', "\"\"")
+                        EngineType::Postgres
+                        | EngineType::Kingbase
+                        | EngineType::Clickhouse
+                        | EngineType::Snowflake => Some(format!(
+                            "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                            target_fq,
+                            escape_ident_for_engine(&old_c, target_engine),
+                            escape_ident_for_engine(&new_c, target_engine)
+                        )),
+                        EngineType::Sqlserver => Some(format_sqlserver_rename_column_sql(
+                            target_db,
+                            target_table,
+                            &old_c,
+                            &new_c,
                         )),
                         _ => None,
                     }
                 } else {
                     None
                 };
+                rename_emitted = rename_sql.is_some();
                 out.push(TranslatedDdlOp {
                     kind: DdlEventKind::RenameColumn,
                     source_db: source_db.to_string(),
@@ -529,8 +595,8 @@ fn translate_alter_op(
             }
             let emit_modify = !mysql_combined_change;
             if emit_modify {
-                // When rename was NOT auto-applied, target column is still named `old_c` (CORE-P0-11).
-                let target_col = if renamed && policy.rename_column != DdlAction::AutoApply {
+                // When rename was NOT emitted (policy != AutoApply or engine returned None), target column is still `old_c`.
+                let target_col = if renamed && !rename_emitted {
                     &old_c
                 } else {
                     &new_c
@@ -546,10 +612,18 @@ fn translate_alter_op(
                 } else {
                     col.nullable
                 };
-                let modify_sql = if policy.modify_column_type == DdlAction::AutoApply {
+                let modify_sql = if policy.modify_column_type == DdlAction::AutoApply
+                    && target_engine.is_relational_sql()
+                {
                     match target_engine {
                         EngineType::Postgres | EngineType::Kingbase => Some(format!(
                             "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+                            target_fq,
+                            escape_ident_for_engine(target_col, target_engine),
+                            mapped.sql_type
+                        )),
+                        EngineType::Snowflake => Some(format!(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DATA TYPE {}",
                             target_fq,
                             escape_ident_for_engine(target_col, target_engine),
                             mapped.sql_type
@@ -561,7 +635,20 @@ fn translate_alter_op(
                             mapped.sql_type,
                             if effective_nullable { "NULL" } else { "NOT NULL" }
                         )),
-                        _ => Some(format!(
+                        EngineType::Clickhouse => {
+                            let ch_ty = format_clickhouse_column_type(
+                                &mapped.sql_type,
+                                effective_nullable,
+                                is_key_col,
+                            );
+                            Some(format!(
+                                "ALTER TABLE {} MODIFY COLUMN {} {}",
+                                target_fq,
+                                escape_ident_for_engine(target_col, target_engine),
+                                ch_ty
+                            ))
+                        }
+                        EngineType::Doris | EngineType::Mysql | EngineType::Oceanbase => Some(format!(
                             "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}",
                             target_fq,
                             escape_ident(target_col),
@@ -571,6 +658,7 @@ fn translate_alter_op(
                             def_clause,
                             cmt
                         )),
+                        _ => None,
                     }
                 } else {
                     None
@@ -592,8 +680,8 @@ fn translate_alter_op(
             options,
             ..
         } => {
-            let raw_name = unquote_ident(&col_name.value);
-            let tcol = apply_case(&raw_name, case_strategy);
+            let raw_name = &col_name.value;
+            let tcol = apply_case(raw_name, case_strategy);
             let mut col = ColumnSchema::from_raw_type(tcol.clone(), data_type.to_string());
             let mut default_is_sql_null = false;
             for o in options {
@@ -609,7 +697,7 @@ fn translate_alter_op(
             }
             let is_key_col = key_columns
                 .iter()
-                .any(|k| k.eq_ignore_ascii_case(&raw_name) || k.eq_ignore_ascii_case(&tcol));
+                .any(|k| k.eq_ignore_ascii_case(raw_name) || k.eq_ignore_ascii_case(&tcol));
             let mapped = map_column_type(
                 EngineType::Mysql,
                 target_engine,
@@ -620,7 +708,7 @@ fn translate_alter_op(
             let def_clause = if target_engine.is_mysql_protocol()
                 && policy.sync_default_value == DdlAction::AutoApply
             {
-                format_mysql_alter_default(&col, default_is_sql_null)
+                format_mysql_alter_default(&col, default_is_sql_null, &mapped.sql_type)
             } else {
                 String::new()
             };
@@ -636,10 +724,18 @@ fn translate_alter_op(
             } else {
                 col.nullable
             };
-            let target_sql = if policy.modify_column_type == DdlAction::AutoApply {
+            let target_sql = if policy.modify_column_type == DdlAction::AutoApply
+                && target_engine.is_relational_sql()
+            {
                 match target_engine {
                     EngineType::Postgres | EngineType::Kingbase => Some(format!(
                         "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+                        target_fq,
+                        escape_ident_for_engine(&tcol, target_engine),
+                        mapped.sql_type
+                    )),
+                    EngineType::Snowflake => Some(format!(
+                        "ALTER TABLE {} ALTER COLUMN {} SET DATA TYPE {}",
                         target_fq,
                         escape_ident_for_engine(&tcol, target_engine),
                         mapped.sql_type
@@ -651,7 +747,20 @@ fn translate_alter_op(
                         mapped.sql_type,
                         if effective_nullable { "NULL" } else { "NOT NULL" }
                     )),
-                    _ => Some(format!(
+                    EngineType::Clickhouse => {
+                        let ch_ty = format_clickhouse_column_type(
+                            &mapped.sql_type,
+                            effective_nullable,
+                            is_key_col,
+                        );
+                        Some(format!(
+                            "ALTER TABLE {} MODIFY COLUMN {} {}",
+                            target_fq,
+                            escape_ident_for_engine(&tcol, target_engine),
+                            ch_ty
+                        ))
+                    }
+                    EngineType::Doris | EngineType::Mysql | EngineType::Oceanbase => Some(format!(
                         "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}",
                         target_fq,
                         escape_ident(&tcol),
@@ -661,6 +770,7 @@ fn translate_alter_op(
                         def_clause,
                         cmt
                     )),
+                    _ => None,
                 }
             } else {
                 None
@@ -704,7 +814,9 @@ fn translate_alter_op(
                 });
                 return;
             }
-            let target_sql = if policy.rename_table == DdlAction::AutoApply {
+            let target_sql = if policy.rename_table == DdlAction::AutoApply
+                && target_engine.is_relational_sql()
+            {
                 match target_engine {
                     EngineType::Doris => Some(format!(
                         "ALTER TABLE {} RENAME {}",
@@ -741,7 +853,7 @@ fn translate_alter_op(
             });
         }
         AlterTableOperation::AlterColumn { column_name, op } => {
-            let tcol = apply_case(&unquote_ident(&column_name.value), case_strategy);
+            let tcol = apply_case(&column_name.value, case_strategy);
             let target_sql = if policy.sync_default_value == DdlAction::AutoApply
                 && target_engine.is_mysql_protocol()
             {

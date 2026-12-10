@@ -385,35 +385,42 @@ fn pure_formatting_bit_literal_benign_clauses_and_fallback_target_helpers() {
 
     let mut col = ColumnSchema::from_raw_type("c", "datetime");
     col.nullable = true;
-    assert_eq!(format_mysql_alter_default(&col, true), " DEFAULT NULL");
+    assert_eq!(
+        format_mysql_alter_default(&col, true, "DATETIME"),
+        " DEFAULT NULL"
+    );
     col.nullable = false;
-    assert_eq!(format_mysql_alter_default(&col, true), "");
+    assert_eq!(format_mysql_alter_default(&col, true, "DATETIME"), "");
     col.default_value = Some("CURRENT_TIMESTAMP(3)".into());
     assert_eq!(
-        format_mysql_alter_default(&col, false),
+        format_mysql_alter_default(&col, false, "DATETIME(3)"),
         " DEFAULT CURRENT_TIMESTAMP(3)"
+    );
+    assert_eq!(
+        format_mysql_alter_default(&col, false, "DATETIME"),
+        " DEFAULT CURRENT_TIMESTAMP"
     );
     col.default_value = Some("0000-00-00 00:00:00".into());
     assert_eq!(
-        format_mysql_alter_default(&col, false),
+        format_mysql_alter_default(&col, false, "DATETIME"),
         " DEFAULT '1970-01-01 00:00:00'"
     );
     let mut date_col = ColumnSchema::from_raw_type("d", "date");
     date_col.default_value = Some("0000-00-00".into());
     assert_eq!(
-        format_mysql_alter_default(&date_col, false),
+        format_mysql_alter_default(&date_col, false, "DATE"),
         " DEFAULT '1970-01-01'"
     );
     let mut expr_col = ColumnSchema::from_raw_type("u", "varchar(36)");
     expr_col.default_is_expr = true;
     expr_col.default_value = Some("uuid()".into());
     assert_eq!(
-        format_mysql_alter_default(&expr_col, false),
+        format_mysql_alter_default(&expr_col, false, "VARCHAR(36)"),
         " DEFAULT (uuid())"
     );
     expr_col.default_value = Some("(uuid())".into());
     assert_eq!(
-        format_mysql_alter_default(&expr_col, false),
+        format_mysql_alter_default(&expr_col, false, "VARCHAR(36)"),
         " DEFAULT (uuid())"
     );
 
@@ -452,4 +459,166 @@ fn pure_formatting_bit_literal_benign_clauses_and_fallback_target_helpers() {
         ),
         DdlErrorDecision::Fail
     );
+}
+
+#[test]
+fn preprocess_handles_quoted_charset_after_zerofill_mysql_unsigned_decimals_floats_and_drop_partition_force() {
+    let policy = DdlPolicyConfig {
+        truncate_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    // 1. Single-quoted CHARACTER SET / COLLATE, AFTER zerofill / AFTER signed, INT SIGNED
+    let ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` \
+         ADD COLUMN `c1` VARCHAR(32) CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_bin' NULL AFTER zerofill, \
+         ADD COLUMN `c2` INT(10) SIGNED NOT NULL AFTER signed, \
+         ADD COLUMN `c3` DECIMAL(12, 4) UNSIGNED NOT NULL, \
+         ADD COLUMN `c4` DECIMAL(10) UNSIGNED NULL, \
+         ADD COLUMN `c5` FLOAT UNSIGNED NULL, \
+         ADD COLUMN `c6` DOUBLE UNSIGNED NULL, \
+         ADD COLUMN `c7` FLOAT(7, 4) NULL, \
+         ADD COLUMN `c8` DOUBLE(10, 2) NULL",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ops.len(), 8, "ops={:?}", ops);
+    assert!(
+        ops.iter().all(|o| o.kind == DdlEventKind::AddColumn),
+        "all clauses must parse cleanly without UnparsedAlter: {:?}",
+        ops
+    );
+    assert!(ops[2].target_sql.as_deref().unwrap().contains("DECIMALV3(12, 4)"));
+    assert!(ops[3].target_sql.as_deref().unwrap().contains("DECIMALV3(10, 0)"));
+    assert!(ops[4].target_sql.as_deref().unwrap().contains("FLOAT"));
+    assert!(ops[5].target_sql.as_deref().unwrap().contains("DOUBLE"));
+    assert!(ops[6].target_sql.as_deref().unwrap().contains("FLOAT"));
+    assert!(ops[7].target_sql.as_deref().unwrap().contains("DOUBLE"));
+
+    // Verify `AFTER zerofill` actually positions the column after `zerofill` in evolve!
+    let mut s = TableSchema {
+        database: "ec".into(),
+        table: "orders".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("zerofill", "int"),
+            ColumnSchema::from_raw_type("tail", "int"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    assert!(evolve_source_schema_from_mysql_ddl(
+        &mut s,
+        "ALTER TABLE `ec`.`orders` ADD COLUMN `mid` INT ZEROFILL NOT NULL AFTER zerofill",
+        "ec"
+    ));
+    let names: Vec<&str> = s.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["id", "zerofill", "mid", "tail"]);
+
+    // 2. `DROP PARTITION p1, FORCE` must NOT absorb `FORCE` as a partition name
+    let part_force = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` DROP PARTITION p1, FORCE",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(part_force.len(), 1, "ops={:?}", part_force);
+    assert_eq!(part_force[0].kind, DdlEventKind::DropPartition);
+    assert_eq!(
+        part_force[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` DROP PARTITION IF EXISTS `p1`")
+    );
+}
+
+#[test]
+fn evolve_triggers_reintrospection_on_missing_after_constraints_inline_pk_and_keeps_pk_not_null() {
+    let make_schema = || {
+        let mut id = ColumnSchema::from_raw_type("id", "bigint");
+        id.is_primary_key = true;
+        id.nullable = false;
+        let name = ColumnSchema::from_raw_type("name", "varchar(64)");
+        TableSchema {
+            database: "db1".into(),
+            table: "t1".into(),
+            columns: vec![id, name],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        }
+    };
+
+    // 1. Missing AFTER column returns false without mutating schema
+    let mut s1 = make_schema();
+    assert!(!evolve_source_schema_from_mysql_ddl(
+        &mut s1,
+        "ALTER TABLE `db1`.`t1` ADD COLUMN `x` INT AFTER `no_such_col`",
+        "db1"
+    ));
+    assert_eq!(s1.columns.len(), 2);
+
+    assert!(!evolve_source_schema_from_mysql_ddl(
+        &mut s1,
+        "ALTER TABLE `db1`.`t1` MODIFY COLUMN `name` VARCHAR(128) AFTER `no_such_col`",
+        "db1"
+    ));
+    assert_eq!(s1.column("name").unwrap().raw_column_type, "varchar(64)");
+
+    // 2. Constraint / PK changes return false to trigger live re-introspection
+    for ddl in [
+        "ALTER TABLE `db1`.`t1` ADD CONSTRAINT `pk_t1` PRIMARY KEY (`id`)",
+        "ALTER TABLE `db1`.`t1` DROP PRIMARY KEY",
+        "ALTER TABLE `db1`.`t1` DROP CONSTRAINT `chk_1`",
+        "ALTER TABLE `db1`.`t1` ADD COLUMN `pk2` BIGINT PRIMARY KEY",
+    ] {
+        let mut s = make_schema();
+        assert!(
+            !evolve_source_schema_from_mysql_ddl(&mut s, ddl, "db1"),
+            "expected false for {}",
+            ddl
+        );
+        assert_eq!(s.columns.len(), 2, "schema must remain untouched for {}", ddl);
+    }
+
+    // 3. MODIFY / CHANGE COLUMN on a primary key without explicit NOT NULL must keep nullable == false
+    let mut s3 = make_schema();
+    assert!(evolve_source_schema_from_mysql_ddl(
+        &mut s3,
+        "ALTER TABLE `db1`.`t1` MODIFY COLUMN `id` BIGINT UNSIGNED",
+        "db1"
+    ));
+    assert!(!s3.column("id").unwrap().nullable);
+
+    assert!(evolve_source_schema_from_mysql_ddl(
+        &mut s3,
+        "ALTER TABLE `db1`.`t1` CHANGE COLUMN `id` `order_id` VARCHAR(64) NULL",
+        "db1"
+    ));
+    assert!(!s3.column("order_id").unwrap().nullable);
+    assert!(s3.column("order_id").unwrap().is_primary_key);
+}
+
+#[test]
+fn unquote_ident_strips_single_matching_quote_pair_and_unescapes_doubled_quotes() {
+    use crate::ddl_translator::sql_ast::unquote_ident;
+
+    assert_eq!(unquote_ident("`orders`"), "orders");
+    assert_eq!(unquote_ident("`a``b`"), "a`b");
+    assert_eq!(unquote_ident("```quoted```"), "`quoted`");
+    assert_eq!(unquote_ident("\"a\"\"b\""), "a\"b");
+    assert_eq!(unquote_ident("\"\"\"x\"\"\""), "\"x\"");
+    // Unquoted value with literal quote characters must remain intact
+    assert_eq!(unquote_ident("plain"), "plain");
+    assert_eq!(unquote_ident("`mismatch\""), "`mismatch\"");
 }

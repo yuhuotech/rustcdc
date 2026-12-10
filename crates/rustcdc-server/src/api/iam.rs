@@ -99,6 +99,9 @@ async fn create_role(
     if scope != "system" && scope != "project" {
         return Err(ApiError::bad_request("scope 仅支持 system 或 project"));
     }
+    if !user.is_super_admin && body.permissions.iter().any(|p| p.trim() == "*") {
+        return Err(ApiError::forbidden("仅超级管理员可创建包含通配符 (*) 的角色"));
+    }
     let now = now_iso();
     let perms_json = serde_json::to_string(&body.permissions)?;
     let id = state
@@ -147,6 +150,9 @@ async fn update_role(
         .ok_or_else(|| ApiError::not_found("角色不存在"))?;
     if row.get_bool("is_builtin")? {
         return Err(ApiError::bad_request("系统预置角色不可修改"));
+    }
+    if !user.is_super_admin && body.permissions.iter().any(|p| p.trim() == "*") {
+        return Err(ApiError::forbidden("仅超级管理员可授予通配符 (*) 权限"));
     }
     let perms_json = serde_json::to_string(&body.permissions)?;
     state
@@ -210,16 +216,27 @@ async fn delete_role(
 
 async fn list_users(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
     if !user.has_system_perm("iam:manage") && !user.has_system_perm("project:manage") {
-        // Allow project admins to list basic user directory for adding project members
-        let is_any_proj_admin = state
-            .db
-            .fetch_count(
-                "SELECT COUNT(*) AS cnt FROM project_members pm JOIN roles r ON r.id = pm.role_id \
-                 WHERE pm.user_id = ? AND r.code = 'project_admin'",
-                vec![user.id.into()],
-            )
-            .await?
-            > 0;
+        let pat_allows_dir = user.token_project_id.is_none()
+            && user.token_scopes.as_ref().is_none_or(|s| {
+                s.contains("*")
+                    || s.contains("iam:manage")
+                    || s.contains("project:manage")
+                    || s.contains("member:manage")
+            });
+        // Allow project admins (via non-restricted session/token) to list user directory for adding project members
+        let is_any_proj_admin = if pat_allows_dir {
+            state
+                .db
+                .fetch_count(
+                    "SELECT COUNT(*) AS cnt FROM project_members pm JOIN roles r ON r.id = pm.role_id \
+                     WHERE pm.user_id = ? AND r.code = 'project_admin'",
+                    vec![user.id.into()],
+                )
+                .await?
+                > 0
+        } else {
+            false
+        };
         if !is_any_proj_admin {
             return Err(ApiError::forbidden("缺少用户查看权限"));
         }
@@ -274,6 +291,34 @@ struct CreateUserIn {
     system_role_ids: Option<Vec<i64>>,
 }
 
+async fn validate_system_role_ids(
+    db: &crate::db::MetaDb,
+    actor: &AuthUser,
+    role_ids: &[i64],
+) -> ApiResult<()> {
+    for &rid in role_ids {
+        let rrow = db
+            .fetch_optional(
+                "SELECT scope, permissions_json FROM roles WHERE id = ?",
+                vec![rid.into()],
+            )
+            .await?
+            .ok_or_else(|| ApiError::bad_request(format!("指定的角色 #{} 不存在", rid)))?;
+        if rrow.get_str("scope")? != "system" {
+            return Err(ApiError::bad_request(format!(
+                "角色 #{} 不是系统级 (system) 角色",
+                rid
+            )));
+        }
+        let perms: Vec<String> =
+            serde_json::from_str(&rrow.get_str("permissions_json")?).unwrap_or_default();
+        if !actor.is_super_admin && perms.iter().any(|p| p.trim() == "*") {
+            return Err(ApiError::forbidden("仅超级管理员可分配通配符 (*) 系统角色"));
+        }
+    }
+    Ok(())
+}
+
 async fn create_user(
     State(state): State<AppState>,
     user: AuthUser,
@@ -281,6 +326,13 @@ async fn create_user(
     Json(body): Json<CreateUserIn>,
 ) -> ApiResult<Json<Value>> {
     require_system_perm(&user, "iam:manage")?;
+    let want_super = body.is_super_admin.unwrap_or(false);
+    if want_super && !user.is_super_admin {
+        return Err(ApiError::forbidden("仅超级管理员可创建超级管理员账号"));
+    }
+    if let Some(ref rids) = body.system_role_ids {
+        validate_system_role_ids(&state.db, &user, rids).await?;
+    }
     let uname = body.username.trim();
     if uname.len() < 3 || uname.len() > 64 {
         return Err(ApiError::bad_request("用户名长度应为 3~64 个字符"));
@@ -306,7 +358,7 @@ async fn create_user(
                 body.email.clone().into(),
                 display.into(),
                 hash.into(),
-                body.is_super_admin.unwrap_or(false).into(),
+                want_super.into(),
                 now.clone().into(),
                 now.clone().into(),
             ],
@@ -366,8 +418,17 @@ async fn update_user(
         .unwrap_or(row.get_str("display_name")?);
     let email = body.email.or(row.get_opt_str("email")?);
     let status = body.status.unwrap_or(row.get_str("status")?);
-    let is_super = body.is_super_admin.unwrap_or(row.get_bool("is_super_admin")?);
-    if target_id == user.id && (status != "active" || !is_super) {
+    let was_super = row.get_bool("is_super_admin")?;
+    let is_super = body.is_super_admin.unwrap_or(was_super);
+    if (was_super || is_super) && !user.is_super_admin {
+        return Err(ApiError::forbidden(
+            "仅超级管理员可修改超级管理员账号或授予超级管理员权限",
+        ));
+    }
+    if let Some(ref rids) = body.system_role_ids {
+        validate_system_role_ids(&state.db, &user, rids).await?;
+    }
+    if target_id == user.id && (status != "active" || (was_super && !is_super)) {
         return Err(ApiError::bad_request("不能禁用自身账号或取消自身超级管理员权限"));
     }
     let now = now_iso();
@@ -444,21 +505,36 @@ async fn reset_user_password(
     State(state): State<AppState>,
     user: AuthUser,
     Path(target_id): Path<i64>,
+    headers: HeaderMap,
     Json(body): Json<ResetPassIn>,
 ) -> ApiResult<Json<Value>> {
     require_system_perm(&user, "iam:manage")?;
     if body.new_password.len() < 6 {
         return Err(ApiError::bad_request("密码长度至少为 6 位"));
     }
+    let target = state
+        .db
+        .fetch_optional(
+            "SELECT username, is_super_admin FROM users WHERE id = ?",
+            vec![target_id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
+    if target.get_bool("is_super_admin")? && !user.is_super_admin {
+        return Err(ApiError::forbidden("仅超级管理员可重置超级管理员密码"));
+    }
     let hash = state.crypto.hash_password(&body.new_password)?;
     let now = now_iso();
-    state
+    let affected = state
         .db
         .execute(
             "UPDATE users SET password_hash = ?, failed_login_count = 0, locked_until = NULL, updated_at = ? WHERE id = ?",
             vec![hash.into(), now.clone().into(), target_id.into()],
         )
         .await?;
+    if affected == 0 {
+        return Err(ApiError::not_found("用户不存在"));
+    }
     let _ = state
         .db
         .execute(
@@ -466,6 +542,18 @@ async fn reset_user_password(
             vec![now.into(), target_id.into()],
         )
         .await;
+    record_audit(
+        &state.db,
+        None,
+        Some(user.id),
+        Some(&user.username),
+        extract_client_ip(&headers).as_deref(),
+        "iam.user.reset_password",
+        "user",
+        Some(target_id),
+        json!({ "target_username": target.get_str("username").unwrap_or_default() }),
+    )
+    .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -477,6 +565,17 @@ async fn delete_user(
     require_system_perm(&user, "iam:manage")?;
     if target_id == user.id {
         return Err(ApiError::bad_request("不能删除当前登录账号"));
+    }
+    let target = state
+        .db
+        .fetch_optional(
+            "SELECT is_super_admin FROM users WHERE id = ?",
+            vec![target_id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
+    if target.get_bool("is_super_admin")? && !user.is_super_admin {
+        return Err(ApiError::forbidden("仅超级管理员可删除超级管理员账号"));
     }
     state
         .db
@@ -504,6 +603,11 @@ async fn list_projects(State(state): State<AppState>, user: AuthUser) -> ApiResu
     let mut items = Vec::with_capacity(rows.len());
     for r in rows {
         let pid = r.get_i64("id")?;
+        if let Some(tpid) = user.token_project_id {
+            if tpid != pid {
+                continue;
+            }
+        }
         let ds_cnt = state
             .db
             .fetch_count(
@@ -710,6 +814,14 @@ async fn upsert_project_member(
     Json(body): Json<MemberUpsertIn>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "project:manage").await?;
+    let role_row = state
+        .db
+        .fetch_optional("SELECT scope FROM roles WHERE id = ?", vec![body.role_id.into()])
+        .await?
+        .ok_or_else(|| ApiError::bad_request("指定的角色不存在"))?;
+    if role_row.get_str("scope")? != "project" {
+        return Err(ApiError::bad_request("项目成员仅允许分配项目级 (project) 角色"));
+    }
     let now = now_iso();
     let existing = state
         .db
@@ -813,14 +925,18 @@ async fn create_api_token(
     user: AuthUser,
     Json(body): Json<CreateApiTokenIn>,
 ) -> ApiResult<Json<Value>> {
+    if user.is_api_token {
+        return Err(ApiError::forbidden(
+            "API Token 不允许创建新的 API Token，请使用登录会话操作",
+        ));
+    }
     let raw = CryptoService::generate_random_token("rcdc_pat_", 24);
     let prefix = raw[..raw.len().min(16)].to_string();
     let hash = CryptoService::sha256_hex(&raw);
     let scopes_json = serde_json::to_string(&body.scopes.unwrap_or_else(|| vec!["*".into()]))?;
     let expires_at = body
         .expires_days
-        .filter(|&d| d > 0)
-        .map(|d| crate::db::iso_after_secs(d * 86400));
+        .map(|d| crate::db::iso_after_secs(d.clamp(1, 3650) * 86400));
     let id = state
         .db
         .insert_returning_id(
@@ -851,6 +967,11 @@ async fn revoke_api_token(
     user: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    if user.is_api_token {
+        return Err(ApiError::forbidden(
+            "API Token 不允许吊销 API Token，请使用登录会话操作",
+        ));
+    }
     state
         .db
         .execute(

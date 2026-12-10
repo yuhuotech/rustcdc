@@ -278,6 +278,8 @@ export const AppLayout: React.FC = () => {
       message.success(t("header.pwdSuccess"));
       setPwdOpen(false);
       pwdForm.resetFields();
+      await logout();
+      navigate("/login");
     } catch (e: any) {
       message.error(e.message || t("header.pwdFailed"));
     } finally {

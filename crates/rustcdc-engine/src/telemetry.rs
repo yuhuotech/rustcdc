@@ -289,15 +289,7 @@ impl LagCatchupTracker {
                 binlog_consume_bps: consume_bps,
                 binlog_produce_bps: produce_bps,
             }
-        } else if drain_rate <= -0.05 {
-            LagCatchupEstimate {
-                lag_trend: "growing".to_string(),
-                lag_drain_rate: Some(rounded_drain),
-                catchup_eta_secs: None,
-                binlog_consume_bps: consume_bps,
-                binlog_produce_bps: produce_bps,
-            }
-        } else if matches!(backlog_drain_bps, Some(d) if d < -4096.0) {
+        } else if drain_rate <= -0.05 || matches!(backlog_drain_bps, Some(d) if d < -4096.0) {
             LagCatchupEstimate {
                 lag_trend: "growing".to_string(),
                 lag_drain_rate: Some(rounded_drain),

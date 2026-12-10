@@ -14,29 +14,52 @@ use rustcdc_protocol::{
     HEADER_TIMESTAMP,
 };
 use serde::de::DeserializeOwned;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const MAX_NONCE_CACHE_ENTRIES: usize = 50_000;
+const MAX_GZIP_DECOMPRESSED_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+
+#[derive(Default)]
+struct NonceReplayState {
+    seen: HashSet<String>,
+    order: VecDeque<(Instant, String)>,
+}
+
 #[derive(Clone, Default)]
 pub struct NonceReplayCache {
-    seen: Arc<Mutex<HashMap<String, Instant>>>,
+    inner: Arc<Mutex<NonceReplayState>>,
 }
 
 impl NonceReplayCache {
     pub fn check_and_insert(&self, node_key: &str, nonce: &str) -> bool {
-        let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if map.len() > 10_000 {
-            let ttl = Duration::from_secs((DEFAULT_MAX_CLOCK_SKEW_SECS as u64).saturating_mul(2));
-            map.retain(|_, ts| now.duration_since(*ts) < ttl);
+        let ttl = Duration::from_secs((DEFAULT_MAX_CLOCK_SKEW_SECS as u64).saturating_mul(2));
+        while let Some((ts, _)) = state.order.front() {
+            if now.duration_since(*ts) >= ttl {
+                if let Some((_, old_key)) = state.order.pop_front() {
+                    state.seen.remove(&old_key);
+                }
+            } else {
+                break;
+            }
         }
         let composite = format!("{}:{}", node_key, nonce);
-        if map.contains_key(&composite) {
+        if state.seen.contains(&composite) {
             return false;
         }
-        map.insert(composite, now);
+        while state.seen.len() >= MAX_NONCE_CACHE_ENTRIES {
+            if let Some((_, old_key)) = state.order.pop_front() {
+                state.seen.remove(&old_key);
+            } else {
+                break;
+            }
+        }
+        state.seen.insert(composite.clone());
+        state.order.push_back((now, composite));
         true
     }
 }
@@ -85,7 +108,7 @@ async fn authenticate_jwt(
     let claims = crypto
         .verify_access_token(token)
         .map_err(|_| ApiError::unauthorized("登录凭证无效或已过期，请重新登录"))?;
-    load_auth_user(db, claims.sub, None, None).await
+    load_auth_user_inner(db, claims.sub, false, None, None).await
 }
 
 async fn authenticate_api_token(db: &MetaDb, raw_token: &str) -> ApiResult<AuthUser> {
@@ -123,12 +146,22 @@ async fn authenticate_api_token(db: &MetaDb, raw_token: &str) -> ApiResult<AuthU
             vec![now.into(), tok_id.into()],
         )
         .await;
-    load_auth_user(db, user_id, project_id, scopes_set).await
+    load_auth_user_inner(db, user_id, true, project_id, scopes_set).await
 }
 
 pub async fn load_auth_user(
     db: &MetaDb,
     user_id: i64,
+    token_project_id: Option<i64>,
+    token_scopes: Option<HashSet<String>>,
+) -> ApiResult<AuthUser> {
+    load_auth_user_inner(db, user_id, false, token_project_id, token_scopes).await
+}
+
+async fn load_auth_user_inner(
+    db: &MetaDb,
+    user_id: i64,
+    is_api_token: bool,
     token_project_id: Option<i64>,
     token_scopes: Option<HashSet<String>>,
 ) -> ApiResult<AuthUser> {
@@ -169,6 +202,7 @@ pub async fn load_auth_user(
         email: row.get_opt_str("email")?,
         is_super_admin: row.get_bool("is_super_admin")?,
         system_permissions: sys_perms,
+        is_api_token,
         token_project_id,
         token_scopes,
     })
@@ -180,6 +214,40 @@ pub fn require_system_perm(user: &AuthUser, perm: &str) -> ApiResult<()> {
     } else {
         Err(ApiError::forbidden(format!("缺少系统权限: {}", perm)))
     }
+}
+
+/// Checks `cluster:read` permission: allows system-level `cluster:read` OR (for non-project-scoped
+/// sessions/tokens whose scopes permit `cluster:read`) any active project role granting `cluster:read`.
+pub async fn require_cluster_read_perm(db: &MetaDb, user: &AuthUser) -> ApiResult<()> {
+    if user.has_system_perm("cluster:read") {
+        return Ok(());
+    }
+    if user.token_project_id.is_some() {
+        return Err(ApiError::forbidden("缺少系统权限: cluster:read"));
+    }
+    if let Some(scopes) = &user.token_scopes {
+        if !scopes.contains(crate::domain::rbac::PERM_ALL) && !scopes.contains("cluster:read") {
+            return Err(ApiError::forbidden("API Token 缺少权限范围: cluster:read"));
+        }
+    }
+    let rows = db
+        .fetch_all(
+            "SELECT r.permissions_json FROM project_members pm \
+             JOIN roles r ON r.id = pm.role_id WHERE pm.user_id = ?",
+            vec![user.id.into()],
+        )
+        .await?;
+    for r in rows {
+        let perms: Vec<String> = serde_json::from_str(&r.get_str("permissions_json")?)
+            .unwrap_or_default();
+        if perms
+            .iter()
+            .any(|p| p == crate::domain::rbac::PERM_ALL || p == "cluster:read")
+        {
+            return Ok(());
+        }
+    }
+    Err(ApiError::forbidden("缺少集群查看权限: cluster:read"))
 }
 
 pub async fn require_project_perm(
@@ -199,10 +267,11 @@ pub async fn require_project_perm(
 }
 
 /// Evaluates fine-grained resource-level ACL (`resource_acls`) layered over project RBAC:
-/// 1. `is_super_admin` always passes.
-/// 2. Explicit `deny` ACL for `(project_id, resource_type, resource_id, user.id)` matching `action` rejects.
-/// 3. Explicit `allow` ACL matching `action` grants access even if project role lacks `fallback_perm`.
-/// 4. Otherwise falls back to standard `require_project_perm`.
+/// 1. PAT `token_project_id` and `token_scopes` restrictions are ALWAYS enforced first.
+/// 2. `is_super_admin` passes (subject to PAT restrictions above).
+/// 3. Explicit `deny` ACL for `(project_id, resource_type, resource_id, user.id)` matching `action` rejects.
+/// 4. Explicit `allow` ACL matching `action` grants access even if project role lacks `fallback_perm`.
+/// 5. Otherwise falls back to standard `require_project_perm`.
 pub async fn require_resource_perm(
     db: &MetaDb,
     user: &AuthUser,
@@ -212,10 +281,26 @@ pub async fn require_resource_perm(
     action: &str, // "read" | "write" | "operate"
     fallback_perm: &str,
 ) -> ApiResult<()> {
+    if let Some(bound_pid) = user.token_project_id {
+        if bound_pid != project_id {
+            return Err(ApiError::forbidden(format!(
+                "API Token 仅限访问项目 #{}",
+                bound_pid
+            )));
+        }
+    }
+    if let Some(scopes) = &user.token_scopes {
+        if !scopes.contains(crate::domain::rbac::PERM_ALL) && !scopes.contains(fallback_perm) {
+            return Err(ApiError::forbidden(format!(
+                "API Token 缺少权限范围: {}",
+                fallback_perm
+            )));
+        }
+    }
     if user.is_super_admin {
         return Ok(());
     }
-    if let Ok(Some(row)) = db
+    let acl_row = db
         .fetch_optional(
             "SELECT effect, actions_json FROM resource_acls \
              WHERE project_id = ? AND resource_type = ? AND resource_id = ? AND user_id = ?",
@@ -226,12 +311,11 @@ pub async fn require_resource_perm(
                 user.id.into(),
             ],
         )
-        .await
-    {
-        let effect = row.get_str("effect").unwrap_or_default();
+        .await?;
+    if let Some(row) = acl_row {
+        let effect = row.get_str("effect")?;
         let actions: Vec<String> =
-            serde_json::from_str(&row.get_str("actions_json").unwrap_or_else(|_| "[]".into()))
-                .unwrap_or_default();
+            serde_json::from_str(&row.get_str("actions_json")?).unwrap_or_default();
         let matched = actions.iter().any(|a| a == "*" || a == action);
         if matched {
             if effect == "deny" {
@@ -351,11 +435,17 @@ pub async fn verify_agent_request(
         .is_some_and(|enc| enc.to_ascii_lowercase().contains("gzip"));
 
     let decoded_body = if is_gzip && !raw_body.is_empty() {
-        let mut decoder = GzDecoder::new(&raw_body[..]);
+        let decoder = GzDecoder::new(&raw_body[..]);
+        let mut limited = decoder.take(MAX_GZIP_DECOMPRESSED_BYTES + 1);
         let mut out = Vec::new();
-        decoder
+        limited
             .read_to_end(&mut out)
             .map_err(|e| ApiError::bad_request(format!("invalid gzip payload: {}", e)))?;
+        if out.len() as u64 > MAX_GZIP_DECOMPRESSED_BYTES {
+            return Err(ApiError::bad_request(
+                "decompressed gzip payload exceeds 32 MiB limit",
+            ));
+        }
         out
     } else {
         raw_body.to_vec()

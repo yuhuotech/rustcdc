@@ -366,6 +366,7 @@ pub(super) async fn prepare_table_meta_with_cache(
             override_cfg,
             effective_field_mappings: eff_mappings,
             row_filter,
+            last_ddl_pos: None,
         },
         target_existed_before_init,
     ))
@@ -1372,6 +1373,7 @@ pub(super) async fn snapshot_single_table(
                 // so a crash/restart during dynamic catch-up never re-scans all chunks from chunk 0.
                 t.completed_chunks.clear();
                 t.completed_chunks.shrink_to_fit();
+                t.total_chunks = 0;
                 t.snapshot_plan = None;
                 if t.snapshot_done_rows > t.snapshot_total_rows {
                     t.snapshot_total_rows = t.snapshot_done_rows;

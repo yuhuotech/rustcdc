@@ -1,4 +1,4 @@
-import { getAccessToken } from "../api/client";
+import { getAccessToken, tryRefreshAccessToken } from "../api/client";
 
 export interface StreamLogItem {
   id: number;
@@ -42,11 +42,22 @@ export function subscribeRunLogsStream(opts: LogStreamOptions): () => void {
       const token = getAccessToken();
       if (token) headers.Authorization = `Bearer ${token}`;
 
-      const resp = await fetch(url, {
+      let resp = await fetch(url, {
         method: "GET",
         headers,
         signal: controller.signal,
       });
+      if (resp.status === 401) {
+        const nextToken = await tryRefreshAccessToken();
+        if (nextToken) {
+          headers.Authorization = `Bearer ${nextToken}`;
+          resp = await fetch(url, {
+            method: "GET",
+            headers,
+            signal: controller.signal,
+          });
+        }
+      }
       if (!resp.ok || !resp.body) {
         throw new Error(`日志流连接失败 (HTTP ${resp.status})`);
       }

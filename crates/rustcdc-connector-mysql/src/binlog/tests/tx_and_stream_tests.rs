@@ -1,10 +1,11 @@
 use crate::binlog::consumer::{
     classify_raw_binlog_event_type, deliver_tx_action_with_position_guard,
-    deliver_with_position_guard, ieee_crc32, sanitize_rotate_event_filename, MysqlBinlogConsumer,
+    deliver_with_position_guard, ieee_crc32, resolve_stream_gtid_sids,
+    sanitize_rotate_event_filename, should_advance_pos_on_heartbeat, MysqlBinlogConsumer,
     RawBinlogEventAction,
 };
 use crate::binlog::gtid::{merge_single_gtid, parse_gtid_set_to_sids};
-use crate::binlog::locator::binary_search_binlog_for_timestamp;
+use crate::binlog::locator::{binary_search_binlog_for_timestamp, probe_binlog_file_start_ts_ms};
 use crate::binlog::tx::{
     cleanup_stale_tx_spill_files, is_temporary_table_ddl, parse_xa_prepare_payload,
     parse_xa_query_xid, BinlogTxAccumulator,
@@ -572,13 +573,27 @@ async fn binary_search_binlog_locator_skips_old_files_applies_margin_and_handles
     .unwrap();
     assert!(loc_err.file_index <= 95);
 
-    let loc_single = binary_search_binlog_for_timestamp(&logs[..1], target_mid, |_, _| async {
-        panic!("should not probe single-file log list");
+    let loc_single = binary_search_binlog_for_timestamp(&logs[..1], target_mid, |idx, _| async move {
+        Some(ts_for(idx))
     })
     .await
     .unwrap();
     assert_eq!(loc_single.file_index, 0);
-    assert_eq!(loc_single.probes_executed, 0);
+    assert_eq!(loc_single.probes_executed, 1);
+    assert_eq!(loc_single.probed_start_ts_ms, Some(ts_for(0)));
+    assert!(!loc_single.earliest_file_after_target);
+
+    let loc_single_after = binary_search_binlog_for_timestamp(
+        &logs[..1],
+        base_ms - 86_400_000,
+        |idx, _| async move { Some(ts_for(idx)) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(loc_single_after.file_index, 0);
+    assert_eq!(loc_single_after.probes_executed, 1);
+    assert_eq!(loc_single_after.probed_start_ts_ms, Some(ts_for(0)));
+    assert!(loc_single_after.earliest_file_after_target);
 }
 
 #[tokio::test]
@@ -836,7 +851,8 @@ fn streaming_large_tx_bypasses_cap_preserves_deterministic_chunks_and_fails_fast
         acc.on_query("app_db".into(), "BEGIN".into(), &mut pos, 1_040, 1000, Some(1000))
             .unwrap();
 
-        let mut chunks: Vec<(Option<u32>, bool, Option<BinlogPosition>, u64, Vec<i64>)> = Vec::new();
+        type StreamedChunkTuple = (Option<u32>, bool, Option<BinlogPosition>, u64, Vec<i64>);
+        let mut chunks: Vec<StreamedChunkTuple> = Vec::new();
         for i in 1..=11i64 {
             let mut ev_pos = pos.clone();
             ev_pos.pos = 1_040 + (i as u64) * 500;
@@ -1043,4 +1059,204 @@ fn streaming_large_tx_bypasses_cap_preserves_deterministic_chunks_and_fails_fast
     assert!(matches!(act_sp.message, Some(BinlogMessage::PositionAdvanced { .. })));
 
     let _ = std::fs::remove_dir_all(&spill_root);
+}
+
+#[tokio::test]
+async fn pre_spill_savepoints_preserve_exact_offsets_across_spill_and_rollback() {
+    let spill_root = std::env::temp_dir().join(format!(
+        "rustcdc_tx_prespill_sp_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&spill_root).unwrap();
+
+    let make_ev = |id: i64| ChangeEvent {
+        source_db: "shop".into(),
+        source_table: "orders".into(),
+        op: DmlOp::Insert,
+        row: RowRecord {
+            columns: vec!["id".into(), "pad".into()],
+            values: vec![CellValue::Int(id), CellValue::String("a".repeat(300))],
+        },
+        before_row: None,
+        event_ts_ms: 1_765_000_000_000,
+        read_ts_ms: 1_765_000_000_010,
+    };
+
+    let mut pos = BinlogPosition {
+        file: "mysql-bin.000020".into(),
+        pos: 100,
+        gtid_set: Some("uuid-1:1-10".into()),
+    };
+    // Threshold allows ~3 events (~1.5 KB) in memory before spilling to disk.
+    let mut acc = BinlogTxAccumulator::new_with_gtid(true)
+        .with_max_tx_buffer_bytes(64 * 1024)
+        .with_spill_config(Some(spill_root.clone()), 1_600);
+
+    acc.on_gtid("uuid-1".into(), 11, &pos);
+    acc.on_query("shop".into(), "BEGIN".into(), &mut pos, 120, 1000, Some(1000))
+        .unwrap();
+    // Push 2 events in memory (no spill yet) then create sp_pre_1
+    acc.push_change(make_ev(1), &pos).unwrap();
+    acc.push_change(make_ev(2), &pos).unwrap();
+    acc.on_query("shop".into(), "SAVEPOINT sp_pre_1".into(), &mut pos, 130, 1000, Some(1000))
+        .unwrap();
+    // Push 1 more event (still in memory) then create sp_pre_2
+    acc.push_change(make_ev(3), &pos).unwrap();
+    acc.on_query("shop".into(), "SAVEPOINT sp_pre_2".into(), &mut pos, 140, 1000, Some(1000))
+        .unwrap();
+    // Push events 4..=8 to trigger spill flushing events 1..=3.. into disk
+    for i in 4..=8 {
+        acc.push_change(make_ev(i), &pos).unwrap();
+    }
+    // Rollback to sp_pre_2 must keep events 1, 2, 3 intact (NOT truncate spill file to 0!)
+    acc.on_query(
+        "shop".into(),
+        "ROLLBACK TO SAVEPOINT sp_pre_2".into(),
+        &mut pos,
+        200,
+        1000,
+        Some(1000),
+    )
+    .unwrap();
+    acc.push_change(make_ev(30), &pos).unwrap();
+    // Now rollback further to sp_pre_1 -> must keep events 1, 2 intact
+    acc.on_query(
+        "shop".into(),
+        "ROLLBACK TO SAVEPOINT sp_pre_1".into(),
+        &mut pos,
+        210,
+        1000,
+        Some(1000),
+    )
+    .unwrap();
+    acc.push_change(make_ev(99), &pos).unwrap();
+
+    let rollback_pos = pos.clone();
+    let mut next_pos = pos.clone();
+    let action = acc.on_xid(&mut next_pos, 300, Some(1000));
+    assert!(action.spilled_commit.is_some());
+
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let mut live_pos = rollback_pos.clone();
+    deliver_tx_action_with_position_guard(
+        &mut live_pos,
+        rollback_pos,
+        next_pos,
+        action,
+        &mut |msg| {
+            let out = delivered.clone();
+            async move {
+                if let BinlogMessage::Transaction { events, .. } = msg {
+                    let mut g = out.lock().unwrap();
+                    for ev in events {
+                        if let CellValue::Int(id) = ev.row.values[0] {
+                            g.push(id);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(*delivered.lock().unwrap(), vec![1, 2, 99]);
+
+    let _ = std::fs::remove_dir_all(&spill_root);
+}
+
+#[test]
+fn gtid_fallback_to_file_pos_and_heartbeat_pending_gtid_and_gtid_edge_cases() {
+    // M-2: use_gtid=true with empty/None gtid_set falls back to File+Pos -> stream_uses_gtid=false
+    let (uses_none, sids_none) = resolve_stream_gtid_sids(true, None).unwrap();
+    assert!(!uses_none);
+    assert!(sids_none.is_empty());
+
+    let (uses_empty, sids_empty) = resolve_stream_gtid_sids(true, Some("  ")).unwrap();
+    assert!(!uses_empty);
+    assert!(sids_empty.is_empty());
+
+    let (uses_valid, sids_valid) = resolve_stream_gtid_sids(
+        true,
+        Some("a5f8fc5e-5860-11ea-97cd-005056ab83cf:1-10"),
+    )
+    .unwrap();
+    assert!(uses_valid);
+    assert_eq!(sids_valid.len(), 1);
+
+    let (uses_disabled, sids_disabled) = resolve_stream_gtid_sids(
+        false,
+        Some("a5f8fc5e-5860-11ea-97cd-005056ab83cf:1-10"),
+    )
+    .unwrap();
+    assert!(!uses_disabled);
+    assert!(sids_disabled.is_empty());
+
+    // Passing stream_uses_gtid=false to BinlogTxAccumulator prevents corrupting position.gtid_set
+    let mut pos = BinlogPosition {
+        file: "mysql-bin.000001".into(),
+        pos: 100,
+        gtid_set: None,
+    };
+    let mut acc = BinlogTxAccumulator::new_with_gtid(uses_none);
+    acc.on_gtid("a5f8fc5e-5860-11ea-97cd-005056ab83cf".into(), 99, &pos);
+    acc.on_query("shop".into(), "BEGIN".into(), &mut pos, 120, 1000, Some(1000))
+        .unwrap();
+    let _ = acc.on_xid(&mut pos, 200, Some(1000));
+    assert_eq!(pos.gtid_set, None);
+
+    // M-6: multi-byte UTF-8 UUID with byte len == 32 must error instead of panicking on slice
+    let non_ascii_32_bytes = format!("{}:1-5", "测".repeat(10) + "ab");
+    assert_eq!("测".repeat(10).len() + 2, 32);
+    assert!(parse_gtid_set_to_sids(&non_ascii_32_bytes).is_err());
+
+    // M-6: merge_single_gtid coalesces duplicate case-insensitive UUIDs and drops empty intervals
+    let merged = merge_single_gtid(
+        Some("bad-no-iv,empty-iv:,AAAA-1111:1-3,aaaa-1111:5-7"),
+        "AAAA-1111",
+        4,
+    );
+    assert_eq!(merged, "AAAA-1111:1-7");
+
+    // M-12: Heartbeat must NOT advance position while pending_gtid is set (between GTID and BEGIN)
+    assert!(should_advance_pos_on_heartbeat(false, None, 200, 100));
+    assert!(!should_advance_pos_on_heartbeat(
+        false,
+        Some(&("uuid-1".into(), 7)),
+        200,
+        100
+    ));
+    assert!(!should_advance_pos_on_heartbeat(true, None, 200, 100));
+    assert!(!should_advance_pos_on_heartbeat(false, None, 100, 100));
+}
+
+#[tokio::test]
+async fn probe_binlog_locator_honors_binlog_endpoint_override() {
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("obbinlog_host".into(), serde_json::json!("127.0.0.1"));
+    extra.insert("obbinlog_port".into(), serde_json::json!(1));
+    let ds = DataSourceSpec {
+        id: 1,
+        name: "ob-mysql".into(),
+        engine_type: rustcdc_protocol::EngineType::Oceanbase,
+        protocol: None,
+        host: "primary.invalid".into(),
+        port: 2883,
+        http_port: None,
+        database: "shop".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: extra,
+    };
+    let err = probe_binlog_file_start_ts_ms(&ds, 9999, "mysql-bin.000001")
+        .await
+        .unwrap_err();
+    let msg = format!("{:#}", err);
+    assert!(
+        msg.contains("127.0.0.1:1"),
+        "expected locator to connect to resolved obbinlog endpoint, got: {}",
+        msg
+    );
 }

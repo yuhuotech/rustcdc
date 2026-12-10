@@ -87,11 +87,16 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
         if (!alive) return;
 
         if (taskId) {
-          const tRes = await api.get(
-            `/api/v1/projects/${currentProjectId}/tasks?sync_mode=realtime`,
-          );
+          let found: any;
+          try {
+            found = await api.get(`/api/v1/projects/${currentProjectId}/tasks/${taskId}`);
+          } catch (err: any) {
+            if (!alive) return;
+            message.error(err?.message || `未找到实时任务 #${taskId}`);
+            closeTab(tabKey, "/realtime");
+            return;
+          }
           if (!alive) return;
-          const found = (tRes.items || []).find((x: any) => Number(x.id) === Number(taskId));
           if (!found) {
             message.error(`未找到实时任务 #${taskId}`);
             closeTab(tabKey, "/realtime");
@@ -118,6 +123,10 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
               target_db: o.target_db || "",
               target_table: o.target_table || "",
               custom_primary_keys: (o.custom_primary_keys || []).join(","),
+              column_type_overrides:
+                o.column_type_overrides && typeof o.column_type_overrides === "object"
+                  ? o.column_type_overrides
+                  : {},
               buckets: o.buckets || "",
               excluded_columns: (o.excluded_columns || []).join(","),
               where_filter: o.where_filter || "",
@@ -372,7 +381,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
           custom_primary_keys: o.custom_primary_keys
             ? o.custom_primary_keys.split(",").map((s) => s.trim()).filter(Boolean)
             : [],
-          column_type_overrides: {},
+          column_type_overrides: o.column_type_overrides || {},
           excluded_columns: o.excluded_columns
             ? o.excluded_columns.split(",").map((s) => s.trim()).filter(Boolean)
             : [],
@@ -553,7 +562,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
         target_filter: vals.reconcile_target_filter?.trim() || null,
         lag_tolerance_secs: vals.reconcile_lag_tolerance_secs ?? 120,
         max_concurrency: vals.reconcile_max_concurrency ?? 2,
-        table_overrides: [],
+        table_overrides: editingTask?.config?.reconcile?.table_overrides || [],
       },
       runtime: {
         resource_alloc_mode: "by_phase",
@@ -611,6 +620,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
       } else {
         const res = await api.post(`/api/v1/projects/${currentProjectId}/tasks`, payload);
         savedId = res.id;
+        setEditingTask(res);
       }
       if (andSubmit && savedId) {
         await api.post(`/api/v1/projects/${currentProjectId}/tasks/${savedId}/submit`, {

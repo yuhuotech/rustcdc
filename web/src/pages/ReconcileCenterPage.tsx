@@ -60,15 +60,13 @@ export const ReconcileCenterPage: React.FC = () => {
       setJobs(jRes.items || []);
       const rtList = tRes.items || [];
       setTasks(rtList);
-      if (!selectedTaskId && rtList.length > 0) {
-        setSelectedTaskId(rtList[0].id);
-      }
+      setSelectedTaskId((prev) => (rtList.some((x: any) => x.id === prev) ? prev : rtList[0]?.id));
     } catch (e: any) {
       message.error(e.message || t("reconcile.loadFailed"));
     } finally {
       setLoading(false);
     }
-  }, [currentProjectId, message, selectedTaskId, t]);
+  }, [currentProjectId, message, t]);
 
   useEffect(() => {
     load();

@@ -722,7 +722,7 @@ impl DorisSqlClient {
                     col.comment = cmt;
 
                     let key_up = ckey.to_ascii_uppercase();
-                    if key_up == "UNI" || key_up == "PRI" || key_up == "YES" || key_up == "TRUE" {
+                    if is_doris_key_column_flag(&key_up) {
                         col.is_primary_key = true;
                         col.pk_ordinal = Some(idx as u32 + 1);
                         primary_keys.push(name);
@@ -782,7 +782,7 @@ impl DorisSqlClient {
                             col.default_value = cdef;
                             col.comment = cmt;
                             let key_up = ckey.to_ascii_uppercase();
-                            if key_up == "UNI" || key_up == "PRI" || key_up == "YES" || key_up == "TRUE" {
+                            if is_doris_key_column_flag(&key_up) {
                                 col.is_primary_key = true;
                                 col.pk_ordinal = Some(idx as u32 + 1);
                                 primary_keys.push(name);
@@ -847,9 +847,12 @@ impl DorisSqlClient {
         match conn.query_first::<Row, _>(create_sql).await {
             Ok(Some(row)) => {
                 if let Some(ddl) = row_opt_str(&row, 1) {
-                    if let Some(m) = detect_doris_model_from_create_ddl(&ddl) {
-                        detected_model = Some(m.to_string());
-                    }
+                    apply_detected_doris_model(
+                        &mut detected_model,
+                        &mut primary_keys,
+                        &mut columns,
+                        &ddl,
+                    );
                 }
             }
             Ok(None) => {}
@@ -1001,7 +1004,7 @@ impl DorisSqlClient {
                 col.comment = cmt;
 
                 let key_up = ckey.to_ascii_uppercase();
-                if key_up == "UNI" || key_up == "PRI" {
+                if is_doris_key_column_flag(&key_up) {
                     col.is_primary_key = true;
                     col.pk_ordinal = Some(idx as u32 + 1);
                     entry.primary_keys.push(name);
@@ -1477,17 +1480,17 @@ pub fn format_doris_watermark_where(
         match kind {
             DorisWatermarkKind::DateTime if lookback_secs > 0 => {
                 let base = format!(
-                    "`{}` >= DATE_SUB('{}', INTERVAL {} SECOND)",
+                    "`{}` >= DATE_SUB({}, INTERVAL {} SECOND)",
                     esc_col,
-                    prev.replace('\'', "''"),
+                    quote_doris_sql_string(prev),
                     lookback_secs
                 );
                 if let Some(c) = cutoff {
                     parts.push(format!(
-                        "({}) AND `{}` > '{}'",
+                        "({}) AND `{}` > {}",
                         base,
                         esc_col,
-                        c.replace('\'', "''")
+                        quote_doris_sql_string(c)
                     ));
                 } else {
                     parts.push(base);
@@ -1495,18 +1498,18 @@ pub fn format_doris_watermark_where(
             }
             DorisWatermarkKind::Date => {
                 if cutoff.is_some_and(|c| c == prev) {
-                    parts.push(format!("`{}` > '{}'", esc_col, prev.replace('\'', "''")));
+                    parts.push(format!("`{}` > {}", esc_col, quote_doris_sql_string(prev)));
                 } else {
-                    parts.push(format!("`{}` >= '{}'", esc_col, prev.replace('\'', "''")));
+                    parts.push(format!("`{}` >= {}", esc_col, quote_doris_sql_string(prev)));
                 }
             }
             DorisWatermarkKind::DateTime | DorisWatermarkKind::Other => {
-                parts.push(format!("`{}` > '{}'", esc_col, prev.replace('\'', "''")));
+                parts.push(format!("`{}` > {}", esc_col, quote_doris_sql_string(prev)));
             }
         }
     }
     if let Some(upper) = upper_wm {
-        parts.push(format!("`{}` <= '{}'", esc_col, upper.replace('\'', "''")));
+        parts.push(format!("`{}` <= {}", esc_col, quote_doris_sql_string(upper)));
     }
     if let Some(ef) = extra_filter.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("({})", ef));
@@ -1597,14 +1600,37 @@ fn value_to_i128(v: Option<&Value>) -> Option<i128> {
     }
 }
 
-/// Classifies Doris table model from `SHOW CREATE TABLE` output.
-/// Older Doris versions omit `enable_unique_key_merge_on_write` for legacy MoR tables, so a
-/// `UNIQUE KEY` table is classified as MoW (`"UNIQUE"`) only when `enable_unique_key_merge_on_write`
-/// is explicitly `"true"`, and `"UNIQUE_MOR"` otherwise (preventing invalid `partial_columns` writes).
+pub(crate) fn is_doris_key_column_flag(key_up: &str) -> bool {
+    matches!(key_up, "UNI" | "PRI" | "YES" | "TRUE")
+}
+
+fn contains_sql_clause_with_paren(normalized_lower: &str, clause: &str) -> bool {
+    let mut rest = normalized_lower;
+    while let Some(idx) = rest.find(clause) {
+        let after = &rest[idx + clause.len()..];
+        if after.trim_start().starts_with('(') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Classifies Doris / StarRocks table model from `SHOW CREATE TABLE` output.
+/// - StarRocks `PRIMARY KEY (...)` -> `"UNIQUE"` (supports delete + partial updates like Doris MoW).
+/// - Doris `UNIQUE KEY (...)` -> `"UNIQUE"` only when `enable_unique_key_merge_on_write` is
+///   explicitly `"true"`, and `"UNIQUE_MOR"` otherwise (preventing invalid `partial_columns` writes).
+/// - `DUPLICATE KEY (...)` -> `"DUPLICATE"`, `AGGREGATE KEY (...)` -> `"AGGREGATE"`.
 pub(crate) fn detect_doris_model_from_create_ddl(ddl: &str) -> Option<&'static str> {
-    let lower = ddl.to_ascii_lowercase();
-    if lower.contains("unique key(") {
-        let is_mow = lower
+    let normalized: String = ddl
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if contains_sql_clause_with_paren(&normalized, "primary key") {
+        Some("UNIQUE")
+    } else if contains_sql_clause_with_paren(&normalized, "unique key") {
+        let is_mow = normalized
             .split("enable_unique_key_merge_on_write")
             .nth(1)
             .and_then(|rest| rest.split(&[',', ')'][..]).next())
@@ -1615,17 +1641,105 @@ pub(crate) fn detect_doris_model_from_create_ddl(ddl: &str) -> Option<&'static s
         } else {
             Some("UNIQUE_MOR")
         }
-    } else if lower.contains("duplicate key(") {
+    } else if contains_sql_clause_with_paren(&normalized, "duplicate key") {
         Some("DUPLICATE")
-    } else if lower.contains("aggregate key(") {
+    } else if contains_sql_clause_with_paren(&normalized, "aggregate key") {
         Some("AGGREGATE")
     } else {
         None
     }
 }
 
+/// Applies authoritative `SHOW CREATE TABLE` table-model detection onto tentatively introspected
+/// schema state. When `DUPLICATE` or `AGGREGATE` is confirmed, clears tentative `primary_keys` and
+/// column primary-key flags previously populated from `Key = YES/TRUE` sort/group key metadata.
+pub(crate) fn apply_detected_doris_model(
+    detected_model: &mut Option<String>,
+    primary_keys: &mut Vec<String>,
+    columns: &mut [ColumnSchema],
+    create_ddl: &str,
+) {
+    if let Some(m) = detect_doris_model_from_create_ddl(create_ddl) {
+        *detected_model = Some(m.to_string());
+        if matches!(m, "DUPLICATE" | "AGGREGATE") {
+            primary_keys.clear();
+            for col in columns.iter_mut() {
+                col.is_primary_key = false;
+                col.pk_ordinal = None;
+            }
+        }
+    }
+}
+
 pub fn mysql_value_to_cell(v: Option<&Value>) -> CellValue {
     mysql_value_to_cell_typed(v, None)
+}
+
+pub(crate) fn mysql_bytes_to_cell_by_meta(
+    b: &[u8],
+    col_type: Option<ColumnType>,
+    is_unsigned: bool,
+    is_binary_charset: bool,
+) -> CellValue {
+    if let Some(ct) = col_type {
+        match ct {
+            ColumnType::MYSQL_TYPE_TINY
+            | ColumnType::MYSQL_TYPE_SHORT
+            | ColumnType::MYSQL_TYPE_INT24
+            | ColumnType::MYSQL_TYPE_LONG
+            | ColumnType::MYSQL_TYPE_LONGLONG
+            | ColumnType::MYSQL_TYPE_YEAR => {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    let t = s.trim();
+                    if is_unsigned {
+                        if let Ok(u) = t.parse::<u64>() {
+                            return CellValue::UInt(u);
+                        }
+                    } else if let Ok(i) = t.parse::<i64>() {
+                        return CellValue::Int(i);
+                    } else if let Ok(u) = t.parse::<u64>() {
+                        return CellValue::UInt(u);
+                    }
+                }
+            }
+            ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE => {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    if let Ok(f) = s.trim().parse::<f64>() {
+                        return CellValue::Float(f);
+                    }
+                }
+            }
+            ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    return CellValue::Decimal(s.to_string());
+                }
+            }
+            ColumnType::MYSQL_TYPE_JSON => {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    if let Ok(jv) = serde_json::from_str::<serde_json::Value>(s) {
+                        return CellValue::Json(jv);
+                    }
+                }
+            }
+            ColumnType::MYSQL_TYPE_GEOMETRY
+            | ColumnType::MYSQL_TYPE_BIT
+            | ColumnType::MYSQL_TYPE_TINY_BLOB
+            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+            | ColumnType::MYSQL_TYPE_LONG_BLOB
+            | ColumnType::MYSQL_TYPE_BLOB
+            | ColumnType::MYSQL_TYPE_STRING
+            | ColumnType::MYSQL_TYPE_VAR_STRING
+                if is_binary_charset =>
+            {
+                return CellValue::Bytes(b.to_vec());
+            }
+            _ => {}
+        }
+    }
+    match std::str::from_utf8(b) {
+        Ok(s) => CellValue::String(s.to_string()),
+        Err(_) => CellValue::Bytes(b.to_vec()),
+    }
 }
 
 pub fn mysql_value_to_cell_typed(v: Option<&Value>, col: Option<&Column>) -> CellValue {
@@ -1639,63 +1753,7 @@ pub fn mysql_value_to_cell_typed(v: Option<&Value>, col: Option<&Column>) -> Cel
         Some(Value::Float(f)) => CellValue::Float(*f as f64),
         Some(Value::Double(d)) => CellValue::Float(*d),
         Some(Value::Bytes(b)) => {
-            if let Some(ct) = col_type {
-                match ct {
-                    ColumnType::MYSQL_TYPE_TINY
-                    | ColumnType::MYSQL_TYPE_SHORT
-                    | ColumnType::MYSQL_TYPE_INT24
-                    | ColumnType::MYSQL_TYPE_LONG
-                    | ColumnType::MYSQL_TYPE_LONGLONG
-                    | ColumnType::MYSQL_TYPE_YEAR => {
-                        if let Ok(s) = std::str::from_utf8(b) {
-                            let t = s.trim();
-                            if is_unsigned {
-                                if let Ok(u) = t.parse::<u64>() {
-                                    return CellValue::UInt(u);
-                                }
-                            } else if let Ok(i) = t.parse::<i64>() {
-                                return CellValue::Int(i);
-                            } else if let Ok(u) = t.parse::<u64>() {
-                                return CellValue::UInt(u);
-                            }
-                        }
-                    }
-                    ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE => {
-                        if let Ok(s) = std::str::from_utf8(b) {
-                            if let Ok(f) = s.trim().parse::<f64>() {
-                                return CellValue::Float(f);
-                            }
-                        }
-                    }
-                    ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
-                        if let Ok(s) = std::str::from_utf8(b) {
-                            return CellValue::Decimal(s.to_string());
-                        }
-                    }
-                    ColumnType::MYSQL_TYPE_JSON => {
-                        if let Ok(s) = std::str::from_utf8(b) {
-                            if let Ok(jv) = serde_json::from_str::<serde_json::Value>(s) {
-                                return CellValue::Json(jv);
-                            }
-                        }
-                    }
-                    ColumnType::MYSQL_TYPE_GEOMETRY
-                    | ColumnType::MYSQL_TYPE_BIT
-                    | ColumnType::MYSQL_TYPE_TINY_BLOB
-                    | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
-                    | ColumnType::MYSQL_TYPE_LONG_BLOB
-                    | ColumnType::MYSQL_TYPE_BLOB
-                        if is_binary_charset =>
-                    {
-                        return CellValue::Bytes(b.clone());
-                    }
-                    _ => {}
-                }
-            }
-            match std::str::from_utf8(b) {
-                Ok(s) => CellValue::String(s.to_string()),
-                Err(_) => CellValue::Bytes(b.clone()),
-            }
+            mysql_bytes_to_cell_by_meta(b, col_type, is_unsigned, is_binary_charset)
         }
         Some(Value::Date(y, m, d, hh, mm, ss, us)) => {
             let is_date_only = matches!(
@@ -1890,5 +1948,90 @@ mod tests {
         assert!(is_retryable_doris_sql_message("Process has no memory available"));
         assert!(!is_retryable_doris_sql_message("Unknown table 'foo.bar'"));
         assert!(!is_retryable_doris_sql_message("Access denied for user"));
+    }
+
+    #[test]
+    fn watermark_where_escapes_backslashes_and_model_detection_handles_spaces_starrocks_and_binary_cols() {
+        // D-6: Watermark predicates use quote_doris_sql_string to prevent backslash SQL injection
+        let inj_where = format_doris_watermark_where(
+            "ts",
+            Some("2026-01-01 00:00:00\\' OR 1=1 -- "),
+            Some("2026-01-02 00:00:00\\"),
+            Some("2026-01-01 00:00:00\\'"),
+            60,
+            None,
+            Some("datetime"),
+        )
+        .unwrap();
+        assert!(
+            inj_where.contains("'2026-01-01 00:00:00\\\\\\' OR 1=1 -- '"),
+            "where={}",
+            inj_where
+        );
+        assert!(
+            inj_where.contains("'2026-01-02 00:00:00\\\\'"),
+            "where={}",
+            inj_where
+        );
+        assert!(
+            inj_where.contains("`ts` > '2026-01-01 00:00:00\\\\\\''"),
+            "where={}",
+            inj_where
+        );
+
+        // D-7: Optional whitespace before `(` and StarRocks `PRIMARY KEY (`
+        let sr_pk = "CREATE TABLE `t` (`id` BIGINT) ENGINE=OLAP PRIMARY KEY (`id`) DISTRIBUTED BY HASH(`id`)";
+        assert_eq!(detect_doris_model_from_create_ddl(sr_pk), Some("UNIQUE"));
+        let spaced_uniq = "CREATE TABLE `t` (`id` INT) ENGINE=OLAP UNIQUE KEY (`id`) PROPERTIES (\"enable_unique_key_merge_on_write\" = \"true\")";
+        assert_eq!(detect_doris_model_from_create_ddl(spaced_uniq), Some("UNIQUE"));
+        let spaced_dup = "CREATE TABLE `t` (`id` INT) ENGINE=OLAP DUPLICATE KEY (`id`)";
+        assert_eq!(detect_doris_model_from_create_ddl(spaced_dup), Some("DUPLICATE"));
+        let spaced_agg = "CREATE TABLE `t` (`id` INT) ENGINE=OLAP AGGREGATE KEY\n  (`id`)";
+        assert_eq!(detect_doris_model_from_create_ddl(spaced_agg), Some("AGGREGATE"));
+
+        // D-7: DUPLICATE / AGGREGATE confirmed by SHOW CREATE TABLE clears tentative primary_keys
+        let mut col = ColumnSchema::from_raw_type("id", "bigint");
+        col.is_primary_key = true;
+        col.pk_ordinal = Some(1);
+        let mut cols = vec![col];
+        let mut pks = vec!["id".to_string()];
+        let mut model = Some("UNIQUE_MOR".to_string());
+        apply_detected_doris_model(&mut model, &mut pks, &mut cols, spaced_dup);
+        assert_eq!(model.as_deref(), Some("DUPLICATE"));
+        assert!(pks.is_empty());
+        assert!(!cols[0].is_primary_key);
+        assert_eq!(cols[0].pk_ordinal, None);
+
+        // D-7: Unified key column flag helper
+        for flag in ["UNI", "PRI", "YES", "TRUE"] {
+            assert!(is_doris_key_column_flag(flag));
+        }
+        assert!(!is_doris_key_column_flag("DUP"));
+        assert!(!is_doris_key_column_flag("AGG"));
+
+        // D-11: BINARY / VARBINARY (`MYSQL_TYPE_STRING` / `MYSQL_TYPE_VAR_STRING` + charset 63) -> Bytes
+        assert_eq!(
+            mysql_bytes_to_cell_by_meta(b"hello", Some(ColumnType::MYSQL_TYPE_STRING), false, true),
+            CellValue::Bytes(b"hello".to_vec())
+        );
+        assert_eq!(
+            mysql_bytes_to_cell_by_meta(
+                b"hello",
+                Some(ColumnType::MYSQL_TYPE_VAR_STRING),
+                false,
+                true
+            ),
+            CellValue::Bytes(b"hello".to_vec())
+        );
+        // Non-binary CHAR / VARCHAR still decode as String
+        assert_eq!(
+            mysql_bytes_to_cell_by_meta(
+                b"hello",
+                Some(ColumnType::MYSQL_TYPE_VAR_STRING),
+                false,
+                false
+            ),
+            CellValue::String("hello".into())
+        );
     }
 }

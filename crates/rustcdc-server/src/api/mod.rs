@@ -164,7 +164,7 @@ async fn grafana_dashboard() -> impl IntoResponse {
 fn prom_escape(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('\n', " ")
+        .replace(['\r', '\n'], " ")
 }
 
 async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -174,7 +174,7 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .unwrap_or("");
-        if provided != expected {
+        if !crate::crypto::constant_time_str_eq(provided, expected) {
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Bearer")],

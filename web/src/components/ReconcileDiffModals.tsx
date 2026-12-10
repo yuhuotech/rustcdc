@@ -74,6 +74,7 @@ export const ReconcileFieldDiffModal: React.FC<ReconcileFieldDiffModalProps> = (
 
   useEffect(() => {
     if (!open || !projectId || !taskId || !detail) return;
+    let cancelled = false;
     const keys = extractDiffKeys(detail);
     if (keys.length === 0) {
       setItems([]);
@@ -90,9 +91,18 @@ export const ReconcileFieldDiffModal: React.FC<ReconcileFieldDiffModalProps> = (
         pk_columns: detail.pk_columns && detail.pk_columns.length > 0 ? detail.pk_columns : ["id"],
         diff_keys: keys.slice(0, 30),
       })
-      .then((res) => setItems(res?.items || []))
-      .catch((e: any) => setErrMsg(e?.message || "读取字段级差异明细失败"))
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (!cancelled) setItems(res?.items || []);
+      })
+      .catch((e: any) => {
+        if (!cancelled) setErrMsg(e?.message || "读取字段级差异明细失败");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, projectId, taskId, detail]);
 
   return (

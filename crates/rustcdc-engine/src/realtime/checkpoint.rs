@@ -173,6 +173,28 @@ pub(super) async fn finish_doris_2pc_commit_one(
     }
 }
 
+pub(super) async fn finish_doris_2pc_abort_one_checked(
+    loader: &DorisStreamLoader,
+    target_db: &str,
+    target_table: &str,
+    txn_id: i64,
+    label: &str,
+) -> Result<()> {
+    if txn_id > 0 {
+        loader.finish_2pc(target_db, txn_id, false).await
+    } else if !label.trim().is_empty() {
+        if !target_table.trim().is_empty() {
+            loader
+                .finish_2pc_by_label_for_table(target_db, target_table, label, false)
+                .await
+        } else {
+            loader.finish_2pc_by_label(target_db, label, false).await
+        }
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) async fn finish_doris_2pc_abort_one(
     loader: &DorisStreamLoader,
     target_db: &str,
@@ -180,24 +202,21 @@ pub(super) async fn finish_doris_2pc_abort_one(
     txn_id: i64,
     label: &str,
 ) {
-    if txn_id > 0 {
-        let _ = loader.finish_2pc(target_db, txn_id, false).await;
-    } else if !label.trim().is_empty() {
-        if !target_table.trim().is_empty() {
-            let _ = loader
-                .finish_2pc_by_label_for_table(target_db, target_table, label, false)
-                .await;
-        } else {
-            let _ = loader.finish_2pc_by_label(target_db, label, false).await;
-        }
-    }
+    let _ = finish_doris_2pc_abort_one_checked(loader, target_db, target_table, txn_id, label).await;
 }
 
-/// Crash & reconnect recovery for persisted Doris 2PC precommitted transactions (CORE-P0-03 / CORE-P0-2).
-/// Once committed in WAL, transactions are ONLY committed (never aborted), removed one by one
-/// immediately after confirmation while preserving `pending_2pc_committed_any = true` across crashes
-/// so an expired later slice is NEVER misclassified as `!committed_any`! When `permanently_gone` IS
-/// legitimately hit before any slice committed, explicitly ABORTs all remaining pending txns before clearing.
+/// Returns true for a `Pending2PcTxn` sentinel retained in-place after its commit succeeded so
+/// its `source_key` survives partial-commit restarts until the entire 2PC batch finishes (ENG-07).
+pub(super) fn is_committed_2pc_sentinel(txn: &Pending2PcTxn) -> bool {
+    txn.txn_id < 0 && txn.label.is_empty()
+}
+
+/// Crash & reconnect recovery for persisted Doris 2PC precommitted transactions (CORE-P0-03 / CORE-P0-2 / ENG-07).
+/// Once committed in WAL, transactions are ONLY committed (never aborted), marked as committed
+/// sentinels in-place so their `source_key`s survive crashes until the entire batch completes, and
+/// `pending_2pc_committed_any = true` is persisted strictly. When `permanently_gone` IS hit before
+/// any slice committed, every remaining sibling MUST be verified cleanly aborted/uncommitted before
+/// clearing — if any sibling already committed/visible or cannot be confirmed aborted, fail fast!
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn recover_pending_doris_2pc(
     task_id: i64,
@@ -231,8 +250,21 @@ pub(super) async fn recover_pending_doris_2pc(
     );
     let mut committed_any = initial_committed_any;
     let mut recovered_source_keys: Vec<String> = Vec::new();
+    for txn in &pending_txns {
+        if is_committed_2pc_sentinel(txn) {
+            committed_any = true;
+            if let Some(ref sk) = txn.source_key {
+                if !recovered_source_keys.contains(sk) {
+                    recovered_source_keys.push(sk.clone());
+                }
+            }
+        }
+    }
     let total_pending = pending_txns.len();
     for (txn_idx, txn) in pending_txns.iter().enumerate() {
+        if is_committed_2pc_sentinel(txn) {
+            continue;
+        }
         ensure_lease_valid(control_plane)?;
         let deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
         match finish_doris_2pc_commit_one(
@@ -253,23 +285,28 @@ pub(super) async fn recover_pending_doris_2pc(
                         recovered_source_keys.push(sk.clone());
                     }
                 }
-                let remaining_len = {
+                let remaining_active = {
                     let mut cp = checkpoint.lock().await;
                     cp.pending_2pc_committed_any = true;
-                    if let Some(idx) = cp.pending_2pc_txns.iter().position(|p| {
+                    if let Some(entry) = cp.pending_2pc_txns.iter_mut().find(|p| {
                         p.target_db == txn.target_db
                             && p.txn_id == txn.txn_id
                             && p.label == txn.label
                     }) {
-                        cp.pending_2pc_txns.remove(idx);
+                        // Keep entry with `source_key` intact until the entire batch completes.
+                        entry.txn_id = -1;
+                        entry.label.clear();
                     }
-                    cp.pending_2pc_txns.len()
+                    cp.pending_2pc_txns
+                        .iter()
+                        .filter(|p| !is_committed_2pc_sentinel(p))
+                        .count()
                 };
-                // Durably persist the `pending_2pc_committed_any = true` transition on the first commit
-                // when more transactions remain so a crash later never misclassifies an expired slice as
-                // `!committed_any`, while avoiding N-1 redundant fsync/HTTP calls on large batches.
-                if first_commit_flip && remaining_len > 0 {
-                    persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+                // Durably & strictly persist the `pending_2pc_committed_any = true` transition on
+                // the first commit when more transactions remain so a crash later never misclassifies
+                // an expired slice as `!committed_any`.
+                if first_commit_flip && remaining_active > 0 {
+                    persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await?;
                 }
             }
             Err(e) => {
@@ -282,18 +319,52 @@ pub(super) async fn recover_pending_doris_2pc(
                         || lower.contains("unknown transaction"));
                 if permanently_gone {
                     warn!(
-                        "Persisted 2PC txn_id={} (label={}) was already aborted/expired on Doris before any commit ({}); aborting any remaining sibling txns and clearing pending list to replay from prior binlog checkpoint",
+                        "Persisted 2PC txn_id={} (label={}) was aborted/expired on Doris before any recorded commit ({}); verifying all remaining sibling txns can be cleanly aborted before clearing",
                         txn.txn_id, txn.label, e
                     );
                     for rem in &pending_txns[txn_idx + 1..] {
-                        finish_doris_2pc_abort_one(
+                        if is_committed_2pc_sentinel(rem) {
+                            return Err(anyhow!(
+                                "Doris 2PC recovery refused clear-and-replay on task={}: sibling already marked committed while txn_id={} label={} expired ({})",
+                                task_id,
+                                txn.txn_id,
+                                txn.label,
+                                e
+                            ));
+                        }
+                        if let Err(abort_err) = finish_doris_2pc_abort_one_checked(
                             loader,
                             &rem.target_db,
                             &rem.target_table,
                             rem.txn_id,
                             &rem.label,
                         )
-                        .await;
+                        .await
+                        {
+                            if is_doris_2pc_already_committed_error(&abort_err.to_string()) {
+                                {
+                                    let mut cp = checkpoint.lock().await;
+                                    cp.pending_2pc_committed_any = true;
+                                }
+                                let _ = persist_checkpoint_strict(
+                                    checkpoint,
+                                    persist_lock,
+                                    wal,
+                                    control_plane,
+                                )
+                                .await;
+                            }
+                            return Err(anyhow!(
+                                "Doris 2PC recovery refused clear-and-replay on task={}: txn_id={} label={} expired ({}), and sibling txn_id={} label={} could not be confirmed aborted (may already be committed/visible): {}",
+                                task_id,
+                                txn.txn_id,
+                                txn.label,
+                                e,
+                                rem.txn_id,
+                                rem.label,
+                                abort_err
+                            ));
+                        }
                     }
                     {
                         let mut cp = checkpoint.lock().await;
@@ -301,11 +372,22 @@ pub(super) async fn recover_pending_doris_2pc(
                         cp.pending_2pc_target_pos = None;
                         cp.pending_2pc_committed_any = false;
                     }
-                    persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+                    persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await?;
                     return Ok(());
                 }
                 if committed_any && total_pending > 1 {
-                    let _ = persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await;
+                    if let Err(pe) =
+                        persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane)
+                            .await
+                    {
+                        return Err(anyhow!(
+                            "Doris 2PC recovery failed for txn_id={} label={} ({}) AND strict partial-commit checkpoint persist failed: {}",
+                            txn.txn_id,
+                            txn.label,
+                            e,
+                            pe
+                        ));
+                    }
                 }
                 warn!(
                     "Persisted 2PC txn_id={} (label={}, committed_any={}) could not be confirmed on recovery ({}); preserving remaining pending_2pc_txns for retry",
@@ -345,7 +427,7 @@ pub(super) async fn recover_pending_doris_2pc(
         cp.pending_2pc_target_pos = None;
         cp.pending_2pc_committed_any = false;
     }
-    persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+    persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await?;
     Ok(())
 }
 

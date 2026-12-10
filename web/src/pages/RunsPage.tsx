@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DownloadOutlined,
   FileTextOutlined,
@@ -73,58 +73,86 @@ export const RunsPage: React.FC = () => {
   }, [load]);
 
   const loadLogs = useCallback(
-    async (run: any) => {
-      if (!currentProjectId || !run) return;
-      const qs = new URLSearchParams({ limit: "500" });
-      if (logLevel) qs.set("level", logLevel);
-      if (logKw) qs.set("keyword", logKw);
-      const res = await api.get(
-        `/api/v1/projects/${currentProjectId}/runs/${run.id}/logs?${qs.toString()}`,
-      );
-      setLogs(res.items || []);
+    async (run: any, kwOverride?: string): Promise<StreamLogItem[] | null> => {
+      if (!currentProjectId || !run) return null;
+      try {
+        const qs = new URLSearchParams({ limit: "500" });
+        if (logLevel) qs.set("level", logLevel);
+        const kw = kwOverride !== undefined ? kwOverride : "";
+        if (kw.trim()) qs.set("keyword", kw.trim());
+        const res = await api.get(
+          `/api/v1/projects/${currentProjectId}/runs/${run.id}/logs?${qs.toString()}`,
+        );
+        const list: StreamLogItem[] = res.items || [];
+        setLogs(list);
+        return list;
+      } catch (e: any) {
+        message.error(e?.message || "加载运行日志失败");
+        return null;
+      }
     },
-    [currentProjectId, logLevel, logKw],
+    [currentProjectId, logLevel, message],
   );
 
-  useEffect(() => {
-    if (logOpen && curRun) loadLogs(curRun);
-  }, [logOpen, curRun, loadLogs]);
-
-  // Live SSE streaming
+  // Load initial logs and, once finished, start SSE stream from its last log ID (no race with loadLogs)
   useEffect(() => {
     stopStream();
-    if (!logOpen || !liveTail || !curRun || !currentProjectId) return;
-    const afterId = logs.length > 0 ? logs[logs.length - 1].id : 0;
-    unsubRef.current = subscribeRunLogsStream({
-      projectId: currentProjectId,
-      runId: curRun.id,
-      afterId,
-      level: logLevel || undefined,
-      keyword: logKw || undefined,
-      onBatch: (batch) => {
-        setLogs((prev) => {
-          const seen = new Set(prev.map((x) => x.id));
-          const merged = [...prev];
-          for (const item of batch) {
-            if (!seen.has(item.id)) merged.push(item);
-          }
-          return merged.slice(-2000);
-        });
-        window.setTimeout(() => {
-          if (logBoxRef.current) {
-            logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
-          }
-        }, 30);
-      },
-      onError: (err) => {
-        message.warning(t("runs.sseDisconnected", { msg: err.message }));
-        setLiveTail(false);
-      },
-      onEnd: () => setLiveTail(false),
-    });
-    return () => stopStream();
+    if (!logOpen || !curRun || !currentProjectId) return;
+    let cancelled = false;
+
+    (async () => {
+      const loaded = await loadLogs(curRun);
+      if (cancelled || !liveTail) return;
+      const afterId =
+        loaded && loaded.length > 0 ? loaded[loaded.length - 1].id : 0;
+      unsubRef.current = subscribeRunLogsStream({
+        projectId: currentProjectId,
+        runId: curRun.id,
+        afterId,
+        level: logLevel || undefined,
+        onBatch: (batch) => {
+          if (cancelled) return;
+          setLogs((prev) => {
+            const seen = new Set(prev.map((x) => x.id));
+            const merged = [...prev];
+            for (const item of batch) {
+              if (!seen.has(item.id)) merged.push(item);
+            }
+            return merged.slice(-2000);
+          });
+          window.setTimeout(() => {
+            if (logBoxRef.current) {
+              logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+            }
+          }, 30);
+        },
+        onError: (err) => {
+          if (cancelled) return;
+          message.warning(t("runs.sseDisconnected", { msg: err.message }));
+          setLiveTail(false);
+        },
+        onEnd: () => {
+          if (!cancelled) setLiveTail(false);
+        },
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      stopStream();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [logOpen, liveTail, curRun?.id, currentProjectId, logLevel, logKw]);
+  }, [logOpen, liveTail, curRun?.id, currentProjectId, logLevel, loadLogs, stopStream]);
+
+  const displayedLogs = useMemo(() => {
+    const kw = logKw.trim().toLowerCase();
+    if (!kw) return logs;
+    return logs.filter(
+      (l) =>
+        String(l.message || "").toLowerCase().includes(kw) ||
+        String(l.level || "").toLowerCase().includes(kw),
+    );
+  }, [logs, logKw]);
 
   return (
     <div className="rustcdc-page">
@@ -227,9 +255,13 @@ export const RunsPage: React.FC = () => {
                       danger
                       icon={<StopOutlined />}
                       onClick={async () => {
-                        await api.post(`/api/v1/projects/${currentProjectId}/runs/${r.id}/stop`);
-                        message.success(t("runs.stopSuccess"));
-                        load();
+                        try {
+                          await api.post(`/api/v1/projects/${currentProjectId}/runs/${r.id}/stop`);
+                          message.success(t("runs.stopSuccess"));
+                          load();
+                        } catch (e: any) {
+                          message.error(e?.message || "停止运行失败");
+                        }
                       }}
                     >
                       {t("runs.stopBtn")}
@@ -283,17 +315,17 @@ export const RunsPage: React.FC = () => {
             style={{ width: 240 }}
             value={logKw}
             onChange={(e) => setLogKw(e.target.value)}
-            onSearch={() => curRun && loadLogs(curRun)}
+            onSearch={(val) => curRun && void loadLogs(curRun, val)}
             allowClear
           />
-          <Button icon={<ReloadOutlined />} onClick={() => curRun && loadLogs(curRun)}>
+          <Button icon={<ReloadOutlined />} onClick={() => curRun && void loadLogs(curRun, logKw)}>
             {t("runs.refreshLogs")}
           </Button>
           <Button
             icon={<DownloadOutlined />}
-            disabled={logs.length === 0}
+            disabled={displayedLogs.length === 0}
             onClick={() => {
-              const content = logs
+              const content = displayedLogs
                 .map((l) => `[${l.logged_at}] [${l.level}] ${l.message}`)
                 .join("\n");
               const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -329,9 +361,9 @@ export const RunsPage: React.FC = () => {
           </Card>
         )}
         <div ref={logBoxRef} className="code-block" style={{ maxHeight: "70vh", overflowY: "auto" }}>
-          {logs.length === 0
+          {displayedLogs.length === 0
             ? t("runs.emptyLogs")
-            : logs.map((l) => `[${l.logged_at}] [${l.level}] ${l.message}`).join("\n")}
+            : displayedLogs.map((l) => `[${l.logged_at}] [${l.level}] ${l.message}`).join("\n")}
         </div>
       </Drawer>
     </div>

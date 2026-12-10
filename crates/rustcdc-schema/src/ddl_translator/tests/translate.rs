@@ -170,8 +170,10 @@ fn detects_ghost_cutover_and_evaluates_error_policies() {
         .contains("LOCK=NONE ALGORITHM=COPY"));
 
     // Partition DROP / TRUNCATE governed by truncate_table policy
-    let mut part_policy = DdlPolicyConfig::default();
-    part_policy.truncate_table = DdlAction::AutoApply;
+    let part_policy = DdlPolicyConfig {
+        truncate_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
     let part_ops = translate_mysql_ddl(
         "ALTER TABLE `ec`.`orders` DROP PARTITION `p202601`, `p202602`",
         "ec",
@@ -321,8 +323,10 @@ fn handles_virtual_expr_with_stored_word_doris_modify_key_and_change_col_without
     );
 
     // 4. CHANGE COLUMN when rename_column != AutoApply must target `old_c`, not `new_c`
-    let mut no_rename_policy = DdlPolicyConfig::default();
-    no_rename_policy.rename_column = DdlAction::Ignore;
+    let no_rename_policy = DdlPolicyConfig {
+        rename_column: DdlAction::Ignore,
+        ..Default::default()
+    };
     let chg_ops = translate_mysql_ddl_with_context(
         "ALTER TABLE `ec`.`orders` CHANGE COLUMN `old_id` `new_id` VARCHAR(128) NOT NULL",
         "ec",
@@ -469,8 +473,10 @@ fn fixes_online_partition_ddl_truncate_all_defaults_comments_and_doris_cross_db_
         field_mappings: vec![],
         advanced_params: BTreeMap::new(),
     };
-    let mut rename_policy = DdlPolicyConfig::default();
-    rename_policy.rename_table = DdlAction::AutoApply;
+    let rename_policy = DdlPolicyConfig {
+        rename_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
     let xdb = translate_mysql_ddl_with_context(
         "RENAME TABLE `db1`.`orders` TO `db2`.`orders_v2`",
         "db1",
@@ -591,4 +597,290 @@ fn partition_ddl_does_not_swallow_following_add_column_and_mysql_change_col_hono
     assert_eq!(ops_ign[1].kind, DdlEventKind::ModifyColumn);
     assert_eq!(ops_ign[1].action, DdlAction::Ignore);
     assert!(ops_ign[1].target_sql.is_none());
+}
+
+#[test]
+fn translates_ddl_for_snowflake_clickhouse_sqlserver_and_non_relational_targets() {
+    let policy = DdlPolicyConfig {
+        drop_table: DdlAction::AutoApply,
+        truncate_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    let alter = "ALTER TABLE `ec`.`orders` \
+                 ADD COLUMN `note` VARCHAR(64) NULL, \
+                 ADD COLUMN `cnt` INT NOT NULL, \
+                 RENAME COLUMN `old_a` TO `new_a`, \
+                 MODIFY COLUMN `amount` DECIMAL(18, 4) NULL, \
+                 CHANGE COLUMN `foo` `Foo` BIGINT NOT NULL";
+
+    // 1. Snowflake uses double quotes, RENAME COLUMN ... TO ..., ALTER COLUMN ... SET DATA TYPE, case-sensitive rename
+    let sf_ops = translate_mysql_ddl(
+        alter,
+        "ec",
+        "ANALYTICS",
+        "ORDERS",
+        EngineType::Snowflake,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(sf_ops.len(), 6, "sf_ops={:?}", sf_ops);
+    assert_eq!(
+        sf_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE \"ANALYTICS\".\"ORDERS\" ADD COLUMN \"note\" VARCHAR(64)")
+    );
+    assert_eq!(
+        sf_ops[2].target_sql.as_deref(),
+        Some("ALTER TABLE \"ANALYTICS\".\"ORDERS\" RENAME COLUMN \"old_a\" TO \"new_a\"")
+    );
+    assert_eq!(
+        sf_ops[3].target_sql.as_deref(),
+        Some("ALTER TABLE \"ANALYTICS\".\"ORDERS\" ALTER COLUMN \"amount\" SET DATA TYPE NUMBER(18, 4)")
+    );
+    assert_eq!(sf_ops[4].kind, DdlEventKind::RenameColumn);
+    assert_eq!(
+        sf_ops[4].target_sql.as_deref(),
+        Some("ALTER TABLE \"ANALYTICS\".\"ORDERS\" RENAME COLUMN \"foo\" TO \"Foo\"")
+    );
+    assert_eq!(sf_ops[5].kind, DdlEventKind::ModifyColumn);
+    assert_eq!(
+        sf_ops[5].target_sql.as_deref(),
+        Some("ALTER TABLE \"ANALYTICS\".\"ORDERS\" ALTER COLUMN \"Foo\" SET DATA TYPE NUMBER(38, 0)")
+    );
+
+    // 2. ClickHouse uses Nullable(T) (never NULL/NOT NULL keywords), RENAME COLUMN ... TO ..., case-sensitive rename
+    let ch_ops = translate_mysql_ddl(
+        alter,
+        "ec",
+        "dwd",
+        "orders",
+        EngineType::Clickhouse,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ch_ops.len(), 6, "ch_ops={:?}", ch_ops);
+    assert_eq!(
+        ch_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `dwd`.`orders` ADD COLUMN `note` Nullable(String)")
+    );
+    assert_eq!(
+        ch_ops[1].target_sql.as_deref(),
+        Some("ALTER TABLE `dwd`.`orders` ADD COLUMN `cnt` Int32")
+    );
+    assert_eq!(
+        ch_ops[2].target_sql.as_deref(),
+        Some("ALTER TABLE `dwd`.`orders` RENAME COLUMN `old_a` TO `new_a`")
+    );
+    assert_eq!(
+        ch_ops[3].target_sql.as_deref(),
+        Some("ALTER TABLE `dwd`.`orders` MODIFY COLUMN `amount` Nullable(Decimal(18, 4))")
+    );
+    assert_eq!(
+        ch_ops[4].target_sql.as_deref(),
+        Some("ALTER TABLE `dwd`.`orders` RENAME COLUMN `foo` TO `Foo`")
+    );
+    assert_eq!(
+        ch_ops[5].target_sql.as_deref(),
+        Some("ALTER TABLE `dwd`.`orders` MODIFY COLUMN `Foo` Int64")
+    );
+
+    // 3. SQL Server uses EXEC sp_rename for RenameColumn & ChangeColumn, and keeps old_c when rename is not emitted
+    let ms_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` RENAME COLUMN `a` TO `b`, CHANGE COLUMN `c` `d` BIGINT NOT NULL",
+        "ec",
+        "dbo",
+        "orders",
+        EngineType::Sqlserver,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ms_ops.len(), 3, "ms_ops={:?}", ms_ops);
+    assert_eq!(
+        ms_ops[0].target_sql.as_deref(),
+        Some("EXEC sp_rename N'[dbo].[orders].[a]', N'b', N'COLUMN';")
+    );
+    assert_eq!(
+        ms_ops[1].target_sql.as_deref(),
+        Some("EXEC sp_rename N'[dbo].[orders].[c]', N'd', N'COLUMN';")
+    );
+    assert_eq!(
+        ms_ops[2].target_sql.as_deref(),
+        Some("ALTER TABLE [dbo].[orders] ALTER COLUMN [d] BIGINT NOT NULL;")
+    );
+    let ms_no_rename_policy = DdlPolicyConfig {
+        rename_column: DdlAction::Ignore,
+        ..Default::default()
+    };
+    let ms_no_ren = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` CHANGE COLUMN `c` `d` BIGINT NOT NULL",
+        "ec",
+        "dbo",
+        "orders",
+        EngineType::Sqlserver,
+        CaseStrategy::KeepSource,
+        &ms_no_rename_policy,
+        None,
+    );
+    assert!(ms_no_ren[0].target_sql.is_none());
+    assert_eq!(
+        ms_no_ren[1].target_sql.as_deref(),
+        Some("ALTER TABLE [dbo].[orders] ALTER COLUMN [c] BIGINT NOT NULL;")
+    );
+
+    // 4. Non-relational engines (Kafka, Elasticsearch, MongoDB) MUST always return target_sql: None
+    for non_rel in [EngineType::Kafka, EngineType::Elasticsearch, EngineType::Mongodb] {
+        for ddl in [
+            "DROP TABLE `ec`.`orders`",
+            "TRUNCATE TABLE `ec`.`orders`",
+            "ALTER TABLE `ec`.`orders` ADD COLUMN `x` INT, DROP COLUMN `y`, RENAME COLUMN `a` TO `b`, MODIFY COLUMN `z` BIGINT",
+            "ALTER TABLE `ec`.`orders` DROP PARTITION `p1`",
+        ] {
+            let ops = translate_mysql_ddl(
+                ddl,
+                "ec",
+                "tgt",
+                "orders",
+                non_rel,
+                CaseStrategy::KeepSource,
+                &policy,
+                None,
+            );
+            assert!(
+                ops.iter().all(|o| o.target_sql.is_none()),
+                "non-relational {:?} emitted SQL for {}: {:?}",
+                non_rel,
+                ddl,
+                ops
+            );
+        }
+    }
+
+    // 5. Case-sensitive CHANGE COLUMN rename for Postgres (`foo` -> `Foo`)
+    let pg_case = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` CHANGE COLUMN `foo` `Foo` INT NOT NULL",
+        "ec",
+        "public",
+        "orders",
+        EngineType::Postgres,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(pg_case.len(), 2, "pg_case={:?}", pg_case);
+    assert_eq!(
+        pg_case[0].target_sql.as_deref(),
+        Some("ALTER TABLE \"public\".\"orders\" RENAME COLUMN \"foo\" TO \"Foo\"")
+    );
+    assert_eq!(
+        pg_case[1].target_sql.as_deref(),
+        Some("ALTER TABLE \"public\".\"orders\" ALTER COLUMN \"Foo\" TYPE INTEGER")
+    );
+}
+
+#[test]
+fn fixes_mysql_alter_defaults_newline_alter_pg_safe_using_and_quote_aware_rename_table() {
+    // 1. MySQL ALTER default aligns CURRENT_TIMESTAMP(fsp) with mapped type and strips literal defaults on TEXT/BLOB/JSON
+    let def_policy = DdlPolicyConfig {
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+    let mysql_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` \
+         ADD COLUMN `ts` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), \
+         ADD COLUMN `body` TEXT NULL DEFAULT 'abc'",
+        "ec",
+        "tgt",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &def_policy,
+        Some(3),
+    );
+    assert_eq!(mysql_ops.len(), 2, "ops={:?}", mysql_ops);
+    assert_eq!(
+        mysql_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `tgt`.`orders` ADD COLUMN `ts` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)")
+    );
+    assert_eq!(
+        mysql_ops[1].target_sql.as_deref(),
+        Some("ALTER TABLE `tgt`.`orders` ADD COLUMN `body` TEXT NULL")
+    );
+
+    // 2. Unparsed ALTER with newline/tab after ALTER still classifies as UnparsedAlter
+    let nl_unparsed = translate_mysql_ddl(
+        "ALTER\nTABLE `ec`.`orders` EXCHANGE PARTITION `p1` WITH TABLE `ec`.`orders_old`",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &def_policy,
+        None,
+    );
+    assert_eq!(nl_unparsed.len(), 1);
+    assert_eq!(nl_unparsed[0].kind, DdlEventKind::UnparsedAlter);
+
+    // 3. build_pg_safe_using_alter_sql uses to_json for json, to_jsonb for jsonb, and supports escaped "" in quoted idents
+    let json_using = crate::build_pg_safe_using_alter_sql(
+        r#"ALTER TABLE "public"."t" ALTER COLUMN "my""col" TYPE JSON"#,
+    )
+    .expect("json using sql");
+    assert!(json_using.contains(r#"to_json("my""col"::text)"#), "sql={}", json_using);
+    assert!(!json_using.contains("to_jsonb"), "sql={}", json_using);
+
+    let jsonb_using = crate::build_pg_safe_using_alter_sql(
+        r#"ALTER TABLE "public"."t" ALTER COLUMN "my""col" TYPE JSONB"#,
+    )
+    .expect("jsonb using sql");
+    assert!(jsonb_using.contains(r#"to_jsonb("my""col"::text)"#), "sql={}", jsonb_using);
+
+    // 4. Mid-statement comments + quote-aware RENAME TABLE parsing (commas, dots, TO, doubled backticks in idents)
+    let ren_policy = DdlPolicyConfig {
+        rename_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
+    let commented_rename = translate_mysql_ddl(
+        "RENAME /* mid comment */ TABLE `db.1`.`a,b` /* c2 */ TO `db.2`.`c TO d`, `t``1` TO `t``2`;",
+        "def_db",
+        "tgt_db",
+        "",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &ren_policy,
+        None,
+    );
+    assert_eq!(commented_rename.len(), 2, "ops={:?}", commented_rename);
+    assert_eq!(commented_rename[0].kind, DdlEventKind::RenameTable);
+    assert_eq!(commented_rename[0].source_db, "db.1");
+    assert_eq!(commented_rename[0].source_table, "a,b");
+    assert_eq!(
+        commented_rename[0].new_source_table,
+        Some(("db.2".to_string(), "c TO d".to_string()))
+    );
+    assert_eq!(commented_rename[1].source_db, "def_db");
+    assert_eq!(commented_rename[1].source_table, "t`1");
+    assert_eq!(
+        commented_rename[1].new_source_table,
+        Some(("def_db".to_string(), "t`2".to_string()))
+    );
+
+    // 5. Column identifier literally containing backticks (`col` -> `` `col` ``) must not be stripped twice
+    let bt_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` ADD COLUMN ```wrapped``` INT NULL",
+        "ec",
+        "tgt",
+        "orders",
+        EngineType::Postgres,
+        CaseStrategy::KeepSource,
+        &def_policy,
+        None,
+    );
+    assert_eq!(bt_ops.len(), 1, "ops={:?}", bt_ops);
+    assert_eq!(
+        bt_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE \"tgt\".\"orders\" ADD COLUMN \"`wrapped`\" INTEGER")
+    );
 }

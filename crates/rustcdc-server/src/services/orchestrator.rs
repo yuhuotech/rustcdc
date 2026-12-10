@@ -1,6 +1,6 @@
 use crate::crypto::CryptoService;
 use crate::db::{iso_after_secs, iso_before_secs, now_iso, DbRow, MetaDb};
-use crate::domain::cron_sched::compute_next_run_at;
+use crate::domain::cron_sched::{compute_next_run_at, shanghai_today_biz_date};
 use crate::error::{ApiError, ApiResult};
 use crate::services::alerting::{emit_alert, AlertEmitInput};
 use crate::services::catalog::load_data_source_spec;
@@ -263,7 +263,10 @@ pub async fn start_realtime_task(
             ApiError::conflict("所属资源组内暂无可用在线执行节点或槽位已满，请检查集群节点状态")
         })?;
 
-    let new_token = row.get_i64("fencing_token")? + 1;
+    let prev_token = row.get_i64("fencing_token")?;
+    let prev_node_id = row.get_opt_i64("assigned_node_id")?;
+    let prev_status = row.get_str("status")?;
+    let new_token = prev_token + 1;
     let pub_ver = row
         .get_opt_i64("published_version")?
         .unwrap_or(row.get_i64("current_version")?);
@@ -272,6 +275,47 @@ pub async fn start_realtime_task(
         .unwrap_or(row.get_str("config_json")?);
     let now = now_iso();
     let lease_exp = iso_after_secs(TASK_LEASE_TTL_SECS);
+
+    // Atomically claim the next fencing_token before inserting sync_runs or dispatching commands.
+    let claimed = db
+        .execute(
+            "UPDATE sync_tasks \
+             SET status = 'starting', fencing_token = fencing_token + 1, assigned_node_id = ?, lease_expires_at = ?, last_run_at = ?, last_error = NULL, updated_at = ? \
+             WHERE id = ? AND fencing_token = ?",
+            vec![
+                Some(node_id).into(),
+                Some(lease_exp).into(),
+                Some(now.clone()).into(),
+                now.clone().into(),
+                task_id.into(),
+                prev_token.into(),
+            ],
+        )
+        .await?;
+    if claimed != 1 {
+        return Err(ApiError::conflict(
+            "任务状态已被其他并发操作更新，请刷新后重试",
+        ));
+    }
+
+    // If migrating an active/recovering task off another node, instruct the old node to stop its old worker.
+    if let Some(old_nid) = prev_node_id {
+        if old_nid != node_id
+            && (is_active_realtime_status(&prev_status)
+                || matches!(prev_status.as_str(), "pausing" | "failed" | "recovering"))
+        {
+            let _ = enqueue_command(
+                db,
+                old_nid,
+                Some(task_id),
+                None,
+                "stop",
+                json!({ "fencing_token": prev_token }),
+                actor_id,
+            )
+            .await;
+        }
+    }
 
     close_open_realtime_runs(db, task_id, "stopped", "新会话启动替换").await?;
 
@@ -288,23 +332,10 @@ pub async fn start_realtime_task(
                 new_token.into(),
                 now.clone().into(),
                 now.clone().into(),
-                now.clone().into(),
+                now.into(),
             ],
         )
         .await?;
-
-    db.execute(
-        "UPDATE sync_tasks SET status = 'starting', fencing_token = ?, assigned_node_id = ?, lease_expires_at = ?, last_run_at = ?, last_error = NULL, updated_at = ? WHERE id = ?",
-        vec![
-            new_token.into(),
-            Some(node_id).into(),
-            Some(lease_exp).into(),
-            Some(now.clone()).into(),
-            now.into(),
-            task_id.into(),
-        ],
-    )
-    .await?;
 
     let cmd_id = enqueue_command(
         db,
@@ -332,6 +363,33 @@ pub async fn trigger_offline_run(
     override_config_snapshot: Option<String>,
     actor_id: Option<i64>,
 ) -> ApiResult<(i64, Option<i64>)> {
+    trigger_offline_run_on_node(
+        db,
+        task_id,
+        run_type,
+        biz_date,
+        scheduled_for,
+        retry_count,
+        override_config_snapshot,
+        actor_id,
+        None,
+    )
+    .await
+}
+
+/// Triggers an offline sync run on a specific node (or auto-selects the healthiest node when `pinned_node_id` is None).
+#[allow(clippy::too_many_arguments)]
+pub async fn trigger_offline_run_on_node(
+    db: &MetaDb,
+    task_id: i64,
+    run_type: &str,
+    biz_date: &str,
+    scheduled_for: Option<String>,
+    retry_count: i64,
+    override_config_snapshot: Option<String>,
+    actor_id: Option<i64>,
+    pinned_node_id: Option<i64>,
+) -> ApiResult<(i64, Option<i64>)> {
     let row = db
         .fetch_optional("SELECT * FROM sync_tasks WHERE id = ?", vec![task_id.into()])
         .await?
@@ -345,12 +403,15 @@ pub async fn trigger_offline_run(
     }
 
     let rg_id = row.get_opt_i64("resource_group_id")?;
-    let node_opt = select_best_node(db, rg_id, None).await?;
-    let node_id = node_opt.ok_or_else(|| {
-        ApiError::conflict("所属资源组内暂无可用在线执行节点或槽位已满")
-    })?;
+    let node_id = match pinned_node_id {
+        Some(nid) => nid,
+        None => select_best_node(db, rg_id, None)
+            .await?
+            .ok_or_else(|| ApiError::conflict("所属资源组内暂无可用在线执行节点或槽位已满"))?,
+    };
 
-    let new_token = row.get_i64("fencing_token")? + 1;
+    let prev_token = row.get_i64("fencing_token")?;
+    let new_token = prev_token + 1;
     let pub_ver = row
         .get_opt_i64("published_version")?
         .unwrap_or(row.get_i64("current_version")?);
@@ -361,6 +422,21 @@ pub async fn trigger_offline_run(
             .unwrap_or_else(|| row.get_str("config_json").unwrap_or_else(|_| "{}".into()))
     });
     let now = now_iso();
+
+    let claimed = db
+        .execute(
+            "UPDATE sync_tasks SET fencing_token = fencing_token + 1, last_run_at = ?, updated_at = ? WHERE id = ? AND fencing_token = ?",
+            vec![
+                Some(now.clone()).into(),
+                now.clone().into(),
+                task_id.into(),
+                prev_token.into(),
+            ],
+        )
+        .await?;
+    if claimed != 1 {
+        return Err(ApiError::conflict("任务正在并发触发中，请稍后重试"));
+    }
 
     let run_id = db
         .insert_returning_id(
@@ -377,16 +453,10 @@ pub async fn trigger_offline_run(
                 new_token.into(),
                 retry_count.into(),
                 now.clone().into(),
-                now.clone().into(),
+                now.into(),
             ],
         )
         .await?;
-
-    db.execute(
-        "UPDATE sync_tasks SET fencing_token = ?, last_run_at = ?, updated_at = ? WHERE id = ?",
-        vec![new_token.into(), Some(now.clone()).into(), now.into(), task_id.into()],
-    )
-    .await?;
 
     let cmd_id = enqueue_command(
         db,
@@ -400,6 +470,43 @@ pub async fn trigger_offline_run(
     .await?;
 
     Ok((run_id, Some(cmd_id)))
+}
+
+/// Inserts a queued (`pending`) offline run (e.g. paced backfill) to be dispatched by the orchestrator.
+pub async fn enqueue_pending_offline_run(
+    db: &MetaDb,
+    task: &DbRow,
+    run_type: &str,
+    biz_date: &str,
+    scheduled_for: Option<String>,
+) -> ApiResult<i64> {
+    let task_id = task.get_i64("id")?;
+    let pub_ver = task
+        .get_opt_i64("published_version")?
+        .unwrap_or(task.get_i64("current_version")?);
+    let snapshot = task
+        .get_opt_str("published_config_json")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| task.get_str("config_json").unwrap_or_else(|_| "{}".into()));
+    let now = now_iso();
+    let run_id = db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, node_id, run_type, biz_date, scheduled_for, task_version, config_snapshot_json, fencing_token, status, retry_count, created_at, updated_at) \
+             VALUES (?, NULL, ?, ?, ?, ?, ?, 0, 'pending', 0, ?, ?)",
+            vec![
+                task_id.into(),
+                run_type.into(),
+                Some(biz_date.to_string()).into(),
+                scheduled_for.into(),
+                Some(pub_ver).into(),
+                Some(snapshot).into(),
+                now.clone().into(),
+                now.into(),
+            ],
+        )
+        .await?;
+    Ok(run_id)
 }
 
 /// Builds a strongly-typed `WorkerBootstrapPayload` for `rustcdc-agent` to pipe over stdin into an isolated Worker.
@@ -467,18 +574,36 @@ pub async fn build_worker_bootstrap_payload(
                         task_id, rid
                     )));
                 }
-                if task_status == "failed" || run_status == "failed" {
-                    if !is_realtime_in_crash_restart_window(&task, &run) {
-                        return Err(ApiError::conflict(format!(
-                            "Realtime task #{} / run #{} is failed and not eligible for bootstrap",
-                            task_id, rid
-                        )));
-                    }
+                if (task_status == "failed" || run_status == "failed")
+                    && !is_realtime_in_crash_restart_window(&task, &run)
+                {
+                    return Err(ApiError::conflict(format!(
+                        "Realtime task #{} / run #{} is failed and not eligible for bootstrap",
+                        task_id, rid
+                    )));
                 }
             }
             Some(run)
         }
-        _ => None,
+        _ => {
+            // Without an active run_id (e.g. reconcile), node must either own the task or hold an active reconcile command.
+            let owns_task = task.get_opt_i64("assigned_node_id")? == Some(node_id);
+            if !owns_task {
+                let has_reconcile_cmd = db
+                    .fetch_optional(
+                        "SELECT id FROM agent_commands \
+                         WHERE node_id = ? AND task_id = ? AND command_type = 'reconcile' \
+                           AND status IN ('pending', 'dispatched', 'acked') LIMIT 1",
+                        vec![node_id.into(), task_id.into()],
+                    )
+                    .await?
+                    .is_some();
+                if !has_reconcile_cmd {
+                    return Err(ApiError::forbidden("Task is not assigned to this node"));
+                }
+            }
+            None
+        }
     };
 
     let fencing_token = run_opt
@@ -492,6 +617,7 @@ pub async fn build_worker_bootstrap_payload(
         .or_else(|| task.get_opt_str("published_config_json").ok().flatten())
         .unwrap_or_else(|| task.get_str("config_json").unwrap_or_else(|_| "{}".into()));
 
+    let task_project_id = task.get_i64("project_id")?;
     let src_ds_id = task
         .get_opt_i64("published_source_ds_id")?
         .unwrap_or(task.get_i64("source_ds_id")?);
@@ -499,8 +625,10 @@ pub async fn build_worker_bootstrap_payload(
         .get_opt_i64("published_target_ds_id")?
         .unwrap_or(task.get_i64("target_ds_id")?);
 
-    let (source_ds, _) = load_data_source_spec(db, crypto, src_ds_id, None).await?;
-    let (target_ds, _) = load_data_source_spec(db, crypto, tgt_ds_id, None).await?;
+    let (source_ds, _) =
+        load_data_source_spec(db, crypto, src_ds_id, Some(task_project_id)).await?;
+    let (target_ds, _) =
+        load_data_source_spec(db, crypto, tgt_ds_id, Some(task_project_id)).await?;
 
     let mut extra_source_ds = Vec::new();
     let spec = match sync_mode {
@@ -509,9 +637,9 @@ pub async fn build_worker_bootstrap_payload(
                 ApiError::unprocessable(format!("实时任务配置解析失败: {}", e))
             })?;
             for extra_id in &rt_cfg.source.extra_data_source_ids {
-                if let Ok((eds, _)) = load_data_source_spec(db, crypto, *extra_id, None).await {
-                    extra_source_ds.push(eds);
-                }
+                let (eds, _) =
+                    load_data_source_spec(db, crypto, *extra_id, Some(task_project_id)).await?;
+                extra_source_ds.push(eds);
             }
             let cp_row = db
                 .fetch_optional(
@@ -534,7 +662,7 @@ pub async fn build_worker_bootstrap_payload(
             let biz_date = run_opt
                 .as_ref()
                 .and_then(|r| r.get_opt_str("biz_date").ok().flatten())
-                .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+                .unwrap_or_else(shanghai_today_biz_date);
             let scheduled_for = run_opt
                 .as_ref()
                 .and_then(|r| r.get_opt_str("scheduled_for").ok().flatten());
@@ -633,6 +761,15 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
             "UPDATE agent_commands SET status = 'failed', message = '节点心跳超时失联，指令作废', updated_at = ? \
              WHERE node_id = ? AND status IN ('pending', 'dispatched', 'acked')",
             vec![now.clone().into(), nid.into()],
+        )
+        .await?;
+
+        // Fail open offline runs pinned to the dead node so serial_on_success tasks never deadlock
+        db.execute(
+            "UPDATE sync_runs SET status = 'failed', error_summary = COALESCE(error_summary, '执行节点失联'), finished_at = ?, updated_at = ? \
+             WHERE node_id = ? AND status IN ('pending', 'starting', 'running') \
+               AND task_id IN (SELECT id FROM sync_tasks WHERE sync_mode = 'offline')",
+            vec![now.clone().into(), now.clone().into(), nid.into()],
         )
         .await?;
 
@@ -795,17 +932,72 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
         }
 
         let scheduled_for = t.get_opt_str("next_run_at")?;
-        let biz_date = Utc::now().format("%Y-%m-%d").to_string();
-        if let Ok(next_opt) = compute_next_run_at(&sched, Utc::now()) {
-            let next_str = next_opt.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-            db.execute(
-                "UPDATE sync_tasks SET next_run_at = ?, updated_at = ? WHERE id = ?",
-                vec![next_str.into(), now.clone().into(), tid.into()],
-            )
-            .await?;
+        let biz_date = shanghai_today_biz_date();
+        match compute_next_run_at(&sched, Utc::now()) {
+            Ok(next_opt) => {
+                match trigger_offline_run(
+                    db,
+                    tid,
+                    "scheduled",
+                    &biz_date,
+                    scheduled_for,
+                    0,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        let next_str = next_opt
+                            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                        db.execute(
+                            "UPDATE sync_tasks SET next_run_at = ?, updated_at = ? WHERE id = ?",
+                            vec![next_str.into(), now.clone().into(), tid.into()],
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Scheduled offline task #{} trigger deferred (will retry next tick): {}",
+                            tid,
+                            e
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Invalid cron schedule for offline task #{}, clearing next_run_at: {}",
+                    tid,
+                    e
+                );
+                db.execute(
+                    "UPDATE sync_tasks SET next_run_at = NULL, last_error = ?, updated_at = ? WHERE id = ?",
+                    vec![
+                        format!("调度 Cron 表达式无效: {}", e).into(),
+                        now.clone().into(),
+                        tid.into(),
+                    ],
+                )
+                .await?;
+            }
         }
-        let _ = trigger_offline_run(db, tid, "scheduled", &biz_date, scheduled_for, 0, None, None).await;
     }
+
+    // 4b. Re-queue unacknowledged 'dispatched' commands older than 60s (< 3 attempts), fail after max attempts
+    let stale_cmd_cutoff = iso_before_secs(60);
+    db.execute(
+        "UPDATE agent_commands SET status = 'pending', updated_at = ? \
+         WHERE status = 'dispatched' AND dispatched_at IS NOT NULL AND dispatched_at < ? AND delivery_attempts < 3",
+        vec![now.clone().into(), stale_cmd_cutoff.clone().into()],
+    )
+    .await?;
+    db.execute(
+        "UPDATE agent_commands SET status = 'failed', message = '指令派发超时且超过最大重试次数 (3)', updated_at = ? \
+         WHERE status = 'dispatched' AND dispatched_at IS NOT NULL AND dispatched_at < ? AND delivery_attempts >= 3",
+        vec![now.clone().into(), stale_cmd_cutoff.into()],
+    )
+    .await?;
 
     // 5. Execute due offline retries
     let due_retries = db
@@ -820,7 +1012,7 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
         let tid = r.get_i64("task_id")?;
         let biz = r
             .get_opt_str("biz_date")?
-            .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+            .unwrap_or_else(shanghai_today_biz_date);
         let sched_for = r.get_opt_str("scheduled_for")?;
         let retry_n = r.get_i64("retry_count")? + 1;
         let snap = r.get_opt_str("config_snapshot_json")?;
@@ -836,11 +1028,14 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
         }
     }
 
+    // 5b. Dispatch queued ('pending') offline runs (e.g. paced backfill) respecting self_dependency and node capacity
+    dispatch_pending_offline_runs(db, &now).await?;
+
     // 6. Scheduled reconciliation (reconcile.schedule_cron OR reconcile.schedule_interval_mins) for active realtime tasks
-    if tick_count % 6 == 0 {
+    if tick_count.is_multiple_of(6) {
         let rt_tasks = db
             .fetch_all(
-                "SELECT id, assigned_node_id, config_json FROM sync_tasks \
+                "SELECT id, assigned_node_id, published_config_json, config_json FROM sync_tasks \
                  WHERE sync_mode = 'realtime' AND status IN ('running_incremental', 'running') AND assigned_node_id IS NOT NULL",
                 vec![],
             )
@@ -849,7 +1044,11 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
         for t in rt_tasks {
             let tid = t.get_i64("id")?;
             let nid = t.get_i64("assigned_node_id")?;
-            let cfg = t.get_json("config_json");
+            let cfg_str = t
+                .get_opt_str("published_config_json")?
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| t.get_str("config_json").unwrap_or_else(|_| "{}".into()));
+            let cfg: Value = serde_json::from_str(&cfg_str).unwrap_or(Value::Null);
             let rec = cfg.get("reconcile").unwrap_or(&Value::Null);
             let enabled = rec.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
             if !enabled {
@@ -910,7 +1109,7 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
                     .unwrap_or("row_count");
                 if let Ok(jid) = db
                     .insert_returning_id(
-                        "INSERT INTO sync_reconcile_jobs (task_id, trigger_type, mode, status, started_at) VALUES (?, 'scheduled', ?, 'running', ?)",
+                        "INSERT INTO sync_reconcile_jobs (task_id, trigger_type, mode, status, details_json, started_at) VALUES (?, 'scheduled', ?, 'running', '[]', ?)",
                         vec![tid.into(), mode.into(), now.clone().into()],
                     )
                     .await
@@ -931,7 +1130,7 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
     }
 
     // 7. Periodic lightweight retention cleanup (every 120 ticks ~= 10 min)
-    if tick_count % 120 == 0 {
+    if tick_count.is_multiple_of(120) {
         let log_cutoff = iso_before_secs(60 * 60 * 24 * 14); // 14 days
         let _ = db
             .execute("DELETE FROM sync_run_logs WHERE logged_at < ?", vec![log_cutoff.into()])
@@ -942,5 +1141,154 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
             .await;
     }
 
+    Ok(())
+}
+
+/// Dispatches queued (`pending`) offline runs with optimistic per-node slot accounting and self-dependency checks.
+async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result<()> {
+    let pending = db
+        .fetch_all(
+            "SELECT r.id, r.task_id, r.biz_date, t.resource_group_id, t.published_schedule_json, t.schedule_json, t.status AS task_status \
+             FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id \
+             WHERE r.status = 'pending' AND t.sync_mode = 'offline' \
+             ORDER BY r.id ASC LIMIT 100",
+            vec![],
+        )
+        .await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let cutoff = iso_before_secs(NODE_HEARTBEAT_TIMEOUT_SECS);
+    let node_rows = db
+        .fetch_all(
+            "SELECT id, resource_group_id, max_slots, used_slots, cpu_usage FROM agent_nodes \
+             WHERE status = 'online' AND last_heartbeat_at >= ? \
+             ORDER BY used_slots ASC, cpu_usage ASC, id ASC",
+            vec![cutoff.into()],
+        )
+        .await?;
+    let mut node_slots: Vec<(i64, i64, i64)> = node_rows
+        .into_iter()
+        .filter_map(|r| {
+            let id = r.get_i64("id").ok()?;
+            let rg = r.get_i64("resource_group_id").ok()?;
+            let spare = r.get_i64("max_slots").ok()? - r.get_i64("used_slots").ok()?;
+            if spare > 0 {
+                Some((id, rg, spare))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if node_slots.is_empty() {
+        return Ok(());
+    }
+
+    let mut serial_dispatched_tasks = std::collections::HashSet::<i64>::new();
+    for r in pending {
+        let run_id = r.get_i64("id")?;
+        let tid = r.get_i64("task_id")?;
+        if r.get_str("task_status")? == "stopped" {
+            continue;
+        }
+        let sched_str = r
+            .get_opt_str("published_schedule_json")?
+            .filter(|s| !s.trim().is_empty())
+            .or(r.get_opt_str("schedule_json")?)
+            .unwrap_or_else(|| "{}".into());
+        let sched: Value = serde_json::from_str(&sched_str).unwrap_or(json!({}));
+        let self_dep = sched
+            .get("self_dependency")
+            .and_then(|v| v.as_str())
+            .unwrap_or("serial_on_success");
+
+        if self_dep != "parallel" {
+            if serial_dispatched_tasks.contains(&tid) {
+                continue;
+            }
+            let active_cnt = db
+                .fetch_count(
+                    "SELECT COUNT(*) AS cnt FROM sync_runs WHERE task_id = ? AND status IN ('starting', 'running', 'retry_waiting')",
+                    vec![tid.into()],
+                )
+                .await?;
+            if active_cnt > 0 {
+                continue;
+            }
+            if self_dep == "serial_on_success" {
+                let prev = db
+                    .fetch_optional(
+                        "SELECT status FROM sync_runs WHERE task_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
+                        vec![tid.into(), run_id.into()],
+                    )
+                    .await?;
+                if prev.as_ref().and_then(|p| p.get_str("status").ok()).as_deref() == Some("failed") {
+                    continue;
+                }
+            }
+        }
+
+        let rg_id = r.get_opt_i64("resource_group_id")?;
+        // Choose node with highest spare slots (balanced across nodes)
+        let chosen_idx = node_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, nrg, spare))| *spare > 0 && rg_id.is_none_or(|want| *nrg == want))
+            .max_by_key(|(_, (_, _, spare))| *spare)
+            .map(|(i, _)| i);
+        let Some(idx) = chosen_idx else {
+            continue;
+        };
+        let node_id = node_slots[idx].0;
+
+        let Some(trow) = db
+            .fetch_optional(
+                "SELECT fencing_token FROM sync_tasks WHERE id = ?",
+                vec![tid.into()],
+            )
+            .await?
+        else {
+            continue;
+        };
+        let prev_tok = trow.get_i64("fencing_token")?;
+        let new_tok = prev_tok + 1;
+        let bumped = db
+            .execute(
+                "UPDATE sync_tasks SET fencing_token = fencing_token + 1, last_run_at = ?, updated_at = ? WHERE id = ? AND fencing_token = ?",
+                vec![Some(now).into(), now.into(), tid.into(), prev_tok.into()],
+            )
+            .await?;
+        if bumped != 1 {
+            continue;
+        }
+
+        let claimed_run = db
+            .execute(
+                "UPDATE sync_runs SET node_id = ?, fencing_token = ?, status = 'starting', updated_at = ? WHERE id = ? AND status = 'pending'",
+                vec![Some(node_id).into(), new_tok.into(), now.into(), run_id.into()],
+            )
+            .await?;
+        if claimed_run != 1 {
+            continue;
+        }
+        node_slots[idx].2 -= 1;
+        if self_dep != "parallel" {
+            serial_dispatched_tasks.insert(tid);
+        }
+        let biz = r
+            .get_opt_str("biz_date")?
+            .unwrap_or_else(shanghai_today_biz_date);
+        let _ = enqueue_command(
+            db,
+            node_id,
+            Some(tid),
+            Some(run_id),
+            "run_offline",
+            json!({ "fencing_token": new_tok, "run_id": run_id, "biz_date": biz }),
+            None,
+        )
+        .await;
+    }
     Ok(())
 }

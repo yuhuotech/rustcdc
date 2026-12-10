@@ -99,6 +99,7 @@ export interface WizardTableOverrideRow {
   target_db: string;
   target_table: string;
   custom_primary_keys: string;
+  column_type_overrides?: Record<string, string>;
   buckets: string;
   excluded_columns: string;
   where_filter: string;
@@ -357,23 +358,39 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
   useEffect(() => {
     form.resetFields();
     form.setFieldsValue(initialValues);
-    const nextSrc =
-      dataSources.find((d) => d.id === initialValues?.source_ds_id)?.engine_type ||
-      editingTask?.source_engine ||
-      "mysql";
-    const nextDst =
-      dataSources.find((d) => d.id === initialValues?.target_ds_id)?.engine_type ||
-      editingTask?.target_engine ||
-      "doris";
-    setSrcEngine(nextSrc);
-    setDstEngine(nextDst);
+    if (!editingTask?.source_engine && !initialValues?.source_ds_id) {
+      setSrcEngine("mysql");
+    }
+    if (!editingTask?.target_engine && !initialValues?.target_ds_id) {
+      setDstEngine("doris");
+    }
     setNameErr(false);
     setRulePreview(null);
     setRulePreviewOpen(false);
     setRulePreviewDbFilter("ALL");
     setRulePreviewRuleFilter("ALL");
     setRulePreviewSearch("");
-  }, [form, initialValues, editingTask?.id, editingTask?.source_engine, editingTask?.target_engine, dataSources]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form, initialValues]);
+
+  useEffect(() => {
+    const curSrcId = form.getFieldValue("source_ds_id") ?? initialValues?.source_ds_id;
+    const nextSrc =
+      dataSources.find((d) => d.id === curSrcId)?.engine_type || editingTask?.source_engine;
+    if (nextSrc) setSrcEngine(nextSrc);
+
+    const curDstId = form.getFieldValue("target_ds_id") ?? initialValues?.target_ds_id;
+    const nextDst =
+      dataSources.find((d) => d.id === curDstId)?.engine_type || editingTask?.target_engine;
+    if (nextDst) setDstEngine(nextDst);
+  }, [
+    form,
+    dataSources,
+    initialValues?.source_ds_id,
+    initialValues?.target_ds_id,
+    editingTask?.source_engine,
+    editingTask?.target_engine,
+  ]);
 
   const srcDsObj = dataSources.find((d) => d.id === watchSourceDsId);
   const tgtDsObj = dataSources.find((d) => d.id === watchTargetDsId);
@@ -664,11 +681,11 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
     setSrcEngine(nextSrc);
     setDstEngine(nextDst);
     if (srcDsObj && srcDsObj.engine_type !== nextSrc) {
-      const firstMatch = dataSources.find((d) => d.engine_type === nextSrc);
+      const firstMatch = sourceAllowedDs.find((d) => d.engine_type === nextSrc);
       form.setFieldValue("source_ds_id", firstMatch?.id);
     }
     if (tgtDsObj && tgtDsObj.engine_type !== nextDst) {
-      const firstMatch = dataSources.find((d) => d.engine_type === nextDst);
+      const firstMatch = targetAllowedDs.find((d) => d.engine_type === nextDst);
       form.setFieldValue("target_ds_id", firstMatch?.id);
     }
   };
@@ -1355,7 +1372,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                       projectId={currentProjectId}
                       sourceDsId={watchSourceDsId || 0}
                       sourceEngine={effectiveSrcEngine}
-                      sourceDsDatabase={srcDsObj?.database || ""}
+                      sourceDsDatabase={srcDsObj?.database_name || ""}
                       selectedTables={selectedTables}
                       setSelectedTables={setSelectedTables}
                       rightPaneTitle="已选同步对象"

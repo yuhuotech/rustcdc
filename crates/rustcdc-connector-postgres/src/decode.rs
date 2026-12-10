@@ -326,6 +326,11 @@ impl<'a> FromSql<'a> for PgRawBytes {
     }
 }
 
+pub(crate) fn uses_pg_raw_bytes_decode(col_type: &Type) -> bool {
+    let (_, is_domain) = unwrap_pg_domain_type(col_type);
+    is_domain || matches!(col_type.kind(), Kind::Enum(_))
+}
+
 pub(crate) fn pg_row_cell(row: &Row, idx: usize) -> Result<CellValue> {
     let col = &row.columns()[idx];
     let col_name = col.name();
@@ -338,8 +343,8 @@ pub(crate) fn pg_row_cell(row: &Row, idx: usize) -> Result<CellValue> {
             e
         )
     };
-    let (base_ty, is_domain) = unwrap_pg_domain_type(col_type);
-    if is_domain {
+    let (base_ty, _) = unwrap_pg_domain_type(col_type);
+    if uses_pg_raw_bytes_decode(col_type) {
         return match row.try_get::<_, Option<PgRawBytes>>(idx).map_err(map_err)? {
             Some(PgRawBytes(raw)) => decode_pg_raw_by_type(col_name, base_ty, &raw),
             None => Ok(CellValue::Null),

@@ -2,7 +2,7 @@
 //! numeric overflow protection, and character-encoding utilities inspired by Alibaba DataX.
 
 use anyhow::{anyhow, Result};
-use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeDelta};
 use encoding_rs::Encoding;
 use rustcdc_protocol::EngineType;
 use sqlparser::dialect::{GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
@@ -41,9 +41,20 @@ pub fn split_i128_range(min: i128, max: i128, chunks: usize) -> Vec<(i128, i128,
         return vec![(min, max, true)];
     }
     let span: u128 = min.abs_diff(max);
-    let eff_chunks = (target as u128).min(span + 1).max(1);
-    let base_step = (span + 1) / eff_chunks;
-    let rem = (span + 1) % eff_chunks;
+    let (eff_chunks, base_step, rem) = if let Some(total) = span.checked_add(1) {
+        let eff = (target as u128).min(total).max(1);
+        (eff, total / eff, total % eff)
+    } else {
+        // span == u128::MAX => total == 2^128 == u128::MAX + 1, and target >= 2.
+        let eff = target as u128;
+        let q = u128::MAX / eff;
+        let r = u128::MAX % eff;
+        if r + 1 == eff {
+            (eff, q + 1, 0)
+        } else {
+            (eff, q, r + 1)
+        }
+    };
 
     let mut out = Vec::with_capacity(eff_chunks as usize);
     let mut cur = min;
@@ -53,7 +64,8 @@ pub fn split_i128_range(min: i128, max: i128, chunks: usize) -> Vec<(i128, i128,
         if is_last {
             out.push((cur, max, true));
         } else {
-            let next = cur.saturating_add(width as i128);
+            // Advance via unsigned two's-complement arithmetic so widths >= 2^127 never wrap negative.
+            let next = (cur as u128).wrapping_add(width) as i128;
             out.push((cur, next, false));
             cur = next;
         }
@@ -182,20 +194,50 @@ fn big128_to_ascii_string(digits: &[u8]) -> String {
     let mut bytes = Vec::with_capacity(trimmed_len);
     for &d in &digits[..trimmed_len] {
         // Clamp control chars / quotes softly to printable ASCII range if a boundary lands on 0x00..0x1f
-        let safe = if d < 0x20 { 0x20 } else if d > 0x7e { 0x7e } else { d };
+        let safe = d.clamp(0x20, 0x7e);
         bytes.push(safe);
     }
     String::from_utf8(bytes).unwrap_or_default()
 }
 
-/// Parses a SQL/ISO timestamp or date string into a `NaiveDateTime` and tracks whether it was date-only.
-fn parse_sql_temporal(raw: &str) -> Option<(NaiveDateTime, bool)> {
+struct ParsedTemporal {
+    utc_dt: NaiveDateTime,
+    is_date_only: bool,
+    offset: Option<FixedOffset>,
+}
+
+/// Parses a SQL/ISO timestamp or date string into a `NaiveDateTime` (in UTC when an explicit
+/// timezone offset is present), tracking whether it was date-only and preserving any offset
+/// (RFC3339 or PostgreSQL short offsets such as `+00`, `+08`, `-05`).
+fn parse_sql_temporal(raw: &str) -> Option<ParsedTemporal> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some((dt.naive_utc(), false));
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(ParsedTemporal {
+            utc_dt: dt.naive_utc(),
+            is_date_only: false,
+            offset: Some(*dt.offset()),
+        });
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%#z",
+        "%Y-%m-%d %H:%M:%S%.f %#z",
+        "%Y-%m-%d %H:%M:%S %#z",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%dT%H:%M:%S%#z",
+        "%Y/%m/%d %H:%M:%S%.f%#z",
+        "%Y/%m/%d %H:%M:%S%#z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+            return Some(ParsedTemporal {
+                utc_dt: dt.naive_utc(),
+                is_date_only: false,
+                offset: Some(*dt.offset()),
+            });
+        }
     }
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
@@ -206,13 +248,21 @@ fn parse_sql_temporal(raw: &str) -> Option<(NaiveDateTime, bool)> {
         "%Y/%m/%d %H:%M:%S",
     ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some((ndt, false));
+            return Some(ParsedTemporal {
+                utc_dt: ndt,
+                is_date_only: false,
+                offset: None,
+            });
         }
     }
     if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(trimmed, "%Y/%m/%d"))
     {
-        return d.and_hms_opt(0, 0, 0).map(|dt| (dt, true));
+        return d.and_hms_opt(0, 0, 0).map(|dt| ParsedTemporal {
+            utc_dt: dt,
+            is_date_only: true,
+            offset: None,
+        });
     }
     None
 }
@@ -226,11 +276,14 @@ pub fn split_timestamp_range(
     chunks: usize,
 ) -> Result<Vec<(String, String, bool)>> {
     let target = chunks.max(1);
-    let (min_dt, is_date_only_min) = parse_sql_temporal(min_raw)
+    let min_parsed = parse_sql_temporal(min_raw)
         .ok_or_else(|| anyhow!("无法解析切分下界时间 '{}'", min_raw))?;
-    let (max_dt, is_date_only_max) = parse_sql_temporal(max_raw)
+    let max_parsed = parse_sql_temporal(max_raw)
         .ok_or_else(|| anyhow!("无法解析切分上界时间 '{}'", max_raw))?;
-    let is_date_only = is_date_only_min && is_date_only_max;
+    let min_dt = min_parsed.utc_dt;
+    let max_dt = max_parsed.utc_dt;
+    let is_date_only = min_parsed.is_date_only && max_parsed.is_date_only;
+    let tz_offset = min_parsed.offset.or(max_parsed.offset);
 
     let min_us = min_dt.and_utc().timestamp_micros();
     let max_us = max_dt.and_utc().timestamp_micros();
@@ -238,30 +291,38 @@ pub fn split_timestamp_range(
         return Ok(vec![(min_raw.to_string(), max_raw.to_string(), true)]);
     }
 
-    let span_us = (max_us - min_us) as u128;
+    let span_us = max_us.abs_diff(min_us) as u128;
     let step_us = (span_us / target as u128).max(if is_date_only { 86_400_000_000 } else { 1 });
 
     let mut boundaries: Vec<String> = Vec::with_capacity(target + 1);
     boundaries.push(min_raw.to_string());
     let mut cur_dt = min_dt;
+    let mut prev_dt = min_dt;
     for _ in 1..target {
-        let next_dt = cur_dt + TimeDelta::microseconds(step_us as i64);
+        let Some(next_dt) = cur_dt.checked_add_signed(TimeDelta::microseconds(step_us as i64))
+        else {
+            break;
+        };
         if next_dt >= max_dt {
             break;
         }
-        let formatted = if is_date_only {
-            next_dt.format("%Y-%m-%d").to_string()
-        } else if next_dt.and_utc().timestamp_subsec_micros() == 0 {
-            next_dt.format("%Y-%m-%d %H:%M:%S").to_string()
-        } else {
-            next_dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
-        };
-        if boundaries
-            .last()
-            .map(|prev| prev.as_str() < formatted.as_str())
-            .unwrap_or(true)
-        {
+        if next_dt > prev_dt && next_dt < max_dt {
+            let formatted = if is_date_only {
+                next_dt.format("%Y-%m-%d").to_string()
+            } else if let Some(offset) = tz_offset {
+                let zoned = next_dt.and_utc().with_timezone(&offset);
+                if zoned.timestamp_subsec_micros() == 0 {
+                    zoned.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+                } else {
+                    zoned.format("%Y-%m-%dT%H:%M:%S%.6f%:z").to_string()
+                }
+            } else if next_dt.and_utc().timestamp_subsec_micros() == 0 {
+                next_dt.format("%Y-%m-%d %H:%M:%S").to_string()
+            } else {
+                next_dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+            };
             boundaries.push(formatted);
+            prev_dt = next_dt;
         }
         cur_dt = next_dt;
     }
@@ -279,13 +340,15 @@ pub fn split_timestamp_range(
     Ok(out)
 }
 
+const MAX_EXPANDED: usize = 4096;
+
 /// Expands a DataX-style sharded table pattern such as:
 /// - `"orders_[00-63]"` -> `["orders_00", "orders_01", ..., "orders_63"]` (preserves leading zeros)
 /// - `"t1, t2, t_[0-2]"` -> `["t1", "t2", "t_0", "t_1", "t_2"]`
 /// - `"orders"` -> `["orders"]`
+///
 /// Rejects malformed ranges or expansions exceeding `max_tables` (4096) to prevent OOM.
 pub fn expand_table_pattern(pattern: &str) -> Result<Vec<String>> {
-    const MAX_EXPANDED: usize = 4096;
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -297,8 +360,13 @@ pub fn expand_table_pattern(pattern: &str) -> Result<Vec<String>> {
         if part.is_empty() {
             continue;
         }
-        let expanded = expand_single_bracket_pattern(part, MAX_EXPANDED)?;
-        if results.len() + expanded.len() > MAX_EXPANDED {
+        let remaining = MAX_EXPANDED.saturating_sub(results.len());
+        let expanded = expand_single_bracket_pattern(part, remaining)?;
+        if results
+            .len()
+            .checked_add(expanded.len())
+            .is_none_or(|n| n > MAX_EXPANDED)
+        {
             return Err(anyhow!(
                 "分表模式 '{}' 展开后的表数量超过安全上限 ({})",
                 pattern,
@@ -308,6 +376,10 @@ pub fn expand_table_pattern(pattern: &str) -> Result<Vec<String>> {
         results.extend(expanded);
     }
     Ok(results)
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn expand_single_bracket_pattern(expr: &str, max_items: usize) -> Result<Vec<String>> {
@@ -322,12 +394,23 @@ fn expand_single_bracket_pattern(expr: &str, max_items: usize) -> Result<Vec<Str
     let inner = expr[open + 1..close].trim();
     let suffix = &expr[close + 1..];
 
-    let Some((start_s, end_s)) = inner.split_once('-') else {
-        // Not a range expression like [00-63]; treat literally so SQL identifiers containing brackets aren't corrupted
-        return Ok(vec![expr.to_string()]);
+    let numeric_range = inner
+        .split_once('-')
+        .map(|(s, e)| (s.trim(), e.trim()))
+        .filter(|(s, e)| is_ascii_digits(s) && is_ascii_digits(e));
+
+    let Some((start_s, end_s)) = numeric_range else {
+        // Not a numeric range expression like [00-63]; keep literal bracket segment
+        // (e.g. SQL Server `[my_tbl]` or `[my-schema]`) and continue expanding `suffix`.
+        let suffix_variants = expand_single_bracket_pattern(suffix, max_items)?;
+        let literal_prefix = &expr[..=close];
+        let mut out = Vec::with_capacity(suffix_variants.len());
+        for suf in suffix_variants {
+            out.push(format!("{}{}", literal_prefix, suf));
+        }
+        return Ok(out);
     };
-    let start_s = start_s.trim();
-    let end_s = end_s.trim();
+
     let start: usize = start_s
         .parse()
         .map_err(|_| anyhow!("分表区间 '{}' 起点 '{}' 不是有效非负整数", expr, start_s))?;
@@ -337,15 +420,17 @@ fn expand_single_bracket_pattern(expr: &str, max_items: usize) -> Result<Vec<Str
     if end < start {
         return Err(anyhow!("分表区间 '{}' 终点小于起点 ({} < {})", expr, end, start));
     }
-    let count = end - start + 1;
-    if count > max_items {
-        return Err(anyhow!(
-            "分表区间 '{}' 展开数 {} 超过上限 {}",
-            expr,
-            count,
-            max_items
-        ));
-    }
+    let count = end
+        .checked_sub(start)
+        .and_then(|d| d.checked_add(1))
+        .filter(|&c| c <= max_items)
+        .ok_or_else(|| {
+            anyhow!(
+                "分表区间 '{}' 展开数超过上限 {}",
+                expr,
+                max_items
+            )
+        })?;
     // Preserve leading-zero padding width when start has leading zero (e.g. "00" -> width 2).
     let pad_width = if start_s.len() > 1 && start_s.starts_with('0') {
         start_s.len()
@@ -357,7 +442,17 @@ fn expand_single_bracket_pattern(expr: &str, max_items: usize) -> Result<Vec<Str
 
     // Recursively expand any additional `[a-b]` in suffix (e.g. `t_[0-1]_[00-03]`)
     let suffix_variants = expand_single_bracket_pattern(suffix, max_items)?;
-    let mut out = Vec::with_capacity(count.saturating_mul(suffix_variants.len()));
+    let total = count
+        .checked_mul(suffix_variants.len())
+        .filter(|&n| n <= max_items)
+        .ok_or_else(|| {
+            anyhow!(
+                "分表模式 '{}' 展开后的表数量超过安全上限 ({})",
+                expr,
+                max_items
+            )
+        })?;
+    let mut out = Vec::with_capacity(total);
     for n in start..=end {
         let num_str = if pad_width > 0 {
             format!("{:0width$}", n, width = pad_width)
@@ -365,13 +460,6 @@ fn expand_single_bracket_pattern(expr: &str, max_items: usize) -> Result<Vec<Str
             n.to_string()
         };
         for suf in &suffix_variants {
-            if out.len() >= max_items {
-                return Err(anyhow!(
-                    "分表模式 '{}' 展开后的表数量超过安全上限 ({})",
-                    expr,
-                    max_items
-                ));
-            }
             out.push(format!("{}{}{}", prefix, num_str, suf));
         }
     }
@@ -393,7 +481,19 @@ pub fn expand_db_table_patterns(
     if tables.is_empty() {
         return Ok(Vec::new());
     }
-    let mut pairs = Vec::with_capacity(dbs.len().saturating_mul(tables.len()));
+    let total_pairs = dbs
+        .len()
+        .checked_mul(tables.len())
+        .filter(|&n| n <= MAX_EXPANDED)
+        .ok_or_else(|| {
+            anyhow!(
+                "库表模式 ('{}', '{}') 展开后的数量超过安全上限 ({})",
+                db_pattern,
+                table_pattern,
+                MAX_EXPANDED
+            )
+        })?;
+    let mut pairs = Vec::with_capacity(total_pairs);
     for db in &dbs {
         for tbl in &tables {
             // Support inline `db.table` inside comma-separated table list
@@ -454,35 +554,49 @@ where
 /// while ignoring `@table` occurrences inside single/double string literals or longer identifiers
 /// such as `@table_name`.
 pub fn expand_table_placeholder(sql: &str, qualified_table: &str) -> String {
-    if !sql.contains("@table") && !sql.contains("@TABLE") {
+    let bytes = sql.as_bytes();
+    if !bytes
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"@table"))
+    {
         return sql.to_string();
     }
-    let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 32);
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
     while i < bytes.len() {
         let ch = bytes[i];
-        if in_single {
-            out.push(ch as char);
-            if ch == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
+        if in_single || in_double {
+            let quote = if in_single { b'\'' } else { b'"' };
+            if ch == b'\\' {
+                out.push('\\');
+                i += 1;
+                if i < bytes.len() {
+                    let c = sql[i..].chars().next().unwrap();
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+                continue;
+            }
+            if ch == quote {
+                out.push(quote as char);
+                if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                    out.push(quote as char);
                     i += 2;
                     continue;
                 }
-                in_single = false;
+                if in_single {
+                    in_single = false;
+                } else {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            out.push(ch as char);
-            if ch == b'"' {
-                in_double = false;
-            }
-            i += 1;
+            let c = sql[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
             continue;
         }
         if ch == b'\'' {
@@ -497,8 +611,12 @@ pub fn expand_table_placeholder(sql: &str, qualified_table: &str) -> String {
             i += 1;
             continue;
         }
-        if ch == b'@' && i + 6 <= bytes.len() && sql[i..i + 6].eq_ignore_ascii_case("@table") {
-            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if ch == b'@'
+            && i + 6 <= bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"@table")
+        {
+            let prev_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let next_ok = i + 6 == bytes.len()
                 || !(bytes[i + 6].is_ascii_alphanumeric() || bytes[i + 6] == b'_');
             if prev_ok && next_ok {
@@ -508,8 +626,7 @@ pub fn expand_table_placeholder(sql: &str, qualified_table: &str) -> String {
             }
         }
         // Preserve multi-byte UTF-8 characters safely
-        let s = &sql[i..];
-        let c = s.chars().next().unwrap();
+        let c = sql[i..].chars().next().unwrap();
         out.push(c);
         i += c.len_utf8();
     }
@@ -655,16 +772,20 @@ pub fn encode_str_with_encoding(text: &str, encoding_name: &str) -> Result<Vec<u
     Ok(encoded.into_owned())
 }
 
-/// Re-decodes a string that was previously read as Latin1/ISO-8859-1 code points (`U+0000..=U+00FF`)
-/// using `mandatory_encoding` (e.g. `GBK` / `GB18030` / `UTF-8`), rescuing legacy mis-configured databases.
+/// Re-decodes a string that was previously read as Latin1/ISO-8859-1 (`U+0000..=U+00FF`) or
+/// Windows-1252 / MySQL `latin1` (including CP1252 `0x80..=0x9F` mappings) using
+/// `mandatory_encoding` (e.g. `GBK` / `GB18030` / `UTF-8`), rescuing legacy mis-configured databases.
+/// Strings that already contain genuine non-Latin1 Unicode (e.g. valid UTF-8 CJK) are returned unchanged.
 pub fn rescue_latin1_string_with_encoding(raw: &str, mandatory_encoding: &str) -> Result<String> {
     let enc = resolve_charset(mandatory_encoding)?;
-    // If every char fits in a single byte (typical when Latin1 column stores raw GBK/UTF8 bytes),
-    // recover the original raw byte sequence; otherwise decode the UTF-8 bytes directly.
     let bytes: Vec<u8> = if raw.chars().all(|c| (c as u32) <= 0xFF) {
         raw.chars().map(|c| c as u8).collect()
     } else {
-        raw.as_bytes().to_vec()
+        let (encoded, _, had_unmappable) = encoding_rs::WINDOWS_1252.encode(raw);
+        if had_unmappable {
+            return Ok(raw.to_string());
+        }
+        encoded.into_owned()
     };
     let (decoded, _, _) = enc.decode(&bytes);
     Ok(decoded.into_owned())
@@ -774,7 +895,7 @@ mod tests {
         assert_eq!(checked_i64_from_str("42.00").unwrap(), 42);
         assert!(checked_i64_from_str("999999999999999999999999").is_err());
         assert!(checked_f64_from_str("1e400").is_err());
-        assert_eq!(checked_f64_from_str("3.14").unwrap(), 3.14);
+        assert_eq!(checked_f64_from_str("12.34").unwrap(), 12.34);
 
         let gbk_bytes = encode_str_with_encoding("中文测试", "GBK").unwrap();
         assert_eq!(decode_bytes_with_encoding(&gbk_bytes, "GBK").unwrap(), "中文测试");
@@ -782,6 +903,244 @@ mod tests {
         assert_eq!(
             rescue_latin1_string_with_encoding(&latin1_garbled, "GBK").unwrap(),
             "中文测试"
+        );
+    }
+
+    #[test]
+    fn proto_01_expand_table_placeholder_handles_case_utf8_and_escapes() {
+        // Mixed-case @Table without lowercase/uppercase @table must still expand
+        assert_eq!(
+            expand_table_placeholder("DELETE FROM @Table WHERE id > 0", "`db`.`t`"),
+            "DELETE FROM `db`.`t` WHERE id > 0"
+        );
+        assert_eq!(
+            expand_table_placeholder("SELECT * FROM @tAbLe", "\"public\".\"t\""),
+            "SELECT * FROM \"public\".\"t\""
+        );
+
+        // Multi-byte UTF-8 inside single and double quotes must not turn into Latin-1 mojibake
+        let utf8_sql =
+            "DELETE FROM @Table WHERE note = '中文测试 @table' AND \"中文列 @Table\" = 1";
+        assert_eq!(
+            expand_table_placeholder(utf8_sql, "`dw`.`orders`"),
+            "DELETE FROM `dw`.`orders` WHERE note = '中文测试 @table' AND \"中文列 @Table\" = 1"
+        );
+
+        // Backslash escapes (\' / \") and doubled quote escapes ('' / "") must not prematurely close literals
+        let escaped_sql = r#"SELECT * FROM @table WHERE a = 'it\'s @table' AND b = 'x'' @table' AND c = "col ""@table""" AND d = "col \"@table\"" AND e = 'trail\\' AND f = @Table"#;
+        assert_eq!(
+            expand_table_placeholder(escaped_sql, "`dw`.`t`"),
+            r#"SELECT * FROM `dw`.`t` WHERE a = 'it\'s @table' AND b = 'x'' @table' AND c = "col ""@table""" AND d = "col \"@table\"" AND e = 'trail\\' AND f = `dw`.`t`"#
+        );
+
+        // '@' followed by multi-byte UTF-8 must not panic on char boundary slicing
+        let utf8_at_sql = "SELECT '@中文', @中文 FROM @Table WHERE name <> @table_name";
+        assert_eq!(
+            expand_table_placeholder(utf8_at_sql, "`dw`.`t`"),
+            "SELECT '@中文', @中文 FROM `dw`.`t` WHERE name <> @table_name"
+        );
+
+        // Trailing backslash inside unclosed literal must not panic
+        assert_eq!(
+            expand_table_placeholder("SELECT * FROM @Table WHERE x = 'abc\\", "`t`"),
+            "SELECT * FROM `t` WHERE x = 'abc\\"
+        );
+    }
+
+    #[test]
+    fn proto_02_split_i128_range_handles_full_domain_and_large_widths() {
+        // Full i128::MIN..=i128::MAX (span == u128::MAX) with even chunks (width == 2^127)
+        let splits2 = split_i128_range(i128::MIN, i128::MAX, 2);
+        assert_eq!(splits2.len(), 2);
+        assert_eq!(splits2[0], (i128::MIN, 0, false));
+        assert_eq!(splits2[1], (0, i128::MAX, true));
+
+        // Full i128::MIN..=i128::MAX with odd chunks (rem > 0)
+        let splits3 = split_i128_range(i128::MIN, i128::MAX, 3);
+        assert_eq!(splits3.len(), 3);
+        assert_eq!(splits3[0].0, i128::MIN);
+        assert_eq!(splits3[2].1, i128::MAX);
+        assert!(!splits3[0].2 && !splits3[1].2 && splits3[2].2);
+        for w in splits3.windows(2) {
+            assert!(w[0].0 < w[0].1);
+            assert_eq!(w[0].1, w[1].0);
+        }
+        // Verify chunk widths sum to 2^128: (q+1, q, q) where q = u128::MAX / 3
+        let q = u128::MAX / 3;
+        assert_eq!(splits3[0].0.abs_diff(splits3[0].1), q + 1);
+        assert_eq!(splits3[1].0.abs_diff(splits3[1].1), q);
+        assert_eq!(splits3[2].0.abs_diff(splits3[2].1) + 1, q);
+
+        // span == u128::MAX - 1 with chunks == 2 still has first width == 2^127 (>= i128::MAX + 1)
+        let splits_near_full = split_i128_range(i128::MIN, i128::MAX - 1, 2);
+        assert_eq!(splits_near_full.len(), 2);
+        assert_eq!(splits_near_full[0], (i128::MIN, 0, false));
+        assert_eq!(splits_near_full[1], (0, i128::MAX - 1, true));
+    }
+
+    #[test]
+    fn proto_03_split_timestamp_range_preserves_tz_and_non_space_formats() {
+        // RFC3339 with non-UTC timezone offset preserves offset on intermediate bounds
+        let tz_splits = split_timestamp_range(
+            "2025-01-01T08:00:00+08:00",
+            "2025-01-01T12:00:00+08:00",
+            4,
+        )
+        .unwrap();
+        assert_eq!(tz_splits.len(), 4);
+        assert_eq!(tz_splits[0], ("2025-01-01T08:00:00+08:00".into(), "2025-01-01T09:00:00+08:00".into(), false));
+        assert_eq!(tz_splits[1], ("2025-01-01T09:00:00+08:00".into(), "2025-01-01T10:00:00+08:00".into(), false));
+        assert_eq!(tz_splits[2], ("2025-01-01T10:00:00+08:00".into(), "2025-01-01T11:00:00+08:00".into(), false));
+        assert_eq!(tz_splits[3], ("2025-01-01T11:00:00+08:00".into(), "2025-01-01T12:00:00+08:00".into(), true));
+
+        // PostgreSQL short offsets (+00, +08, -05) preserve offset and sub-second micros
+        let pg_splits = split_timestamp_range(
+            "2025-01-01 00:00:00+08",
+            "2025-01-01 04:00:00.500000+08",
+            4,
+        )
+        .unwrap();
+        assert_eq!(pg_splits.len(), 4);
+        assert_eq!(pg_splits[0].1, "2025-01-01T01:00:00.125000+08:00");
+        assert_eq!(pg_splits[1].1, "2025-01-01T02:00:00.250000+08:00");
+        assert_eq!(pg_splits[2].1, "2025-01-01T03:00:00.375000+08:00");
+        assert_eq!(pg_splits[3].1, "2025-01-01 04:00:00.500000+08");
+
+        let pg_neg = split_timestamp_range(
+            "2025-01-01 00:00:00-05",
+            "2025-01-01 02:00:00-05",
+            2,
+        )
+        .unwrap();
+        assert_eq!(pg_neg.len(), 2);
+        assert_eq!(pg_neg[0].1, "2025-01-01T01:00:00-05:00");
+
+        let pg_utc = split_timestamp_range(
+            "2025-01-01 00:00:00+00",
+            "2025-01-01 02:00:00+00",
+            2,
+        )
+        .unwrap();
+        assert_eq!(pg_utc.len(), 2);
+        assert_eq!(pg_utc[0].1, "2025-01-01T01:00:00+00:00");
+
+        // Naive 'T'-separated and '/'-separated timestamps must not collapse to 1 split
+        let t_splits = split_timestamp_range(
+            "2025-01-01T00:00:00",
+            "2025-01-01T04:00:00",
+            4,
+        )
+        .unwrap();
+        assert_eq!(t_splits.len(), 4);
+        assert_eq!(t_splits[0].1, "2025-01-01 01:00:00");
+        assert_eq!(t_splits[3].1, "2025-01-01T04:00:00");
+
+        let slash_splits = split_timestamp_range(
+            "2025/01/01 00:00:00",
+            "2025/01/01 04:00:00",
+            4,
+        )
+        .unwrap();
+        assert_eq!(slash_splits.len(), 4);
+        assert_eq!(slash_splits[0].1, "2025-01-01 01:00:00");
+        assert_eq!(slash_splits[3].1, "2025/01/01 04:00:00");
+
+        let slash_dates = split_timestamp_range("2025/01/01", "2025/01/05", 4).unwrap();
+        assert_eq!(slash_dates.len(), 4);
+        assert_eq!(slash_dates[0].1, "2025-01-02");
+        assert_eq!(slash_dates[3].1, "2025/01/05");
+
+        // Wide year span exceeding i64::MAX microseconds (~292k years) must not overflow subtraction
+        let wide_splits = split_timestamp_range(
+            "-150000-01-01 00:00:00",
+            "+150000-01-01 00:00:00",
+            4,
+        )
+        .unwrap();
+        assert_eq!(wide_splits.len(), 4);
+        assert_eq!(wide_splits[0].0, "-150000-01-01 00:00:00");
+        assert_eq!(wide_splits[3].1, "+150000-01-01 00:00:00");
+        assert!(wide_splits[3].2);
+    }
+
+    #[test]
+    fn proto_20_expand_table_pattern_overflow_dos_and_literal_brackets() {
+        // u64::MAX range must return Err instead of panicking on end - start + 1
+        assert!(expand_table_pattern("orders_[0-18446744073709551615]").is_err());
+
+        // Nested multiplication exceeding MAX_EXPANDED must fail fast without DoS allocation
+        assert!(expand_table_pattern("t_[0-4095]_[0-4095]").is_err());
+        assert!(expand_table_pattern("t_[0-64]_[0-64]").is_err());
+
+        // Cartesian product in expand_db_table_patterns must also be capped at MAX_EXPANDED (4096)
+        assert!(expand_db_table_patterns("db_[0-99]", "t_[0-99]").is_err());
+        assert_eq!(
+            expand_db_table_patterns("db_[0-63]", "t_[0-63]").unwrap().len(),
+            4096
+        );
+        assert!(expand_db_table_patterns("db_[0-63]", "t_[0-64]").is_err());
+
+        // Non-numeric literal brackets keep the bracket segment and still expand suffix ranges
+        assert_eq!(
+            expand_table_pattern("[my_tbl]_[0-3]").unwrap(),
+            vec!["[my_tbl]_0", "[my_tbl]_1", "[my_tbl]_2", "[my_tbl]_3"]
+        );
+        assert_eq!(
+            expand_table_pattern("[my-schema]").unwrap(),
+            vec!["[my-schema]"]
+        );
+        assert_eq!(
+            expand_table_pattern("[my-schema].orders_[0-1]").unwrap(),
+            vec!["[my-schema].orders_0", "[my-schema].orders_1"]
+        );
+        assert_eq!(
+            expand_table_pattern("[prod-2025]_[00-01]").unwrap(),
+            vec!["[prod-2025]_00", "[prod-2025]_01"]
+        );
+
+        // Reversed numeric range still rejected
+        assert!(expand_table_pattern("orders_[5-1]").is_err());
+    }
+
+    #[test]
+    fn proto_21_rescue_latin1_handles_cp1252_and_preserves_valid_unicode() {
+        // MySQL latin1 (CP1252) mojibake containing 0x80..=0x9F bytes (e.g. UTF-8 "测试" -> 0x8B='‹', 0x95='•')
+        let utf8_bytes = "测试€".as_bytes();
+        let (cp1252_garbled, _, _) = encoding_rs::WINDOWS_1252.decode(utf8_bytes);
+        assert!(!cp1252_garbled.chars().all(|c| (c as u32) <= 0xFF));
+        assert_eq!(
+            rescue_latin1_string_with_encoding(&cp1252_garbled, "UTF-8").unwrap(),
+            "测试€"
+        );
+
+        // UTF-8 with both CP1252-mapped (0x80 -> U+20AC) and C1 pass-through (0x81 -> U+0081) bytes
+        let mixed_utf8_bytes = "一丁测试€".as_bytes();
+        let (cp1252_mixed_garbled, _, _) = encoding_rs::WINDOWS_1252.decode(mixed_utf8_bytes);
+        assert!(!cp1252_mixed_garbled.chars().all(|c| (c as u32) <= 0xFF));
+        assert_eq!(
+            rescue_latin1_string_with_encoding(&cp1252_mixed_garbled, "UTF-8").unwrap(),
+            "一丁测试€"
+        );
+
+        // GBK bytes falling into CP1252 0x80..=0x9F (0x82 -> U+201A '‚', 0x87 -> U+2021 '‡')
+        let gbk_bytes = [0x82, 0x40, 0x87, 0x40, 0xD6, 0xD0, 0xCE, 0xC4];
+        let expected_gbk_text = decode_bytes_with_encoding(&gbk_bytes, "GBK").unwrap();
+        assert!(!expected_gbk_text.contains('\u{FFFD}'));
+        let (cp1252_gbk_garbled, _, _) = encoding_rs::WINDOWS_1252.decode(&gbk_bytes);
+        assert!(!cp1252_gbk_garbled.chars().all(|c| (c as u32) <= 0xFF));
+        assert_eq!(
+            rescue_latin1_string_with_encoding(&cp1252_gbk_garbled, "GBK").unwrap(),
+            expected_gbk_text
+        );
+
+        // Already-valid UTF-8 CJK text must be returned unchanged rather than corrupted as GBK
+        assert_eq!(
+            rescue_latin1_string_with_encoding("中文测试", "GBK").unwrap(),
+            "中文测试"
+        );
+        assert_eq!(
+            rescue_latin1_string_with_encoding("Hello 中文 🚀", "GB18030").unwrap(),
+            "Hello 中文 🚀"
         );
     }
 }

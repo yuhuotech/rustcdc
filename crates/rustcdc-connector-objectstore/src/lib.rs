@@ -3,9 +3,10 @@ pub mod sigv4;
 
 use crate::formats::{
     compress_bytes, decompress_bounded, encode_delimited_with_options, encode_jsonl_with_encoding,
-    encode_parquet_with_schema, parse_delimited_with_options, parse_delimiter_escapes,
-    parse_jsonl_with_encoding, parse_parquet, truncate_delimited_head_sample, FileCompression,
-    ObjectFileFormat, TextFormatOptions,
+    encode_parquet_with_schema, introspect_parquet_schema, parse_delimited_with_options,
+    parse_delimiter_escapes, parse_jsonl_with_encoding, parse_parquet,
+    truncate_delimited_head_sample_with_delim, FileCompression, ObjectFileFormat,
+    TextFormatOptions,
 };
 use crate::sigv4::{
     parse_list_objects_v2_xml, sha256_hex, sign_s3_request_with_extra_headers,
@@ -18,6 +19,8 @@ use chrono::Utc;
 use reqwest::header::{HeaderValue, RANGE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::Ipv6Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,11 +47,28 @@ fn is_s3_retryable_status(status: u16) -> bool {
 
 fn format_s3_host(raw_host: &str) -> String {
     let h = raw_host.trim().to_ascii_lowercase();
-    if h.contains(':') && !(h.starts_with('[') && h.ends_with(']')) {
+    if h.parse::<Ipv6Addr>().is_ok() {
         format!("[{}]", h)
     } else {
         h
     }
+}
+
+fn validate_s3_bucket_and_path(bucket: &str, key_path: &str) -> Result<()> {
+    if bucket.contains('/') || bucket.contains('\\') || bucket.split(['/', '\\']).any(|s| s == "..")
+    {
+        return Err(anyhow!(
+            "invalid ObjectStore bucket name (path traversal or slash not allowed): {:?}",
+            bucket
+        ));
+    }
+    if key_path.split(['/', '\\']).any(|s| s == "..") {
+        return Err(anyhow!(
+            "invalid ObjectStore key/prefix (parent directory segment '..' not allowed): {:?}",
+            key_path
+        ));
+    }
+    Ok(())
 }
 
 fn is_objectstore_marker_key(key: &str) -> bool {
@@ -121,7 +141,7 @@ pub struct ObjectStoreConnector {
     max_file_size_bytes: usize,
     write_conflict_mode: String,
     staging_commit: bool,
-    write_buf: Arc<tokio::sync::Mutex<ObjectWriteBuffer>>,
+    write_bufs: Arc<tokio::sync::Mutex<HashMap<(String, String), ObjectWriteBuffer>>>,
 }
 
 impl ObjectStoreConnector {
@@ -237,7 +257,7 @@ impl ObjectStoreConnector {
             max_file_size_bytes,
             write_conflict_mode,
             staging_commit,
-            write_buf: Arc::new(tokio::sync::Mutex::new(ObjectWriteBuffer::default())),
+            write_bufs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -317,14 +337,15 @@ impl ObjectStoreConnector {
             .unwrap_or_default()
     }
 
-    fn resolve_bucket_and_prefix(&self, res: &ResourceId) -> (String, String) {
+    fn resolve_bucket_and_prefix(&self, res: &ResourceId) -> Result<(String, String)> {
         let bucket = if !res.namespace.trim().is_empty() && res.namespace != "_default" {
             res.namespace.trim().to_string()
         } else {
             self.default_bucket()
         };
         let prefix = res.name.trim().trim_start_matches('/').to_string();
-        (bucket, prefix)
+        validate_s3_bucket_and_path(&bucket, &prefix)?;
+        Ok((bucket, prefix))
     }
 
     fn max_object_bytes(&self) -> usize {
@@ -336,9 +357,11 @@ impl ObjectStoreConnector {
             .unwrap_or(512 * 1024 * 1024)
     }
 
-    fn build_endpoint(&self, bucket: &str, key_path: &str) -> (String, String, String) {
+    fn build_endpoint(&self, bucket: &str, key_path: &str) -> Result<(String, String, String)> {
+        validate_s3_bucket_and_path(bucket, key_path)?;
         let scheme = self.scheme();
-        let port_suffix = if (scheme == "https" && self.ds.port == 443)
+        let port_suffix = if self.ds.port == 0
+            || (scheme == "https" && self.ds.port == 443)
             || (scheme == "http" && self.ds.port == 80)
         {
             String::new()
@@ -357,7 +380,7 @@ impl ObjectStoreConnector {
             };
             let encoded_path = uri_encode(&path, false);
             let url = format!("{}://{}{}", scheme, host_header, encoded_path);
-            (url, host_header, path)
+            Ok((url, host_header, path))
         } else {
             let base_host = format_s3_host(&self.ds.host);
             let bucket_lc = bucket.to_ascii_lowercase();
@@ -370,7 +393,7 @@ impl ObjectStoreConnector {
             let path = format!("/{}", clean_key);
             let encoded_path = uri_encode(&path, false);
             let url = format!("{}://{}{}", scheme, host_header, encoded_path);
-            (url, host_header, path)
+            Ok((url, host_header, path))
         }
     }
 
@@ -401,87 +424,120 @@ impl ObjectStoreConnector {
         (ak, sk, token)
     }
 
-    async fn list_objects(&self, bucket: &str, prefix: &str, max_keys: usize) -> Result<Vec<(String, u64)>> {
-        let mut all = Vec::new();
-        let mut cont_token: Option<String> = None;
+    async fn list_objects_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        max_keys: Option<usize>,
+        cont_token: Option<&str>,
+    ) -> Result<(Vec<(String, u64)>, Option<String>)> {
         let (ak, sk, token) = self.credentials();
         let empty_hash = sha256_hex(b"");
         let max_attempts = self.s3_max_attempts();
+        let (base_url, host_hdr, path) = self.build_endpoint(bucket, "")?;
 
-        loop {
-            let (base_url, host_hdr, path) = self.build_endpoint(bucket, "");
-            let mut query_vec: Vec<(&str, String)> = vec![("list-type", "2".to_string())];
-            if !prefix.is_empty() {
-                query_vec.push(("prefix", prefix.to_string()));
-            }
-            if max_keys > 0 && max_keys <= 1000 {
-                query_vec.push(("max-keys", max_keys.to_string()));
-            }
-            if let Some(ref tok) = cont_token {
-                query_vec.push(("continuation-token", tok.clone()));
-            }
-            let query_refs: Vec<(&str, &str)> =
-                query_vec.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut query_vec: Vec<(&str, String)> = vec![("list-type", "2".to_string())];
+        if !prefix.is_empty() {
+            query_vec.push(("prefix", prefix.to_string()));
+        }
+        if let Some(mk) = max_keys.filter(|&n| n > 0 && n <= 1000) {
+            query_vec.push(("max-keys", mk.to_string()));
+        }
+        if let Some(tok) = cont_token {
+            query_vec.push(("continuation-token", tok.to_string()));
+        }
+        let query_refs: Vec<(&str, &str)> =
+            query_vec.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-            let mut attempt = 0u32;
-            let xml = loop {
-                attempt += 1;
-                let (headers, canonical_query) = sign_s3_request_with_token(
-                    "GET",
-                    &host_hdr,
-                    &path,
-                    &query_refs,
-                    &empty_hash,
-                    ak,
-                    sk,
-                    token,
-                    &self.region,
-                    Utc::now(),
-                );
-                // Append the exact canonical_query signed in SigV4 (never via reqwest::query which encodes spaces as `+`)
-                let full_url = if canonical_query.is_empty() {
-                    base_url.clone()
-                } else {
-                    format!("{}?{}", base_url, canonical_query)
-                };
-                match self.http.get(&full_url).headers(headers).send().await {
-                    Ok(resp) => {
-                        let st = resp.status();
-                        let txt = resp.text().await.unwrap_or_default();
-                        if st.is_success() {
-                            break txt;
+        let mut attempt = 0u32;
+        let xml = loop {
+            attempt += 1;
+            let (headers, canonical_query) = sign_s3_request_with_token(
+                "GET",
+                &host_hdr,
+                &path,
+                &query_refs,
+                &empty_hash,
+                ak,
+                sk,
+                token,
+                &self.region,
+                Utc::now(),
+            );
+            // Append the exact canonical_query signed in SigV4 (never via reqwest::query which encodes spaces as `+`)
+            let full_url = if canonical_query.is_empty() {
+                base_url.clone()
+            } else {
+                format!("{}?{}", base_url, canonical_query)
+            };
+            match self.http.get(&full_url).headers(headers).send().await {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if st.is_success() {
+                        match resp.text().await {
+                            Ok(txt) => break txt,
+                            Err(e) if attempt < max_attempts => {
+                                let delay = self.retry_backoff(attempt);
+                                warn!(
+                                    "COS/S3 ListObjectsV2 body read error on bucket '{}' (attempt {}/{}): {}; retrying in {}ms",
+                                    bucket, attempt, max_attempts, e, delay.as_millis()
+                                );
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!(
+                                        "COS/S3 ListObjectsV2 response body read failed on bucket '{}'",
+                                        bucket
+                                    )
+                                });
+                            }
                         }
-                        if is_s3_retryable_status(st.as_u16()) && attempt < max_attempts {
-                            let delay = self.retry_backoff(attempt);
-                            warn!(
-                                "COS/S3 ListObjectsV2 HTTP {} on bucket '{}' (attempt {}/{}); retrying in {}ms",
-                                st, bucket, attempt, max_attempts, delay.as_millis()
-                            );
-                            tokio::time::sleep(delay).await;
-                            continue;
-                        }
-                        return Err(anyhow!(
-                            "COS/S3 ListObjectsV2 failed (HTTP {}): {}",
-                            st,
-                            truncate_chars(&txt, 300)
-                        ));
                     }
-                    Err(e) if attempt < max_attempts => {
+                    let txt = resp.text().await.unwrap_or_default();
+                    if is_s3_retryable_status(st.as_u16()) && attempt < max_attempts {
                         let delay = self.retry_backoff(attempt);
                         warn!(
-                            "COS/S3 ListObjectsV2 transport error on bucket '{}' (attempt {}/{}): {}; retrying in {}ms",
-                            bucket, attempt, max_attempts, e, delay.as_millis()
+                            "COS/S3 ListObjectsV2 HTTP {} on bucket '{}' (attempt {}/{}); retrying in {}ms",
+                            st, bucket, attempt, max_attempts, delay.as_millis()
                         );
                         tokio::time::sleep(delay).await;
+                        continue;
                     }
-                    Err(e) => {
-                        return Err(e).with_context(|| {
-                            format!("COS/S3 ListObjectsV2 failed on bucket '{}'", bucket)
-                        });
-                    }
+                    return Err(anyhow!(
+                        "COS/S3 ListObjectsV2 failed (HTTP {}): {}",
+                        st,
+                        truncate_chars(&txt, 300)
+                    ));
                 }
-            };
-            let (page, next_tok) = parse_list_objects_v2_xml(&xml);
+                Err(e) if attempt < max_attempts => {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 ListObjectsV2 transport error on bucket '{}' (attempt {}/{}): {}; retrying in {}ms",
+                        bucket, attempt, max_attempts, e, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("COS/S3 ListObjectsV2 failed on bucket '{}'", bucket)
+                    });
+                }
+            }
+        };
+        Ok(parse_list_objects_v2_xml(&xml))
+    }
+
+    async fn list_objects(&self, bucket: &str, prefix: &str, max_keys: usize) -> Result<Vec<(String, u64)>> {
+        let mut all = Vec::new();
+        let mut cont_token: Option<String> = None;
+        let page_max = (max_keys > 0 && max_keys <= 1000).then_some(max_keys);
+
+        loop {
+            let (page, next_tok) = self
+                .list_objects_page(bucket, prefix, page_max, cont_token.as_deref())
+                .await?;
             all.extend(page);
             if max_keys > 0 && all.len() >= max_keys {
                 all.truncate(max_keys);
@@ -504,7 +560,7 @@ impl ObjectStoreConnector {
         key: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
-        let (url, host_hdr, path) = self.build_endpoint(bucket, key);
+        let (url, host_hdr, path) = self.build_endpoint(bucket, key)?;
         let (ak, sk, token) = self.credentials();
         let empty_hash = sha256_hex(b"");
         let max_attempts = self.s3_max_attempts();
@@ -622,7 +678,7 @@ impl ObjectStoreConnector {
         key: &str,
         sample_bytes: usize,
     ) -> Result<(Vec<u8>, bool)> {
-        let (url, host_hdr, path) = self.build_endpoint(bucket, key);
+        let (url, host_hdr, path) = self.build_endpoint(bucket, key)?;
         let (ak, sk, token) = self.credentials();
         let empty_hash = sha256_hex(b"");
         let max_attempts = self.s3_max_attempts();
@@ -731,7 +787,7 @@ impl ObjectStoreConnector {
     }
 
     async fn put_object(&self, bucket: &str, key: &str, body: Vec<u8>) -> Result<()> {
-        let (url, host_hdr, path) = self.build_endpoint(bucket, key);
+        let (url, host_hdr, path) = self.build_endpoint(bucket, key)?;
         let (ak, sk, token) = self.credentials();
         let payload_hash = sha256_hex(&body);
         let shared_body = Bytes::from(body);
@@ -800,69 +856,183 @@ impl ObjectStoreConnector {
     }
 
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
-        let (url, host_hdr, path) = self.build_endpoint(bucket, key);
+        let (url, host_hdr, path) = self.build_endpoint(bucket, key)?;
         let (ak, sk, token) = self.credentials();
         let empty_hash = sha256_hex(&[]);
-        let (headers, _) = sign_s3_request_with_token(
-            "DELETE",
-            &host_hdr,
-            &path,
-            &[],
-            &empty_hash,
-            ak,
-            sk,
-            token,
-            &self.region,
-            Utc::now(),
-        );
-        let resp = self.http.delete(&url).headers(headers).send().await?;
-        let st = resp.status();
-        if st.is_success() || st.as_u16() == 404 {
-            return Ok(());
+        let max_attempts = self.s3_max_attempts();
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            let (headers, _) = sign_s3_request_with_token(
+                "DELETE",
+                &host_hdr,
+                &path,
+                &[],
+                &empty_hash,
+                ak,
+                sk,
+                token,
+                &self.region,
+                Utc::now(),
+            );
+            match self.http.delete(&url).headers(headers).send().await {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if st.is_success() || st.as_u16() == 404 {
+                        return Ok(());
+                    }
+                    let txt = resp.text().await.unwrap_or_default();
+                    if is_s3_retryable_status(st.as_u16()) && attempt < max_attempts {
+                        let delay = self.retry_backoff(attempt);
+                        warn!(
+                            "COS/S3 DELETE '{}/{}' HTTP {} (attempt {}/{}); retrying in {}ms",
+                            bucket, key, st, attempt, max_attempts, delay.as_millis()
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(anyhow!(
+                        "COS/S3 DELETE '{}/{}' failed (HTTP {}): {}",
+                        bucket,
+                        key,
+                        st,
+                        truncate_chars(&txt, 250)
+                    ));
+                }
+                Err(e) if attempt < max_attempts => {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 DELETE '{}/{}' transport error (attempt {}/{}): {}; retrying in {}ms",
+                        bucket, key, attempt, max_attempts, e, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("COS/S3 DELETE '{}/{}' failed", bucket, key));
+                }
+            }
         }
-        let txt = resp.text().await.unwrap_or_default();
-        Err(anyhow!(
-            "COS/S3 DELETE '{}/{}' failed (HTTP {}): {}",
-            bucket,
-            key,
-            st,
-            truncate_chars(&txt, 250)
-        ))
     }
 
     async fn copy_object(&self, bucket: &str, src_key: &str, dst_key: &str) -> Result<()> {
-        let (url, host_hdr, path) = self.build_endpoint(bucket, dst_key);
+        validate_s3_bucket_and_path(bucket, src_key)?;
+        let (url, host_hdr, path) = self.build_endpoint(bucket, dst_key)?;
         let (ak, sk, token) = self.credentials();
         let empty_hash = sha256_hex(&[]);
         let copy_src = format!("/{}/{}", uri_encode(bucket, true), uri_encode(src_key, false));
-        let (headers, _) = sign_s3_request_with_extra_headers(
-            "PUT",
-            &host_hdr,
-            &path,
-            &[],
-            &empty_hash,
-            ak,
-            sk,
-            token,
-            &[("x-amz-copy-source", &copy_src)],
-            &self.region,
-            Utc::now(),
-        );
-        let resp = self.http.put(&url).headers(headers).send().await?;
-        let st = resp.status();
-        if st.is_success() {
-            return Ok(());
+        let max_attempts = self.s3_max_attempts();
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            let (headers, _) = sign_s3_request_with_extra_headers(
+                "PUT",
+                &host_hdr,
+                &path,
+                &[],
+                &empty_hash,
+                ak,
+                sk,
+                token,
+                &[("x-amz-copy-source", &copy_src)],
+                &self.region,
+                Utc::now(),
+            );
+            match self.http.put(&url).headers(headers).send().await {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if st.is_success() {
+                        let txt = match resp.text().await {
+                            Ok(t) => t,
+                            Err(e) if attempt < max_attempts => {
+                                let delay = self.retry_backoff(attempt);
+                                warn!(
+                                    "COS/S3 COPY '{}/{}' -> '{}/{}' body read error (attempt {}/{}): {}; retrying in {}ms",
+                                    bucket, src_key, bucket, dst_key, attempt, max_attempts, e, delay.as_millis()
+                                );
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!(
+                                        "COS/S3 COPY '{}/{}' -> '{}/{}' failed reading response body",
+                                        bucket, src_key, bucket, dst_key
+                                    )
+                                });
+                            }
+                        };
+                        if txt.contains("<CopyObjectResult")
+                            && !txt.contains("<Error>")
+                            && !txt.contains("<Error ")
+                        {
+                            return Ok(());
+                        }
+                        if attempt < max_attempts {
+                            let delay = self.retry_backoff(attempt);
+                            warn!(
+                                "COS/S3 COPY '{}/{}' -> '{}/{}' returned 200 with error/invalid body (attempt {}/{}): {}; retrying in {}ms",
+                                bucket,
+                                src_key,
+                                bucket,
+                                dst_key,
+                                attempt,
+                                max_attempts,
+                                truncate_chars(&txt, 250),
+                                delay.as_millis()
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        return Err(anyhow!(
+                            "COS/S3 COPY '{}/{}' -> '{}/{}' failed in 200 response body: {}",
+                            bucket,
+                            src_key,
+                            bucket,
+                            dst_key,
+                            truncate_chars(&txt, 250)
+                        ));
+                    }
+                    let txt = resp.text().await.unwrap_or_default();
+                    if is_s3_retryable_status(st.as_u16()) && attempt < max_attempts {
+                        let delay = self.retry_backoff(attempt);
+                        warn!(
+                            "COS/S3 COPY '{}/{}' -> '{}/{}' HTTP {} (attempt {}/{}); retrying in {}ms",
+                            bucket, src_key, bucket, dst_key, st, attempt, max_attempts, delay.as_millis()
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(anyhow!(
+                        "COS/S3 COPY '{}/{}' -> '{}/{}' failed (HTTP {}): {}",
+                        bucket,
+                        src_key,
+                        bucket,
+                        dst_key,
+                        st,
+                        truncate_chars(&txt, 250)
+                    ));
+                }
+                Err(e) if attempt < max_attempts => {
+                    let delay = self.retry_backoff(attempt);
+                    warn!(
+                        "COS/S3 COPY '{}/{}' -> '{}/{}' transport error (attempt {}/{}): {}; retrying in {}ms",
+                        bucket, src_key, bucket, dst_key, attempt, max_attempts, e, delay.as_millis()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "COS/S3 COPY '{}/{}' -> '{}/{}' failed",
+                            bucket, src_key, bucket, dst_key
+                        )
+                    });
+                }
+            }
         }
-        let txt = resp.text().await.unwrap_or_default();
-        Err(anyhow!(
-            "COS/S3 COPY '{}/{}' -> '{}/{}' failed (HTTP {}): {}",
-            bucket,
-            src_key,
-            bucket,
-            dst_key,
-            st,
-            truncate_chars(&txt, 250)
-        ))
     }
 
     fn parse_object_bytes(&self, key: &str, raw: Vec<u8>) -> Result<Vec<RowRecord>> {
@@ -993,7 +1163,7 @@ fn infer_cell_sql_type(v: &CellValue) -> &'static str {
 impl CatalogClient for ObjectStoreConnector {
     async fn ping(&self) -> Result<()> {
         let bucket = self.default_bucket();
-        let _ = self.list_objects(&bucket, "", 1).await?;
+        let _ = self.list_objects_page(&bucket, "", Some(1), None).await?;
         debug!("COS/S3 ping ok on bucket '{}'", bucket);
         Ok(())
     }
@@ -1020,7 +1190,7 @@ impl CatalogClient for ObjectStoreConnector {
     }
 
     async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
-        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource)?;
         // List up to 50 objects and skip 0-byte / `_SUCCESS` / `.crc` / directory markers
         let objs = self.list_objects(&bucket, &prefix, 50).await?;
         let Some((first_key, _first_size)) = select_introspect_sample_object(&objs) else {
@@ -1035,32 +1205,62 @@ impl CatalogClient for ObjectStoreConnector {
             });
         };
         let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), first_key);
-        let is_gzip = first_key.to_ascii_lowercase().ends_with(".gz");
-        let raw = if matches!(
-            fmt,
-            ObjectFileFormat::Csv | ObjectFileFormat::Tsv | ObjectFileFormat::Jsonl
-        ) && !is_gzip
-        {
+        let is_compressed =
+            FileCompression::detect_from_key_and_magic(first_key, &[]) != FileCompression::None;
+        let can_head_sample = match fmt {
+            ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
+                let default_delim = if fmt == ObjectFileFormat::Tsv { "\t" } else { "," };
+                let opts = self.text_format_options(default_delim);
+                !is_compressed
+                    && opts.field_delimiter.len() == 1
+                    && (opts.line_delimiter == "\n" || opts.line_delimiter == "\r\n")
+            }
+            ObjectFileFormat::Jsonl => !is_compressed,
+            ObjectFileFormat::Parquet => false,
+        };
+        let raw = if can_head_sample {
             let (mut sample, truncated) = self
                 .get_object_head_sample(&bucket, first_key, INTROSPECT_SAMPLE_BYTES)
                 .await?;
             if truncated {
-                match fmt {
-                    ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
-                        if let Some(cut) = truncate_delimited_head_sample(&sample) {
-                            sample.truncate(cut);
-                            sample
-                        } else {
-                            // Single record exceeded 64 KiB head sample; fall back to bounded full download
-                            self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
-                                .await?
+                if FileCompression::detect_from_key_and_magic(first_key, &sample)
+                    != FileCompression::None
+                {
+                    self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
+                        .await?
+                } else {
+                    match fmt {
+                        ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
+                            let default_delim = if fmt == ObjectFileFormat::Tsv {
+                                "\t"
+                            } else {
+                                ","
+                            };
+                            let delim_byte = self
+                                .text_format_options(default_delim)
+                                .field_delimiter
+                                .as_bytes()[0];
+                            if let Some(cut) =
+                                truncate_delimited_head_sample_with_delim(&sample, delim_byte)
+                            {
+                                sample.truncate(cut);
+                                sample
+                            } else {
+                                // Single record exceeded 64 KiB head sample; fall back to bounded full download
+                                self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
+                                    .await?
+                            }
                         }
-                    }
-                    _ => {
-                        if let Some(last_nl) = sample.iter().rposition(|&b| b == b'\n') {
-                            sample.truncate(last_nl + 1);
+                        _ => {
+                            if let Some(last_nl) = sample.iter().rposition(|&b| b == b'\n') {
+                                sample.truncate(last_nl + 1);
+                                sample
+                            } else {
+                                // Single JSONL record exceeded 64 KiB head sample; fall back to bounded full download
+                                self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
+                                    .await?
+                            }
                         }
-                        sample
                     }
                 }
             } else {
@@ -1070,18 +1270,29 @@ impl CatalogClient for ObjectStoreConnector {
             self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
                 .await?
         };
-        let rows = self.parse_object_bytes(first_key, raw)?;
-        let mut cols = Vec::new();
-        if let Some(first) = rows.first() {
-            for (idx, cname) in first.columns.iter().enumerate() {
+        let cols = if fmt == ObjectFileFormat::Parquet {
+            introspect_parquet_schema(raw)?
+        } else {
+            let rows = self.parse_object_bytes(first_key, raw)?;
+            let mut col_names: Vec<String> = Vec::new();
+            for r in &rows {
+                for cname in &r.columns {
+                    if !col_names.iter().any(|existing| existing == cname) {
+                        col_names.push(cname.clone());
+                    }
+                }
+            }
+            let mut cols = Vec::with_capacity(col_names.len());
+            for cname in &col_names {
                 let sample = rows
                     .iter()
-                    .filter_map(|r| r.values.get(idx))
+                    .filter_map(|r| r.get(cname))
                     .find(|v| !v.is_null());
                 let dt = sample.map(infer_cell_sql_type).unwrap_or("string");
                 cols.push(ColumnSchema::from_raw_type(cname.clone(), dt));
             }
-        }
+            cols
+        };
         Ok(TableSchema {
             database: bucket,
             table: prefix,
@@ -1103,8 +1314,9 @@ impl BatchSource for ObjectStoreConnector {
         filter: Option<&str>,
         concurrency: u32,
     ) -> Result<Vec<SplitPlan>> {
-        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource)?;
         let mut objs = self.list_objects(&bucket, &prefix, 0).await?;
+        objs.retain(|(k, sz)| *sz > 0 && !is_objectstore_marker_key(k));
         if let Some(suffix) = filter.map(str::trim).filter(|s| !s.is_empty()) {
             objs.retain(|(k, _)| k.contains(suffix));
         }
@@ -1208,7 +1420,7 @@ impl BatchSink for ObjectStoreConnector {
                 "FATAL_POLICY_ERROR: 对象存储连接器不支持前置 SQL (pre_sql)"
             ));
         }
-        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource)?;
         let list_prefix = if prefix.is_empty() || prefix.ends_with('/') {
             prefix.clone()
         } else {
@@ -1227,7 +1439,7 @@ impl BatchSink for ObjectStoreConnector {
                 ));
             }
         } else if truncate_before_write || self.write_conflict_mode == "truncate" {
-            let existing = self.list_objects(&bucket, &list_prefix, 10_000).await?;
+            let existing = self.list_objects(&bucket, &list_prefix, 0).await?;
             for (k, _) in existing {
                 if !k.ends_with('/') {
                     self.delete_object(&bucket, &k).await?;
@@ -1248,7 +1460,8 @@ impl BatchSink for ObjectStoreConnector {
         if events.is_empty() {
             return Ok(SinkWriteOutcome::default());
         }
-        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource)?;
+        let buf_key = (bucket.clone(), prefix.clone());
         let rows: Vec<RowRecord> = events
             .iter()
             .filter(|(op, _)| *op != DmlOp::Delete)
@@ -1259,24 +1472,25 @@ impl BatchSink for ObjectStoreConnector {
         }
         let row_count = rows.len() as u64;
 
-        // When `max_file_size_mb > 0`, accumulate rows into rolling buffer to avoid small-file explosion.
+        // When `max_file_size_mb > 0`, accumulate rows into per-(bucket, prefix) rolling buffer.
         if self.max_file_size_bytes > 0 {
             let mut flush_rows: Option<(Vec<RowRecord>, Option<TableSchema>)> = None;
             {
-                let mut guard = self.write_buf.lock().await;
-                if guard.target_schema.is_none() {
-                    guard.target_schema = target_schema.cloned();
+                let mut map = self.write_bufs.lock().await;
+                let entry = map.entry(buf_key.clone()).or_default();
+                if entry.target_schema.is_none() {
+                    entry.target_schema = target_schema.cloned();
                 }
                 for r in rows {
-                    guard.approx_bytes = guard
+                    entry.approx_bytes = entry
                         .approx_bytes
                         .saturating_add(r.values.len().saturating_mul(24).max(32));
-                    guard.rows.push(r);
+                    entry.rows.push(r);
                 }
-                if guard.approx_bytes >= self.max_file_size_bytes {
-                    let drained = std::mem::take(&mut guard.rows);
-                    guard.approx_bytes = 0;
-                    flush_rows = Some((drained, guard.target_schema.clone()));
+                if entry.approx_bytes >= self.max_file_size_bytes {
+                    let drained = std::mem::take(&mut entry.rows);
+                    entry.approx_bytes = 0;
+                    flush_rows = Some((drained, entry.target_schema.clone()));
                 }
             }
             let mut bytes_written = 0u64;
@@ -1286,7 +1500,13 @@ impl BatchSink for ObjectStoreConnector {
                     .await?;
                 bytes_written = b;
                 if let Some(mv) = staged {
-                    self.write_buf.lock().await.staged_moves.push(mv);
+                    self.write_bufs
+                        .lock()
+                        .await
+                        .entry(buf_key)
+                        .or_default()
+                        .staged_moves
+                        .push(mv);
                 }
             }
             return Ok(SinkWriteOutcome {
@@ -1302,7 +1522,13 @@ impl BatchSink for ObjectStoreConnector {
             .flush_rows_as_object(&bucket, &prefix, &rows, target_schema)
             .await?;
         if let Some(mv) = staged {
-            self.write_buf.lock().await.staged_moves.push(mv);
+            self.write_bufs
+                .lock()
+                .await
+                .entry(buf_key)
+                .or_default()
+                .staged_moves
+                .push(mv);
         }
         Ok(SinkWriteOutcome {
             written_rows: row_count,
@@ -1323,23 +1549,36 @@ impl BatchSink for ObjectStoreConnector {
                 "FATAL_POLICY_ERROR: 对象存储连接器不支持后置 SQL (post_sql)"
             ));
         }
-        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource);
+        let (bucket, prefix) = self.resolve_bucket_and_prefix(resource)?;
+        let buf_key = (bucket.clone(), prefix.clone());
         let (rem_rows, schema_opt) = {
-            let mut guard = self.write_buf.lock().await;
-            guard.approx_bytes = 0;
-            (std::mem::take(&mut guard.rows), guard.target_schema.clone())
+            let mut map = self.write_bufs.lock().await;
+            if let Some(entry) = map.get_mut(&buf_key) {
+                entry.approx_bytes = 0;
+                (std::mem::take(&mut entry.rows), entry.target_schema.clone())
+            } else {
+                (Vec::new(), None)
+            }
         };
         if !rem_rows.is_empty() {
             let (_, staged) = self
                 .flush_rows_as_object(&bucket, &prefix, &rem_rows, schema_opt.as_ref())
                 .await?;
             if let Some(mv) = staged {
-                self.write_buf.lock().await.staged_moves.push(mv);
+                self.write_bufs
+                    .lock()
+                    .await
+                    .entry(buf_key.clone())
+                    .or_default()
+                    .staged_moves
+                    .push(mv);
             }
         }
         let moves = {
-            let mut guard = self.write_buf.lock().await;
-            std::mem::take(&mut guard.staged_moves)
+            let mut map = self.write_bufs.lock().await;
+            map.remove(&buf_key)
+                .map(|entry| entry.staged_moves)
+                .unwrap_or_default()
         };
         for (bkt, src_key, dst_key) in moves {
             self.copy_object(&bkt, &src_key, &dst_key).await?;
@@ -1677,7 +1916,7 @@ mod tests {
             extra_config: extra,
         };
         let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
-        let (url, host, raw_path) = conn.build_endpoint("mybucket", "目录/文件 1.csv");
+        let (url, host, raw_path) = conn.build_endpoint("mybucket", "目录/文件 1.csv").unwrap();
         assert_eq!(host, "cos.ap-shanghai.myqcloud.com");
         assert_eq!(raw_path, "/mybucket/目录/文件 1.csv");
         assert_eq!(
@@ -1897,7 +2136,7 @@ mod tests {
         };
         let conn_v6 = ObjectStoreConnector::new(&ds_v6, &EffectiveAdvancedParams::default()).unwrap();
         assert!(conn_v6.path_style);
-        let (url_v6, host_v6, _) = conn_v6.build_endpoint("myb", "data/a.csv");
+        let (url_v6, host_v6, _) = conn_v6.build_endpoint("myb", "data/a.csv").unwrap();
         assert_eq!(host_v6, "[::1]:9000");
         assert_eq!(url_v6, "http://[::1]:9000/myb/data/a.csv");
 
@@ -2061,5 +2300,560 @@ mod tests {
         let parsed_sz = parse_delimited_with_options(&unsz, &opts).unwrap();
         assert_eq!(parsed_sz.len(), 2);
         assert_eq!(parsed_sz[0].get("name"), Some(&CellValue::String("中文测试".into())));
+    }
+
+    #[test]
+    fn os6_os10_port_zero_ipv6_host_and_path_traversal_rejection() {
+        // OS-6: format_s3_host only brackets real IPv6 addresses, never host:port
+        assert_eq!(format_s3_host("::1"), "[::1]");
+        assert_eq!(format_s3_host("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(format_s3_host("[::1]"), "[::1]");
+        assert_eq!(format_s3_host("minio.local:9000"), "minio.local:9000");
+
+        // OS-6: port == 0 omits `:0` suffix
+        let ds_p0 = DataSourceSpec {
+            id: 60,
+            name: "cos_p0".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("https".into()),
+            host: "cos.ap-shanghai.myqcloud.com".into(),
+            port: 0,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "myb".into(),
+            verify_ssl: true,
+            extra_config: BTreeMap::new(),
+        };
+        let conn = ObjectStoreConnector::new(&ds_p0, &EffectiveAdvancedParams::default()).unwrap();
+        let (url, host, _) = conn.build_endpoint("myb", "a/b.csv").unwrap();
+        assert_eq!(host, "myb.cos.ap-shanghai.myqcloud.com");
+        assert_eq!(url, "https://myb.cos.ap-shanghai.myqcloud.com/a/b.csv");
+
+        // OS-10: reject `..` path segments and bucket slashes
+        assert!(conn.build_endpoint("myb", "../secret.csv").is_err());
+        assert!(conn.build_endpoint("myb", "a/../b.csv").is_err());
+        assert!(conn.build_endpoint("bad/bucket", "a.csv").is_err());
+        assert!(conn
+            .resolve_bucket_and_prefix(&ResourceId::new("myb", "dir/../escape"))
+            .is_err());
+        assert!(conn
+            .resolve_bucket_and_prefix(&ResourceId::new("..", "a.csv"))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn os1_os2_copy_200_error_preserves_staging_retry_copy_delete_and_list_body_err() {
+        // 1. OS-2: Truncated 200 OK body on list_objects retries and returns Err (never Ok([]))
+        let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        let bad_calls = Arc::new(AtomicU64::new(0));
+        let bc_srv = bad_calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = bad_listener.accept().await else {
+                    break;
+                };
+                let bc = bc_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    bc.fetch_add(1, Ordering::Relaxed);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n<ListBucketResult>",
+                        )
+                        .await;
+                });
+            }
+        });
+        let mut extra_bad = BTreeMap::new();
+        extra_bad.insert("bucket".into(), serde_json::json!("b1"));
+        extra_bad.insert("path_style".into(), serde_json::json!(true));
+        extra_bad.insert("max_retries".into(), serde_json::json!(2));
+        extra_bad.insert("retry_base_ms".into(), serde_json::json!(1));
+        let ds_bad = DataSourceSpec {
+            id: 61,
+            name: "cos_bad_list".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port: bad_port,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "b1".into(),
+            verify_ssl: false,
+            extra_config: extra_bad,
+        };
+        let conn_bad =
+            ObjectStoreConnector::new(&ds_bad, &EffectiveAdvancedParams::default()).unwrap();
+        assert!(conn_bad.list_objects("b1", "", 10).await.is_err());
+        assert_eq!(bad_calls.load(Ordering::Relaxed), 2);
+
+        // 2. OS-1 + OS-10: Staging commit with per-(bucket, prefix) isolation, CopyObject 200 <Error>,
+        // and CopyObject + DeleteObject retry on transient 503
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let storage: Arc<tokio::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
+        let copy_mode = Arc::new(AtomicU64::new(0)); // 0 = fail with 200 <Error>, 1 = 503 then <CopyObjectResult>
+        let copy_attempts = Arc::new(AtomicU64::new(0));
+        let delete_attempts = Arc::new(AtomicU64::new(0));
+
+        let st_srv = storage.clone();
+        let cm_srv = copy_mode.clone();
+        let ca_srv = copy_attempts.clone();
+        let da_srv = delete_attempts.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = st_srv.clone();
+                let cm = cm_srv.clone();
+                let ca = ca_srv.clone();
+                let da = da_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end;
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(n) if n > 0 => n,
+                            _ => break,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_len].to_vec();
+                    let first_line = hdr_str.lines().next().unwrap_or_default();
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let (path, _) = target.split_once('?').unwrap_or((target, ""));
+                    let copy_source = hdr_str.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("x-amz-copy-source") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                    let (status, resp_body) = if method == "PUT" {
+                        let key = path.trim_start_matches("/b1/").to_string();
+                        if let Some(src) = copy_source {
+                            let attempt = ca.fetch_add(1, Ordering::Relaxed) + 1;
+                            if cm.load(Ordering::Relaxed) == 0 {
+                                (
+                                    "200 OK",
+                                    b"<Error><Code>InternalError</Code><Message>copy failed</Message></Error>".to_vec(),
+                                )
+                            } else if attempt == 1 {
+                                ("503 Service Unavailable", b"SlowDown".to_vec())
+                            } else {
+                                let src_key = src.trim_start_matches("/b1/").to_string();
+                                let mut g = store.lock().await;
+                                if let Some(data) = g.get(&src_key).cloned() {
+                                    g.insert(key, data);
+                                }
+                                (
+                                    "200 OK",
+                                    b"<CopyObjectResult><ETag>\"ok\"</ETag></CopyObjectResult>"
+                                        .to_vec(),
+                                )
+                            }
+                        } else {
+                            store.lock().await.insert(key, body);
+                            ("200 OK", Vec::new())
+                        }
+                    } else if method == "DELETE" {
+                        let d_att = da.fetch_add(1, Ordering::Relaxed) + 1;
+                        if d_att == 1 {
+                            ("503 Service Unavailable", b"SlowDown".to_vec())
+                        } else {
+                            let key = path.trim_start_matches("/b1/");
+                            store.lock().await.remove(key);
+                            ("204 No Content", Vec::new())
+                        }
+                    } else {
+                        ("400 Bad Request", Vec::new())
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("bucket".into(), serde_json::json!("b1"));
+        extra.insert("path_style".into(), serde_json::json!(true));
+        extra.insert("file_format".into(), serde_json::json!("csv"));
+        extra.insert("max_file_size_mb".into(), serde_json::json!(10));
+        extra.insert("staging_commit".into(), serde_json::json!(true));
+        extra.insert("max_retries".into(), serde_json::json!(2));
+        extra.insert("retry_base_ms".into(), serde_json::json!(1));
+        let ds = DataSourceSpec {
+            id: 62,
+            name: "cos_stage".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "b1".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+
+        // OS-10: Buffer rows for two distinct prefixes on the same connector
+        let res_a = ResourceId::new("b1", "tbl_a");
+        let res_b = ResourceId::new("b1", "tbl_b");
+        let ev_a = vec![(
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["a_col".into()],
+                values: vec![CellValue::String("from_a".into())],
+            },
+        )];
+        let ev_b = vec![(
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["b_col".into()],
+                values: vec![CellValue::String("from_b".into())],
+            },
+        )];
+        conn.write_batch(&res_a, &ev_a, WriteMode::Append, None, false)
+            .await
+            .unwrap();
+        conn.write_batch(&res_b, &ev_b, WriteMode::Append, None, false)
+            .await
+            .unwrap();
+
+        // OS-1: Finalizing tbl_a while server returns 200 <Error> on CopyObject fails AND keeps staging file intact
+        assert!(conn.finalize_target(&res_a, None).await.is_err());
+        {
+            let g = storage.lock().await;
+            assert!(g.keys().any(|k| k.starts_with("tbl_a/_rcdc_tmp_")));
+            assert!(!g.keys().any(|k| k.starts_with("tbl_a/part_")));
+            // tbl_b was NOT touched at all by tbl_a's finalize!
+            assert!(!g.keys().any(|k| k.starts_with("tbl_b/")));
+        }
+
+        // Now switch server to transient 503 -> <CopyObjectResult> + transient 503 on DELETE
+        copy_mode.store(1, Ordering::Relaxed);
+        copy_attempts.store(0, Ordering::Relaxed);
+        delete_attempts.store(0, Ordering::Relaxed);
+        conn.finalize_target(&res_b, None).await.unwrap();
+        assert_eq!(copy_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(delete_attempts.load(Ordering::Relaxed), 2);
+        {
+            let g = storage.lock().await;
+            let b_final = g
+                .iter()
+                .find(|(k, _)| k.starts_with("tbl_b/part_"))
+                .expect("tbl_b final object committed");
+            let text = String::from_utf8_lossy(b_final.1);
+            assert!(text.contains("b_col"));
+            assert!(text.contains("from_b"));
+            assert!(!text.contains("from_a"));
+            // Staging file removed after successful CopyObjectResult
+            assert!(!g.keys().any(|k| k.starts_with("tbl_b/_rcdc_tmp_")));
+        }
+    }
+
+    #[tokio::test]
+    async fn os3_os4_os8_os9_zst_long_jsonl_markers_heterogeneous_schema_ping_and_unlimited_truncate()
+    {
+        use parquet::basic::{ConvertedType, Repetition, Type as PhysicalType};
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::types::Type;
+
+        // Prepare fixtures:
+        // 1. ZSTD compressed CSV
+        let zst_csv = compress_bytes(FileCompression::Zstd, b"k,v\n1,ok\n".to_vec()).unwrap();
+        // 2. JSONL with > 64 KiB single first line + heterogeneous 2nd row
+        let big_val = "x".repeat(70_000);
+        let long_jsonl = format!(
+            "{{\"a\":null,\"id\":1,\"big\":\"{}\"}}\n{{\"b\":true,\"a\":42,\"id\":2}}\n",
+            big_val
+        )
+        .into_bytes();
+        // 3. Empty (0-row) Parquet file
+        let empty_pq_schema = Arc::new(
+            Type::group_type_builder("r")
+                .with_fields(vec![
+                    Arc::new(
+                        Type::primitive_type_builder("uid", PhysicalType::INT64)
+                            .with_repetition(Repetition::REQUIRED)
+                            .build()
+                            .unwrap(),
+                    ),
+                    Arc::new(
+                        Type::primitive_type_builder("label", PhysicalType::BYTE_ARRAY)
+                            .with_repetition(Repetition::OPTIONAL)
+                            .with_converted_type(ConvertedType::UTF8)
+                            .build()
+                            .unwrap(),
+                    ),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let mut empty_pq = Vec::new();
+        SerializedFileWriter::new(
+            &mut empty_pq,
+            empty_pq_schema,
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap()
+        .close()
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ping_list_calls = Arc::new(AtomicU64::new(0));
+        let zst_saw_range = Arc::new(AtomicU64::new(0));
+        let trunc_deleted = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let trunc_saw_max_keys = Arc::new(AtomicU64::new(0));
+
+        let plc = ping_list_calls.clone();
+        let zsr = zst_saw_range.clone();
+        let td = trunc_deleted.clone();
+        let tsmk = trunc_saw_max_keys.clone();
+        let zst_arc = Arc::new(zst_csv);
+        let jsonl_arc = Arc::new(long_jsonl);
+        let pq_arc = Arc::new(empty_pq);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let plc = plc.clone();
+                let zsr = zsr.clone();
+                let td = td.clone();
+                let tsmk = tsmk.clone();
+                let zst = zst_arc.clone();
+                let jsonl = jsonl_arc.clone();
+                let pq = pq_arc.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let has_range = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+                    let (status, body) = if method == "DELETE" {
+                        td.lock()
+                            .await
+                            .push(path.trim_start_matches("/b1/").to_string());
+                        ("204 No Content", Vec::new())
+                    } else if method == "GET" && query.contains("list-type=2") {
+                        if query.contains("prefix=zst%2F") {
+                            (
+                                "200 OK",
+                                format!(
+                                    "<ListBucketResult><Contents><Key>zst/a.csv.zst</Key><Size>{}</Size></Contents></ListBucketResult>",
+                                    zst.len()
+                                )
+                                .into_bytes(),
+                            )
+                        } else if query.contains("prefix=jsonl%2F") {
+                            (
+                                "200 OK",
+                                format!(
+                                    "<ListBucketResult><Contents><Key>jsonl/big.jsonl</Key><Size>{}</Size></Contents></ListBucketResult>",
+                                    jsonl.len()
+                                )
+                                .into_bytes(),
+                            )
+                        } else if query.contains("prefix=pq%2F") {
+                            (
+                                "200 OK",
+                                format!(
+                                    "<ListBucketResult><Contents><Key>pq/empty.parquet</Key><Size>{}</Size></Contents></ListBucketResult>",
+                                    pq.len()
+                                )
+                                .into_bytes(),
+                            )
+                        } else if query.contains("prefix=splits%2F") {
+                            (
+                                "200 OK",
+                                b"<ListBucketResult>\
+                                  <Contents><Key>splits/</Key><Size>0</Size></Contents>\
+                                  <Contents><Key>splits/_SUCCESS</Key><Size>0</Size></Contents>\
+                                  <Contents><Key>splits/.part.crc</Key><Size>16</Size></Contents>\
+                                  <Contents><Key>splits/empty.csv</Key><Size>0</Size></Contents>\
+                                  <Contents><Key>splits/real.csv</Key><Size>120</Size></Contents>\
+                                </ListBucketResult>"
+                                    .to_vec(),
+                            )
+                        } else if query.contains("prefix=trunc%2F") {
+                            if query.contains("max-keys=") {
+                                tsmk.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if query.contains("continuation-token=p2") {
+                                (
+                                    "200 OK",
+                                    b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>trunc/f2.csv</Key><Size>5</Size></Contents></ListBucketResult>".to_vec(),
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>p2</NextContinuationToken><Contents><Key>trunc/f1.csv</Key><Size>5</Size></Contents></ListBucketResult>".to_vec(),
+                                )
+                            }
+                        } else {
+                            // ping(): return only a directory marker with IsTruncated=true!
+                            plc.fetch_add(1, Ordering::Relaxed);
+                            (
+                                "200 OK",
+                                b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>more_markers</NextContinuationToken><Contents><Key>dir_only/</Key><Size>0</Size></Contents></ListBucketResult>".to_vec(),
+                            )
+                        }
+                    } else if path.ends_with("zst/a.csv.zst") {
+                        if has_range {
+                            zsr.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ("200 OK", zst.as_ref().clone())
+                    } else if path.ends_with("jsonl/big.jsonl") {
+                        if has_range {
+                            ("206 Partial Content", jsonl[..65_536].to_vec())
+                        } else {
+                            ("200 OK", jsonl.as_ref().clone())
+                        }
+                    } else if path.ends_with("pq/empty.parquet") {
+                        ("200 OK", pq.as_ref().clone())
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("bucket".into(), serde_json::json!("b1"));
+        extra.insert("path_style".into(), serde_json::json!(true));
+        let ds = DataSourceSpec {
+            id: 63,
+            name: "cos_os3489".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: "ak".into(),
+            password: "sk".into(),
+            database: "b1".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+
+        // OS-9: ping() makes EXACTLY ONE ListObjectsV2 call even when server returns only dir marker + IsTruncated=true
+        conn.ping().await.unwrap();
+        assert_eq!(ping_list_calls.load(Ordering::Relaxed), 1);
+
+        // OS-3: .zst object skips Range sampling and introspects cleanly
+        let zst_schema = conn
+            .introspect_schema(&ResourceId::new("b1", "zst/"))
+            .await
+            .unwrap();
+        assert_eq!(zst_saw_range.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            zst_schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["k", "v"]
+        );
+
+        // OS-3 + OS-8: JSONL with >64 KiB first line falls back to full download AND merges heterogeneous columns by name
+        let jsonl_schema = conn
+            .introspect_schema(&ResourceId::new("b1", "jsonl/"))
+            .await
+            .unwrap();
+        let mut jsonl_cols: Vec<&str> = jsonl_schema.columns.iter().map(|c| c.name.as_str()).collect();
+        jsonl_cols.sort_unstable();
+        assert_eq!(jsonl_cols, vec!["a", "b", "big", "id"]);
+        assert_eq!(jsonl_schema.column("a").unwrap().raw_column_type, "bigint");
+        assert_eq!(jsonl_schema.column("b").unwrap().raw_column_type, "boolean");
+
+        // OS-8: Empty (0-row) Parquet file still yields complete schema from SchemaDescriptor
+        let pq_schema = conn
+            .introspect_schema(&ResourceId::new("b1", "pq/"))
+            .await
+            .unwrap();
+        assert_eq!(
+            pq_schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["uid", "label"]
+        );
+        assert!(!pq_schema.column("uid").unwrap().nullable);
+
+        // OS-4: plan_splits filters out markers and 0-byte objects
+        let splits = conn
+            .plan_splits(&ResourceId::new("b1", "splits/"), None, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(splits.len(), 1);
+        let spec: ObjectStoreSplitSpec = serde_json::from_value(splits[0].spec.clone()).unwrap();
+        assert_eq!(spec.keys, vec!["splits/real.csv"]);
+
+        // OS-9: prepare_target truncate uses unlimited pagination (no max-keys cap) and deletes across pages
+        conn.prepare_target(&ResourceId::new("b1", "trunc"), true, None)
+            .await
+            .unwrap();
+        assert_eq!(trunc_saw_max_keys.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            *trunc_deleted.lock().await,
+            vec!["trunc/f1.csv".to_string(), "trunc/f2.csv".to_string()]
+        );
     }
 }

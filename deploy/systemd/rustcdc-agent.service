@@ -15,6 +15,7 @@ Environment="MALLOC_ARENA_MAX=2"
 ExecStart=/usr/local/bin/rustcdc agent
 Restart=always
 RestartSec=5
+TimeoutStopSec=150
 LimitNOFILE=65536
 
 [Install]

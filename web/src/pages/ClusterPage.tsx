@@ -31,9 +31,12 @@ import {
 } from "antd";
 import { api } from "../api/client";
 import { MetricsChart } from "../components/MetricsChart";
+import { useAuth } from "../context/AuthContext";
 import { useI18n } from "../i18n";
 
 export const ClusterPage: React.FC = () => {
+  const { hasSystemPerm } = useAuth();
+  const canManageCluster = hasSystemPerm("cluster:manage");
   const { t } = useI18n();
   const { message, modal } = AntdApp.useApp();
   const [groups, setGroups] = useState<any[]>([]);
@@ -107,7 +110,7 @@ export const ClusterPage: React.FC = () => {
             <Button icon={<ReloadOutlined />} onClick={load}>
               {t("common.refresh")}
             </Button>
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => setRgOpen(true)}>
+            <Button type="primary" icon={<PlusOutlined />} disabled={!canManageCluster} onClick={() => setRgOpen(true)}>
               {t("cluster.newRg")}
             </Button>
           </Space>
@@ -138,6 +141,7 @@ export const ClusterPage: React.FC = () => {
               render: (_: any, r: any) => (
                 <Popconfirm
                   title={t("cluster.deleteRgConfirm")}
+                  disabled={!canManageCluster || r.name === "default"}
                   onConfirm={async () => {
                     try {
                       await api.delete(`/api/v1/resource-groups/${r.id}`);
@@ -148,7 +152,12 @@ export const ClusterPage: React.FC = () => {
                     }
                   }}
                 >
-                  <Button size="small" danger icon={<DeleteOutlined />} disabled={r.name === "default"} />
+                  <Button
+                    size="small"
+                    danger
+                    icon={<DeleteOutlined />}
+                    disabled={!canManageCluster || r.name === "default"}
+                  />
                 </Popconfirm>
               ),
             },
@@ -162,6 +171,7 @@ export const ClusterPage: React.FC = () => {
           <Button
             type="primary"
             icon={<PlusOutlined />}
+            disabled={!canManageCluster}
             onClick={() => {
               nodeForm.resetFields();
               nodeForm.setFieldsValue({ resource_group_id: groups[0]?.id, max_slots: 24 });
@@ -319,10 +329,15 @@ export const ClusterPage: React.FC = () => {
                       size="small"
                       type="link"
                       style={{ padding: "0 4px" }}
+                      disabled={!canManageCluster}
                       onClick={async () => {
-                        await api.put(`/api/v1/nodes/${r.id}`, { status: "draining" });
-                        message.success(t("cluster.drainSuccess"));
-                        load();
+                        try {
+                          await api.put(`/api/v1/nodes/${r.id}`, { status: "draining" });
+                          message.success(t("cluster.drainSuccess"));
+                          load();
+                        } catch (e: any) {
+                          message.error(e?.message || "节点排水失败");
+                        }
                       }}
                     >
                       {t("cluster.drainBtn")}
@@ -332,10 +347,15 @@ export const ClusterPage: React.FC = () => {
                       size="small"
                       type="link"
                       style={{ padding: "0 4px" }}
+                      disabled={!canManageCluster}
                       onClick={async () => {
-                        await api.put(`/api/v1/nodes/${r.id}`, { status: "online" });
-                        message.success(t("cluster.resumeSuccess"));
-                        load();
+                        try {
+                          await api.put(`/api/v1/nodes/${r.id}`, { status: "online" });
+                          message.success(t("cluster.resumeSuccess"));
+                          load();
+                        } catch (e: any) {
+                          message.error(e?.message || "恢复节点失败");
+                        }
                       }}
                     >
                       {t("cluster.resumeBtn")}
@@ -349,21 +369,27 @@ export const ClusterPage: React.FC = () => {
                           key: "deploy",
                           icon: <CodeOutlined />,
                           label: t("cluster.deployScriptBtn"),
+                          disabled: !canManageCluster,
                           onClick: () => openDeployScript(r.id),
                         },
                         {
                           key: "rotate",
                           icon: <KeyOutlined />,
                           label: t("cluster.rotateModalTitle"),
+                          disabled: !canManageCluster,
                           onClick: () => {
                             modal.confirm({
                               title: t("cluster.rotateConfirm"),
                               onOk: async () => {
-                                const res = await api.post(`/api/v1/nodes/${r.id}/rotate-secret`);
-                                modal.info({
-                                  title: t("cluster.rotateModalTitle"),
-                                  content: <div className="code-block">{res.node_secret}</div>,
-                                });
+                                try {
+                                  const res = await api.post(`/api/v1/nodes/${r.id}/rotate-secret`);
+                                  modal.info({
+                                    title: t("cluster.rotateModalTitle"),
+                                    content: <div className="code-block">{res.node_secret}</div>,
+                                  });
+                                } catch (e: any) {
+                                  message.error(e?.message || "密钥轮换失败");
+                                }
                               },
                             });
                           },
@@ -374,6 +400,7 @@ export const ClusterPage: React.FC = () => {
                           icon: <DeleteOutlined />,
                           label: t("common.delete"),
                           danger: true,
+                          disabled: !canManageCluster,
                           onClick: () => {
                             modal.confirm({
                               title: t("cluster.deleteNodeConfirm"),
@@ -478,7 +505,12 @@ export const ClusterPage: React.FC = () => {
         open={rgOpen}
         onCancel={() => setRgOpen(false)}
         onOk={async () => {
-          const v = await rgForm.validateFields();
+          let v: any;
+          try {
+            v = await rgForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             await api.post("/api/v1/resource-groups", v);
             message.success(t("cluster.rgCreated"));
@@ -517,7 +549,12 @@ export const ClusterPage: React.FC = () => {
         open={nodeOpen}
         onCancel={() => setNodeOpen(false)}
         onOk={async () => {
-          const v = await nodeForm.validateFields();
+          let v: any;
+          try {
+            v = await nodeForm.validateFields();
+          } catch {
+            return;
+          }
           try {
             const res = await api.post("/api/v1/nodes", v);
             message.success(t("cluster.nodeRegistered"));

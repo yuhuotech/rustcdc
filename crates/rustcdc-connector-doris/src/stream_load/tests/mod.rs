@@ -45,6 +45,48 @@ fn parses_doris_2pc_responses() {
         classify_doris_retry("Label Already Exists", Some("CANCELED"), "Label [x] has already been used."),
         RetryAction::FreshLabel
     );
+
+    // D-2: Uncertain outcome errors MUST retry with SameLabel for Doris idempotency
+    for uncertain in [
+        "503 Service Unavailable",
+        "connection reset by peer",
+        "broken pipe while sending",
+        "request timed out",
+    ] {
+        assert_eq!(
+            classify_doris_retry("Fail", None, uncertain),
+            RetryAction::SameLabel,
+            "uncertain error should use SameLabel: {}",
+            uncertain
+        );
+    }
+    // Definite server rejections use FreshLabel
+    assert_eq!(
+        classify_doris_retry("Fail", None, "too many versions (-235)"),
+        RetryAction::FreshLabel
+    );
+    assert_eq!(
+        classify_doris_retry("Fail", None, "MEM_LIMIT_EXCEEDED"),
+        RetryAction::FreshLabel
+    );
+
+    // D-8: Non-2xx HTTP status must NEVER match substring success fallback
+    assert!(parse_2pc_response(
+        "502 proxy error body echoing \"status\":\"Success\"",
+        502,
+        12,
+        "commit",
+        true
+    )
+    .is_err());
+    assert!(parse_2pc_response(
+        "raw ok \"Status\":\"Success\"",
+        200,
+        12,
+        "commit",
+        true
+    )
+    .is_ok());
 }
 
 #[test]
@@ -363,6 +405,72 @@ fn label_and_host_pure_helpers_handle_boundaries_and_ipv6() {
 
     assert!(rewrite_be_url("/relative/path", "10.0.0.1", None).is_err());
     assert_eq!(redact_url_credentials("not a url"), "<invalid-url>");
+
+    // D-9: IPv6 redirect_host_override preserves original BE port for bare IPv6 and supports [ipv6]:port
+    assert_eq!(
+        rewrite_be_url(
+            "http://10.0.0.8:8040/api/db/t/_stream_load",
+            "10.0.0.3",
+            Some("2001:db8::8040"),
+        )
+        .unwrap(),
+        "http://[2001:db8::8040]:8040/api/db/t/_stream_load"
+    );
+    assert_eq!(
+        rewrite_be_url(
+            "http://10.0.0.8:8040/api/db/t/_stream_load",
+            "10.0.0.3",
+            Some("::1"),
+        )
+        .unwrap(),
+        "http://[::1]:8040/api/db/t/_stream_load"
+    );
+    assert_eq!(
+        rewrite_be_url(
+            "http://10.0.0.8:8040/api/db/t/_stream_load",
+            "10.0.0.3",
+            Some("[2001:db8::1]:9040"),
+        )
+        .unwrap(),
+        "http://[2001:db8::1]:9040/api/db/t/_stream_load"
+    );
+    assert_eq!(
+        rewrite_be_url(
+            "http://10.0.0.8:8040/api/db/t/_stream_load",
+            "10.0.0.3",
+            Some("[2001:db8::1]"),
+        )
+        .unwrap(),
+        "http://[2001:db8::1]:8040/api/db/t/_stream_load"
+    );
+
+    // D-10: Truncated sanitize/retry/probe labels append deterministic hash suffix so long labels never collide
+    let long_a = format!("{}_tail_A", "x".repeat(130));
+    let long_b = format!("{}_tail_B", "x".repeat(130));
+    let sa = sanitize_doris_label(&long_a);
+    let sb = sanitize_doris_label(&long_b);
+    assert_eq!(sa.len(), 128);
+    assert_eq!(sb.len(), 128);
+    assert_ne!(sa, sb);
+    assert_eq!(sa, sanitize_doris_label(&long_a));
+
+    let mid_a = format!("{}_1", "y".repeat(122));
+    let mid_b = format!("{}_2", "y".repeat(122));
+    let ra = build_retry_label(&mid_a, 1000);
+    let rb = build_retry_label(&mid_b, 1000);
+    assert_eq!(ra.len(), 128);
+    assert_eq!(rb.len(), 128);
+    assert!(ra.ends_with("_r1000"));
+    assert!(rb.ends_with("_r1000"));
+    assert_ne!(ra, rb);
+
+    let pa = build_probe_label(&mid_a);
+    let pb = build_probe_label(&mid_b);
+    assert_eq!(pa.len(), 128);
+    assert_eq!(pb.len(), 128);
+    assert!(pa.ends_with("_probe"));
+    assert!(pb.ends_with("_probe"));
+    assert_ne!(pa, pb);
 }
 
 #[test]
@@ -441,7 +549,7 @@ fn direct_probe_detection_and_deadline_and_cell_json_encoding() {
 
 #[test]
 fn omit_null_fields_skips_nulls_for_doris_defaults_and_guards_empty_duplicate_rows() {
-    let rows = vec![
+    let rows = [
         DorisBatchRow {
             columns: vec!["id".into(), "status".into(), "amt".into(), "remark".into()],
             values: vec![
@@ -493,7 +601,7 @@ fn omit_null_fields_skips_nulls_for_doris_defaults_and_guards_empty_duplicate_ro
     assert!(kobj0.contains_key("status") && kobj0["status"].is_null());
     assert!(kobj0.contains_key("amt") && kobj0["amt"].is_null());
 
-    let all_null = vec![DorisBatchRow {
+    let all_null = [DorisBatchRow {
         columns: vec!["a".into(), "b".into()],
         values: vec![CellValue::Null, CellValue::Null],
         op: DmlOp::Insert,
@@ -510,7 +618,7 @@ fn omit_null_fields_skips_nulls_for_doris_defaults_and_guards_empty_duplicate_ro
 
 #[test]
 fn json_scalars_preserve_source_semantics_distinct_from_sql_null() {
-    let rows = vec![DorisBatchRow {
+    let rows = [DorisBatchRow {
         columns: vec![
             "id".into(),
             "sql_null".into(),
@@ -584,7 +692,7 @@ fn json_scalars_preserve_source_semantics_distinct_from_sql_null() {
 fn binary_decimal_modes_and_csv_stream_load_encoding() {
     use rustcdc_protocol::{BinaryHandlingMode, DecimalHandlingMode};
 
-    let rows = vec![
+    let rows = [
         DorisBatchRow {
             columns: vec!["id".into(), "amt".into(), "raw".into(), "note".into()],
             values: vec![
@@ -622,7 +730,8 @@ fn binary_decimal_modes_and_csv_stream_load_encoding() {
     assert_eq!(parsed["amt"], serde_json::json!(123.45));
     assert_eq!(parsed["raw"], serde_json::json!("QUJD"));
 
-    // CSV mode with \x01 column separator, \x02 line delimiter, delete sign & delimiter sanitization
+    // D-4: CSV mode encloses embedded delimiters, quotes, backslashes, CR/LF, and literal `\N`
+    // while keeping SQL NULL (`CellValue::Null`) as unquoted `\N`.
     let col_sep = super::encoding::unescape_doris_delimiter("\\x01");
     let row_delim = super::encoding::unescape_doris_delimiter("\\x02");
     assert_eq!(col_sep, vec![0x01]);
@@ -640,6 +749,39 @@ fn binary_decimal_modes_and_csv_stream_load_encoding() {
         cols,
         vec!["id", "amt", "raw", "note", "__DORIS_DELETE_SIGN__"]
     );
-    let expected = b"1\x01123.45\x01QUJD\x01a b c\x010\x022\x01\\N\x013q0=\x01\\N\x011\x02";
+    let expected = b"1\x01123.45\x01QUJD\x01\"a\x01b\x02c\"\x010\x022\x01\\N\x013q0=\x01\\N\x011\x02";
     assert_eq!(csv_bytes, expected);
+
+    // Literal "\N" string vs SQL NULL + quotes/backslashes/newlines
+    let special_rows = [DorisBatchRow {
+        columns: vec!["null_col".into(), "lit_null".into(), "quoted".into()],
+        values: vec![
+            CellValue::Null,
+            CellValue::String("\\N".into()),
+            CellValue::String("say \"hi\"\\ok\n".into()),
+        ],
+        op: DmlOp::Insert,
+    }];
+    let special_refs: Vec<DorisBatchRowRef<'_>> =
+        special_rows.iter().map(DorisBatchRow::as_ref).collect();
+    let (special_csv, _) = DorisStreamLoader::encode_csv_lines_refs_with_modes(
+        &special_refs,
+        false,
+        b"\t",
+        b"\n",
+        BinaryHandlingMode::Hex,
+        DecimalHandlingMode::String,
+    )
+    .unwrap();
+    assert_eq!(
+        special_csv,
+        b"\\N\t\"\\\\N\"\t\"say \\\"hi\\\"\\\\ok\n\"\n"
+    );
+
+    // Delimiter header formatting preserves whitespace delimiters and hex-escapes control chars
+    assert_eq!(super::encoding::format_doris_delimiter_header("\t"), "\\x09");
+    assert_eq!(super::encoding::format_doris_delimiter_header("\n"), "\\x0a");
+    assert_eq!(super::encoding::format_doris_delimiter_header("\r"), "\\x0d");
+    assert_eq!(super::encoding::format_doris_delimiter_header(" "), " ");
+    assert_eq!(super::encoding::format_doris_delimiter_header("\\x01"), "\\x01");
 }

@@ -4,11 +4,12 @@
 //! Alibaba Cloud DTS (`dts`, 2020-01-01).
 //! Enforces a strict caller-provided read-only action allowlist before any HTTP call.
 
+use super::{read_response_body_limited, MAX_CLOUD_RESPONSE_BYTES};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -50,7 +51,27 @@ pub fn build_canonical_query_string(params: &[(String, String)]) -> String {
         .join("&")
 }
 
+/// Derives canonical lowercase HTTP `host` header value (strips default `:443`/`:80`,
+/// preserves non-default `:port`) using `reqwest::Url`.
+pub(crate) fn canonicalize_host_header(host: &str, scheme: &str) -> Result<String> {
+    let raw = host.trim();
+    if raw.is_empty() {
+        return Err(anyhow!("空的云端主机名"));
+    }
+    let parsed = reqwest::Url::parse(&format!("{}://{}", scheme, raw))
+        .map_err(|e| anyhow!("无效的云端主机名 '{}': {}", raw, e))?;
+    let h = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("无效的云端主机名 '{}'", raw))?
+        .to_ascii_lowercase();
+    Ok(match parsed.port() {
+        Some(p) => format!("{}:{}", h, p),
+        None => h,
+    })
+}
+
 /// Builds all signed HTTP headers for an Alibaba Cloud ACS3 GET request.
+#[allow(clippy::too_many_arguments)]
 pub fn build_acs3_signed_headers(
     host: &str,
     action: &str,
@@ -63,9 +84,11 @@ pub fn build_acs3_signed_headers(
     nonce: &str,
 ) -> Result<(BTreeMap<String, String>, String)> {
     let canonical_query = build_canonical_query_string(query_params);
+    let canonical_host = canonicalize_host_header(host, "https")
+        .unwrap_or_else(|_| host.trim().to_ascii_lowercase());
 
     let mut headers_to_sign: BTreeMap<String, String> = BTreeMap::new();
-    headers_to_sign.insert("host".to_string(), host.trim().to_string());
+    headers_to_sign.insert("host".to_string(), canonical_host);
     headers_to_sign.insert("x-acs-action".to_string(), action.trim().to_string());
     headers_to_sign.insert(
         "x-acs-content-sha256".to_string(),
@@ -113,23 +136,6 @@ pub fn build_acs3_signed_headers(
     Ok((final_headers, canonical_query))
 }
 
-/// Normalizes a custom endpoint override (strips optional `https://` / `http://` and trailing `/`).
-pub fn normalize_host(endpoint: Option<&str>, default_host: &str) -> (String, &'static str) {
-    let raw = endpoint.map(str::trim).filter(|s| !s.is_empty());
-    match raw {
-        Some(ep) => {
-            if let Some(rest) = ep.strip_prefix("http://") {
-                (rest.trim_end_matches('/').to_string(), "http")
-            } else if let Some(rest) = ep.strip_prefix("https://") {
-                (rest.trim_end_matches('/').to_string(), "https")
-            } else {
-                (ep.trim_end_matches('/').to_string(), "https")
-            }
-        }
-        None => (default_host.to_string(), "https"),
-    }
-}
-
 pub struct AliyunAcs3Client {
     http: reqwest::Client,
     host: String,
@@ -158,7 +164,9 @@ impl AliyunAcs3Client {
                 "请填写完整的阿里云 AccessKeyId 和 AccessKeySecret"
             ));
         }
+        let canonical_host = canonicalize_host_header(&host, scheme)?;
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -166,7 +174,7 @@ impl AliyunAcs3Client {
 
         Ok(Self {
             http,
-            host,
+            host: canonical_host,
             scheme,
             version: version.to_string(),
             access_key_id: ak.to_string(),
@@ -233,13 +241,28 @@ impl AliyunAcs3Client {
             .with_context(|| format!("调用阿里云接口 {} ({}) 网络失败", action, self.host))?;
 
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        let body_json: Value = serde_json::from_str(&body_text).unwrap_or_else(|_| {
-            json!({
-                "Code": format!("HTTP_{}", status.as_u16()),
-                "Message": body_text.chars().take(400).collect::<String>(),
-            })
-        });
+        let body_text = read_response_body_limited(resp, MAX_CLOUD_RESPONSE_BYTES)
+            .await
+            .with_context(|| format!("读取阿里云 {} 响应体失败", action))?;
+        let body_json: Value = match serde_json::from_str(&body_text) {
+            Ok(v) => v,
+            Err(parse_err) => {
+                let preview: String = body_text.chars().take(400).collect();
+                tracing::debug!(
+                    action = action,
+                    host = %self.host,
+                    status = status.as_u16(),
+                    parse_err = %parse_err,
+                    body_preview = %preview,
+                    "Aliyun ACS3 API returned non-JSON response"
+                );
+                return Err(anyhow!(
+                    "阿里云 {} 返回非 JSON 响应 (HTTP {})，请检查区域、Endpoint 配置或云端服务状态",
+                    action,
+                    status.as_u16()
+                ));
+            }
+        };
 
         let err_code = body_json
             .get("Code")
@@ -333,5 +356,114 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("安全拦截"));
+    }
+
+    #[test]
+    fn canonical_host_strips_default_port_and_lowercases_consistently() {
+        let (h1, _) = build_acs3_signed_headers(
+            "DataWorks.CN-Hangzhou.AliyunCS.com:443",
+            "ListProjects",
+            "2024-05-18",
+            "LTAI_TEST",
+            "SECRET_TEST",
+            None,
+            &[],
+            "2026-12-10T00:00:00Z",
+            "nonce1",
+        )
+        .unwrap();
+        let (h2, _) = build_acs3_signed_headers(
+            "dataworks.cn-hangzhou.aliyuncs.com",
+            "ListProjects",
+            "2024-05-18",
+            "LTAI_TEST",
+            "SECRET_TEST",
+            None,
+            &[],
+            "2026-12-10T00:00:00Z",
+            "nonce1",
+        )
+        .unwrap();
+        assert_eq!(h1.get("host").map(String::as_str), Some("dataworks.cn-hangzhou.aliyuncs.com"));
+        assert_eq!(h1.get("authorization"), h2.get("authorization"));
+
+        let (h3, _) = build_acs3_signed_headers(
+            "DataWorks.CN-Hangzhou.AliyunCS.com:8443",
+            "ListProjects",
+            "2024-05-18",
+            "LTAI_TEST",
+            "SECRET_TEST",
+            None,
+            &[],
+            "2026-12-10T00:00:00Z",
+            "nonce1",
+        )
+        .unwrap();
+        assert_eq!(
+            h3.get("host").map(String::as_str),
+            Some("dataworks.cn-hangzhou.aliyuncs.com:8443")
+        );
+    }
+
+    #[tokio::test]
+    async fn non_json_body_is_not_reflected_and_redirects_are_not_followed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("X-ACS-TestRedirect") || req.contains("RedirectTest") {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let secret_body = "<html><body>INTERNAL_SECRET_HTML_LEAK_TOKEN</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        secret_body.len(),
+                        secret_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = AliyunAcs3Client::new(
+            addr.to_string(),
+            "http",
+            "2020-01-01",
+            "LTAI_TEST",
+            "SECRET_TEST",
+            None,
+            &["DescribeDtsJobs", "RedirectTest"],
+        )
+        .unwrap();
+
+        let err1 = client
+            .call_readonly("DescribeDtsJobs", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("非 JSON 响应"), "got: {}", err1);
+        assert!(
+            !err1.contains("INTERNAL_SECRET_HTML_LEAK_TOKEN"),
+            "raw HTML leaked in error: {}",
+            err1
+        );
+
+        let err2 = client
+            .call_readonly("RedirectTest", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("HTTP 302"), "redirect should not be followed, got: {}", err2);
+
+        let _ = server.await;
     }
 }

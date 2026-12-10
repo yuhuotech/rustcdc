@@ -177,6 +177,7 @@ fn realtime_reconcile_pairs_build_metadata_target_where_for_merged_shards() {
         override_cfg: None,
         effective_field_mappings: vec![],
         row_filter: None,
+        last_ddl_pos: None,
     };
     let mut cfg: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
         "task_type": "whole_db",
@@ -1408,4 +1409,353 @@ fn startup_missing_columns_detection_and_per_table_field_mappings_work() {
     .unwrap_err();
     assert!(err.to_string().contains("FATAL_POLICY_ERROR"));
     assert!(err.to_string().contains("does_not_exist"));
+}
+
+#[test]
+fn eng_05_validate_table_recoverable_rejects_incomplete_snapshot() {
+    let mut t = TableCheckpointState {
+        source_db: "app".into(),
+        source_table: "orders".into(),
+        stage: TableStage::PausedError,
+        snapshot_low_watermark: Some(BinlogPosition {
+            file: "mysql-bin.000001".into(),
+            pos: 100,
+            gtid_set: None,
+        }),
+        ..Default::default()
+    };
+    let err1 = validate_table_recoverable(&t, "app", "orders").unwrap_err();
+    assert!(err1.to_string().contains(FATAL_POLICY_PREFIX));
+
+    t.snapshot_low_watermark = None;
+    t.total_chunks = 5;
+    t.completed_chunks = vec![0, 1, 2];
+    let err2 = validate_table_recoverable(&t, "app", "orders").unwrap_err();
+    assert!(err2.to_string().contains(FATAL_POLICY_PREFIX));
+
+    t.completed_chunks.clear();
+    t.total_chunks = 0;
+    assert!(validate_table_recoverable(&t, "app", "orders").is_ok());
+}
+
+#[tokio::test]
+async fn eng_07_doris_2pc_recovery_refuses_clear_if_sibling_committed_and_preserves_sentinel_source_keys() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Part 1: txn_0 expired ("not found") while sibling txn_1 rejects abort with "already visible"
+    // -> MUST NOT clear pending_2pc_txns; MUST set pending_2pc_committed_any = true and return Err!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for req_i in 0..3 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = match req_i {
+                0 => r#"{"status":"Fail","msg":"transaction 3001 not found"}"#,
+                1 => r#"{"status":"Fail","msg":"transaction 3002 is already visible"}"#,
+                _ => r#"{"status":"Success","msg":"OK"}"#,
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let doris_ds = DataSourceSpec {
+        id: 2,
+        name: "doris_mock".into(),
+        engine_type: EngineType::Doris,
+        protocol: Some("doris".into()),
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        http_port: Some(addr.port()),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let adv = EffectiveAdvancedParams::default();
+    let loader = DorisStreamLoader::new(doris_ds.clone(), &adv).unwrap();
+    let sql = DorisSqlClient::connect(&doris_ds, &adv).unwrap();
+    let sink = RealtimeSinkClient::Doris { loader, sql };
+    let dir = tempfile::tempdir().unwrap();
+    let wal = LocalCheckpointStore::new(dir.path().join("eng07.wal.json"));
+    let persist_lock = Arc::new(Mutex::new(()));
+
+    let mut cp = CheckpointState::new(701, 1);
+    cp.pending_2pc_committed_any = false;
+    cp.pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "t1".into(),
+        txn_id: 3001,
+        label: "lbl_1".into(),
+        source_key: Some("app.t1".into()),
+    });
+    cp.pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "t2".into(),
+        txn_id: 3002,
+        label: "lbl_2".into(),
+        source_key: Some("app.t2".into()),
+    });
+    let cp_arc = Arc::new(Mutex::new(cp));
+    let err = recover_pending_doris_2pc(701, &sink, &cp_arc, &persist_lock, &wal, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("refused clear-and-replay"),
+        "unexpected err: {}",
+        err
+    );
+    {
+        let guard = cp_arc.lock().await;
+        assert_eq!(guard.pending_2pc_txns.len(), 2);
+        assert!(guard.pending_2pc_committed_any);
+    }
+
+    // Part 2: sentinel entry (already committed pre-crash) + active entry -> BOTH source_keys get committed_pos!
+    let target_pos = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 888,
+        gtid_set: None,
+    };
+    let mut cp2 = CheckpointState::new(702, 1);
+    cp2.pending_2pc_committed_any = true;
+    cp2.pending_2pc_target_pos = Some(target_pos.clone());
+    cp2.tables.insert(
+        "app.t1".into(),
+        TableCheckpointState {
+            source_db: "app".into(),
+            source_table: "t1".into(),
+            stage: TableStage::Streaming,
+            ..Default::default()
+        },
+    );
+    cp2.tables.insert(
+        "app.t2".into(),
+        TableCheckpointState {
+            source_db: "app".into(),
+            source_table: "t2".into(),
+            stage: TableStage::Streaming,
+            ..Default::default()
+        },
+    );
+    cp2.pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "t1".into(),
+        txn_id: -1,
+        label: String::new(),
+        source_key: Some("app.t1".into()),
+    });
+    cp2.pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "t2".into(),
+        txn_id: 3003,
+        label: "lbl_3".into(),
+        source_key: Some("app.t2".into()),
+    });
+    let cp2_arc = Arc::new(Mutex::new(cp2));
+    recover_pending_doris_2pc(702, &sink, &cp2_arc, &persist_lock, &wal, None, None)
+        .await
+        .unwrap();
+    let g2 = cp2_arc.lock().await;
+    assert!(g2.pending_2pc_txns.is_empty());
+    assert_eq!(g2.tables["app.t1"].committed_pos.as_ref(), Some(&target_pos));
+    assert_eq!(g2.tables["app.t2"].committed_pos.as_ref(), Some(&target_pos));
+    let _ = srv.await;
+}
+
+#[test]
+fn eng_10_sync_effective_field_mappings_handles_rename_drop_and_add_column() {
+    let mut cfg: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+        "task_type": "whole_db",
+        "source": { "engine_type": "mysql", "data_source_id": 1, "scope_mode": "selected_tables" },
+        "target": { "engine_type": "doris", "data_source_id": 2 },
+        "runtime": {
+            "ddl_policy": {
+                "add_column": "auto_apply",
+                "drop_column": "auto_apply",
+                "rename_column": "auto_apply"
+            }
+        }
+    }))
+    .unwrap();
+    cfg.target.case_strategy = CaseStrategy::Lower;
+    let src_schema = TableSchema {
+        database: "app".into(),
+        table: "orders".into(),
+        columns: vec![
+            rustcdc_schema::ColumnSchema::from_raw_type("id", "bigint"),
+            rustcdc_schema::ColumnSchema::from_raw_type("old_name", "varchar(64)"),
+            rustcdc_schema::ColumnSchema::from_raw_type("to_drop", "int"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let mut meta = TableRuntimeMeta {
+        source_db: "app".into(),
+        source_table: "orders".into(),
+        target_db: "dw".into(),
+        target_table: "orders".into(),
+        source_schema: src_schema.clone(),
+        target_schema: src_schema,
+        target_is_unique: true,
+        override_cfg: None,
+        effective_field_mappings: vec![
+            FieldMappingItem {
+                source_column: Some("id".into()),
+                source_type: None,
+                target_column: "id".into(),
+                target_type: None,
+                constant_expr: None,
+                transform: None,
+            },
+            FieldMappingItem {
+                source_column: Some("old_name".into()),
+                source_type: None,
+                target_column: "old_name".into(),
+                target_type: None,
+                constant_expr: None,
+                transform: None,
+            },
+            FieldMappingItem {
+                source_column: Some("to_drop".into()),
+                source_type: None,
+                target_column: "to_drop".into(),
+                target_type: None,
+                constant_expr: None,
+                transform: None,
+            },
+        ],
+        row_filter: None,
+        last_ddl_pos: None,
+    };
+
+    let sql = "ALTER TABLE `app`.`orders` RENAME COLUMN `old_name` TO `new_name`, DROP COLUMN `to_drop`, ADD COLUMN `extra_col` VARCHAR(32)";
+    let prev = meta.source_schema.columns.clone();
+    assert!(evolve_source_schema_from_mysql_ddl(&mut meta.source_schema, sql, "app"));
+    sync_effective_field_mappings_after_ddl(&mut meta, &prev, sql, "app", &cfg);
+
+    let pairs: Vec<(Option<&str>, &str)> = meta
+        .effective_field_mappings
+        .iter()
+        .map(|m| (m.source_column.as_deref(), m.target_column.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (Some("id"), "id"),
+            (Some("new_name"), "new_name"),
+            (Some("extra_col"), "extra_col"),
+        ]
+    );
+}
+
+#[test]
+fn eng_11_eng_17_eng_21_eng_22_eng_23_realtime_helpers() {
+    // ENG-11: UNIQUE_MOR column count excludes injected system metadata columns
+    let sys_meta = rustcdc_protocol::SystemMetadataConfig {
+        enabled: true,
+        include_processing_time: true,
+        processing_time_column: String::new(), // blank falls back to processing_time_wedata_di
+        include_op_type: true,
+        include_event_time: true,
+        include_source_db: true,
+        include_source_table: true,
+        include_source_ds_id: true,
+    };
+    let cols = vec![
+        "id".into(),
+        "name".into(),
+        "processing_time_wedata_di".into(),
+        "__op_type__".into(),
+        "__event_time__".into(),
+        "__src_db__".into(),
+        "__src_table__".into(),
+        "__src_ds_id__".into(),
+    ];
+    assert_eq!(
+        count_business_columns_excluding_sys_meta(&cols, &sys_meta, CaseStrategy::KeepSource),
+        2
+    );
+
+    // ENG-17: Doris watermark MAX query respects extra_where
+    assert_eq!(
+        build_doris_max_watermark_sql("dw", "orders", "updated_at", Some("tenant_id = 7")),
+        "SELECT CAST(MAX(`updated_at`) AS STRING) FROM `dw`.`orders` WHERE (tenant_id = 7)"
+    );
+    assert_eq!(
+        build_doris_max_watermark_sql("dw", "orders", "updated_at", Some("   ")),
+        "SELECT CAST(MAX(`updated_at`) AS STRING) FROM `dw`.`orders`"
+    );
+
+    // ENG-21: compute_safe_global_binlog_pos scans ALL watermarks deterministically
+    let cand = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 500,
+        gtid_set: Some("u1:1-10,u2:1-5".into()),
+    };
+    let mut wms = HashMap::new();
+    // "a" is incomparable with candidate (carries extra u3), while "z" is strictly earlier than BOTH!
+    wms.insert(
+        "a_table".into(),
+        BinlogPosition {
+            file: "mysql-bin.000008".into(),
+            pos: 100,
+            gtid_set: Some("u1:1-8,u3:1-1".into()),
+        },
+    );
+    wms.insert(
+        "z_table".into(),
+        BinlogPosition {
+            file: "mysql-bin.000002".into(),
+            pos: 50,
+            gtid_set: Some("u1:1-2".into()),
+        },
+    );
+    let safe = compute_safe_global_binlog_pos(&cand, &wms);
+    assert_eq!(safe.gtid_set.as_deref(), Some("u1:1-2"));
+
+    // ENG-22: SharedMetrics::with_rate_limit supports simultaneous rows/s and MB/s
+    let adv = EffectiveAdvancedParams {
+        rate_limit_rows_per_sec: Some(1000),
+        rate_limit_mb_per_sec: Some(2.5),
+        ..Default::default()
+    };
+    let metrics = SharedMetrics::new(5000).with_rate_limit(&adv);
+    assert!(metrics.rate_limiter.is_some());
+
+    // ENG-23: remap_synthetic_row restores column names from source_schema
+    let src_schema = TableSchema {
+        database: "app".into(),
+        table: "orders".into(),
+        columns: vec![
+            rustcdc_schema::ColumnSchema::from_raw_type("order_id", "bigint"),
+            rustcdc_schema::ColumnSchema::from_raw_type("amount", "decimal(10,2)"),
+        ],
+        primary_keys: vec!["order_id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let synthetic = RowRecord {
+        columns: vec!["col_0".into(), "col_1".into()],
+        values: vec![
+            rustcdc_protocol::CellValue::Int(42),
+            rustcdc_protocol::CellValue::String("99.50".into()),
+        ],
+    };
+    let remapped = remap_synthetic_row(synthetic, &src_schema);
+    assert_eq!(remapped.columns, vec!["order_id", "amount"]);
 }

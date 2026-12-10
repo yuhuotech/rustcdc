@@ -88,7 +88,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    rt.block_on(async move {
+    let exit_code: Result<i32> = rt.block_on(async move {
         match cli.command {
             Commands::Manager {
                 api_url,
@@ -106,15 +106,10 @@ fn main() -> Result<()> {
                     wal_dir,
                     heartbeat_interval_secs: heartbeat_secs,
                 })
-                .await
+                .await?;
+                Ok(0)
             }
-            Commands::Worker => {
-                let code = worker::run_worker_from_stdin().await?;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-                Ok(())
-            }
+            Commands::Worker => worker::run_worker_from_stdin().await,
             Commands::Check {
                 api_url,
                 node_key,
@@ -128,7 +123,7 @@ fn main() -> Result<()> {
                     resp.server_time,
                     resp.lease_ttl_secs
                 );
-                Ok(())
+                Ok(0)
             }
             Commands::Maintenance {
                 api_url,
@@ -155,8 +150,14 @@ fn main() -> Result<()> {
                     resp.maintenance_until.as_deref().unwrap_or("-"),
                     resp.active_workers.unwrap_or(0)
                 );
-                Ok(())
+                Ok(0)
             }
         }
-    })
+    });
+    drop(rt);
+    let code = exit_code?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }

@@ -211,6 +211,37 @@ where
     deliver_with_position_guard(position, rollback_pos, next_pos, action.message, on_message).await
 }
 
+/// Resolves whether the actual MySQL dump stream will run in GTID mode (`COM_BINLOG_DUMP_GTID`)
+/// along with its parsed `Sid` list. Falling back to File+Pos dump when `gtid_set` is empty must
+/// return `stream_uses_gtid = false` so `BinlogTxAccumulator` never corrupts `position.gtid_set`
+/// into a single-GNO set.
+pub(crate) fn resolve_stream_gtid_sids(
+    use_gtid: bool,
+    gtid_set: Option<&str>,
+) -> Result<(bool, Vec<mysql_async::Sid<'static>>)> {
+    if !use_gtid {
+        return Ok((false, Vec::new()));
+    }
+    let sids = match gtid_set {
+        Some(gtid_str) if !gtid_str.trim().is_empty() => parse_gtid_set_to_sids(gtid_str)?,
+        _ => Vec::new(),
+    };
+    let stream_uses_gtid = !sids.is_empty();
+    Ok((stream_uses_gtid, sids))
+}
+
+/// Returns true iff a binlog Heartbeat / HeartbeatV2 event may safely advance the live file offset.
+/// Must never advance while inside a transaction OR after a `GtidEvent` whose `BEGIN`/`RowsEvent`
+/// has not yet arrived (`pending_gtid.is_some()`).
+pub(crate) fn should_advance_pos_on_heartbeat(
+    in_tx: bool,
+    pending_gtid: Option<&(String, u64)>,
+    next_log_pos: u64,
+    current_pos: u64,
+) -> bool {
+    !in_tx && pending_gtid.is_none() && next_log_pos > current_pos
+}
+
 /// Pure-Rust streaming MySQL Binlog CDC consumer supporting both GTID and File+Position resumption.
 pub struct MysqlBinlogConsumer {
     ds: DataSourceSpec,
@@ -510,12 +541,10 @@ impl MysqlBinlogConsumer {
 
         let filename_bytes = self.position.file.as_bytes().to_vec();
         let mut req = BinlogStreamRequest::new(self.server_id);
+        let (stream_uses_gtid, sids) =
+            resolve_stream_gtid_sids(self.use_gtid, self.position.gtid_set.as_deref())?;
         if self.use_gtid {
-            let sids = match self.position.gtid_set.as_deref() {
-                Some(gtid_str) if !gtid_str.trim().is_empty() => parse_gtid_set_to_sids(gtid_str)?,
-                _ => Vec::new(),
-            };
-            if !sids.is_empty() {
+            if stream_uses_gtid {
                 info!(
                     "Starting MySQL Binlog GTID stream (server_id={}, sids={})",
                     self.server_id,
@@ -545,7 +574,7 @@ impl MysqlBinlogConsumer {
             .context("Failed to open MySQL binlog dump stream")?;
 
         let read_timeout = Duration::from_millis(self.heartbeat_interval_ms.saturating_mul(3).max(30_000));
-        let mut tx_acc = BinlogTxAccumulator::new_with_gtid(self.use_gtid)
+        let mut tx_acc = BinlogTxAccumulator::new_with_gtid(stream_uses_gtid)
             .with_max_tx_buffer_bytes(self.max_tx_buffer_bytes)
             .with_spill_config(self.tx_spill_dir.clone(), self.tx_spill_threshold_bytes)
             .with_streaming_large_tx(self.streaming_large_tx);
@@ -621,7 +650,12 @@ impl MysqlBinlogConsumer {
                     let prev_position = self.position.clone();
                     let rollback_pos = tx_acc.safe_checkpoint_position(&prev_position);
                     let mut next_position = prev_position;
-                    if !tx_acc.in_tx && next_log_pos > next_position.pos {
+                    if should_advance_pos_on_heartbeat(
+                        tx_acc.in_tx,
+                        tx_acc.pending_gtid.as_ref(),
+                        next_log_pos,
+                        next_position.pos,
+                    ) {
                         next_position.pos = next_log_pos;
                     }
                     let emit_pos = tx_acc.safe_checkpoint_position(&next_position);
@@ -1009,7 +1043,12 @@ impl MysqlBinlogConsumer {
                     let prev_position = self.position.clone();
                     let rollback_pos = tx_acc.safe_checkpoint_position(&prev_position);
                     let mut next_position = prev_position;
-                    if !tx_acc.in_tx && next_log_pos > next_position.pos {
+                    if should_advance_pos_on_heartbeat(
+                        tx_acc.in_tx,
+                        tx_acc.pending_gtid.as_ref(),
+                        next_log_pos,
+                        next_position.pos,
+                    ) {
                         next_position.pos = next_log_pos;
                     }
                     let emit_pos = tx_acc.safe_checkpoint_position(&next_position);

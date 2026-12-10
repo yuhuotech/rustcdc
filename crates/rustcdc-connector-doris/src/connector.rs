@@ -181,7 +181,7 @@ impl BatchSource for DorisConnector {
                 columns,
                 where_clause.as_deref(),
                 batch_size,
-                |batch| on_batch(batch),
+                &mut *on_batch,
             )
             .await
     }
@@ -401,11 +401,11 @@ impl BatchSink for DorisConnector {
             return Err(err);
         }
 
-        for (txn_id, commit_label) in &pending_2pc {
-            if *txn_id > 0 {
+        for (idx, (txn_id, commit_label)) in pending_2pc.iter().enumerate() {
+            let commit_res = if *txn_id > 0 {
                 self.loader
                     .finish_2pc(&resource.namespace, *txn_id, true)
-                    .await?;
+                    .await
             } else {
                 // G-02 / CONN-P1-2: PRECOMMITTED with txn_id == 0 commits via table-scoped
                 // `/api/{db}/{table}/_stream_load_2pc` label header.
@@ -422,7 +422,44 @@ impl BatchSink for DorisConnector {
                             "Doris 2PC commit by label failed after PRECOMMITTED with txn_id=0 (db={}, table={}, label={})",
                             resource.namespace, resource.name, commit_label
                         )
-                    })?;
+                    })
+            };
+            if let Err(err) = commit_res {
+                // D-3: Best-effort abort all remaining un-attempted 2PC transactions so they are
+                // not leaked in PRECOMMITTED state, and explicitly report partial-commit state.
+                let mut aborted_remaining = 0usize;
+                for (rem_txn_id, rem_label) in &pending_2pc[(idx + 1)..] {
+                    let abort_res = if *rem_txn_id > 0 {
+                        self.loader
+                            .finish_2pc(&resource.namespace, *rem_txn_id, false)
+                            .await
+                    } else {
+                        self.loader
+                            .finish_2pc_by_label_for_table(
+                                &resource.namespace,
+                                &resource.name,
+                                rem_label,
+                                false,
+                            )
+                            .await
+                    };
+                    if abort_res.is_ok() {
+                        aborted_remaining += 1;
+                    }
+                }
+                let remaining_total = pending_2pc.len().saturating_sub(idx + 1);
+                return Err(err.context(format!(
+                    "Doris 2PC partial-commit failure on {}.{} (committed={}/{}, failed_group={}, failed_txn_id={}, failed_label={}, aborted_remaining={}/{})",
+                    resource.namespace,
+                    resource.name,
+                    idx,
+                    pending_2pc.len(),
+                    idx,
+                    txn_id,
+                    commit_label,
+                    aborted_remaining,
+                    remaining_total
+                )));
             }
         }
         Ok(SinkWriteOutcome {
@@ -1118,5 +1155,162 @@ mod tests {
         assert_eq!(log[3].1, "commit");
         assert_eq!(log[4].0, "/api/ods/t1/_stream_load_2pc");
         assert_eq!(log[4].1, "commit");
+    }
+
+    #[tokio::test]
+    async fn doris_connector_2pc_aborts_remaining_groups_and_reports_partial_commit_on_mid_commit_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            // 0: empty probe -> 200 ok (direct_mode=true)
+            // 1: group 0 precommit -> TxnId=301
+            // 2: group 1 precommit -> TxnId=302
+            // 3: group 2 precommit -> TxnId=303
+            // 4: commit 301 -> Success
+            // 5: commit 302 -> non-retryable Fail
+            // 6: abort 303 -> Success (best-effort cleanup of remaining un-attempted group!)
+            let mut log: Vec<(String, String, String)> = Vec::new();
+            for req_idx in 0..7 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(buf.len());
+                let hdr_str = String::from_utf8_lossy(&buf[..he]);
+                let path = hdr_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let mut txn_op = String::new();
+                let mut txn_id = String::new();
+                for line in hdr_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("txn_operation") {
+                            txn_op = v.trim().to_string();
+                        } else if k.eq_ignore_ascii_case("txn_id") {
+                            txn_id = v.trim().to_string();
+                        }
+                    }
+                }
+                log.push((path, txn_op, txn_id));
+                let json = match req_idx {
+                    0 => r#"{"Status":"Success","Label":"p","NumberLoadedRows":0}"#,
+                    1 => r#"{"TxnId":301,"Status":"Success","Label":"g0","NumberLoadedRows":1}"#,
+                    2 => r#"{"TxnId":302,"Status":"Success","Label":"g1","NumberLoadedRows":1}"#,
+                    3 => r#"{"TxnId":303,"Status":"Success","Label":"g2","NumberLoadedRows":1}"#,
+                    4 => r#"{"status":"Success","msg":"commit ok"}"#,
+                    5 => r#"{"status":"Fail","msg":"transaction [302] aborted by coordinator"}"#,
+                    _ => r#"{"status":"Success","msg":"abort ok"}"#,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+            log
+        });
+
+        let ds = DataSourceSpec {
+            id: 1,
+            name: "mock-doris-2pc-partial-commit".into(),
+            engine_type: EngineType::Doris,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port: 9030,
+            http_port: Some(port),
+            database: "ods".into(),
+            username: "root".into(),
+            password: "".into(),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let mut adv = EffectiveAdvancedParams::default();
+        adv.doris_stream_load_props
+            .insert("two_phase_commit".into(), "true".into());
+        let conn = DorisConnector::new(&ds, &adv).unwrap();
+
+        // 3 distinct column sets -> 3 split Stream Load groups -> 3 2PC txns
+        let events = vec![
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["id".into()],
+                    values: vec![rustcdc_protocol::CellValue::Int(1)],
+                },
+            ),
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["id".into(), "a".into()],
+                    values: vec![
+                        rustcdc_protocol::CellValue::Int(2),
+                        rustcdc_protocol::CellValue::Int(10),
+                    ],
+                },
+            ),
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["id".into(), "b".into()],
+                    values: vec![
+                        rustcdc_protocol::CellValue::Int(3),
+                        rustcdc_protocol::CellValue::Int(20),
+                    ],
+                },
+            ),
+        ];
+        let err = conn
+            .write_batch(&ResourceId::new("ods", "t1"), &events, WriteMode::Upsert, None, false)
+            .await
+            .unwrap_err();
+        let err_msg = format!("{:#}", err);
+        assert!(err_msg.contains("partial-commit"), "err={}", err_msg);
+        assert!(err_msg.contains("committed=1/3"), "err={}", err_msg);
+        assert!(err_msg.contains("aborted_remaining=1/1"), "err={}", err_msg);
+
+        let log = server.await.unwrap();
+        assert_eq!(log.len(), 7);
+        assert_eq!(log[4].1, "commit");
+        assert_eq!(log[4].2, "301");
+        assert_eq!(log[5].1, "commit");
+        assert_eq!(log[5].2, "302");
+        // Remaining group 2 (303) MUST be aborted!
+        assert_eq!(log[6].1, "abort");
+        assert_eq!(log[6].2, "303");
     }
 }

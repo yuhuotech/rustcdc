@@ -98,7 +98,7 @@ pub fn build_pg_safe_using_alter_sql(ddl: &str) -> Option<String> {
     static RE_PG_ALTER_TYPE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE_PG_ALTER_TYPE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?is)^(ALTER\s+TABLE\s+.+?\s+ALTER\s+COLUMN\s+("[^"]+"|[A-Za-z0-9_$]+)\s+TYPE\s+(.+))$"#,
+            r#"(?is)^(ALTER\s+TABLE\s+.+?\s+ALTER\s+COLUMN\s+("(?:[^"]|"")+"|[A-Za-z0-9_$]+)\s+TYPE\s+(.+))$"#,
         )
         .expect("valid pg alter type regex")
     });
@@ -113,7 +113,7 @@ pub fn build_pg_safe_using_alter_sql(ddl: &str) -> Option<String> {
             col = col_ident,
             ty = target_type
         ),
-        "numeric" | "decimal" | "real" | "float4" | "double" | "float8" => format!(
+        "numeric" | "decimal" | "real" | "float4" | "double" | "double precision" | "float8" => format!(
             "CASE WHEN btrim({col}::text) ~ '^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$' THEN btrim({col}::text)::{ty} ELSE NULL END",
             col = col_ident,
             ty = target_type
@@ -127,12 +127,20 @@ pub fn build_pg_safe_using_alter_sql(ddl: &str) -> Option<String> {
             col = col_ident,
             ty = target_type
         ),
-        "timestamp" | "timestamptz" => format!(
+        "timestamp"
+        | "timestamptz"
+        | "timestamp with time zone"
+        | "timestamp without time zone" => format!(
             "CASE WHEN btrim({col}::text) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' THEN btrim({col}::text)::{ty} ELSE NULL END",
             col = col_ident,
             ty = target_type
         ),
-        "json" | "jsonb" => format!(
+        "json" => format!(
+            "CASE WHEN left(btrim({col}::text), 1) IN ('{{','[') THEN btrim({col}::text)::{ty} ELSE to_json({col}::text) END",
+            col = col_ident,
+            ty = target_type
+        ),
+        "jsonb" => format!(
             "CASE WHEN left(btrim({col}::text), 1) IN ('{{','[') THEN btrim({col}::text)::{ty} ELSE to_jsonb({col}::text) END",
             col = col_ident,
             ty = target_type

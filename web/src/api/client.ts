@@ -43,11 +43,21 @@ export class ApiError extends Error {
   }
 }
 
+let onUnauthorizedCallback: (() => void) | null = null;
+
+export function setOnUnauthorized(cb: (() => void) | null) {
+  onUnauthorizedCallback = cb;
+}
+
 let refreshPromise: Promise<string | null> | null = null;
 
-async function tryRefreshAccessToken(): Promise<string | null> {
+export async function tryRefreshAccessToken(): Promise<string | null> {
   const rt = getRefreshToken();
-  if (!rt) return null;
+  if (!rt) {
+    clearTokens();
+    onUnauthorizedCallback?.();
+    return null;
+  }
   if (!refreshPromise) {
     refreshPromise = (async () => {
       try {
@@ -56,15 +66,17 @@ async function tryRefreshAccessToken(): Promise<string | null> {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ refresh_token: rt }),
         });
-        if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
           clearTokens();
+          onUnauthorizedCallback?.();
+          return null;
+        }
+        if (!resp.ok) {
           return null;
         }
         const data = await resp.json();
         saveTokens(data.access_token, data.refresh_token);
         return data.access_token as string;
-      } catch {
-        return null;
       } finally {
         refreshPromise = null;
       }
@@ -91,14 +103,19 @@ export async function apiFetch<T = any>(
   }
 
   const resp = await fetch(path, { ...options, headers });
-  if (resp.status === 401 && retryOn401 && !path.includes("/auth/login")) {
+  if (
+    resp.status === 401 &&
+    retryOn401 &&
+    !path.includes("/auth/login") &&
+    !path.includes("/auth/logout") &&
+    !path.includes("/auth/refresh")
+  ) {
     const nextToken = await tryRefreshAccessToken();
     if (nextToken) {
       headers.set("Authorization", `Bearer ${nextToken}`);
       const retryResp = await fetch(path, { ...options, headers });
       return parseResponse<T>(retryResp);
     }
-    clearTokens();
   }
   return parseResponse<T>(resp);
 }

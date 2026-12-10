@@ -1,20 +1,29 @@
 use crate::api::middleware::{extract_client_ip, require_system_perm};
-use crate::crypto::{CryptoService, REDACTED_MASK};
+use crate::crypto::{constant_time_str_eq, CryptoService, REDACTED_MASK};
 use crate::db::{iso_after_secs, now_iso};
 use crate::domain::rbac::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::services::audit::record_audit;
+use crate::services::http_guard::{
+    shared_http_client, validate_outbound_url, validate_url_syntax_and_literal_host,
+};
 use crate::AppState;
 use axum::{
     extract::{Path, Query, State},
-    http::HeaderMap,
-    response::Redirect,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use serde::Deserialize;
+use jsonwebtoken::{jwk::JwkSet, Algorithm, DecodingKey, Validation};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+const SSO_BIND_COOKIE: &str = "rustcdc_sso_bind";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -123,6 +132,20 @@ async fn admin_create_sso_provider(
     {
         return Err(ApiError::bad_request("请填写 OIDC Issuer URL 或手动指定 Authorization URL"));
     }
+    for u in [
+        body.issuer_url.as_deref(),
+        body.auth_url.as_deref(),
+        body.token_url.as_deref(),
+        body.userinfo_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    {
+        validate_url_syntax_and_literal_host(u)
+            .map_err(|e| ApiError::bad_request(format!("无效的 SSO URL: {}", e)))?;
+    }
     let sec_enc = state
         .crypto
         .encrypt_secret(body.client_secret.as_deref().unwrap_or(""))?;
@@ -186,6 +209,20 @@ async fn admin_update_sso_provider(
         .fetch_optional("SELECT * FROM sso_providers WHERE id = ?", vec![id.into()])
         .await?
         .ok_or_else(|| ApiError::not_found("SSO 提供商不存在"))?;
+    for u in [
+        body.issuer_url.as_deref(),
+        body.auth_url.as_deref(),
+        body.token_url.as_deref(),
+        body.userinfo_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    {
+        validate_url_syntax_and_literal_host(u)
+            .map_err(|e| ApiError::bad_request(format!("无效的 SSO URL: {}", e)))?;
+    }
     let sec_enc = match body.client_secret.as_deref() {
         None | Some(REDACTED_MASK) => existing.get_str("client_secret_encrypted")?,
         Some(new_sec) => state.crypto.encrypt_secret(new_sec)?,
@@ -235,28 +272,45 @@ async fn admin_delete_sso_provider(
     Ok(Json(json!({ "ok": true })))
 }
 
+struct OidcEndpoints {
+    auth_ep: String,
+    token_ep: String,
+    userinfo_ep: Option<String>,
+    jwks_uri: Option<String>,
+    issuer: Option<String>,
+}
+
 async fn resolve_oidc_endpoints(
     issuer_url: Option<&str>,
     auth_url: Option<&str>,
     token_url: Option<&str>,
     userinfo_url: Option<&str>,
-) -> ApiResult<(String, String, Option<String>)> {
+    need_jwks: bool,
+) -> ApiResult<OidcEndpoints> {
     let mut a = auth_url.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let mut t = token_url.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let mut u = userinfo_url.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let mut jwks: Option<String> = None;
+    let mut issuer = issuer_url.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
 
-    if a.is_none() || t.is_none() {
-        if let Some(iss) = issuer_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if a.is_none() || t.is_none() || (need_jwks && issuer.is_some()) {
+        if let Some(ref iss) = issuer.clone() {
             let disc_url = format!("{}/.well-known/openid-configuration", iss.trim_end_matches('/'));
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            let resp = client
-                .get(&disc_url)
+            let validated_disc = validate_outbound_url(&disc_url)
+                .await
+                .map_err(|e| ApiError::bad_request(format!("OIDC Discovery URL 非法: {}", e)))?;
+            let resp = shared_http_client()
+                .get(validated_disc)
+                .timeout(Duration::from_secs(10))
                 .send()
                 .await
                 .map_err(|e| ApiError::bad_request(format!("OIDC Discovery 请求失败: {}", e)))?;
+            if !resp.status().is_success() {
+                return Err(ApiError::bad_request(format!(
+                    "OIDC Discovery 返回 HTTP {}",
+                    resp.status()
+                )));
+            }
             let doc: Value = resp
                 .json()
                 .await
@@ -270,12 +324,60 @@ async fn resolve_oidc_endpoints(
             if u.is_none() {
                 u = doc.get("userinfo_endpoint").and_then(|v| v.as_str()).map(String::from);
             }
+            if let Some(j) = doc.get("jwks_uri").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                jwks = Some(j.trim().to_string());
+            }
+            if let Some(doc_iss) = doc.get("issuer").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                if doc_iss.trim().trim_end_matches('/') != iss.trim_end_matches('/') {
+                    return Err(ApiError::bad_request(
+                        "OIDC Discovery 返回的 issuer 与配置的 issuer_url 不一致",
+                    ));
+                }
+                issuer = Some(doc_iss.trim().to_string());
+            }
         }
     }
 
     let auth_ep = a.ok_or_else(|| ApiError::bad_request("缺少 OIDC authorization_endpoint"))?;
     let token_ep = t.ok_or_else(|| ApiError::bad_request("缺少 OIDC token_endpoint"))?;
-    Ok((auth_ep, token_ep, u))
+    Ok(OidcEndpoints {
+        auth_ep,
+        token_ep,
+        userinfo_ep: u,
+        jwks_uri: jwks,
+        issuer,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SsoStateMeta {
+    #[serde(default = "default_redirect_root")]
+    r: String,
+    #[serde(default)]
+    n: Option<String>,
+    #[serde(default)]
+    v: Option<String>,
+    #[serde(default)]
+    c: Option<String>,
+}
+
+fn default_redirect_root() -> String {
+    "/".to_string()
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for raw_val in headers.get_all(header::COOKIE) {
+        if let Ok(s) = raw_val.to_str() {
+            for part in s.split(';') {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    if k.trim() == name {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn url_encode_simple(s: &str) -> String {
@@ -294,7 +396,7 @@ fn url_encode_simple(s: &str) -> String {
 async fn sso_authorize(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> ApiResult<Redirect> {
+) -> ApiResult<Response> {
     let prov = state
         .db
         .fetch_optional(
@@ -304,15 +406,33 @@ async fn sso_authorize(
         .await?
         .ok_or_else(|| ApiError::not_found("SSO 提供商不存在或已停用"))?;
 
-    let (auth_ep, _, _) = resolve_oidc_endpoints(
+    let eps = resolve_oidc_endpoints(
         prov.get_opt_str("issuer_url")?.as_deref(),
         prov.get_opt_str("auth_url")?.as_deref(),
         prov.get_opt_str("token_url")?.as_deref(),
         prov.get_opt_str("userinfo_url")?.as_deref(),
+        false,
     )
     .await?;
 
+    validate_url_syntax_and_literal_host(&eps.auth_ep)
+        .map_err(|e| ApiError::bad_request(format!("无效的 authorization_endpoint: {}", e)))?;
+
     let state_tok = CryptoService::generate_random_token("sso_", 24);
+    let nonce = CryptoService::generate_random_token("", 12);
+    let cookie_bind = CryptoService::generate_random_token("", 12);
+    let mut verifier_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut verifier_bytes);
+    let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+    let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+
+    let state_meta = serde_json::to_string(&SsoStateMeta {
+        r: "/".to_string(),
+        n: Some(nonce.clone()),
+        v: Some(code_verifier),
+        c: Some(cookie_bind.clone()),
+    })?;
+
     let now = now_iso();
     let exp = iso_after_secs(600);
     // Clean expired states opportunistically
@@ -323,25 +443,48 @@ async fn sso_authorize(
     state
         .db
         .execute(
-            "INSERT INTO sso_auth_states (state, provider_id, redirect_after, expires_at, created_at) VALUES (?, ?, '/', ?, ?)",
-            vec![state_tok.clone().into(), id.into(), exp.into(), now.into()],
+            "INSERT INTO sso_auth_states (state, provider_id, redirect_after, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+            vec![
+                state_tok.clone().into(),
+                id.into(),
+                state_meta.into(),
+                exp.into(),
+                now.into(),
+            ],
         )
         .await?;
 
     let redirect_uri = format!("{}/api/v1/auth/sso/{}/callback", state.public_api_url, id);
     let client_id = prov.get_str("client_id")?;
     let scopes = prov.get_str("scopes")?;
-    let sep = if auth_ep.contains('?') { '&' } else { '?' };
+    let sep = if eps.auth_ep.contains('?') { '&' } else { '?' };
     let target = format!(
-        "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}",
-        auth_ep,
+        "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+        eps.auth_ep,
         sep,
         url_encode_simple(&client_id),
         url_encode_simple(&redirect_uri),
         url_encode_simple(&scopes),
-        url_encode_simple(&state_tok)
+        url_encode_simple(&state_tok),
+        url_encode_simple(&nonce),
+        url_encode_simple(&code_challenge),
     );
-    Ok(Redirect::temporary(&target))
+
+    let secure_attr = if state.public_api_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let set_cookie = format!(
+        "{}={}; Path=/api/v1/auth/sso; HttpOnly; SameSite=Lax; Max-Age=600{}",
+        SSO_BIND_COOKIE, cookie_bind, secure_attr
+    );
+
+    let mut resp = Redirect::temporary(&target).into_response();
+    if let Ok(val) = HeaderValue::from_str(&set_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -350,10 +493,98 @@ struct SsoCallbackQuery {
     state: String,
 }
 
-fn decode_jwt_payload_unverified(jwt: &str) -> Option<Value> {
-    let payload_b64 = jwt.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    serde_json::from_slice(&bytes).ok()
+async fn verify_oidc_id_token(
+    id_token: &str,
+    jwks_uri: &str,
+    expected_issuer: Option<&str>,
+    client_id: &str,
+    expected_nonce: Option<&str>,
+) -> ApiResult<Value> {
+    let header = jsonwebtoken::decode_header(id_token)
+        .map_err(|e| ApiError::unauthorized(format!("OIDC id_token 头部解析失败: {}", e)))?;
+    let is_asymmetric = matches!(
+        header.alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::EdDSA
+    );
+    if !is_asymmetric {
+        return Err(ApiError::unauthorized(format!(
+            "不支持的 OIDC id_token 签名算法: {:?}",
+            header.alg
+        )));
+    }
+
+    let validated_jwks = validate_outbound_url(jwks_uri)
+        .await
+        .map_err(|e| ApiError::unauthorized(format!("OIDC JWKS URL 非法: {}", e)))?;
+    let jwks_resp = shared_http_client()
+        .get(validated_jwks)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| ApiError::unauthorized(format!("拉取 OIDC JWKS 失败: {}", e)))?;
+    if !jwks_resp.status().is_success() {
+        return Err(ApiError::unauthorized(format!(
+            "OIDC JWKS 返回 HTTP {}",
+            jwks_resp.status()
+        )));
+    }
+    let jwks: JwkSet = jwks_resp
+        .json()
+        .await
+        .map_err(|e| ApiError::unauthorized(format!("解析 OIDC JWKS 失败: {}", e)))?;
+
+    let jwk = match header.kid.as_deref() {
+        Some(kid) => jwks
+            .keys
+            .iter()
+            .find(|k| k.common.key_id.as_deref() == Some(kid))
+            .ok_or_else(|| ApiError::unauthorized(format!("JWKS 中未找到匹配 kid '{}'", kid)))?,
+        None if jwks.keys.len() == 1 => &jwks.keys[0],
+        None => {
+            return Err(ApiError::unauthorized(
+                "OIDC id_token 缺少 kid 且 JWKS 包含多个密钥",
+            ));
+        }
+    };
+
+    let decoding_key = DecodingKey::from_jwk(jwk)
+        .map_err(|e| ApiError::unauthorized(format!("构造 OIDC JWK 验签密钥失败: {}", e)))?;
+    let mut validation = Validation::new(header.alg);
+    validation.set_audience(&[client_id]);
+    if let Some(iss) = expected_issuer.map(str::trim).filter(|s| !s.is_empty()) {
+        validation.set_issuer(&[iss]);
+    }
+    validation.validate_exp = true;
+
+    let token_data = jsonwebtoken::decode::<Value>(id_token, &decoding_key, &validation)
+        .map_err(|e| ApiError::unauthorized(format!("OIDC id_token 验签失败: {}", e)))?;
+
+    if let Some(exp_nonce) = expected_nonce {
+        let got_nonce = token_data.claims.get("nonce").and_then(|v| v.as_str());
+        if got_nonce.is_none_or(|g| !constant_time_str_eq(g, exp_nonce)) {
+            return Err(ApiError::unauthorized("OIDC id_token nonce 校验失败"));
+        }
+    }
+
+    Ok(token_data.claims)
+}
+
+fn sanitize_sso_username_base(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(40)
+        .collect();
+    cleaned.trim_matches('.').to_string()
 }
 
 async fn sso_callback(
@@ -361,22 +592,42 @@ async fn sso_callback(
     Path(id): Path<i64>,
     headers: HeaderMap,
     Query(q): Query<SsoCallbackQuery>,
-) -> ApiResult<Redirect> {
+) -> ApiResult<Response> {
     let now = now_iso();
     let st_row = state
         .db
         .fetch_optional(
-            "SELECT * FROM sso_auth_states WHERE state = ? AND provider_id = ?",
+            "SELECT redirect_after, expires_at FROM sso_auth_states WHERE state = ? AND provider_id = ?",
             vec![q.state.clone().into(), id.into()],
         )
         .await?
         .ok_or_else(|| ApiError::unauthorized("无效或已过期的 SSO state"))?;
-    let _ = state
+
+    let state_meta = st_row
+        .get_opt_str("redirect_after")?
+        .and_then(|raw| serde_json::from_str::<SsoStateMeta>(&raw).ok());
+    if let Some(expected_cookie) = state_meta.as_ref().and_then(|m| m.c.as_deref()) {
+        let got_cookie = extract_cookie(&headers, SSO_BIND_COOKIE);
+        if got_cookie
+            .as_deref()
+            .is_none_or(|c| !constant_time_str_eq(c, expected_cookie))
+        {
+            return Err(ApiError::unauthorized(
+                "SSO 浏览器会话绑定校验失败，请重新发起登录",
+            ));
+        }
+    }
+
+    // Atomically consume state only if it has not expired (prevents replay & TOCTOU races)
+    let consumed = state
         .db
-        .execute("DELETE FROM sso_auth_states WHERE state = ?", vec![q.state.into()])
-        .await;
-    if st_row.get_str("expires_at")? < now {
-        return Err(ApiError::unauthorized("SSO 登录会话已过期，请重试"));
+        .execute(
+            "DELETE FROM sso_auth_states WHERE state = ? AND provider_id = ? AND expires_at >= ?",
+            vec![q.state.into(), id.into(), now.clone().into()],
+        )
+        .await?;
+    if consumed != 1 {
+        return Err(ApiError::unauthorized("SSO 登录会话已过期或已被使用，请重试"));
     }
 
     let prov = state
@@ -388,11 +639,12 @@ async fn sso_callback(
         .await?
         .ok_or_else(|| ApiError::not_found("SSO 提供商不存在"))?;
 
-    let (_, token_ep, userinfo_ep) = resolve_oidc_endpoints(
+    let eps = resolve_oidc_endpoints(
         prov.get_opt_str("issuer_url")?.as_deref(),
         prov.get_opt_str("auth_url")?.as_deref(),
         prov.get_opt_str("token_url")?.as_deref(),
         prov.get_opt_str("userinfo_url")?.as_deref(),
+        true,
     )
     .await?;
 
@@ -402,77 +654,204 @@ async fn sso_callback(
         .decrypt_secret(&prov.get_str("client_secret_encrypted")?)?;
     let redirect_uri = format!("{}/api/v1/auth/sso/{}/callback", state.public_api_url, id);
 
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let tok_resp = http
-        .post(&token_ep)
+    let validated_token_ep = validate_outbound_url(&eps.token_ep)
+        .await
+        .map_err(|e| ApiError::unauthorized(format!("OIDC token_endpoint 非法: {}", e)))?;
+
+    let mut form_params: Vec<(&str, &str)> = vec![
+        ("grant_type", "authorization_code"),
+        ("code", q.code.as_str()),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("client_id", client_id.as_str()),
+        ("client_secret", client_secret.as_str()),
+    ];
+    if let Some(verifier) = state_meta.as_ref().and_then(|m| m.v.as_deref()) {
+        form_params.push(("code_verifier", verifier));
+    }
+
+    let tok_resp = shared_http_client()
+        .post(validated_token_ep)
+        .timeout(Duration::from_secs(15))
         .header("Accept", "application/json")
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", q.code.as_str()),
-            ("redirect_uri", redirect_uri.as_str()),
-            ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
-        ])
+        .form(&form_params)
         .send()
         .await
         .map_err(|e| ApiError::unauthorized(format!("OIDC Token 换取失败: {}", e)))?;
+    if !tok_resp.status().is_success() {
+        return Err(ApiError::unauthorized(format!(
+            "OIDC Token 端点返回 HTTP {}",
+            tok_resp.status()
+        )));
+    }
     let tok_json: Value = tok_resp
         .json()
         .await
         .map_err(|e| ApiError::unauthorized(format!("OIDC Token 响应解析失败: {}", e)))?;
 
-    let access_tok = tok_json.get("access_token").and_then(|v| v.as_str());
-    let mut profile = tok_json
+    let access_tok = tok_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let id_token = tok_json
         .get("id_token")
         .and_then(|v| v.as_str())
-        .and_then(decode_jwt_payload_unverified)
-        .unwrap_or_else(|| json!({}));
+        .filter(|s| !s.trim().is_empty());
 
-    if let (Some(u_ep), Some(at)) = (userinfo_ep, access_tok) {
-        if let Ok(ur) = http.get(&u_ep).bearer_auth(at).send().await {
-            if let Ok(ujson) = ur.json::<Value>().await {
-                profile = ujson;
+    let expected_nonce = state_meta.as_ref().and_then(|m| m.n.as_deref());
+    let mut verified_profile: Option<Value> = None;
+
+    if let Some(id_tok) = id_token {
+        let jwks_uri = eps.jwks_uri.as_deref().ok_or_else(|| {
+            ApiError::unauthorized("OIDC 提供商缺少 jwks_uri，拒绝未验签的 id_token")
+        })?;
+        let claims = verify_oidc_id_token(
+            id_tok,
+            jwks_uri,
+            eps.issuer.as_deref(),
+            &client_id,
+            expected_nonce,
+        )
+        .await?;
+        verified_profile = Some(claims);
+    }
+
+    if let (Some(u_ep), Some(at)) = (eps.userinfo_ep.as_deref(), access_tok) {
+        let validated_u_ep = validate_outbound_url(u_ep)
+            .await
+            .map_err(|e| ApiError::unauthorized(format!("OIDC userinfo_endpoint 非法: {}", e)))?;
+        let ur = shared_http_client()
+            .get(validated_u_ep)
+            .timeout(Duration::from_secs(15))
+            .bearer_auth(at)
+            .send()
+            .await
+            .map_err(|e| ApiError::unauthorized(format!("OIDC UserInfo 请求失败: {}", e)))?;
+        if !ur.status().is_success() {
+            if verified_profile.is_none() {
+                return Err(ApiError::unauthorized(format!(
+                    "OAuth2/OIDC UserInfo 端点返回 HTTP {}",
+                    ur.status()
+                )));
+            }
+        } else {
+            let ujson = ur.json::<Value>().await.map_err(|e| {
+                ApiError::unauthorized(format!("OIDC UserInfo 响应解析失败: {}", e))
+            })?;
+            match &mut verified_profile {
+                Some(id_claims) => {
+                    // RFC/OIDC Core 5.3.4: userinfo `sub` MUST match id_token `sub`
+                    if let (Some(id_sub), Some(ui_sub)) = (
+                        id_claims.get("sub").and_then(|v| v.as_str()),
+                        ujson.get("sub").and_then(|v| v.as_str()),
+                    ) {
+                        if id_sub != ui_sub {
+                            return Err(ApiError::unauthorized(
+                                "OIDC UserInfo sub 与 id_token sub 不一致",
+                            ));
+                        }
+                    }
+                    if let (Some(base_map), Some(ui_map)) =
+                        (id_claims.as_object_mut(), ujson.as_object())
+                    {
+                        for (k, v) in ui_map {
+                            if k != "sub" && k != "iss" && k != "aud" && !v.is_null() {
+                                base_map.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    verified_profile = Some(ujson);
+                }
             }
         }
     }
 
+    let profile = verified_profile.ok_or_else(|| {
+        ApiError::unauthorized("未能通过已验签的 OIDC id_token 或有效的 UserInfo 获取身份信息")
+    })?;
+
+    let subject = profile
+        .get("sub")
+        .or_else(|| profile.get("id"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
     let email = profile
         .get("email")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let raw_uname = profile
+    let email_verified = profile
+        .get("email_verified")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let exact_username_claim = profile
         .get("preferred_username")
         .or_else(|| profile.get("login"))
         .or_else(|| profile.get("username"))
-        .or_else(|| profile.get("email"))
-        .or_else(|| profile.get("sub"))
         .and_then(|v| v.as_str())
-        .ok_or_else(|| ApiError::unauthorized("SSO 身份信息中缺少用户名/邮箱标识"))?;
-    let username = raw_uname
-        .split('@')
-        .next()
-        .unwrap_or(raw_uname)
-        .trim()
-        .to_string();
-    let display_name = profile
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&username)
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('@'))
+        .map(String::from);
 
-    // Find existing user by username or email
-    let existing = state
+    let identity_seed = subject
+        .as_deref()
+        .or(exact_username_claim.as_deref())
+        .or(email.as_deref())
+        .ok_or_else(|| ApiError::unauthorized("SSO 身份信息中缺少有效用户标识"))?;
+
+    let scoped_hash = &CryptoService::sha256_hex(&format!("sso:{}:{}", id, identity_seed))[..10];
+    let base_candidate = exact_username_claim
+        .as_deref()
+        .map(sanitize_sso_username_base)
+        .filter(|s| s.len() >= 3)
+        .or_else(|| {
+            email
+                .as_deref()
+                .and_then(|e| e.split('@').next())
+                .map(sanitize_sso_username_base)
+                .filter(|s| s.len() >= 3)
+        })
+        .unwrap_or_else(|| format!("sso_{}", id));
+    let provider_scoped_username = format!("{}_{}", base_candidate, scoped_hash);
+
+    // Safe user lookup: NEVER auto-link to `is_super_admin = 1`, NEVER match by `split('@')` or unverified email!
+    // 1. Check dedicated provider+subject scoped username first (non-super-admin)
+    let mut existing = state
         .db
         .fetch_optional(
-            "SELECT * FROM users WHERE username = ? OR (? IS NOT NULL AND email = ?) LIMIT 1",
-            vec![username.clone().into(), email.clone().into(), email.clone().into()],
+            "SELECT * FROM users WHERE username = ? AND is_super_admin = 0 LIMIT 1",
+            vec![provider_scoped_username.clone().into()],
         )
         .await?;
+    // 2. If email is cryptographically/provider-verified (`email_verified == true`), match non-super-admin by exact email
+    if existing.is_none() && email_verified {
+        if let Some(ref em) = email {
+            existing = state
+                .db
+                .fetch_optional(
+                    "SELECT * FROM users WHERE email = ? AND is_super_admin = 0 LIMIT 1",
+                    vec![em.clone().into()],
+                )
+                .await?;
+        }
+    }
+    // 3. Otherwise match exact non-email username claim ONLY for non-super-admin accounts
+    if existing.is_none() {
+        if let Some(ref uname_exact) = exact_username_claim {
+            existing = state
+                .db
+                .fetch_optional(
+                    "SELECT * FROM users WHERE username = ? AND is_super_admin = 0 LIMIT 1",
+                    vec![uname_exact.clone().into()],
+                )
+                .await?;
+        }
+    }
 
     let (uid, uname, is_super) = match existing {
         Some(row) => {
@@ -482,13 +861,49 @@ async fn sso_callback(
             (
                 row.get_i64("id")?,
                 row.get_str("username")?,
-                row.get_bool("is_super_admin")?,
+                false,
             )
         }
         None => {
             if !prov.get_bool("auto_create_user").unwrap_or(true) {
                 return Err(ApiError::forbidden("该 SSO 账号未在 RustCDC 预先开户，请联系管理员"));
             }
+            // Pick unique non-colliding username (never empty, never colliding with super_admin/other users)
+            let mut candidate = exact_username_claim
+                .as_deref()
+                .map(sanitize_sso_username_base)
+                .filter(|s| s.len() >= 3)
+                .unwrap_or_else(|| provider_scoped_username.clone());
+            let taken = state
+                .db
+                .fetch_optional(
+                    "SELECT id FROM users WHERE username = ? LIMIT 1",
+                    vec![candidate.clone().into()],
+                )
+                .await?
+                .is_some();
+            if taken {
+                candidate = provider_scoped_username.clone();
+                let taken2 = state
+                    .db
+                    .fetch_optional(
+                        "SELECT id FROM users WHERE username = ? LIMIT 1",
+                        vec![candidate.clone().into()],
+                    )
+                    .await?
+                    .is_some();
+                if taken2 {
+                    candidate = CryptoService::generate_random_token(&format!("sso{}_", id), 6);
+                }
+            }
+            let display_name = profile
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&candidate)
+                .to_string();
+
             let rand_pw = CryptoService::generate_random_token("sso_pw_", 24);
             let pw_hash = state.crypto.hash_password(&rand_pw)?;
             let new_uid = state
@@ -497,7 +912,7 @@ async fn sso_callback(
                     "INSERT INTO users (username, email, display_name, password_hash, status, is_super_admin, created_at, updated_at) \
                      VALUES (?, ?, ?, ?, 'active', 0, ?, ?)",
                     vec![
-                        username.clone().into(),
+                        candidate.clone().into(),
                         email.into(),
                         display_name.into(),
                         pw_hash.into(),
@@ -506,7 +921,7 @@ async fn sso_callback(
                     ],
                 )
                 .await?;
-            // Auto-assign to default project & role
+            // Auto-assign to default project & project-scoped role
             let proj_id = match prov.get_opt_i64("default_project_id")? {
                 Some(pid) => Some(pid),
                 None => state
@@ -521,7 +936,10 @@ async fn sso_callback(
                     .unwrap_or_else(|_| "viewer".into());
                 if let Some(rrow) = state
                     .db
-                    .fetch_optional("SELECT id FROM roles WHERE code = ?", vec![role_code.into()])
+                    .fetch_optional(
+                        "SELECT id FROM roles WHERE code = ? AND scope = 'project'",
+                        vec![role_code.into()],
+                    )
                     .await?
                 {
                     let rid = rrow.get_i64("id")?;
@@ -534,7 +952,7 @@ async fn sso_callback(
                         .await;
                 }
             }
-            (new_uid, username, false)
+            (new_uid, candidate, false)
         }
     };
 
@@ -575,11 +993,18 @@ async fn sso_callback(
     )
     .await;
 
-    // Pass session tokens in URL fragment (never sent to server/referrer logs)
+    // Pass session tokens in URL fragment (never sent to server/referrer logs) and clear bind cookie
     let front_redirect = format!(
         "/login#sso_access={}&sso_refresh={}",
         url_encode_simple(&access_token),
         url_encode_simple(&refresh_raw)
     );
-    Ok(Redirect::temporary(&front_redirect))
+    let mut resp = (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, front_redirect)]).into_response();
+    if let Ok(clear_cookie) = HeaderValue::from_str(&format!(
+        "{}=; Path=/api/v1/auth/sso; HttpOnly; SameSite=Lax; Max-Age=0",
+        SSO_BIND_COOKIE
+    )) {
+        resp.headers_mut().append(header::SET_COOKIE, clear_cookie);
+    }
+    Ok(resp)
 }

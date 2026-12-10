@@ -66,7 +66,8 @@ impl From<sqlx::Error> for ApiError {
             || msg.contains("duplicate key")
             || msg.contains("Duplicate entry")
         {
-            Self::Conflict(format!("资源已存在或名称冲突: {}", msg))
+            tracing::warn!("Database unique constraint conflict: {}", msg);
+            Self::Conflict("资源已存在或名称冲突".to_string())
         } else {
             Self::Internal(format!("database error: {}", msg))
         }
@@ -84,7 +85,11 @@ impl IntoResponse for ApiError {
             ApiError::Unprocessable(m) => (StatusCode::UNPROCESSABLE_ENTITY, "UNPROCESSABLE", m),
             ApiError::Internal(m) => {
                 tracing::error!("API internal error: {}", m);
-                (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", m)
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL_ERROR",
+                    "服务器内部错误，请稍后重试或联系管理员".to_string(),
+                )
             }
         };
         (

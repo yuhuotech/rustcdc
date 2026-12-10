@@ -393,17 +393,17 @@ pub async fn run_generic_realtime_pipeline(
     let mut cp_state =
         resolve_generic_initial_checkpoint(&wal_path, task_id, fencing_token, initial_checkpoint)?;
     let wal = LocalCheckpointStore::new(wal_path);
-    let has_incomplete_snapshot_tables = cp_state
-        .tables
-        .values()
-        .any(|t| matches!(t.stage, TableStage::PendingSnapshot | TableStage::Snapshotting));
-    let need_initial_snapshot =
-        config.source.read_mode == rustcdc_protocol::ReadMode::FullAndIncremental
-            && src_factory.capabilities().batch_source
-            && source_ds.engine_type != EngineType::Kafka
-            && (cp_state.source_offset.is_none()
-                || (cp_state.phase == rustcdc_protocol::TaskPhase::Snapshot
-                    && has_incomplete_snapshot_tables));
+    let need_initial_snapshot = should_run_generic_initial_snapshot(
+        config.source.read_mode,
+        src_factory.capabilities().batch_source,
+        source_ds.engine_type,
+        &cp_state,
+    );
+    cp_state.phase = if need_initial_snapshot {
+        TaskPhase::Snapshot
+    } else {
+        TaskPhase::Incremental
+    };
     let initial_stage = if need_initial_snapshot {
         TableStage::PendingSnapshot
     } else {
@@ -446,8 +446,8 @@ pub async fn run_generic_realtime_pipeline(
     let throughput = Arc::new(std::sync::Mutex::new(ThroughputWindow::new(60)));
     let started_at = Instant::now();
 
-    let buffer: Arc<Mutex<HashMap<String, Vec<(DmlOp, RowRecord)>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type GenericEventBuffer = HashMap<String, Vec<(DmlOp, RowRecord)>>;
+    let buffer: Arc<Mutex<GenericEventBuffer>> = Arc::new(Mutex::new(HashMap::new()));
     let buffered_count = Arc::new(AtomicU64::new(0));
     let buffered_bytes = Arc::new(AtomicU64::new(0));
     let latest_offset: Arc<Mutex<Option<serde_json::Value>>> =
@@ -462,19 +462,16 @@ pub async fn run_generic_realtime_pipeline(
     let batch_size_cap = adv_tgt.sink_max_rows.max(1) as u64;
     let batch_bytes_cap = adv_tgt.sink_max_bytes.max(1024 * 1024) as u64;
     let flush_interval = Duration::from_millis(adv_tgt.sink_flush_interval_ms.max(200));
-    let isolate_dirty = config.runtime.write_error_policy == WriteErrorPolicy::Ignore;
+    let isolate_dirty = generic_isolate_dirty(
+        config.runtime.write_error_policy,
+        config.runtime.max_dirty_rows,
+    );
+    let max_dirty_rows = config.runtime.max_dirty_rows;
     let not_null_enforcer = adv_tgt.not_null_enforcer;
 
     let rate_rows = adv_tgt.rate_limit_rows_per_sec.or(adv_src.rate_limit_rows_per_sec);
     let rate_mb = adv_tgt.rate_limit_mb_per_sec.or(adv_src.rate_limit_mb_per_sec);
-    let limiter = Arc::new(TokenBucketLimiter::new(
-        rate_rows.or(rate_mb).map(|v| v.max(0)).unwrap_or(0),
-        if rate_mb.is_some() && rate_rows.is_none() {
-            rustcdc_protocol::RateLimitUnit::MbPerSec
-        } else {
-            rustcdc_protocol::RateLimitUnit::RowsPerSec
-        },
-    ));
+    let limiter = Arc::new(TokenBucketLimiter::new_dual(rate_rows, rate_mb));
 
     if let Some(api) = control_plane {
         api.report_log_line(
@@ -577,7 +574,8 @@ pub async fn run_generic_realtime_pipeline(
                     bytes_written.fetch_add(b_sent, Ordering::Relaxed);
                     let batch_dirty = (outcome.dirty_rows.len() as u64).max(outcome.filtered_rows);
                     if batch_dirty > 0 {
-                        dirty_rows.fetch_add(batch_dirty, Ordering::Relaxed);
+                        let new_dirty =
+                            dirty_rows.fetch_add(batch_dirty, Ordering::Relaxed) + batch_dirty;
                         if let Some(ref api) = cp_client {
                             if !outcome.dirty_rows.is_empty() {
                                 for (row, err) in outcome.dirty_rows.iter().take(5) {
@@ -612,20 +610,26 @@ pub async fn run_generic_realtime_pipeline(
                                     .await;
                             }
                         }
-                        if !isolate_dirty
-                            && (outcome.filtered_rows > 0 || !outcome.dirty_rows.is_empty())
-                        {
+                        if outcome.filtered_rows > 0 || !outcome.dirty_rows.is_empty() {
                             let first_reason = outcome
                                 .dirty_rows
                                 .first()
                                 .map(|(_, r)| r.as_str())
                                 .unwrap_or("filtered_rows");
-                            return Err(anyhow!(
-                                "目标端过滤/拒绝 {} 条脏数据 (write_error_policy != ignore, first_reason={}, error_url={:?})",
+                            let ctx = format!(
+                                "表 {}.{} 过滤/拒绝 {} 条脏数据 (first_reason={}, error_url={:?})",
+                                src_res.namespace,
+                                src_res.name,
                                 batch_dirty,
                                 first_reason,
                                 outcome.extra_error_url
-                            ));
+                            );
+                            check_generic_dirty_limit(
+                                cfg.runtime.write_error_policy,
+                                max_dirty_rows,
+                                new_dirty,
+                                &ctx,
+                            )?;
                         }
                     }
                 }
@@ -680,9 +684,9 @@ pub async fn run_generic_realtime_pipeline(
                             source_table: t.source_table.clone(),
                             target_db: t.target_db.clone(),
                             target_table: t.target_table.clone(),
-                            stage: "streaming".to_string(),
-                            snapshot_total_rows: 0,
-                            snapshot_done_rows: 0,
+                            stage: generic_table_stage_str(t.stage).to_string(),
+                            snapshot_total_rows: t.snapshot_total_rows,
+                            snapshot_done_rows: t.snapshot_done_rows,
                             snapshot_total_bytes: 0,
                             snapshot_done_bytes: 0,
                             snapshot_eta_secs: None,
@@ -739,8 +743,6 @@ pub async fn run_generic_realtime_pipeline(
         }
     };
 
-    // Initialization complete — stop init heartbeat before entering snapshot / streaming.
-    drop(_init_hb_guard);
     crate::telemetry::release_unused_heap_to_os();
     if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
         return Err(anyhow!("{}", fencing_msg));
@@ -751,7 +753,108 @@ pub async fn run_generic_realtime_pipeline(
     // Anchor-Before-Snapshot: capture streaming anchor (PG replication slot + LSN / MongoDB operationTime /
     // watermark cutoff) BEFORE scanning table data, and persist it durably so even a mid-snapshot crash
     // resumes from the exact pre-snapshot boundary with zero data loss.
+    let mut _snap_hb_guard: Option<AbortOnDrop> = None;
     if need_initial_snapshot {
+        // Keep lease heartbeat continuously alive throughout the entire snapshot phase (ENG-02):
+        // spawn `running_snapshot` heartbeat BEFORE stopping `_init_hb_guard` so lease never gaps.
+        let snap_hb_handle = control_plane.cloned().map(|api_snap| {
+            let stop_snap = internal_stop_rx.clone();
+            let stop_tx_snap = internal_stop_tx.clone();
+            let fencing_snap = fencing_abort_reason.clone();
+            let rr_snap = rows_read.clone();
+            let rw_snap = rows_written.clone();
+            let bw_snap = bytes_written.clone();
+            let dr_snap = dirty_rows.clone();
+            let cp_snap_hb = cp_arc.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(10));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if *stop_snap.borrow() {
+                        break;
+                    }
+                    let table_items: Vec<TableStatusReportItem> = {
+                        let cp_guard = cp_snap_hb.lock().await;
+                        cp_guard
+                            .tables
+                            .values()
+                            .map(|t| TableStatusReportItem {
+                                source_db: t.source_db.clone(),
+                                source_table: t.source_table.clone(),
+                                target_db: t.target_db.clone(),
+                                target_table: t.target_table.clone(),
+                                stage: generic_table_stage_str(t.stage).to_string(),
+                                snapshot_total_rows: t.snapshot_total_rows,
+                                snapshot_done_rows: t.snapshot_done_rows,
+                                snapshot_total_bytes: t.snapshot_total_bytes,
+                                snapshot_done_bytes: t.snapshot_done_bytes,
+                                snapshot_eta_secs: None,
+                                inc_rows: t.inc_rows,
+                                last_event_at: t
+                                    .last_event_ts_ms
+                                    .and_then(chrono::DateTime::from_timestamp_millis),
+                                last_error: t.last_error.clone(),
+                            })
+                            .collect()
+                    };
+                    match api_snap
+                        .report_status(&TaskStatusReport {
+                            task_id,
+                            run_id,
+                            fencing_token,
+                            worker_pid: Some(std::process::id()),
+                            status: "running_snapshot".to_string(),
+                            rows_read: rr_snap.load(Ordering::Relaxed),
+                            rows_written: rw_snap.load(Ordering::Relaxed),
+                            bytes_written: bw_snap.load(Ordering::Relaxed),
+                            dirty_rows: dr_snap.load(Ordering::Relaxed),
+                            business_lag_ms: 0,
+                            transport_lag_ms: 0,
+                            backpressure_pct: 0.0,
+                            rss_mb: 0.0,
+                            error_summary: None,
+                            table_statuses: table_items,
+                            telemetry: None,
+                        })
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(ControlPlaneError::FencingRejected(msg)) => {
+                            error!(
+                                "Generic realtime snapshot heartbeat rejected by fencing task={} run={}: {}",
+                                task_id, run_id, msg
+                            );
+                            *fencing_snap.lock().await =
+                                Some(format!("FENCING_CONFLICT: {}", msg));
+                            let _ = stop_tx_snap.send(true);
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Generic realtime snapshot heartbeat failed task={} run={}: {}",
+                                task_id, run_id, e
+                            );
+                            if api_snap.is_lease_expired() {
+                                error!(
+                                    "Generic realtime snapshot local lease expired task={} run={}; self-fencing",
+                                    task_id, run_id
+                                );
+                                *fencing_snap.lock().await = Some(format!(
+                                    "FENCING_CONFLICT: 通用全量快照心跳失败且本地租约已过期: {}",
+                                    e
+                                ));
+                                let _ = stop_tx_snap.send(true);
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        });
+        _snap_hb_guard = Some(AbortOnDrop(snap_hb_handle));
+        drop(_init_hb_guard);
+
         let existing_anchor = cp_arc.lock().await.source_offset.clone();
         if existing_anchor.is_none() {
             if let Some(anchor) = src_stream.capture_initial_anchor(&resources).await? {
@@ -802,8 +905,18 @@ pub async fn run_generic_realtime_pipeline(
                 )
                 .await;
             }
+            let mut snapshot_stopped = false;
             for res in &resources {
+                if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
+                    return Err(anyhow!("{}", fencing_msg));
+                }
+                if control_plane.is_some_and(|api| api.is_lease_expired()) {
+                    return Err(anyhow!(
+                        "FENCING_CONFLICT: 通用全量快照阶段本地租约已过期，停止继续扫描"
+                    ));
+                }
                 if *internal_stop_rx.borrow() {
+                    snapshot_stopped = true;
                     break;
                 }
                 let lookup_key = generic_table_lookup_key(&res.namespace, &res.name);
@@ -838,9 +951,22 @@ pub async fn run_generic_realtime_pipeline(
                 let splits = batch_src.plan_splits(res, None, None, 2).await?;
                 let snap_batch_size = adv_tgt.sink_max_rows.clamp(100, 10_000);
                 let mut table_done: u64 = 0;
+                let mut table_completed = true;
 
                 for split in &splits {
+                    if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
+                        let _ = batch_src.finish_splits(&splits).await;
+                        return Err(anyhow!("{}", fencing_msg));
+                    }
+                    if control_plane.is_some_and(|api| api.is_lease_expired()) {
+                        let _ = batch_src.finish_splits(&splits).await;
+                        return Err(anyhow!(
+                            "FENCING_CONFLICT: 通用全量快照阶段本地租约已过期，停止继续扫描"
+                        ));
+                    }
                     if *internal_stop_rx.borrow() {
+                        table_completed = false;
+                        snapshot_stopped = true;
                         break;
                     }
                     let tgt_sink_c = tgt_sink.clone();
@@ -853,12 +979,16 @@ pub async fn run_generic_realtime_pipeline(
                     let rows_read_c = rows_read.clone();
                     let rows_written_c = rows_written.clone();
                     let bytes_written_c = bytes_written.clone();
+                    let dirty_rows_c = dirty_rows.clone();
                     let done_counter = Arc::new(AtomicU64::new(0));
                     let done_c = done_counter.clone();
                     let src_db = res.namespace.clone();
                     let src_tbl = res.name.clone();
                     let src_ds_id = source_ds.id;
                     let write_mode = config.target.write_mode;
+                    let stop_rx_c = internal_stop_rx.clone();
+                    let cp_client_c = control_plane.cloned();
+                    let fencing_c = fencing_abort_reason.clone();
 
                     let mut on_batch: rustcdc_connector_api::BatchCallback<'_> =
                         Box::new(move |batch: Vec<RowRecord>| {
@@ -872,10 +1002,25 @@ pub async fn run_generic_realtime_pipeline(
                             let rows_read_c = rows_read_c.clone();
                             let rows_written_c = rows_written_c.clone();
                             let bytes_written_c = bytes_written_c.clone();
+                            let dirty_rows_c = dirty_rows_c.clone();
                             let done_c = done_c.clone();
                             let src_db = src_db.clone();
                             let src_tbl = src_tbl.clone();
+                            let stop_rx_b = stop_rx_c.clone();
+                            let cp_client_b = cp_client_c.clone();
+                            let fencing_b = fencing_c.clone();
                             Box::pin(async move {
+                                if let Some(fencing_msg) = fencing_b.lock().await.clone() {
+                                    return Err(anyhow!("{}", fencing_msg));
+                                }
+                                if cp_client_b.as_ref().is_some_and(|api| api.is_lease_expired()) {
+                                    return Err(anyhow!(
+                                        "FENCING_CONFLICT: 全量快照批写入前本地租约已过期，停止写入"
+                                    ));
+                                }
+                                if *stop_rx_b.borrow() {
+                                    return Err(anyhow!("GENERIC_SNAPSHOT_STOP_SIGNAL"));
+                                }
                                 rows_read_c.fetch_add(batch.len() as u64, Ordering::Relaxed);
                                 let mut out_events = Vec::with_capacity(batch.len());
                                 let now_ms = Utc::now().timestamp_millis();
@@ -893,7 +1038,7 @@ pub async fn run_generic_realtime_pipeline(
                                     let pre_row = if !excl_cols_c.is_empty() {
                                         let mut nc = Vec::with_capacity(row.columns.len());
                                         let mut nv = Vec::with_capacity(row.values.len());
-                                        for (c, v) in row.columns.into_iter().zip(row.values.into_iter()) {
+                                        for (c, v) in row.columns.into_iter().zip(row.values) {
                                             if !excl_cols_c.iter().any(|e| e.eq_ignore_ascii_case(&c)) {
                                                 nc.push(c);
                                                 nv.push(v);
@@ -950,6 +1095,17 @@ pub async fn run_generic_realtime_pipeline(
                                     out_events.push((DmlOp::Insert, prepared));
                                 }
                                 if !out_events.is_empty() {
+                                    if let Some(fencing_msg) = fencing_b.lock().await.clone() {
+                                        return Err(anyhow!("{}", fencing_msg));
+                                    }
+                                    if cp_client_b.as_ref().is_some_and(|api| api.is_lease_expired()) {
+                                        return Err(anyhow!(
+                                            "FENCING_CONFLICT: 全量快照写入前本地租约已过期，停止写入"
+                                        ));
+                                    }
+                                    if *stop_rx_b.borrow() {
+                                        return Err(anyhow!("GENERIC_SNAPSHOT_STOP_SIGNAL"));
+                                    }
                                     let outcome = tgt_sink_c
                                         .write_batch(
                                             &tgt_res_c,
@@ -964,15 +1120,61 @@ pub async fn run_generic_realtime_pipeline(
                                     bytes_written_c
                                         .fetch_add(outcome.bytes_written, Ordering::Relaxed);
                                     done_c.fetch_add(outcome.written_rows, Ordering::Relaxed);
+                                    let batch_dirty = (outcome.dirty_rows.len() as u64)
+                                        .max(outcome.filtered_rows);
+                                    if batch_dirty > 0 {
+                                        let new_dirty = dirty_rows_c
+                                            .fetch_add(batch_dirty, Ordering::Relaxed)
+                                            + batch_dirty;
+                                        if let Some(ref api) = cp_client_b {
+                                            for (row, err) in outcome.dirty_rows.iter().take(5) {
+                                                let _ = api
+                                                    .report_dirty_record(&DirtyRecordReport {
+                                                        task_id,
+                                                        run_id,
+                                                        fencing_token,
+                                                        source_db: src_db.clone(),
+                                                        source_table: src_tbl.clone(),
+                                                        reason: err.clone(),
+                                                        raw_sample: serde_json::to_value(row).ok(),
+                                                        doris_error_url: outcome
+                                                            .extra_error_url
+                                                            .clone(),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                        check_generic_dirty_limit(
+                                            cfg_c.runtime.write_error_policy,
+                                            max_dirty_rows,
+                                            new_dirty,
+                                            &format!(
+                                                "全量快照表 {}.{} 过滤/拒绝 {} 条脏数据",
+                                                src_db, src_tbl, batch_dirty
+                                            ),
+                                        )?;
+                                    }
                                 }
                                 Ok(())
                             })
                         });
 
-                    batch_src
+                    let split_res = batch_src
                         .read_split(res, &[], split, snap_batch_size, &mut on_batch)
-                        .await?;
+                        .await;
                     table_done += done_counter.load(Ordering::Relaxed);
+                    match split_res {
+                        Ok(_) => {}
+                        Err(e) if e.to_string().contains("GENERIC_SNAPSHOT_STOP_SIGNAL") => {
+                            table_completed = false;
+                            snapshot_stopped = true;
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = batch_src.finish_splits(&splits).await;
+                            return Err(e);
+                        }
+                    }
                 }
                 let _ = batch_src.finish_splits(&splits).await;
 
@@ -981,18 +1183,99 @@ pub async fn run_generic_realtime_pipeline(
                     if let Some(t) = cp.tables.get_mut(cp_key) {
                         t.snapshot_done_rows = table_done;
                         t.snapshot_total_rows = t.snapshot_total_rows.max(table_done);
-                        t.stage = TableStage::Streaming;
+                        if table_completed {
+                            t.stage = TableStage::Streaming;
+                        }
                     }
                     cp.updated_at = Utc::now();
                 }
                 let cp_snap = Arc::new(cp_arc.lock().await.clone());
                 let wal_disk = wal.clone();
                 let cp_disk = Arc::clone(&cp_snap);
-                tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk)).await??;
+                tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk))
+                    .await
+                    .map_err(|e| anyhow!("保存全量快照断点 WAL 线程异常: {}", e))?
+                    .map_err(|e| anyhow!("保存全量快照断点 WAL 失败: {:#}", e))?;
                 if let Some(api) = control_plane {
                     let _ = api.report_checkpoint(&cp_snap).await;
                 }
+                if snapshot_stopped {
+                    break;
+                }
             }
+
+            if snapshot_stopped {
+                drop(_snap_hb_guard);
+                drop(_stop_bridge_guard);
+                if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
+                    return Err(anyhow!("{}", fencing_msg));
+                }
+                let cp_snap = Arc::new({
+                    let mut cp = cp_arc.lock().await;
+                    cp.phase = TaskPhase::Snapshot;
+                    cp.updated_at = Utc::now();
+                    cp.clone()
+                });
+                let wal_disk = wal.clone();
+                let cp_disk = Arc::clone(&cp_snap);
+                tokio::task::spawn_blocking(move || wal_disk.save(&cp_disk))
+                    .await
+                    .map_err(|e| anyhow!("保存快照暂停断点 WAL 线程异常: {}", e))?
+                    .map_err(|e| anyhow!("保存快照暂停断点 WAL 失败: {:#}", e))?;
+                if let Some(api) = control_plane {
+                    let _ = api.report_checkpoint(&cp_snap).await;
+                    let (exit_status, exit_msg) = generic_stop_exit_status(wal_dir, task_id);
+                    let table_items: Vec<TableStatusReportItem> = cp_snap
+                        .tables
+                        .values()
+                        .map(|t| TableStatusReportItem {
+                            source_db: t.source_db.clone(),
+                            source_table: t.source_table.clone(),
+                            target_db: t.target_db.clone(),
+                            target_table: t.target_table.clone(),
+                            stage: generic_table_stage_str(t.stage).to_string(),
+                            snapshot_total_rows: t.snapshot_total_rows,
+                            snapshot_done_rows: t.snapshot_done_rows,
+                            snapshot_total_bytes: t.snapshot_total_bytes,
+                            snapshot_done_bytes: t.snapshot_done_bytes,
+                            snapshot_eta_secs: None,
+                            inc_rows: t.inc_rows,
+                            last_event_at: t
+                                .last_event_ts_ms
+                                .and_then(chrono::DateTime::from_timestamp_millis),
+                            last_error: t.last_error.clone(),
+                        })
+                        .collect();
+                    let _ = api
+                        .report_status(&TaskStatusReport {
+                            task_id,
+                            run_id,
+                            fencing_token,
+                            worker_pid: Some(std::process::id()),
+                            status: exit_status.to_string(),
+                            rows_read: rows_read.load(Ordering::Relaxed),
+                            rows_written: rows_written.load(Ordering::Relaxed),
+                            bytes_written: bytes_written.load(Ordering::Relaxed),
+                            dirty_rows: dirty_rows.load(Ordering::Relaxed),
+                            business_lag_ms: 0,
+                            transport_lag_ms: 0,
+                            backpressure_pct: 0.0,
+                            rss_mb: 0.0,
+                            error_summary: None,
+                            table_statuses: table_items,
+                            telemetry: None,
+                        })
+                        .await;
+                    api.report_log_line(task_id, run_id, fencing_token, "INFO", exit_msg)
+                        .await;
+                }
+                info!(
+                    "Generic realtime pipeline stopped cleanly during snapshot task={} run={}",
+                    task_id, run_id
+                );
+                return Ok(());
+            }
+
             {
                 let mut cp = cp_arc.lock().await;
                 cp.phase = rustcdc_protocol::TaskPhase::Incremental;
@@ -1017,6 +1300,65 @@ pub async fn run_generic_realtime_pipeline(
                 .await;
             }
         }
+    } else {
+        drop(_init_hb_guard);
+    }
+    drop(_snap_hb_guard);
+    if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
+        return Err(anyhow!("{}", fencing_msg));
+    }
+    if *internal_stop_rx.borrow() {
+        drop(_stop_bridge_guard);
+        if let Some(api) = control_plane {
+            let (exit_status, exit_msg) = generic_stop_exit_status(wal_dir, task_id);
+            let table_items: Vec<TableStatusReportItem> = {
+                let cp_guard = cp_arc.lock().await;
+                cp_guard
+                    .tables
+                    .values()
+                    .map(|t| TableStatusReportItem {
+                        source_db: t.source_db.clone(),
+                        source_table: t.source_table.clone(),
+                        target_db: t.target_db.clone(),
+                        target_table: t.target_table.clone(),
+                        stage: generic_table_stage_str(t.stage).to_string(),
+                        snapshot_total_rows: t.snapshot_total_rows,
+                        snapshot_done_rows: t.snapshot_done_rows,
+                        snapshot_total_bytes: t.snapshot_total_bytes,
+                        snapshot_done_bytes: t.snapshot_done_bytes,
+                        snapshot_eta_secs: None,
+                        inc_rows: t.inc_rows,
+                        last_event_at: t
+                            .last_event_ts_ms
+                            .and_then(chrono::DateTime::from_timestamp_millis),
+                        last_error: t.last_error.clone(),
+                    })
+                    .collect()
+            };
+            let _ = api
+                .report_status(&TaskStatusReport {
+                    task_id,
+                    run_id,
+                    fencing_token,
+                    worker_pid: Some(std::process::id()),
+                    status: exit_status.to_string(),
+                    rows_read: rows_read.load(Ordering::Relaxed),
+                    rows_written: rows_written.load(Ordering::Relaxed),
+                    bytes_written: bytes_written.load(Ordering::Relaxed),
+                    dirty_rows: dirty_rows.load(Ordering::Relaxed),
+                    business_lag_ms: 0,
+                    transport_lag_ms: 0,
+                    backpressure_pct: 0.0,
+                    rss_mb: 0.0,
+                    error_summary: None,
+                    table_statuses: table_items,
+                    telemetry: None,
+                })
+                .await;
+            api.report_log_line(task_id, run_id, fencing_token, "INFO", exit_msg)
+                .await;
+        }
+        return Ok(());
     }
 
     // Immediately report running_incremental + spawn background lease-renewal heartbeat
@@ -1109,9 +1451,9 @@ pub async fn run_generic_realtime_pipeline(
                             source_table: t.source_table.clone(),
                             target_db: t.target_db.clone(),
                             target_table: t.target_table.clone(),
-                            stage: "streaming".to_string(),
-                            snapshot_total_rows: 0,
-                            snapshot_done_rows: 0,
+                            stage: generic_table_stage_str(t.stage).to_string(),
+                            snapshot_total_rows: t.snapshot_total_rows,
+                            snapshot_done_rows: t.snapshot_done_rows,
                             snapshot_total_bytes: 0,
                             snapshot_done_bytes: 0,
                             snapshot_eta_secs: None,
@@ -1252,7 +1594,7 @@ pub async fn run_generic_realtime_pipeline(
                                 .await;
                             }
                         }
-                        if !isolate_dirty {
+                        if cfg_m.runtime.write_error_policy != WriteErrorPolicy::Ignore {
                             return Err(anyhow!(
                                 "{} 收到未匹配目标映射的源表事件 {}.{}，拒绝静默丢弃并推进 offset",
                                 crate::realtime::FATAL_POLICY_PREFIX,
@@ -1429,7 +1771,7 @@ pub async fn run_generic_realtime_pipeline(
                     raw_sample,
                 } => {
                     rows_read_m.fetch_add(1, Ordering::Relaxed);
-                    dirty_rows_m.fetch_add(1, Ordering::Relaxed);
+                    let new_dirty = dirty_rows_m.fetch_add(1, Ordering::Relaxed) + 1;
                     if let Some(ref api) = cp_m {
                         let _ = api
                             .report_dirty_record(&DirtyRecordReport {
@@ -1444,23 +1786,23 @@ pub async fn run_generic_realtime_pipeline(
                             })
                             .await;
                     }
-                    if !isolate_dirty {
-                        return Err(anyhow!(
-                            "源端消息解析失败 ({}): {} (write_error_policy=abort)",
-                            resource,
-                            reason
-                        ));
-                    }
+                    check_generic_dirty_limit(
+                        cfg_m.runtime.write_error_policy,
+                        max_dirty_rows,
+                        new_dirty,
+                        &format!("源端消息解析失败 ({}): {}", resource, reason),
+                    )?;
                 }
                 StreamMessage::Offset(off) => {
                     if limiter_aborted_m.load(Ordering::Acquire) {
                         return Err(anyhow!("GENERIC_STOP_SIGNAL"));
                     }
                     *latest_offset_m.lock().await = Some(off);
-                    if last_flush_m.lock().await.elapsed() >= flush_interval {
-                        do_flush_m().await?;
-                        *last_flush_m.lock().await = Instant::now();
-                    }
+                    // PG-01 Durable Flush Barrier: synchronously flush all buffered rows AND persist
+                    // checkpoint WAL before returning Ok(()) so sources never advance server-side
+                    // offsets (e.g. PostgreSQL replication slot LSN) past unflushed/unpersisted rows.
+                    do_flush_m().await?;
+                    *last_flush_m.lock().await = Instant::now();
                 }
                 StreamMessage::Heartbeat { .. } => {
                     if last_flush_m.lock().await.elapsed() >= flush_interval {
@@ -1565,8 +1907,8 @@ pub async fn run_generic_realtime_pipeline(
             api.report_log_line(task_id, run_id, fencing_token, "INFO", exit_msg)
                 .await;
         }
-    } else if let Err(e) = stream_res {
-        return Err(e);
+    } else {
+        stream_res?;
     }
 
     info!(

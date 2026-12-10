@@ -663,10 +663,11 @@ pub async fn preflight_check_data_source(spec: &DataSourceSpec) -> Vec<Preflight
                 } else {
                     spec.database.trim()
                 };
+                let escaped_db = target_db.replace('\\', "\\\\").replace('\'', "\\'");
                 let db_engine = ch
                     .query_string_column(&format!(
                         "SELECT engine FROM system.databases WHERE name = '{}'",
-                        target_db.replace('\'', "\\'")
+                        escaped_db
                     ))
                     .await
                     .ok()

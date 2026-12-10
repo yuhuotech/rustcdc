@@ -383,6 +383,48 @@ pub(crate) fn parse_pg_initial_offsets(
     Ok(out)
 }
 
+pub(crate) fn build_pg_anchor_sql(fq: &str, meta: &PgStreamMeta) -> String {
+    let wm_id = escape_pg_ident(&meta.wm_col_name);
+    if meta.wm_cast.as_ref() == "timestamptz" {
+        return "SELECT (CURRENT_TIMESTAMP - INTERVAL '1 second')::text".to_string();
+    }
+    if meta.wm_cast.as_ref() == "timestamp" {
+        return format!(
+            "SELECT COALESCE(MAX({0})::text, (LOCALTIMESTAMP - INTERVAL '1 second')::text) FROM {1}",
+            wm_id, fq
+        );
+    }
+    let wm_select = if meta.wm_cast.as_ref() == "bytea" {
+        format!("encode({}, 'hex')", wm_id)
+    } else {
+        format!("{}::text", wm_id)
+    };
+    let tie_select = meta
+        .tie_cols
+        .iter()
+        .enumerate()
+        .map(|(i, (name, cast))| {
+            let ident = escape_pg_ident(name);
+            if cast.as_ref() == "bytea" {
+                format!("encode({}, 'hex') AS __t_{}", ident, i)
+            } else {
+                format!("({})::text AS __t_{}", ident, i)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tie_order_desc = meta
+        .tie_cols
+        .iter()
+        .map(|(name, _)| format!("{} DESC", escape_pg_ident(name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT {}, {} FROM {} WHERE {} IS NOT NULL ORDER BY {} DESC, {} LIMIT 1",
+        wm_select, tie_select, fq, wm_id, wm_id, tie_order_desc
+    )
+}
+
 #[async_trait]
 impl StreamingSource for PostgresConnector {
     async fn capture_initial_anchor(
@@ -423,57 +465,26 @@ impl StreamingSource for PostgresConnector {
         for res in resources {
             let ts = self.introspect_schema(res).await?;
             let meta = resolve_pg_stream_meta(res, &ts, &wm_col, &configured_tie_cols)?;
+            let schema = self.resolve_schema(res);
+            let fq = format!("{}.{}", escape_pg_ident(&schema), escape_pg_ident(&res.name));
+            let sql = build_pg_anchor_sql(&fq, &meta);
             let is_ts_wm = matches!(meta.wm_cast.as_ref(), "timestamp" | "timestamptz");
             if is_ts_wm {
-                let row = client
-                    .query_one(
-                        "SELECT (CURRENT_TIMESTAMP - INTERVAL '1 second')::text",
-                        &[],
-                    )
-                    .await?;
+                let row = client.query_one(&sql, &[]).await?;
                 let wm: String = row.get(0);
                 anchors.insert(res.canonical_key(), serde_json::json!({ "wm": wm }));
-            } else {
-                let schema = self.resolve_schema(res);
-                let fq = format!("{}.{}", escape_pg_ident(&schema), escape_pg_ident(&res.name));
-                let wm_id = escape_pg_ident(&meta.wm_col_name);
-                let tie_select = meta
-                    .tie_cols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (name, cast))| {
-                        let ident = escape_pg_ident(name);
-                        if cast.as_ref() == "bytea" {
-                            format!("encode({}, 'hex') AS __t_{}", ident, i)
-                        } else {
-                            format!("({})::text AS __t_{}", ident, i)
+            } else if let Some(row) = client.query_opt(&sql, &[]).await? {
+                if let Ok(Some(wm)) = row.try_get::<_, Option<String>>(0) {
+                    let mut ties = Vec::with_capacity(meta.tie_cols.len());
+                    for idx in 0..meta.tie_cols.len() {
+                        if let Ok(Some(v)) = row.try_get::<_, Option<String>>(1 + idx) {
+                            ties.push(v);
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let tie_order_desc = meta
-                    .tie_cols
-                    .iter()
-                    .map(|(name, _)| format!("{} DESC", escape_pg_ident(name)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!(
-                    "SELECT {}::text, {} FROM {} WHERE {} IS NOT NULL ORDER BY {} DESC, {} LIMIT 1",
-                    wm_id, tie_select, fq, wm_id, wm_id, tie_order_desc
-                );
-                if let Some(row) = client.query_opt(&sql, &[]).await? {
-                    if let Ok(Some(wm)) = row.try_get::<_, Option<String>>(0) {
-                        let mut ties = Vec::with_capacity(meta.tie_cols.len());
-                        for idx in 0..meta.tie_cols.len() {
-                            if let Ok(Some(v)) = row.try_get::<_, Option<String>>(1 + idx) {
-                                ties.push(v);
-                            }
-                        }
-                        anchors.insert(
-                            res.canonical_key(),
-                            serde_json::json!({ "wm": wm, "ties": ties }),
-                        );
                     }
+                    anchors.insert(
+                        res.canonical_key(),
+                        serde_json::json!({ "wm": wm, "ties": ties }),
+                    );
                 }
             }
         }

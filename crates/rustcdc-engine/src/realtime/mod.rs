@@ -30,10 +30,10 @@ use rustcdc_connector_mysql::{
     MysqlBinlogConsumer, MysqlClient,
 };
 use rustcdc_protocol::{
-    gtid_set_contains_tx, BinlogPosition, CheckpointState, ColumnNotMatchPolicy,
+    gtid_set_contains_tx, BinlogPosition, CaseStrategy, CheckpointState, ColumnNotMatchPolicy,
     ConsistencySemantics, DataSourceSpec, DdlAction, DdlAuditReport, DdlErrorPolicy,
     DirtyRecordReport, DmlOp, DorisIncrementalMode, EffectiveAdvancedParams, EngineType,
-    FieldMappingItem, LocalCheckpointStore, Pending2PcTxn, RateLimitUnit, ReadMode,
+    FieldMappingItem, LocalCheckpointStore, Pending2PcTxn, ReadMode,
     RealtimeTaskConfig, RowRecord, RuntimeTelemetry, SavedColumnSchema, StartupMode,
     SystemMetadataConfig, TableCheckpointState, TableMappingOverride, TableStage,
     TableStatusReportItem, TaskPhase, TaskStatusReport, TaskType, UpsertMaterialize,

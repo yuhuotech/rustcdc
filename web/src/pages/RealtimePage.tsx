@@ -45,7 +45,7 @@ import { RealtimeOpsDrawer } from "../components/RealtimeOpsDrawer";
 import { RealtimeTaskWizard } from "../components/RealtimeTaskWizard";
 import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
 import { useAuth } from "../context/AuthContext";
-import { useTabs } from "../context/TabsContext";
+import { useTabActive, useTabs } from "../context/TabsContext";
 import { useI18n, type MessageKey } from "../i18n";
 
 const ACTIVE_LIST_STATUSES = new Set([
@@ -64,7 +64,7 @@ const STATUS_MAP: Record<string, { tone: string; labelKey: MessageKey }> = {
   running_snapshot: { tone: "indigo", labelKey: "runs.statusSnapshot" },
   running_incremental: { tone: "emerald", labelKey: "runs.statusIncremental" },
   running: { tone: "emerald", labelKey: "overview.status.running" },
-  pausing: { tone: "amber", labelKey: "overview.status.paused" },
+  pausing: { tone: "amber", labelKey: "overview.status.pausing" },
   paused: { tone: "amber", labelKey: "overview.status.paused" },
   stopped: { tone: "neutral", labelKey: "overview.status.stopped" },
   recovering: { tone: "amber", labelKey: "overview.status.recovering" },
@@ -166,6 +166,7 @@ interface TableOverrideRow {
   target_db: string;
   target_table: string;
   custom_primary_keys: string;
+  column_type_overrides?: Record<string, string>;
   buckets: string;
   excluded_columns: string;
   where_filter: string;
@@ -181,8 +182,11 @@ interface AdvParamRow {
 }
 
 export const RealtimePage: React.FC = () => {
-  const { currentProjectId, user } = useAuth();
+  const { currentProjectId, user, hasProjectPerm } = useAuth();
+  const canWriteTask = hasProjectPerm("task:write");
+  const canOperateTask = hasProjectPerm("task:operate");
   const { dataRevision } = useTabs();
+  const isTabActive = useTabActive();
   const { t } = useI18n();
   const { message, modal } = AntdApp.useApp();
   const [tasks, setTasks] = useState<any[]>([]);
@@ -194,6 +198,7 @@ export const RealtimePage: React.FC = () => {
 
   // 6-Step Wizard Modal
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardSessionKey, setWizardSessionKey] = useState(0);
   const [step, setStep] = useState(0);
   const [editingTask, setEditingTask] = useState<any | null>(null);
   const [wizardInitialValues, setWizardInitialValues] = useState<Record<string, any>>({});
@@ -275,7 +280,7 @@ export const RealtimePage: React.FC = () => {
 
   useEffect(() => {
     loadAll();
-  }, [loadAll, dataRevision.realtime_tasks]);
+  }, [loadAll, dataRevision.realtime_tasks, dataRevision.datasources]);
 
   const hasActiveTask = useMemo(
     () => tasks.some((item) => ACTIVE_LIST_STATUSES.has(item.status) || Boolean(item.auto_restarting)),
@@ -284,7 +289,7 @@ export const RealtimePage: React.FC = () => {
 
   // Silent background list refresh every 10s when any realtime task is active and Ops Drawer is closed
   useEffect(() => {
-    if (!currentProjectId || !hasActiveTask || opsOpen || wizardOpen) return;
+    if (!currentProjectId || !hasActiveTask || !isTabActive || opsOpen || wizardOpen) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
@@ -312,7 +317,7 @@ export const RealtimePage: React.FC = () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [currentProjectId, hasActiveTask, opsOpen, wizardOpen]);
+  }, [currentProjectId, hasActiveTask, isTabActive, opsOpen, wizardOpen]);
 
   const dsNameById = useMemo(() => {
     const map = new Map<number, string>();
@@ -499,7 +504,7 @@ export const RealtimePage: React.FC = () => {
           custom_primary_keys: o.custom_primary_keys
             ? o.custom_primary_keys.split(",").map((s) => s.trim()).filter(Boolean)
             : [],
-          column_type_overrides: {},
+          column_type_overrides: o.column_type_overrides || {},
           excluded_columns: o.excluded_columns
             ? o.excluded_columns.split(",").map((s) => s.trim()).filter(Boolean)
             : [],
@@ -652,6 +657,7 @@ export const RealtimePage: React.FC = () => {
       incremental_parallelism: 2,
     };
     setWizardInitialValues(defaults);
+    setWizardSessionKey((k) => k + 1);
     setWizardOpen(true);
   };
 
@@ -680,6 +686,10 @@ export const RealtimePage: React.FC = () => {
         target_db: o.target_db || "",
         target_table: o.target_table || "",
         custom_primary_keys: (o.custom_primary_keys || []).join(","),
+        column_type_overrides:
+          o.column_type_overrides && typeof o.column_type_overrides === "object"
+            ? o.column_type_overrides
+            : {},
         buckets: o.buckets || "",
         excluded_columns: (o.excluded_columns || []).join(","),
         where_filter: o.where_filter || "",
@@ -776,12 +786,20 @@ export const RealtimePage: React.FC = () => {
       snapshot_parallelism: c.runtime?.snapshot_resource?.parallelism ?? 2,
       incremental_parallelism: c.runtime?.incremental_resource?.parallelism ?? 2,
     });
+    setWizardSessionKey((k) => k + 1);
     setWizardOpen(true);
   };
 
   const saveWizard = async (andSubmit: boolean) => {
     if (!currentProjectId) return;
-    const vals = await form.validateFields();
+    let vals: any;
+    try {
+      vals = await form.validateFields();
+    } catch (err: any) {
+      const firstErr = err?.errorFields?.[0]?.errors?.[0];
+      message.warning(firstErr || "请先补全必填项（任务名称、源数据源、目标数据源）");
+      return;
+    }
     const srcDs = dataSources.find((d) => d.id === vals.source_ds_id);
 
     const sourceAdv: Record<string, string> = {};
@@ -853,7 +871,7 @@ export const RealtimePage: React.FC = () => {
         target_filter: vals.reconcile_target_filter?.trim() || null,
         lag_tolerance_secs: vals.reconcile_lag_tolerance_secs ?? 120,
         max_concurrency: vals.reconcile_max_concurrency ?? 2,
-        table_overrides: [],
+        table_overrides: editingTask?.config?.reconcile?.table_overrides || [],
       },
       runtime: {
         resource_alloc_mode: "by_phase",
@@ -909,6 +927,7 @@ export const RealtimePage: React.FC = () => {
       } else {
         const created = await api.post(`/api/v1/projects/${currentProjectId}/tasks`, payload);
         taskId = created.id;
+        setEditingTask(created);
       }
       if (andSubmit && taskId) {
         await api.post(`/api/v1/projects/${currentProjectId}/tasks/${taskId}/submit`, {
@@ -971,7 +990,12 @@ export const RealtimePage: React.FC = () => {
 
   const handleImportSubmit = async () => {
     if (!currentProjectId) return;
-    const vals = await importForm.validateFields();
+    let vals: any;
+    try {
+      vals = await importForm.validateFields();
+    } catch {
+      return;
+    }
     let parsed: any;
     try {
       parsed = JSON.parse(vals.json_text);
@@ -1168,7 +1192,7 @@ export const RealtimePage: React.FC = () => {
                   <Button
                     size="small"
                     icon={<MergeCellsOutlined />}
-                    disabled={selectedMergeIds.length < 2}
+                    disabled={!canWriteTask || selectedMergeIds.length < 2}
                     type="primary"
                     onClick={() => setMergeModalOpen(true)}
                   >
@@ -1180,13 +1204,13 @@ export const RealtimePage: React.FC = () => {
             <Button size="small" icon={<ReloadOutlined />} onClick={loadAll} loading={loading}>
               {t("common.refresh")}
             </Button>
-            <Button size="small" icon={<SwapOutlined />} onClick={() => setMigrationOpen(true)}>
+            <Button size="small" icon={<SwapOutlined />} disabled={!canWriteTask} onClick={() => setMigrationOpen(true)}>
               迁移助手
             </Button>
-            <Button size="small" icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>
+            <Button size="small" icon={<UploadOutlined />} disabled={!canWriteTask} onClick={() => setImportOpen(true)}>
               {t("realtime.importJson")}
             </Button>
-            <Button size="small" type="primary" icon={<PlusOutlined />} onClick={openCreateWizard}>
+            <Button size="small" type="primary" icon={<PlusOutlined />} disabled={!canWriteTask} onClick={openCreateWizard}>
               {t("realtime.createBtn")}
             </Button>
           </div>
@@ -1485,6 +1509,7 @@ export const RealtimePage: React.FC = () => {
                           <button
                             type="button"
                             className="rt-action-link rt-action-link--warn"
+                            disabled={!canOperateTask}
                             onClick={() =>
                               confirmTaskAction(r, "pause", {
                                 title: "确认暂停实时同步任务？",
@@ -1500,6 +1525,7 @@ export const RealtimePage: React.FC = () => {
                           <button
                             type="button"
                             className="rt-action-link"
+                            disabled={!canOperateTask}
                             onClick={() =>
                               confirmTaskAction(r, "resume", {
                                 title: "确认恢复实时同步任务？",
@@ -1515,7 +1541,7 @@ export const RealtimePage: React.FC = () => {
                           <button
                             type="button"
                             className="rt-action-link"
-                            disabled={isDraft || isPausing || r.status === "starting"}
+                            disabled={!canOperateTask || isDraft || isPausing || r.status === "starting"}
                             title={isDraft ? "请先提交发布后再启动任务" : undefined}
                             onClick={() =>
                               confirmTaskAction(r, "start", {
@@ -1542,9 +1568,9 @@ export const RealtimePage: React.FC = () => {
                         <button
                           type="button"
                           className="rt-action-link"
-                          onClick={() => openEditWizard(r, active ? 5 : 0)}
+                          onClick={() => openEditWizard(r, active || !canWriteTask ? 5 : 0)}
                         >
-                          {active ? "查看" : t("common.edit")}
+                          {active || !canWriteTask ? "查看" : t("common.edit")}
                         </button>
                         <Dropdown
                           placement="bottomRight"
@@ -1556,6 +1582,7 @@ export const RealtimePage: React.FC = () => {
                                       key: "submit",
                                       icon: <CheckOutlined />,
                                       label: t("realtime.submitRelease"),
+                                      disabled: !canWriteTask,
                                       onClick: () =>
                                         confirmTaskAction(r, "submit", {
                                           title: "确认提交发布任务版本？",
@@ -1572,6 +1599,7 @@ export const RealtimePage: React.FC = () => {
                                       key: "restart",
                                       icon: <RollbackOutlined />,
                                       label: "重启任务",
+                                      disabled: !canOperateTask,
                                       onClick: () =>
                                         confirmTaskAction(r, "restart", {
                                           title: "确认重启实时同步任务？",
@@ -1588,6 +1616,7 @@ export const RealtimePage: React.FC = () => {
                                       key: "pause",
                                       icon: <PauseCircleOutlined />,
                                       label: t("realtime.pauseBtn"),
+                                      disabled: !canOperateTask,
                                       onClick: () =>
                                         confirmTaskAction(r, "pause", {
                                           title: "确认暂停实时同步任务？",
@@ -1605,6 +1634,7 @@ export const RealtimePage: React.FC = () => {
                                       icon: <StopOutlined />,
                                       label: t("realtime.stopTask"),
                                       danger: true,
+                                      disabled: !canOperateTask,
                                       onClick: () =>
                                         confirmTaskAction(r, "stop", {
                                           title: "确认停止实时同步任务？",
@@ -1630,9 +1660,11 @@ export const RealtimePage: React.FC = () => {
                                 label: r.lock_username
                                   ? t("realtime.releaseLock")
                                   : t("realtime.acquireLock"),
-                                disabled: Boolean(
-                                  r.lock_username && !isLockedByMe && !user?.is_super_admin,
-                                ),
+                                disabled:
+                                  !canWriteTask ||
+                                  Boolean(
+                                    r.lock_username && !isLockedByMe && !user?.is_super_admin,
+                                  ),
                                 onClick: () =>
                                   taskAction(
                                     r,
@@ -1652,6 +1684,7 @@ export const RealtimePage: React.FC = () => {
                                 key: "copy",
                                 icon: <CopyOutlined />,
                                 label: t("realtime.cloneTask"),
+                                disabled: !canWriteTask,
                                 onClick: () => taskAction(r, "copy", t("common.copy")),
                               },
                               { type: "divider" },
@@ -1660,7 +1693,7 @@ export const RealtimePage: React.FC = () => {
                                 icon: <DeleteOutlined />,
                                 label: t("realtime.deleteTask"),
                                 danger: true,
-                                disabled: active,
+                                disabled: !canWriteTask || active,
                                 onClick: () => {
                                   modal.confirm({
                                     title: t("realtime.deleteConfirmTitle", { name: r.name }),
@@ -1716,7 +1749,7 @@ export const RealtimePage: React.FC = () => {
         }}
       >
         <RealtimeTaskWizard
-          key={editingTask ? `edit-${editingTask.id}` : "create"}
+          key={wizardSessionKey}
           drawerMode
           form={form}
           initialValues={wizardInitialValues}
@@ -1852,20 +1885,24 @@ export const RealtimePage: React.FC = () => {
             <Col span={12}>
               <Form.Item name="source_ds_id" label="绑定源数据源" rules={[{ required: true }]}>
                 <Select
-                  options={dataSources.map((d) => ({
-                    value: d.id,
-                    label: `${d.name} [${d.engine_type.toUpperCase()}]`,
-                  }))}
+                  options={dataSources
+                    .filter((d) => d.allowed_role !== "target_only")
+                    .map((d) => ({
+                      value: d.id,
+                      label: `${d.name} [${d.engine_type.toUpperCase()}]`,
+                    }))}
                 />
               </Form.Item>
             </Col>
             <Col span={12}>
               <Form.Item name="target_ds_id" label="绑定目标数据源" rules={[{ required: true }]}>
                 <Select
-                  options={dataSources.map((d) => ({
-                    value: d.id,
-                    label: `${d.name} [${d.engine_type.toUpperCase()}]`,
-                  }))}
+                  options={dataSources
+                    .filter((d) => d.allowed_role !== "source_only")
+                    .map((d) => ({
+                      value: d.id,
+                      label: `${d.name} [${d.engine_type.toUpperCase()}]`,
+                    }))}
                 />
               </Form.Item>
             </Col>
@@ -1963,14 +2000,21 @@ export const RealtimePage: React.FC = () => {
         open={Boolean(precheckTarget)}
         onClose={() => setPrecheckTarget(null)}
         onProceedStart={
-          precheckTarget && !ACTIVE_LIST_STATUSES.has(precheckTarget.status) && precheckTarget.status !== "draft"
+          canOperateTask &&
+          precheckTarget &&
+          !ACTIVE_LIST_STATUSES.has(precheckTarget.status) &&
+          precheckTarget.status !== "draft"
             ? async () => {
-                await api.post(
-                  `/api/v1/projects/${currentProjectId}/tasks/${precheckTarget.id}/start`,
-                  {},
-                );
-                message.success("任务启动指令已下发");
-                loadAll();
+                try {
+                  await api.post(
+                    `/api/v1/projects/${currentProjectId}/tasks/${precheckTarget.id}/start`,
+                    {},
+                  );
+                  message.success("任务启动指令已下发");
+                  loadAll();
+                } catch (e: any) {
+                  message.error(e.message || "启动任务失败");
+                }
               }
             : undefined
         }

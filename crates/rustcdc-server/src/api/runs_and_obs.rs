@@ -1,5 +1,8 @@
-use crate::api::middleware::{require_project_perm, require_system_perm};
-use crate::db::now_iso;
+use crate::api::middleware::{
+    require_cluster_read_perm, require_project_perm, require_resource_perm, require_system_perm,
+};
+use crate::db::{now_iso, DbParam};
+use crate::domain::cron_sched::shanghai_today_biz_date;
 use crate::domain::engines::{advanced_param_catalog, engine_capabilities};
 use crate::domain::rbac::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -11,12 +14,18 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::Utc;
 use futures::stream::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::time::Duration;
+
+fn escape_sql_like(input: &str) -> String {
+    input
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -198,40 +207,37 @@ async fn list_runs(
     Path(pid): Path<i64>,
     Query(q): Query<RunsQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    if let Some(tid) = q.task_id {
+        require_resource_perm(&state.db, &user, pid, "task", tid, "read", "task:read").await?;
+    } else {
+        require_project_perm(&state.db, &user, pid, "task:read").await?;
+    }
     let lim = q.limit.unwrap_or(50).clamp(1, 200);
-    let rows = match q.task_id {
-        Some(tid) => {
-            state
-                .db
-                .fetch_all(
-                    "SELECT r.*, t.name AS task_name, t.sync_mode FROM sync_runs r \
-                     JOIN sync_tasks t ON t.id = r.task_id \
-                     WHERE t.project_id = ? AND r.task_id = ? ORDER BY r.id DESC LIMIT ?",
-                    vec![pid.into(), tid.into(), lim.into()],
-                )
-                .await?
-        }
-        None => {
-            state
-                .db
-                .fetch_all(
-                    "SELECT r.*, t.name AS task_name, t.sync_mode FROM sync_runs r \
-                     JOIN sync_tasks t ON t.id = r.task_id \
-                     WHERE t.project_id = ? ORDER BY r.id DESC LIMIT ?",
-                    vec![pid.into(), lim.into()],
-                )
-                .await?
-        }
-    };
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut sql = String::from(
+        "SELECT r.*, t.name AS task_name, t.sync_mode FROM sync_runs r \
+         JOIN sync_tasks t ON t.id = r.task_id \
+         WHERE t.project_id = ?",
+    );
+    let mut params: Vec<DbParam> = vec![pid.into()];
+    if let Some(tid) = q.task_id {
+        sql.push_str(" AND r.task_id = ?");
+        params.push(tid.into());
+    }
+    if let Some(st) = status_filter {
+        sql.push_str(" AND r.status = ?");
+        params.push(st.into());
+    }
+    sql.push_str(" ORDER BY r.id DESC LIMIT ?");
+    params.push(lim.into());
+    let rows = state.db.fetch_all(&sql, params).await?;
     let items: Vec<Value> = rows
         .into_iter()
-        .filter(|r| {
-            q.status
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_none_or(|st| r.get_str("status").unwrap_or_default() == st)
-        })
         .map(|r| {
             json!({
                 "id": r.get_i64("id").unwrap_or(0),
@@ -278,55 +284,65 @@ async fn get_run_logs(
     Path((pid, run_id)): Path<(i64, i64)>,
     Query(q): Query<LogQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    if let Some(run_row) = state
+        .db
+        .fetch_optional(
+            "SELECT r.task_id FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
+            vec![run_id.into(), pid.into()],
+        )
+        .await?
+    {
+        let task_id = run_row.get_i64("task_id")?;
+        require_resource_perm(&state.db, &user, pid, "task", task_id, "read", "task:read").await?;
+    } else {
+        require_project_perm(&state.db, &user, pid, "task:read").await?;
+    }
     let lim = q.limit.unwrap_or(200).clamp(1, 1000);
     let after_id = q.after_id.unwrap_or(0);
     let use_tail = q.tail.unwrap_or(false) && after_id == 0;
-    let mut rows = if use_tail {
-        state
-            .db
-            .fetch_all(
-                "SELECT l.* FROM sync_run_logs l JOIN sync_tasks t ON t.id = l.task_id \
-                 WHERE t.project_id = ? AND l.run_id = ? ORDER BY l.id DESC LIMIT ?",
-                vec![pid.into(), run_id.into(), lim.into()],
-            )
-            .await?
+    let lvl_filter = q
+        .level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+    let kw_filter = q
+        .keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", escape_sql_like(&s.to_ascii_lowercase())));
+
+    let mut sql = String::from(
+        "SELECT l.* FROM sync_run_logs l JOIN sync_tasks t ON t.id = l.task_id \
+         WHERE t.project_id = ? AND l.run_id = ?",
+    );
+    let mut params: Vec<DbParam> = vec![pid.into(), run_id.into()];
+    if !use_tail {
+        sql.push_str(" AND l.id > ?");
+        params.push(after_id.into());
+    }
+    if let Some(lv) = lvl_filter {
+        sql.push_str(" AND UPPER(l.level) = ?");
+        params.push(lv.into());
+    }
+    if let Some(kw) = kw_filter {
+        sql.push_str(" AND LOWER(l.message) LIKE ? ESCAPE '!'");
+        params.push(kw.into());
+    }
+    if use_tail {
+        sql.push_str(" ORDER BY l.id DESC LIMIT ?");
     } else {
-        state
-            .db
-            .fetch_all(
-                "SELECT l.* FROM sync_run_logs l JOIN sync_tasks t ON t.id = l.task_id \
-                 WHERE t.project_id = ? AND l.run_id = ? AND l.id > ? ORDER BY l.id ASC LIMIT ?",
-                vec![pid.into(), run_id.into(), after_id.into(), lim.into()],
-            )
-            .await?
-    };
+        sql.push_str(" ORDER BY l.id ASC LIMIT ?");
+    }
+    params.push(lim.into());
+
+    let mut rows = state.db.fetch_all(&sql, params).await?;
     if use_tail {
         rows.reverse();
     }
-    let lvl_filter = q.level.as_deref().map(|s| s.to_ascii_uppercase());
-    let kw_filter = q.keyword.as_deref().map(|s| s.to_ascii_lowercase());
     let items: Vec<Value> = rows
         .into_iter()
-        .filter(|r| {
-            if let Some(ref lv) = lvl_filter {
-                if !lv.is_empty() && r.get_str("level").unwrap_or_default().to_ascii_uppercase() != *lv {
-                    return false;
-                }
-            }
-            if let Some(ref kw) = kw_filter {
-                if !kw.is_empty()
-                    && !r
-                        .get_str("message")
-                        .unwrap_or_default()
-                        .to_ascii_lowercase()
-                        .contains(kw)
-                {
-                    return false;
-                }
-            }
-            true
-        })
         .map(|r| {
             json!({
                 "id": r.get_i64("id").unwrap_or(0),
@@ -346,7 +362,19 @@ async fn stream_run_logs(
     Path((pid, run_id)): Path<(i64, i64)>,
     Query(q): Query<LogQuery>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    if let Some(run_row) = state
+        .db
+        .fetch_optional(
+            "SELECT r.task_id FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
+            vec![run_id.into(), pid.into()],
+        )
+        .await?
+    {
+        let task_id = run_row.get_i64("task_id")?;
+        require_resource_perm(&state.db, &user, pid, "task", task_id, "read", "task:read").await?;
+    } else {
+        require_project_perm(&state.db, &user, pid, "task:read").await?;
+    }
     let db = state.db.clone();
     let cursor_id = q.after_id.unwrap_or(0);
     let level_filter = q.level.map(|s| s.to_ascii_uppercase());
@@ -442,9 +470,10 @@ async fn project_overview_metrics(
 
 async fn get_node_metrics(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(node_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    require_cluster_read_perm(&state.db, &user).await?;
     let rows = state
         .db
         .fetch_all(
@@ -509,31 +538,69 @@ async fn stop_run(
     user: AuthUser,
     Path((pid, run_id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
-    let row = state
+    let row = match state
         .db
         .fetch_optional(
-            "SELECT r.task_id, r.node_id, r.fencing_token FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
+            "SELECT r.task_id, r.node_id, r.fencing_token, r.status, t.sync_mode, t.fencing_token AS task_fencing_token \
+             FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
             vec![run_id.into(), pid.into()],
         )
         .await?
-        .ok_or_else(|| ApiError::not_found("运行实例不存在"))?;
+    {
+        Some(r) => {
+            let tid = r.get_i64("task_id")?;
+            require_resource_perm(&state.db, &user, pid, "task", tid, "operate", "task:operate")
+                .await?;
+            r
+        }
+        None => {
+            require_project_perm(&state.db, &user, pid, "task:operate").await?;
+            return Err(ApiError::not_found("运行实例不存在"));
+        }
+    };
+    let status = row.get_str("status")?;
+    if matches!(
+        status.as_str(),
+        "success" | "failed" | "stopped" | "paused" | "retried"
+    ) {
+        return Err(ApiError::conflict(format!(
+            "运行实例已处于终态（{}），无法执行停止操作",
+            status
+        )));
+    }
     let now = now_iso();
-    state
+    let updated = state
         .db
         .execute(
-            "UPDATE sync_runs SET status = 'stopped', finished_at = ?, updated_at = ? WHERE id = ?",
-            vec![now.clone().into(), now.into(), run_id.into()],
+            "UPDATE sync_runs SET status = 'stopped', finished_at = ?, updated_at = ? \
+             WHERE id = ? AND status NOT IN ('success', 'failed', 'stopped', 'paused', 'retried')",
+            vec![now.clone().into(), now.clone().into(), run_id.into()],
         )
         .await?;
+    if updated == 0 {
+        return Err(ApiError::conflict("运行实例状态已变更，无法执行停止操作"));
+    }
+
+    let task_id = row.get_i64("task_id")?;
+    let run_tok = row.get_i64("fencing_token")?;
+    if row.get_str("sync_mode")? == "realtime" && row.get_i64("task_fencing_token")? == run_tok {
+        state
+            .db
+            .execute(
+                "UPDATE sync_tasks SET status = 'stopped', fencing_token = fencing_token + 1, lease_expires_at = NULL, updated_at = ? \
+                 WHERE id = ? AND fencing_token = ?",
+                vec![now.into(), task_id.into(), run_tok.into()],
+            )
+            .await?;
+    }
     if let Some(nid) = row.get_opt_i64("node_id")? {
         let _ = enqueue_command(
             &state.db,
             nid,
-            Some(row.get_i64("task_id")?),
+            Some(task_id),
             Some(run_id),
             "stop",
-            json!({ "fencing_token": row.get_i64("fencing_token")?, "run_id": run_id }),
+            json!({ "fencing_token": run_tok, "run_id": run_id }),
             Some(user.id),
         )
         .await;
@@ -546,19 +613,30 @@ async fn retry_run(
     user: AuthUser,
     Path((pid, run_id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:operate").await?;
-    let row = state
+    let row = match state
         .db
         .fetch_optional(
             "SELECT r.* FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
             vec![run_id.into(), pid.into()],
         )
         .await?
-        .ok_or_else(|| ApiError::not_found("运行实例不存在"))?;
+    {
+        Some(r) => {
+            let tid = r.get_i64("task_id")?;
+            require_resource_perm(&state.db, &user, pid, "task", tid, "operate", "task:operate")
+                .await?;
+            r
+        }
+        None => {
+            require_project_perm(&state.db, &user, pid, "task:operate").await?;
+            return Err(ApiError::not_found("运行实例不存在"));
+        }
+    };
     let tid = row.get_i64("task_id")?;
+    let old_status = row.get_str("status")?;
     let biz = row
         .get_opt_str("biz_date")?
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+        .unwrap_or_else(shanghai_today_biz_date);
     let sched_for = row.get_opt_str("scheduled_for")?;
     let snap = row.get_opt_str("config_snapshot_json")?;
     let (new_rid, cmd_id) = trigger_offline_run(
@@ -572,6 +650,16 @@ async fn retry_run(
         Some(user.id),
     )
     .await?;
+    if old_status == "retry_waiting" {
+        let _ = state
+            .db
+            .execute(
+                "UPDATE sync_runs SET status = 'retried', next_retry_at = NULL, updated_at = ? \
+                 WHERE id = ? AND status = 'retry_waiting'",
+                vec![now_iso().into(), run_id.into()],
+            )
+            .await;
+    }
     Ok(Json(json!({ "ok": true, "run_id": new_rid, "command_id": cmd_id })))
 }
 
@@ -730,7 +818,7 @@ async fn get_task_checkpoint(
     Path((pid, id)): Path<(i64, i64)>,
     Query(q): Query<CheckpointQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let row = state
         .db
         .fetch_optional(
@@ -804,7 +892,7 @@ async fn get_task_table_statuses(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let rows = state
         .db
         .fetch_all(
@@ -853,7 +941,7 @@ async fn get_task_ddl_logs(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let rows = state
         .db
         .fetch_all(
@@ -886,7 +974,7 @@ async fn get_task_dirty_records(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let rows = state
         .db
         .fetch_all(
@@ -924,7 +1012,7 @@ async fn get_task_reconcile_jobs(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let rows = state
         .db
         .fetch_all(
@@ -957,7 +1045,15 @@ async fn get_task_metrics(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
+    state
+        .db
+        .fetch_optional(
+            "SELECT id FROM sync_tasks WHERE id = ? AND project_id = ?",
+            vec![id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("任务不存在"))?;
     let rows = state
         .db
         .fetch_all(
@@ -1002,34 +1098,27 @@ async fn list_audit_logs(
         require_system_perm(&user, "audit:read")?;
     }
     let lim = q.limit.unwrap_or(100).clamp(1, 500);
-    let rows = match q.project_id {
-        Some(pid) => {
-            state
-                .db
-                .fetch_all(
-                    "SELECT * FROM audit_logs WHERE project_id = ? ORDER BY id DESC LIMIT ?",
-                    vec![pid.into(), lim.into()],
-                )
-                .await?
-        }
-        None => {
-            state
-                .db
-                .fetch_all(
-                    "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
-                    vec![lim.into()],
-                )
-                .await?
-        }
-    };
+    let action_filter = q
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", escape_sql_like(s)));
+    let mut sql = String::from("SELECT * FROM audit_logs WHERE 1=1");
+    let mut params: Vec<DbParam> = Vec::new();
+    if let Some(pid) = q.project_id {
+        sql.push_str(" AND project_id = ?");
+        params.push(pid.into());
+    }
+    if let Some(act) = action_filter {
+        sql.push_str(" AND action LIKE ? ESCAPE '!'");
+        params.push(act.into());
+    }
+    sql.push_str(" ORDER BY id DESC LIMIT ?");
+    params.push(lim.into());
+    let rows = state.db.fetch_all(&sql, params).await?;
     let items: Vec<Value> = rows
         .into_iter()
-        .filter(|r| {
-            q.action
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_none_or(|a| r.get_str("action").unwrap_or_default().contains(a))
-        })
         .map(|r| {
             json!({
                 "id": r.get_i64("id").unwrap_or(0),

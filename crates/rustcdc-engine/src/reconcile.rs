@@ -58,9 +58,11 @@ pub async fn run_reconciliation(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReconcileDialect {
-    MysqlOrDoris,
+    Mysql,
+    Doris,
     Postgres,
     Clickhouse,
+    Sqlserver,
 }
 
 #[derive(Clone)]
@@ -69,7 +71,7 @@ enum ReconcileClient {
     Doris(DorisSqlClient),
     Postgres(PostgresConnector, EngineType),
     Clickhouse(ClickhouseConnector),
-    Sqlserver(SqlServerConnector),
+    Sqlserver(Box<SqlServerConnector>),
     Generic {
         engine: EngineType,
         catalog: Arc<dyn CatalogClient>,
@@ -90,14 +92,19 @@ impl ReconcileClient {
 
     fn dialect(&self) -> ReconcileDialect {
         match self {
+            Self::Doris(_) => ReconcileDialect::Doris,
             Self::Postgres(_, _) => ReconcileDialect::Postgres,
             Self::Clickhouse(_) => ReconcileDialect::Clickhouse,
-            _ => ReconcileDialect::MysqlOrDoris,
+            Self::Sqlserver(_) => ReconcileDialect::Sqlserver,
+            _ => ReconcileDialect::Mysql,
         }
     }
 
     fn requires_md5_hash(&self) -> bool {
-        matches!(self, Self::Postgres(_, _) | Self::Clickhouse(_))
+        matches!(
+            self,
+            Self::Postgres(_, _) | Self::Clickhouse(_) | Self::Sqlserver(_)
+        )
     }
 
     fn connect(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams, timezone: &str) -> Result<Self> {
@@ -117,7 +124,9 @@ impl ReconcileClient {
                 ds.engine_type,
             )),
             EngineType::Clickhouse => Ok(Self::Clickhouse(ClickhouseConnector::new(ds, adv)?)),
-            EngineType::Sqlserver => Ok(Self::Sqlserver(SqlServerConnector::new(ds, adv)?)),
+            EngineType::Sqlserver => Ok(Self::Sqlserver(Box::new(SqlServerConnector::new(
+                ds, adv,
+            )?))),
             other => {
                 let reg = build_default_registry();
                 let catalog = reg.get(other)?.create_catalog(ds, adv)?;
@@ -347,7 +356,11 @@ pub async fn run_reconciliation_full_with_tz(
     })
 }
 
-fn validate_reconcile_where_clause(raw: Option<&str>, side: &str) -> Result<Option<String>> {
+fn validate_reconcile_where_clause(
+    raw: Option<&str>,
+    side: &str,
+    dialect: ReconcileDialect,
+) -> Result<Option<String>> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -358,25 +371,65 @@ fn validate_reconcile_where_clause(raw: Option<&str>, side: &str) -> Result<Opti
         ));
     }
     let upper = s.to_ascii_uppercase();
-    for forbidden in [
-        " DROP ",
-        " DELETE ",
-        " TRUNCATE ",
-        " ALTER ",
-        " UPDATE ",
-        " INSERT ",
-        " CREATE ",
-        " GRANT ",
-        " INTO OUTFILE",
-        " LOAD_FILE",
-    ] {
+    for forbidden in [" INTO OUTFILE", " LOAD_FILE"] {
         if format!(" {} ", upper).contains(forbidden) {
             return Err(anyhow!(
-                "非法的{}对账过滤条件：禁止包含写操作或高危 SQL 关键字 ({})",
+                "非法的{}对账过滤条件：禁止包含高危 SQL 关键字 ({})",
                 side,
                 forbidden.trim()
             ));
         }
+    }
+    // ENG-14: Harden WHERE predicate via sqlparser AST (`SELECT 1 FROM _t WHERE ({s})`),
+    // asserting a single plain `SetExpr::Select` with no UNION, INTO, locks, or nested writes.
+    let probe = format!("SELECT 1 FROM _t WHERE ({})", s);
+    let stmts = match dialect {
+        ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse => {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, &probe)
+        }
+        ReconcileDialect::Postgres => {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &probe)
+        }
+        ReconcileDialect::Sqlserver => {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MsSqlDialect {}, &probe)
+        }
+    }
+    .or_else(|_| {
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, &probe)
+    })
+    .map_err(|e| anyhow!("非法的{}对账过滤条件 SQL 语法错误: {}", side, e))?;
+
+    if stmts.len() != 1 {
+        return Err(anyhow!(
+            "非法的{}对账过滤条件：仅允许单个 WHERE 谓词表达式（检测到 {} 条语句）",
+            side,
+            stmts.len()
+        ));
+    }
+    let sqlparser::ast::Statement::Query(q) = &stmts[0] else {
+        return Err(anyhow!("非法的{}对账过滤条件：非只读查询结构", side));
+    };
+    if !q.locks.is_empty() || q.with.is_some() {
+        return Err(anyhow!(
+            "非法的{}对账过滤条件：禁止包含 CTE 或锁子句 (FOR UPDATE)",
+            side
+        ));
+    }
+    let sqlparser::ast::SetExpr::Select(sel) = &*q.body else {
+        return Err(anyhow!(
+            "非法的{}对账过滤条件：禁止包含 UNION 或写操作子句",
+            side
+        ));
+    };
+    if sel.into.is_some() {
+        return Err(anyhow!(
+            "非法的{}对账过滤条件：禁止包含 INTO 子句",
+            side
+        ));
+    }
+    if let Some(ref expr) = sel.selection {
+        crate::custom_sql::validate_readonly_expr(expr)
+            .map_err(|e| anyhow!("非法的{}对账过滤条件：{}", side, e))?;
     }
     Ok(Some(s.to_string()))
 }
@@ -412,15 +465,22 @@ async fn reconcile_single_pair(
         error: Some(err_msg),
     };
 
-    let validated_src_where = match validate_reconcile_where_clause(pair.where_clause.as_deref(), "源端") {
+    let validated_src_where = match validate_reconcile_where_clause(
+        pair.where_clause.as_deref(),
+        "源端",
+        src_client.dialect(),
+    ) {
         Ok(w) => w,
         Err(e) => return make_err_res(e.to_string()),
     };
-    let validated_tgt_where =
-        match validate_reconcile_where_clause(pair.target_where_clause.as_deref(), "目标端") {
-            Ok(w) => w,
-            Err(e) => return make_err_res(e.to_string()),
-        };
+    let validated_tgt_where = match validate_reconcile_where_clause(
+        pair.target_where_clause.as_deref(),
+        "目标端",
+        tgt_client.dialect(),
+    ) {
+        Ok(w) => w,
+        Err(e) => return make_err_res(e.to_string()),
+    };
 
     let src_cnt_res = src_client
         .count_rows(&pair.source_db, &pair.source_table, validated_src_where.as_deref())
@@ -834,9 +894,48 @@ struct ResolvedCompareCols {
     missing_on_target: Vec<String>,
 }
 
+/// Unwraps ClickHouse `Nullable(...)` / `LowCardinality(...)` wrappers and strips trailing type
+/// parameters (e.g. `Nullable(DateTime64(3))` -> `datetime64`, `Decimal(18, 2)` -> `decimal`).
+fn unwrap_reconcile_column_type(data_type: &str, raw_column_type: &str) -> String {
+    let dt_trim = data_type.trim();
+    let raw_trim = raw_column_type.trim();
+    let dt_low = dt_trim.to_ascii_lowercase();
+    let mut cur = if !raw_trim.is_empty()
+        && (dt_low == "nullable"
+            || dt_low == "lowcardinality"
+            || dt_low.starts_with("nullable(")
+            || dt_low.starts_with("lowcardinality("))
+    {
+        raw_trim
+    } else if !dt_trim.is_empty() {
+        dt_trim
+    } else {
+        raw_trim
+    };
+    loop {
+        let low = cur.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("nullable(") {
+            if cur.ends_with(')') && !rest.is_empty() {
+                cur = cur[9..cur.len() - 1].trim();
+                continue;
+            }
+        }
+        if let Some(rest) = low.strip_prefix("lowcardinality(") {
+            if cur.ends_with(')') && !rest.is_empty() {
+                cur = cur[15..cur.len() - 1].trim();
+                continue;
+            }
+        }
+        break;
+    }
+    let base = cur.split('(').next().unwrap_or(cur).trim();
+    base.to_ascii_lowercase()
+}
+
 fn is_checksum_comparable_type(data_type: &str) -> bool {
+    let base = unwrap_reconcile_column_type(data_type, "");
     matches!(
-        data_type.to_ascii_lowercase().as_str(),
+        base.as_str(),
         "tinyint"
             | "smallint"
             | "mediumint"
@@ -844,7 +943,43 @@ fn is_checksum_comparable_type(data_type: &str) -> bool {
             | "integer"
             | "bigint"
             | "largeint"
+            | "bit"
+            // PostgreSQL udt_name integers & floats & strings & timestamps
+            | "int2"
+            | "int4"
+            | "int8"
+            | "float4"
+            | "float8"
+            | "bpchar"
+            | "timestamptz"
+            | "timetz"
+            | "timestamp without time zone"
+            | "timestamp with time zone"
+            | "character"
+            | "character varying"
+            | "double precision"
+            | "real"
+            // ClickHouse native scalar types
+            | "int16"
+            | "int32"
+            | "int64"
+            | "int128"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "float32"
+            | "float64"
+            | "datetime64"
+            | "date32"
+            | "fixedstring"
+            | "decimal32"
+            | "decimal64"
+            | "decimal128"
+            // Standard SQL / MySQL / Doris / SQL Server types
             | "varchar"
+            | "nvarchar"
+            | "nchar"
             | "char"
             | "string"
             | "text"
@@ -854,6 +989,8 @@ fn is_checksum_comparable_type(data_type: &str) -> bool {
             | "decimal"
             | "decimalv3"
             | "numeric"
+            | "money"
+            | "smallmoney"
             | "float"
             | "double"
             | "boolean"
@@ -862,6 +999,8 @@ fn is_checksum_comparable_type(data_type: &str) -> bool {
             | "datev2"
             | "datetime"
             | "datetimev2"
+            | "datetime2"
+            | "smalldatetime"
             | "timestamp"
     )
 }
@@ -883,7 +1022,8 @@ async fn resolve_checksum_columns(
             if low.starts_with("__") || low == "processing_time" || low.starts_with("processing_time_") {
                 continue;
             }
-            if !is_checksum_comparable_type(&sc.data_type) {
+            let sc_dt = unwrap_reconcile_column_type(&sc.data_type, &sc.raw_column_type);
+            if !is_checksum_comparable_type(&sc_dt) {
                 skipped.push(format!("{}({})", sc.name, sc.data_type));
                 continue;
             }
@@ -892,13 +1032,14 @@ async fn resolve_checksum_columns(
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(&sc.name))
             {
-                if is_checksum_comparable_type(&tc.data_type) {
+                let tc_dt = unwrap_reconcile_column_type(&tc.data_type, &tc.raw_column_type);
+                if is_checksum_comparable_type(&tc_dt) {
                     pairs.push((
                         low,
                         sc.name.clone(),
-                        sc.data_type.clone(),
+                        sc_dt,
                         tc.name.clone(),
-                        tc.data_type.clone(),
+                        tc_dt,
                     ));
                 } else {
                     skipped.push(format!("{}({}->{})", sc.name, sc.data_type, tc.data_type));
@@ -1050,11 +1191,14 @@ async fn resolve_pk_columns(
 
 fn normalized_col_expr(col: &str, data_type: &str) -> String {
     let esc = col.replace('`', "``");
-    let cast_expr = match data_type.to_ascii_lowercase().as_str() {
+    let cast_expr = match unwrap_reconcile_column_type(data_type, "").as_str() {
         "datetime" | "datetimev2" | "timestamp" => {
             format!("DATE_FORMAT(`{esc}`, '%Y-%m-%d %H:%i:%s')")
         }
-        "float" | "double" => format!("CAST(ROUND(`{esc}`, 6) AS CHAR)"),
+        "float" | "double" | "float4" | "float8" | "float32" | "float64" | "real"
+        | "double precision" => {
+            format!("CAST(CAST(ROUND(`{esc}`, 6) AS DECIMAL(38, 6)) AS CHAR)")
+        }
         "boolean" | "bool" => format!("CAST(IF(`{esc}`, 1, 0) AS CHAR)"),
         _ => format!("CAST(`{esc}` AS CHAR)"),
     };
@@ -1065,13 +1209,13 @@ fn normalized_col_expr(col: &str, data_type: &str) -> String {
 
 fn normalized_col_expr_pg(col: &str, data_type: &str) -> String {
     let esc = col.replace('"', "\"\"");
-    let cast_expr = match data_type.to_ascii_lowercase().as_str() {
+    let cast_expr = match unwrap_reconcile_column_type(data_type, "").as_str() {
         "datetime" | "datetimev2" | "timestamp" | "timestamptz" | "timestamp without time zone"
         | "timestamp with time zone" => {
             format!("to_char(\"{esc}\", 'YYYY-MM-DD HH24:MI:SS')")
         }
         "float" | "double" | "real" | "double precision" | "float4" | "float8" => {
-            format!("CAST(round(CAST(\"{esc}\" AS numeric), 6) AS text)")
+            format!("CAST(CAST(round(CAST(\"{esc}\" AS numeric), 6) AS numeric(38, 6)) AS text)")
         }
         "boolean" | "bool" => format!("CASE WHEN \"{esc}\" THEN '1' ELSE '0' END"),
         _ => format!("CAST(\"{esc}\" AS text)"),
@@ -1083,11 +1227,11 @@ fn normalized_col_expr_pg(col: &str, data_type: &str) -> String {
 
 fn normalized_col_expr_ch(col: &str, data_type: &str) -> String {
     let esc = col.replace('`', "``");
-    let low = data_type.to_ascii_lowercase();
+    let low = unwrap_reconcile_column_type(data_type, "");
     let cast_expr = if low.contains("datetime") || low.contains("timestamp") {
         format!("formatDateTime(`{esc}`, '%Y-%m-%d %H:%M:%S')")
     } else if low.contains("float") || low.contains("double") {
-        format!("toString(round(`{esc}`, 6))")
+        format!("toString(toDecimal128(round(`{esc}`, 6), 6))")
     } else if low == "bool" || low == "boolean" {
         format!("if(`{esc}`, '1', '0')")
     } else {
@@ -1095,6 +1239,25 @@ fn normalized_col_expr_ch(col: &str, data_type: &str) -> String {
     };
     format!(
         "if(isNull(`{esc}`), '__XSYNC_NULL__', concat(toString(lengthUTF8({cast_expr})), ':', {cast_expr}))"
+    )
+}
+
+fn normalized_col_expr_mssql(col: &str, data_type: &str) -> String {
+    let esc = col.replace(']', "]]");
+    let cast_expr = match unwrap_reconcile_column_type(data_type, "").as_str() {
+        "datetime" | "datetime2" | "smalldatetime" | "datetimev2" | "timestamp"
+        | "timestamptz" => {
+            format!("CONVERT(varchar(19), [{esc}], 120)")
+        }
+        "date" | "datev2" | "date32" => format!("CONVERT(varchar(10), [{esc}], 23)"),
+        "float" | "double" | "real" | "float4" | "float8" | "float32" | "float64" => {
+            format!("CAST(CAST(ROUND([{esc}], 6) AS DECIMAL(38, 6)) AS NVARCHAR(MAX))")
+        }
+        "bit" | "boolean" | "bool" => format!("CASE WHEN [{esc}] = 1 THEN N'1' ELSE N'0' END"),
+        _ => format!("CAST([{esc}] AS NVARCHAR(MAX))"),
+    };
+    format!(
+        "CASE WHEN [{esc}] IS NULL THEN N'__XSYNC_NULL__' ELSE CONCAT(CAST(LEN({cast_expr}) AS NVARCHAR(20)), N':', {cast_expr}) END"
     )
 }
 
@@ -1141,13 +1304,39 @@ fn build_checksum_sql_dialect(
                 None => base,
             }
         }
-        ReconcileDialect::MysqlOrDoris => {
+        ReconcileDialect::Sqlserver => {
+            let col_exprs: Vec<String> = cols
+                .iter()
+                .map(|(c, dt)| normalized_col_expr_mssql(c, dt))
+                .collect();
+            let schema = if db.trim().is_empty() { "dbo" } else { db.trim() };
+            let base = format!(
+                "SELECT CAST(COALESCE(SUM(CAST(CAST(SUBSTRING(HASHBYTES('MD5', CAST(CONCAT_WS('|', {}) AS VARCHAR(MAX))), 1, 4) AS BINARY(4)) AS BIGINT)), 0) AS VARCHAR(64)) FROM [{}].[{}]",
+                col_exprs.join(", "),
+                schema.replace(']', "]]"),
+                tbl.replace(']', "]]")
+            );
+            match where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+                Some(w) => format!("{} WHERE ({})", base, w),
+                None => base,
+            }
+        }
+        ReconcileDialect::Mysql | ReconcileDialect::Doris => {
             let col_exprs: Vec<String> = cols
                 .iter()
                 .map(|(c, dt)| normalized_col_expr(c, dt))
                 .collect();
             let agg_expr = if use_md5 {
-                format!("CONV(SUBSTR(MD5(CONCAT_WS('|', {})), 1, 8), 16, 10)", col_exprs.join(", "))
+                let int_type = if dialect == ReconcileDialect::Doris {
+                    "BIGINT"
+                } else {
+                    "UNSIGNED"
+                };
+                format!(
+                    "CAST(CONV(SUBSTR(MD5(CONCAT_WS('|', {})), 1, 8), 16, 10) AS {})",
+                    col_exprs.join(", "),
+                    int_type
+                )
             } else {
                 format!("CRC32(CONCAT_WS('|', {}))", col_exprs.join(", "))
             };
@@ -1172,7 +1361,7 @@ fn build_checksum_sql(
     cols: &[(String, String)],
     where_clause: Option<&str>,
 ) -> String {
-    build_checksum_sql_dialect(ReconcileDialect::MysqlOrDoris, false, db, tbl, cols, where_clause)
+    build_checksum_sql_dialect(ReconcileDialect::Mysql, false, db, tbl, cols, where_clause)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1263,7 +1452,48 @@ fn build_sample_row_digest_sql_dialect(
             sql.push_str(&format!(" ORDER BY {} LIMIT {}", order_cols.join(", "), limit));
             sql
         }
-        ReconcileDialect::MysqlOrDoris => {
+        ReconcileDialect::Sqlserver => {
+            let pk_exprs: Vec<String> = pks
+                .iter()
+                .map(|c| {
+                    let esc = c.replace(']', "]]");
+                    format!(
+                        "CASE WHEN [{esc}] IS NULL THEN N'__XSYNC_NULL__' ELSE CONCAT(CAST(LEN(CAST([{esc}] AS NVARCHAR(MAX))) AS NVARCHAR(20)), N':', CAST([{esc}] AS NVARCHAR(MAX))) END"
+                    )
+                })
+                .collect();
+            let row_digest_expr = if compare_cols.is_empty() {
+                "'0'".to_string()
+            } else {
+                let col_exprs: Vec<String> = compare_cols
+                    .iter()
+                    .map(|(c, dt)| normalized_col_expr_mssql(c, dt))
+                    .collect();
+                format!(
+                    "LOWER(CONVERT(VARCHAR(32), HASHBYTES('MD5', CAST(CONCAT_WS('|', {}) AS VARCHAR(MAX))), 2))",
+                    col_exprs.join(", ")
+                )
+            };
+            let order_cols: Vec<String> = pks
+                .iter()
+                .map(|c| format!("[{}] {}", c.replace(']', "]]"), dir))
+                .collect();
+            let schema = if db.trim().is_empty() { "dbo" } else { db.trim() };
+            let mut sql = format!(
+                "SELECT TOP ({}) CONCAT(CONCAT_WS('|', {}), '@@', {}) FROM [{}].[{}]",
+                limit,
+                pk_exprs.join(", "),
+                row_digest_expr,
+                schema.replace(']', "]]"),
+                tbl.replace(']', "]]")
+            );
+            if let Some(w) = where_clause.map(str::trim).filter(|w| !w.is_empty()) {
+                sql.push_str(&format!(" WHERE ({})", w));
+            }
+            sql.push_str(&format!(" ORDER BY {}", order_cols.join(", ")));
+            sql
+        }
+        ReconcileDialect::Mysql | ReconcileDialect::Doris => {
             let pk_exprs: Vec<String> = pks
                 .iter()
                 .map(|c| {
@@ -1317,7 +1547,7 @@ fn build_sample_row_digest_sql(
     descending: bool,
 ) -> String {
     build_sample_row_digest_sql_dialect(
-        ReconcileDialect::MysqlOrDoris,
+        ReconcileDialect::Mysql,
         false,
         db,
         tbl,
@@ -1382,7 +1612,7 @@ async fn fetch_sample_row_digests(
         .query_string_column(&head_sql)
         .await?
         .into_iter()
-        .chain(client.query_string_column(&tail_sql).await?.into_iter())
+        .chain(client.query_string_column(&tail_sql).await?)
     {
         if let Some((pk, digest)) = entry.rsplit_once("@@") {
             map.insert(pk.to_string(), digest.to_string());
@@ -1427,15 +1657,17 @@ pub fn unwrap_reconcile_diff_key(raw: &str) -> (&str, String) {
 }
 
 fn build_single_pk_filter(engine: EngineType, col: &str, key_val: &str) -> String {
-    let escaped = key_val.replace('\'', "''");
     match engine {
         EngineType::Postgres | EngineType::Kingbase => {
+            let escaped = key_val.replace('\'', "''");
             format!("\"{}\"::text = '{}'", col.replace('"', "\"\""), escaped)
         }
         EngineType::Clickhouse => {
+            let escaped = key_val.replace('\\', "\\\\").replace('\'', "''");
             format!("toString(`{}`) = '{}'", col.replace('`', "``"), escaped)
         }
         EngineType::Snowflake => {
+            let escaped = key_val.replace('\'', "''");
             format!(
                 "CAST(\"{}\" AS VARCHAR) = '{}'",
                 col.replace('"', "\"\""),
@@ -1443,6 +1675,7 @@ fn build_single_pk_filter(engine: EngineType, col: &str, key_val: &str) -> Strin
             )
         }
         EngineType::Sqlserver => {
+            let escaped = key_val.replace('\'', "''");
             format!(
                 "CAST([{}] AS NVARCHAR(MAX)) = N'{}'",
                 col.replace(']', "]]"),
@@ -1450,6 +1683,7 @@ fn build_single_pk_filter(engine: EngineType, col: &str, key_val: &str) -> Strin
             )
         }
         _ => {
+            let escaped = key_val.replace('\\', "\\\\").replace('\'', "''");
             format!("CAST(`{}` AS CHAR) = '{}'", col.replace('`', "``"), escaped)
         }
     }
@@ -1465,6 +1699,7 @@ async fn fetch_single_row_by_pk(
     let filter = build_single_pk_filter(engine, pk_col, key_val);
     let splits = batch_src.plan_splits(res, None, Some(&filter), 1).await?;
     let fetched = Arc::new(tokio::sync::Mutex::new(Vec::<rustcdc_protocol::RowRecord>::new()));
+    let mut read_res = Ok(());
     for sp in &splits {
         let f_arc = fetched.clone();
         let mut cb: rustcdc_connector_api::BatchCallback<'_> = Box::new(move |rows| {
@@ -1474,9 +1709,13 @@ async fn fetch_single_row_by_pk(
                 Ok(())
             })
         });
-        let _ = batch_src.read_split(res, &[], sp, 10, &mut cb).await;
+        if let Err(e) = batch_src.read_split(res, &[], sp, 10, &mut cb).await {
+            read_res = Err(e);
+            break;
+        }
     }
     let _ = batch_src.finish_splits(&splits).await;
+    read_res?;
     let first = fetched.lock().await.first().cloned();
     Ok(first)
 }
@@ -1690,6 +1929,7 @@ pub async fn run_diff_repair_with_options(
             }
         };
         let fetched = Arc::new(tokio::sync::Mutex::new(Vec::<rustcdc_protocol::RowRecord>::new()));
+        let mut read_err: Option<anyhow::Error> = None;
         for sp in &splits {
             let f_arc = fetched.clone();
             let mut cb: rustcdc_connector_api::BatchCallback<'_> = Box::new(move |rows| {
@@ -1699,9 +1939,17 @@ pub async fn run_diff_repair_with_options(
                     Ok(())
                 })
             });
-            let _ = src_batch.read_split(&src_res, &[], sp, 100, &mut cb).await;
+            if let Err(e) = src_batch.read_split(&src_res, &[], sp, 100, &mut cb).await {
+                read_err = Some(e);
+                break;
+            }
         }
         let _ = src_batch.finish_splits(&splits).await;
+        if let Some(e) = read_err {
+            // ENG-08: NEVER interpret a source read error as "row missing on source" -> DmlOp::Delete!
+            failed_keys.push(format!("{}(read): {}", clean_key, e));
+            continue;
+        }
 
         let rows = fetched.lock().await.clone();
         if rows.is_empty() {
@@ -1836,14 +2084,25 @@ mod tests {
         assert!(ch_ck.contains("FROM `dwd`.`orders`"));
 
         let my_ck = build_checksum_sql_dialect(
-            ReconcileDialect::MysqlOrDoris,
+            ReconcileDialect::Mysql,
             true,
             "ods",
             "orders",
             &cols,
             None,
         );
-        assert!(my_ck.contains("CONV(SUBSTR(MD5(CONCAT_WS('|'"));
+        assert!(my_ck.contains("CAST(CONV(SUBSTR(MD5(CONCAT_WS('|'"));
+        assert!(my_ck.contains("AS UNSIGNED)"));
+
+        let doris_ck = build_checksum_sql_dialect(
+            ReconcileDialect::Doris,
+            true,
+            "ods",
+            "orders",
+            &cols,
+            None,
+        );
+        assert!(doris_ck.contains("AS BIGINT)"));
 
         let pg_sample = build_sample_row_digest_sql_dialect(
             ReconcileDialect::Postgres,
@@ -1872,5 +2131,126 @@ mod tests {
         );
         assert!(ch_sample.contains("lower(hex(MD5(concatWithSeparator('|'"));
         assert!(ch_sample.contains("ORDER BY `id` ASC LIMIT 100"));
+    }
+
+    #[test]
+    fn eng_08_and_eng_14_reconcile_sqlserver_types_escaping_and_ast_where() {
+        // ENG-08: backslash escaped before quote for MySQL/Doris/ClickHouse
+        assert_eq!(
+            build_single_pk_filter(EngineType::Mysql, "k", "a\\b'c"),
+            "CAST(`k` AS CHAR) = 'a\\\\b''c'"
+        );
+        assert_eq!(
+            build_single_pk_filter(EngineType::Clickhouse, "k", "a\\b'c"),
+            "toString(`k`) = 'a\\\\b''c'"
+        );
+        assert_eq!(
+            build_single_pk_filter(EngineType::Postgres, "k", "a\\b'c"),
+            "\"k\"::text = 'a\\b''c'"
+        );
+
+        // ENG-14: ClickHouse Nullable/LowCardinality unwrapping + PG udt_names + CH scalar types
+        assert_eq!(
+            unwrap_reconcile_column_type("Nullable", "Nullable(DateTime64(3))"),
+            "datetime64"
+        );
+        assert_eq!(
+            unwrap_reconcile_column_type("LowCardinality(Nullable(String))", ""),
+            "string"
+        );
+        for dt in [
+            "int2",
+            "int4",
+            "int8",
+            "float4",
+            "float8",
+            "bpchar",
+            "timestamptz",
+            "timetz",
+            "int16",
+            "int32",
+            "int64",
+            "int128",
+            "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+            "float32",
+            "float64",
+            "datetime64",
+            "date32",
+            "Nullable(Float64)",
+        ] {
+            assert!(
+                is_checksum_comparable_type(dt),
+                "type '{}' must be checksum comparable",
+                dt
+            );
+        }
+
+        // ENG-14: SQL Server T-SQL dialect for checksum & sample row digest
+        let cols = vec![
+            ("id".to_string(), "bigint".to_string()),
+            ("created_at".to_string(), "datetime2".to_string()),
+            ("score".to_string(), "float".to_string()),
+        ];
+        let ms_ck = build_checksum_sql_dialect(
+            ReconcileDialect::Sqlserver,
+            true,
+            "dbo",
+            "orders",
+            &cols,
+            Some("id > 0"),
+        );
+        assert!(ms_ck.contains("HASHBYTES('MD5'"));
+        assert!(ms_ck.contains("CONVERT(varchar(19), [created_at], 120)"));
+        assert!(ms_ck.contains("CAST(ROUND([score], 6) AS DECIMAL(38, 6))"));
+        assert!(ms_ck.contains("LEN("));
+        assert!(ms_ck.contains("FROM [dbo].[orders] WHERE (id > 0)"));
+
+        let ms_sample = build_sample_row_digest_sql_dialect(
+            ReconcileDialect::Sqlserver,
+            true,
+            "",
+            "orders",
+            &["id".into()],
+            &cols,
+            None,
+            50,
+            true,
+        );
+        assert!(ms_sample.starts_with("SELECT TOP (50) "));
+        assert!(ms_sample.contains("FROM [dbo].[orders] ORDER BY [id] DESC"));
+
+        // ENG-14: Aligned float formatting across PG/MySQL/CH
+        assert!(normalized_col_expr("f", "float").contains("DECIMAL(38, 6)"));
+        assert!(normalized_col_expr_pg("f", "float8").contains("numeric(38, 6)"));
+        assert!(normalized_col_expr_ch("f", "Nullable(Float64)").contains("toDecimal128(round(`f`, 6), 6)"));
+
+        // ENG-14: AST-hardened WHERE validation
+        assert!(validate_reconcile_where_clause(
+            Some("status = 'ok' AND id > 10"),
+            "源端",
+            ReconcileDialect::Mysql
+        )
+        .is_ok());
+        assert!(validate_reconcile_where_clause(
+            Some("1=1) UNION SELECT 1 FROM users WHERE (1=1"),
+            "源端",
+            ReconcileDialect::Mysql
+        )
+        .is_err());
+        assert!(validate_reconcile_where_clause(
+            Some("1=1) FOR UPDATE --"),
+            "源端",
+            ReconcileDialect::Postgres
+        )
+        .is_err());
+        assert!(validate_reconcile_where_clause(
+            Some("1=1) FOR UPDATE"),
+            "源端",
+            ReconcileDialect::Mysql
+        )
+        .is_err());
     }
 }

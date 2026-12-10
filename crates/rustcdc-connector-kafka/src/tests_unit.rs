@@ -98,6 +98,11 @@ fn kafka_security_params_distinguish_ssl_and_sasl_ssl() {
     assert_eq!(plain_conn.security_params(), (false, None));
 }
 
+fn recompute_batch_v2_crc(batch: &mut [u8]) {
+    let crc = crc32c(&batch[12 + 9..]);
+    batch[12 + 5..12 + 9].copy_from_slice(&crc.to_be_bytes());
+}
+
 #[test]
 fn kafka_control_batch_aborted_tx_unsupported_codec_and_truncated_frames() {
     // 1. Control batch (attributes & 0x20 != 0) is skipped while advancing next_offset
@@ -106,6 +111,7 @@ fn kafka_control_batch_aborted_tx_unsupported_codec_and_truncated_frames() {
     ctrl[0..8].copy_from_slice(&50i64.to_be_bytes());
     ctrl[12 + 9..12 + 11].copy_from_slice(&0x30i16.to_be_bytes());
     ctrl[12 + 31..12 + 39].copy_from_slice(&9i64.to_be_bytes());
+    recompute_batch_v2_crc(&mut ctrl);
     let dec = decode_record_batches_ex(&ctrl, &[]).unwrap();
     assert!(dec.records.is_empty());
     assert_eq!(dec.next_offset, Some(51));
@@ -116,6 +122,7 @@ fn kafka_control_batch_aborted_tx_unsupported_codec_and_truncated_frames() {
     aborted_batch[0..8].copy_from_slice(&100i64.to_be_bytes());
     aborted_batch[12 + 9..12 + 11].copy_from_slice(&0x10i16.to_be_bytes()); // transactional
     aborted_batch[12 + 31..12 + 39].copy_from_slice(&77i64.to_be_bytes()); // producer_id=77
+    recompute_batch_v2_crc(&mut aborted_batch);
     let dec_ab = decode_record_batches_ex(
         &aborted_batch,
         &[AbortedTransaction {
@@ -130,6 +137,7 @@ fn kafka_control_batch_aborted_tx_unsupported_codec_and_truncated_frames() {
     // 3. Unsupported compression codec (e.g. id=5) returns FATAL_POLICY_ERROR
     let mut bad_codec_batch = encode_record_batch_v2(&[(None, b"abc".to_vec())], 1000);
     bad_codec_batch[12 + 9..12 + 11].copy_from_slice(&5i16.to_be_bytes());
+    recompute_batch_v2_crc(&mut bad_codec_batch);
     let err = decode_record_batches_ex(&bad_codec_batch, &[]).unwrap_err();
     assert!(err.to_string().contains("FATAL_POLICY_ERROR"));
     assert_eq!(classify_kafka_error(&err), KafkaErrorClass::Fatal);
@@ -241,6 +249,7 @@ fn kafka_rejects_snappy_bomb_corrupt_record_batch_and_compressed_legacy_v0_v1() 
     // Corrupt the first record's varint length (byte 61) to a huge value exceeding remaining bytes
     corrupt[61] = 0xFE;
     corrupt[62] = 0x01;
+    recompute_batch_v2_crc(&mut corrupt);
     assert!(decode_record_batches_ex(&corrupt, &[]).is_err());
 
     // 3. Compressed legacy MessageSet v1 (attributes & 0x07 != 0) must return FATAL_POLICY_ERROR
@@ -298,6 +307,8 @@ fn kafka_lz4_and_zstd_record_batch_decompression_and_bomb_caps_work() {
     let mut zstd_frame = plain_batch[12..61].to_vec();
     zstd_frame[9..11].copy_from_slice(&4i16.to_be_bytes()); // codec = 4 (ZSTD)
     zstd_frame.extend_from_slice(&zstd_compressed);
+    let zstd_crc = crc32c(&zstd_frame[9..]);
+    zstd_frame[5..9].copy_from_slice(&zstd_crc.to_be_bytes());
     let mut zstd_batch = Vec::with_capacity(12 + zstd_frame.len());
     zstd_batch.extend_from_slice(&10i64.to_be_bytes());
     zstd_batch.extend_from_slice(&(zstd_frame.len() as i32).to_be_bytes());
@@ -358,6 +369,8 @@ fn kafka_lz4_and_zstd_record_batch_decompression_and_bomb_caps_work() {
     let mut lz4_frame = plain_batch[12..61].to_vec();
     lz4_frame[9..11].copy_from_slice(&3i16.to_be_bytes()); // codec = 3 (LZ4)
     lz4_frame.extend_from_slice(&lz4_payload);
+    let lz4_crc = crc32c(&lz4_frame[9..]);
+    lz4_frame[5..9].copy_from_slice(&lz4_crc.to_be_bytes());
     let mut lz4_batch = Vec::with_capacity(12 + lz4_frame.len());
     lz4_batch.extend_from_slice(&20i64.to_be_bytes());
     lz4_batch.extend_from_slice(&(lz4_frame.len() as i32).to_be_bytes());
@@ -666,4 +679,38 @@ fn kafka_scram_crypto_infer_col_type_and_batch_split_edge_cases() {
     let chunks = split_record_batches_by_size(&oversized, 1024);
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].len(), 1);
+}
+
+#[test]
+fn kafka_record_batch_v2_verifies_crc32c_and_handles_log_append_time() {
+    // K-5: Mutating payload without updating CRC32C MUST return Err
+    let mut bad_crc = encode_record_batch_v2(&[(None, b"hello".to_vec())], 1_700_000_000_000);
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+    let err = decode_record_batches_ex(&bad_crc, &[]).unwrap_err();
+    assert!(
+        err.to_string().contains("CRC32C mismatch"),
+        "expected CRC32C mismatch error, got: {}",
+        err
+    );
+
+    // K-7: LogAppendTime (attributes bit 0x08) uses max_ts instead of first_ts + ts_delta
+    let mut log_append_batch =
+        encode_record_batch_v2(&[(None, b"v1".to_vec()), (None, b"v2".to_vec())], 1_000);
+    // Set attributes = 0x08 (LogAppendTime) and max_ts = 9_999
+    log_append_batch[12 + 9..12 + 11].copy_from_slice(&0x08i16.to_be_bytes());
+    log_append_batch[12 + 23..12 + 31].copy_from_slice(&9_999i64.to_be_bytes());
+    recompute_batch_v2_crc(&mut log_append_batch);
+    let dec_log_append = decode_record_batches(&log_append_batch).unwrap();
+    assert_eq!(dec_log_append.len(), 2);
+    assert_eq!(dec_log_append[0].timestamp_ms, 9_999);
+    assert_eq!(dec_log_append[1].timestamp_ms, 9_999);
+
+    // CreateTime (attributes bit 0x08 == 0) still uses first_ts + ts_delta
+    let mut create_time_batch = encode_record_batch_v2(&[(None, b"v1".to_vec())], 1_000);
+    create_time_batch[12 + 23..12 + 31].copy_from_slice(&9_999i64.to_be_bytes());
+    recompute_batch_v2_crc(&mut create_time_batch);
+    let dec_create = decode_record_batches(&create_time_batch).unwrap();
+    assert_eq!(dec_create.len(), 1);
+    assert_eq!(dec_create[0].timestamp_ms, 1_000);
 }

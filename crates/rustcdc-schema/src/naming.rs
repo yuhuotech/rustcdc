@@ -33,8 +33,24 @@ pub fn is_ghost_or_osc_temp_table(table_name: &str) -> bool {
         || lower.ends_with("_osc_old")
 }
 
-/// Maximum identifier length in MySQL and Doris (64 characters/bytes).
+/// Maximum identifier length in MySQL, OceanBase, and Doris (64 characters/bytes).
 pub const MAX_MYSQL_DORIS_IDENT_LEN: usize = 64;
+/// Maximum identifier length in PostgreSQL and Kingbase (`NAMEDATALEN - 1` = 63 bytes).
+pub const MAX_POSTGRES_IDENT_LEN: usize = 63;
+
+fn clamp_ident_for_engine(ident: String, engine: rustcdc_protocol::EngineType) -> String {
+    match engine {
+        rustcdc_protocol::EngineType::Mysql
+        | rustcdc_protocol::EngineType::Oceanbase
+        | rustcdc_protocol::EngineType::Doris => {
+            clamp_sql_identifier(&ident, MAX_MYSQL_DORIS_IDENT_LEN)
+        }
+        rustcdc_protocol::EngineType::Postgres | rustcdc_protocol::EngineType::Kingbase => {
+            clamp_sql_identifier(&ident, MAX_POSTGRES_IDENT_LEN)
+        }
+        _ => ident,
+    }
+}
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -121,14 +137,7 @@ fn resolve_db_name(source_db: &str, target: &RealtimeTargetConfig) -> String {
         }
     };
     let cased = apply_case(&raw, target.case_strategy);
-    if matches!(
-        target.engine_type,
-        rustcdc_protocol::EngineType::Mysql | rustcdc_protocol::EngineType::Doris
-    ) {
-        clamp_sql_identifier(&cased, MAX_MYSQL_DORIS_IDENT_LEN)
-    } else {
-        cased
-    }
+    clamp_ident_for_engine(cased, target.engine_type)
 }
 
 fn resolve_table_name(
@@ -152,14 +161,7 @@ fn resolve_table_name(
         }
     };
     let cased = apply_case(&raw, target.case_strategy);
-    if matches!(
-        target.engine_type,
-        rustcdc_protocol::EngineType::Mysql | rustcdc_protocol::EngineType::Doris
-    ) {
-        clamp_sql_identifier(&cased, MAX_MYSQL_DORIS_IDENT_LEN)
-    } else {
-        cased
-    }
+    clamp_ident_for_engine(cased, target.engine_type)
 }
 
 fn rule_applies_to_ds(rule_ds_id: Option<i64>, current_ds_id: i64) -> bool {
@@ -347,13 +349,16 @@ impl CompiledScopeMatcher {
 
 pub fn matches_db_rule(source_db: &str, source_table: &str, rule: &DatabaseTableRule) -> bool {
     // Support regex or exact match on database name
-    let db_matched = if rule.database == "*"
-        || rule.database == ".*"
-        || rule.database.eq_ignore_ascii_case(source_db)
+    let db_pat = rule.database.trim();
+    let db_matched = if db_pat == "*"
+        || db_pat == ".*"
+        || db_pat.eq_ignore_ascii_case(source_db)
     {
         true
+    } else if db_pat.is_empty() {
+        false
     } else {
-        Regex::new(&format!("^(?:{})$", rule.database))
+        Regex::new(&format!("^(?:{})$", db_pat))
             .map(|re| re.is_match(source_db))
             .unwrap_or(false)
     };
@@ -536,5 +541,52 @@ mod tests {
         assert!(t2.len() <= 64, "t2={}", t2);
         assert_eq!(t1, t1_again);
         assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn clamps_oceanbase_64_postgres_kingbase_63_and_trims_db_rule() {
+        let mk_cfg = |engine_type: EngineType| RealtimeTargetConfig {
+            engine_type,
+            data_source_id: 2,
+            write_mode: WriteMode::Upsert,
+            db_match_strategy: NameMatchStrategy::Custom,
+            custom_db_name: Some("ods_${source_db}_${source_db}".to_string()),
+            table_match_strategy: NameMatchStrategy::Custom,
+            custom_table_template: Some("ods_${source_db}_${source_table}".to_string()),
+            case_strategy: CaseStrategy::Lower,
+            system_metadata: SystemMetadataConfig::default(),
+            table_overrides: vec![],
+            field_mappings: vec![],
+            advanced_params: BTreeMap::new(),
+        };
+        let long_db = "very_long_business_domain_database_name_for_clamping";
+        let long_tbl = "extremely_detailed_order_fulfillment_audit_log_table_v1";
+
+        let (ob_db, ob_tbl) = resolve_target_names(long_db, long_tbl, &mk_cfg(EngineType::Oceanbase));
+        assert!(ob_db.len() <= 64, "ob_db={}", ob_db);
+        assert!(ob_tbl.len() <= 64, "ob_tbl={}", ob_tbl);
+
+        for eng in [EngineType::Postgres, EngineType::Kingbase] {
+            let (pg_db, pg_tbl) = resolve_target_names(long_db, long_tbl, &mk_cfg(eng));
+            assert!(pg_db.len() <= 63, "eng={:?} pg_db={}", eng, pg_db);
+            assert!(pg_tbl.len() <= 63, "eng={:?} pg_tbl={}", eng, pg_tbl);
+        }
+
+        // matches_db_rule must trim whitespace around rule.database
+        let padded_exact = DatabaseTableRule {
+            data_source_id: None,
+            database: "  shop_db  ".to_string(),
+            table_regex: "orders".to_string(),
+            exclude_table_regex: None,
+        };
+        assert!(matches_db_rule("shop_db", "orders", &padded_exact));
+
+        let padded_wildcard = DatabaseTableRule {
+            data_source_id: None,
+            database: " * ".to_string(),
+            table_regex: ".*".to_string(),
+            exclude_table_regex: None,
+        };
+        assert!(matches_db_rule("any_db", "any_tbl", &padded_wildcard));
     }
 }

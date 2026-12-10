@@ -393,7 +393,6 @@ pub(crate) fn parse_xa_query_xid(after_verb: &str) -> Option<XaXidKey> {
         rest = after_bq.trim_start();
         if let Some(after_comma2) = rest.strip_prefix(',') {
             let num_tok = after_comma2
-                .trim_start()
                 .split_whitespace()
                 .next()
                 .unwrap_or("1");
@@ -703,10 +702,54 @@ impl BinlogTxAccumulator {
         if self.tx_spill.is_none() {
             self.tx_spill = Some(TxSpillFile::create(&dir)?);
         }
+        let prev_spill_events = self.tx_spill.as_ref().map(|s| s.event_count).unwrap_or(0);
         let batch_rows = self.tx_buffer.len();
         let batch_bytes = self.tx_buffer_bytes;
+        let end_total = prev_spill_events.saturating_add(batch_rows);
+
+        // Split flushed slice at every pre-spill savepoint boundary in (prev_spill_events..=end_total]
+        // so each savepoint records its exact on-disk byte offset & estimated bytes before spill.
+        let mut split_points: Vec<usize> = self
+            .tx_savepoints
+            .iter()
+            .filter_map(|(_, saved_total, _, _)| {
+                if *saved_total > prev_spill_events && *saved_total <= end_total {
+                    Some(*saved_total - prev_spill_events)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        split_points.sort_unstable();
+        split_points.dedup();
+
         if let Some(ref mut spill) = self.tx_spill {
-            spill.append_events(&self.tx_buffer, batch_bytes)?;
+            if split_points.is_empty() {
+                spill.append_events(&self.tx_buffer, batch_bytes)?;
+            } else {
+                let mut cursor = 0usize;
+                for cut in split_points {
+                    let slice = &self.tx_buffer[cursor..cut];
+                    if !slice.is_empty() {
+                        let slice_est: usize =
+                            slice.iter().map(estimate_change_event_bytes).sum();
+                        spill.append_events(slice, slice_est)?;
+                    }
+                    let target_total = prev_spill_events.saturating_add(cut);
+                    for sp in &mut self.tx_savepoints {
+                        if sp.1 == target_total {
+                            sp.2 = spill.file_bytes;
+                            sp.3 = spill.estimated_bytes;
+                        }
+                    }
+                    cursor = cut;
+                }
+                if cursor < self.tx_buffer.len() {
+                    let rem = &self.tx_buffer[cursor..];
+                    let rem_est: usize = rem.iter().map(estimate_change_event_bytes).sum();
+                    spill.append_events(rem, rem_est)?;
+                }
+            }
             if first_spill {
                 let start = self.tx_start_pos.as_ref().unwrap_or(position);
                 info!(

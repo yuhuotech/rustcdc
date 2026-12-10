@@ -44,13 +44,15 @@ where
         return Err(anyhow!("SHOW BINARY LOGS returned empty"));
     }
     if logs.len() == 1 {
+        let ts_opt = probe_start_ts_ms(0, &logs[0].name).await;
+        let earliest_after = ts_opt.is_some_and(|t| t > target_ts_ms);
         return Ok(LocatedBinlogFile {
             file: logs[0].name.clone(),
             file_index: 0,
             total_files: 1,
-            probed_start_ts_ms: None,
-            probes_executed: 0,
-            earliest_file_after_target: false,
+            probed_start_ts_ms: ts_opt,
+            probes_executed: 1,
+            earliest_file_after_target: earliest_after,
         });
     }
 
@@ -121,9 +123,10 @@ pub async fn probe_binlog_file_start_ts_ms(
     server_id: u32,
     filename: &str,
 ) -> Result<Option<i64>> {
+    let (binlog_host, binlog_port) = crate::binlog::MysqlBinlogConsumer::resolve_binlog_endpoint(ds);
     let mut opts = OptsBuilder::default()
-        .ip_or_hostname(ds.host.clone())
-        .tcp_port(ds.port)
+        .ip_or_hostname(binlog_host.clone())
+        .tcp_port(binlog_port)
         .user(Some(ds.username.clone()))
         .pass(Some(ds.password.clone()))
         .max_allowed_packet(Some(64 * 1024 * 1024));
@@ -132,8 +135,8 @@ pub async fn probe_binlog_file_start_ts_ms(
     }
     let mut conn = tokio::time::timeout(Duration::from_secs(10), Conn::new(opts))
         .await
-        .map_err(|_| anyhow!("Binlog locator connect timed out: {}:{}", ds.host, ds.port))?
-        .with_context(|| format!("Binlog locator connect failed: {}:{}", ds.host, ds.port))?;
+        .map_err(|_| anyhow!("Binlog locator connect timed out: {}:{}", binlog_host, binlog_port))?
+        .with_context(|| format!("Binlog locator connect failed: {}:{}", binlog_host, binlog_port))?;
 
     let _ = conn
         .query_drop("SET @master_binlog_checksum = @@global.binlog_checksum")

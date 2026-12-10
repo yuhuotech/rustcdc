@@ -1,7 +1,8 @@
 use crate::manager::{
-    dynamic_command_dir_path, dynamic_command_file_path, stop_marker_for_worker,
+    dynamic_command_dir_path, dynamic_command_file_path, stop_marker_for_worker, stop_marker_path,
 };
 use anyhow::{anyhow, Context, Result};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,84 @@ use rustcdc_engine::{
     FATAL_POLICY_PREFIX,
 };
 use rustcdc_protocol::{
-    CheckpointState, EffectiveAdvancedParams, LocalCheckpointStore, TaskRuntimeSpec,
+    CheckpointState, EffectiveAdvancedParams, LocalCheckpointStore, SyncMode, TaskRuntimeSpec,
     TaskStatusReport, WorkerBootstrapPayload, WriteMode,
 };
+use zeroize::Zeroize;
+
+fn extract_db_table(val: &serde_json::Value) -> Option<(String, String)> {
+    let db = val
+        .get("source_db")
+        .or_else(|| val.get("database"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let tbl = val
+        .get("source_table")
+        .or_else(|| val.get("table"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((db.to_string(), tbl.to_string()))
+}
+
+fn parse_dynamic_value(val: &serde_json::Value, cmds: &mut Vec<DynamicTableCommand>) {
+    // Server-originated action schemas (`task_ops.rs`: add_tables / recover_table / resnapshot_table)
+    if let Some(action) = val.get("action").and_then(|v| v.as_str()) {
+        match action {
+            "add_tables" => {
+                if let Some(arr) = val.get("tables").and_then(|v| v.as_array()) {
+                    let tables: Vec<(String, String)> =
+                        arr.iter().filter_map(extract_db_table).collect();
+                    if !tables.is_empty() {
+                        cmds.push(DynamicTableCommand::AddTables(tables));
+                    }
+                }
+            }
+            "recover_table" => {
+                if let Some((source_db, source_table)) = extract_db_table(val) {
+                    cmds.push(DynamicTableCommand::RecoverTable {
+                        source_db,
+                        source_table,
+                    });
+                }
+            }
+            "resnapshot_table" => {
+                if let Some((source_db, source_table)) = extract_db_table(val) {
+                    cmds.push(DynamicTableCommand::ResnapshotTable {
+                        source_db,
+                        source_table,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Legacy batch schemas (`added_tables` / `recover_tables` / `resnapshot_tables`)
+    if let Some(arr) = val.get("added_tables").and_then(|v| v.as_array()) {
+        let tables: Vec<(String, String)> = arr.iter().filter_map(extract_db_table).collect();
+        if !tables.is_empty() {
+            cmds.push(DynamicTableCommand::AddTables(tables));
+        }
+    }
+    if let Some(arr) = val.get("recover_tables").and_then(|v| v.as_array()) {
+        for (source_db, source_table) in arr.iter().filter_map(extract_db_table) {
+            cmds.push(DynamicTableCommand::RecoverTable {
+                source_db,
+                source_table,
+            });
+        }
+    }
+    if let Some(arr) = val.get("resnapshot_tables").and_then(|v| v.as_array()) {
+        for (source_db, source_table) in arr.iter().filter_map(extract_db_table) {
+            cmds.push(DynamicTableCommand::ResnapshotTable {
+                source_db,
+                source_table,
+            });
+        }
+    }
+}
 
 fn parse_dynamic_commands(content: &str) -> Vec<DynamicTableCommand> {
     let mut cmds = Vec::new();
@@ -26,68 +102,52 @@ fn parse_dynamic_commands(content: &str) -> Vec<DynamicTableCommand> {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(arr) = val.get("added_tables").and_then(|v| v.as_array()) {
-                let tables: Vec<(String, String)> = arr
-                    .iter()
-                    .filter_map(|it| {
-                        Some((
-                            it.get("database")?.as_str()?.to_string(),
-                            it.get("table")?.as_str()?.to_string(),
-                        ))
-                    })
-                    .collect();
-                if !tables.is_empty() {
-                    cmds.push(DynamicTableCommand::AddTables(tables));
-                }
-            }
-            if let Some(arr) = val.get("recover_tables").and_then(|v| v.as_array()) {
-                for it in arr {
-                    if let (Some(db), Some(tbl)) = (
-                        it.get("database").and_then(|v| v.as_str()),
-                        it.get("table").and_then(|v| v.as_str()),
-                    ) {
-                        cmds.push(DynamicTableCommand::RecoverTable {
-                            source_db: db.to_string(),
-                            source_table: tbl.to_string(),
-                        });
-                    }
-                }
-            }
-            if let Some(arr) = val.get("resnapshot_tables").and_then(|v| v.as_array()) {
-                for it in arr {
-                    if let (Some(db), Some(tbl)) = (
-                        it.get("database").and_then(|v| v.as_str()),
-                        it.get("table").and_then(|v| v.as_str()),
-                    ) {
-                        cmds.push(DynamicTableCommand::ResnapshotTable {
-                            source_db: db.to_string(),
-                            source_table: tbl.to_string(),
-                        });
-                    }
-                }
+            parse_dynamic_value(&val, &mut cmds);
+        }
+    }
+    if cmds.is_empty() {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                parse_dynamic_value(&val, &mut cmds);
             }
         }
     }
     cmds
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DynamicDispatchOutcome {
+    Consumed,
+    Malformed,
+    Aborted,
+}
+
 /// Dispatches all parsed commands in a dynamic command file and waits until every consumer shard
-/// acknowledges persistence before returning `true` so the caller may safely delete the file.
-/// Returns `false` promptly (without hanging) if any consumer drops its receiver or signals failure.
-async fn dispatch_dynamic_command_file(
+/// acknowledges persistence before returning `Consumed` so the caller may safely delete the file.
+/// Returns `Malformed` (never silently consuming) when non-empty content parses to zero commands,
+/// and `Aborted` promptly if any consumer drops its receiver, signals failure, or stop triggers.
+async fn dispatch_dynamic_command_file_detailed(
     content: &str,
     expected_consumers: usize,
     dyn_tx: &mpsc::Sender<DynamicTableCommand>,
     stop_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> DynamicDispatchOutcome {
     let cmds = parse_dynamic_commands(content);
     if cmds.is_empty() {
-        return true;
+        if content.trim().is_empty() {
+            return DynamicDispatchOutcome::Consumed;
+        }
+        error!(
+            "Unrecognized or malformed dynamic table command payload (0 commands parsed); refusing to mark consumed: {}",
+            content.trim()
+        );
+        return DynamicDispatchOutcome::Malformed;
     }
     let mut waiters = Vec::with_capacity(cmds.len());
     for cmd in cmds {
         if *stop_rx.borrow() {
-            return false;
+            return DynamicDispatchOutcome::Aborted;
         }
         let (ack, waiter) = DynamicCommandAck::channel(expected_consumers);
         let tracked = DynamicTableCommand::Tracked {
@@ -95,7 +155,7 @@ async fn dispatch_dynamic_command_file(
             ack,
         };
         if dyn_tx.send(tracked).await.is_err() {
-            return false;
+            return DynamicDispatchOutcome::Aborted;
         }
         waiters.push(waiter);
     }
@@ -104,17 +164,30 @@ async fn dispatch_dynamic_command_file(
             ok = waiter.wait() => {
                 if !ok {
                     warn!("Dynamic table command failed or consumer shard channel closed before ACK");
-                    return false;
+                    return DynamicDispatchOutcome::Aborted;
                 }
             }
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
-                    return false;
+                    return DynamicDispatchOutcome::Aborted;
                 }
             }
         }
     }
-    true
+    DynamicDispatchOutcome::Consumed
+}
+
+#[cfg(test)]
+async fn dispatch_dynamic_command_file(
+    content: &str,
+    expected_consumers: usize,
+    dyn_tx: &mpsc::Sender<DynamicTableCommand>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    matches!(
+        dispatch_dynamic_command_file_detailed(content, expected_consumers, dyn_tx, stop_rx).await,
+        DynamicDispatchOutcome::Consumed
+    )
 }
 
 async fn report_worker_terminal_failure(
@@ -211,7 +284,18 @@ pub(crate) fn build_multi_source_initial_checkpoint(
     for ds_id in extra_ds_ids {
         let shard_key = ds_id.to_string();
         let shard_dir = wal_dir.join(format!("shard_{}", ds_id));
-        let local_shard = load_fresher_local_wal(&shard_dir, task_id);
+        let mut local_shard = load_fresher_local_wal(&shard_dir, task_id);
+        let remote_has_shard = remote_initial.is_some_and(|r| r.shards.contains_key(&shard_key));
+        if let (Some(remote), Some(local)) = (remote_initial, local_shard.as_ref()) {
+            if !remote_has_shard && remote.fencing_token > local.fencing_token {
+                warn!(
+                    "Ignoring stale local shard WAL for task={} shard={} (local_fencing={}, remote_fencing={}) because remote checkpoint does not include this shard",
+                    task_id, shard_key, local.fencing_token, remote.fencing_token
+                );
+                remove_all_local_wal_files(&shard_dir, task_id);
+                local_shard = None;
+            }
+        }
         let remote_shard = remote_initial
             .and_then(|r| r.shards.get(&shard_key).cloned())
             .or_else(|| agg.shards.get(&shard_key).cloned());
@@ -327,6 +411,37 @@ pub(crate) fn derive_all_multi_source_server_ids(
     Ok((primary_sid, extra_sids))
 }
 
+#[cfg(unix)]
+fn parent_process_exited(initial_ppid: u32, current_ppid: u32) -> bool {
+    current_ppid != initial_ppid
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerErrorDisposition {
+    LocalLeaseExpired,
+    FencingConflict,
+    FatalRealtimePolicy,
+    ErrorExit { report_terminal_failure: bool },
+}
+
+fn classify_worker_error(
+    sync_mode: SyncMode,
+    has_extra_sources: bool,
+    msg: &str,
+) -> WorkerErrorDisposition {
+    if msg.contains("LOCAL_LEASE_EXPIRED") {
+        WorkerErrorDisposition::LocalLeaseExpired
+    } else if msg.contains("FENCING_CONFLICT") {
+        WorkerErrorDisposition::FencingConflict
+    } else if sync_mode == SyncMode::Realtime && rustcdc_engine::is_fatal_realtime_error(msg) {
+        WorkerErrorDisposition::FatalRealtimePolicy
+    } else {
+        WorkerErrorDisposition::ErrorExit {
+            report_terminal_failure: sync_mode == SyncMode::Realtime && has_extra_sources,
+        }
+    }
+}
+
 /// Entrypoint for isolated task child process (`ddp-xsync worker`).
 /// Reads `WorkerBootstrapPayload` strictly from stdin so database passwords never touch disk or argv.
 pub async fn run_worker_from_stdin() -> Result<i32> {
@@ -337,16 +452,79 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
         let _ = fs::write("/proc/self/oom_score_adj", "300");
     }
 
+    let (stop_tx, stop_rx) = watch::channel(false);
+    #[cfg(unix)]
+    let initial_ppid = std::os::unix::process::parent_id();
+
+    // Register OS SIGTERM/SIGINT handlers synchronously BEFORE reading stdin or making any
+    // control-plane HTTP calls so an early SIGTERM never kills the worker via default disposition.
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigterm = signal(SignalKind::terminate());
+        let sigint = signal(SignalKind::interrupt());
+        let stop_tx_sig = stop_tx.clone();
+        match (sigterm, sigint) {
+            (Ok(mut st), Ok(mut si)) => {
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = st.recv() => {}
+                        _ = si.recv() => {}
+                    }
+                    let _ = stop_tx_sig.send(true);
+                });
+            }
+            (Ok(mut st), Err(e)) => {
+                warn!("Failed to register SIGINT handler: {}", e);
+                tokio::spawn(async move {
+                    let _ = st.recv().await;
+                    let _ = stop_tx_sig.send(true);
+                });
+            }
+            (Err(e), Ok(mut si)) => {
+                warn!("Failed to register SIGTERM handler: {}", e);
+                tokio::spawn(async move {
+                    let _ = si.recv().await;
+                    let _ = stop_tx_sig.send(true);
+                });
+            }
+            (Err(e1), Err(e2)) => {
+                warn!(
+                    "Failed to register SIGTERM ({}) and SIGINT ({}) handlers",
+                    e1, e2
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let stop_tx_sig = stop_tx.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = stop_tx_sig.send(true);
+        });
+    }
+
     let mut raw = Vec::new();
     std::io::stdin()
         .read_to_end(&mut raw)
         .context("failed to read WorkerBootstrapPayload from stdin")?;
-    let mut payload: WorkerBootstrapPayload =
-        serde_json::from_slice(&raw).context("failed to parse WorkerBootstrapPayload")?;
-    // Zero out and immediately free raw stdin buffer (can be several MB when resuming a
-    // whole-DB checkpoint with hundreds of tables) so it never stays pinned on the async frame.
-    raw.fill(0);
+    let parse_res =
+        serde_json::from_slice::<WorkerBootstrapPayload>(&raw).context("failed to parse WorkerBootstrapPayload");
+    // Zeroize and immediately free raw stdin buffer (can be several MB when resuming a
+    // whole-DB checkpoint with hundreds of tables) on ALL paths so secrets never stay in RAM.
+    raw.zeroize();
     drop(raw);
+    let mut payload = parse_res?;
+
+    if *stop_rx.borrow() {
+        info!(
+            "Worker pid={} task_id={} received stop signal before startup; exiting cleanly",
+            std::process::id(),
+            payload.task_id
+        );
+        return Ok(0);
+    }
 
     info!(
         "Worker started pid={} task_id={} ({}) run_id={} fencing_token={} mode={:?}",
@@ -405,7 +583,6 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
     )
     .await;
 
-    let (stop_tx, stop_rx) = watch::channel(false);
     let wal_dir = PathBuf::from(&payload.wal_dir);
     let stop_file = stop_marker_for_worker(
         &wal_dir,
@@ -413,29 +590,7 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
         payload.task_id,
         payload.run_id,
     );
-
-    // Watch both OS SIGTERM/SIGINT and manager stop marker file
-    let stop_tx_sig = stop_tx.clone();
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            if let (Ok(mut st), Ok(mut si)) =
-                (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
-            {
-                tokio::select! {
-                    _ = st.recv() => {}
-                    _ = si.recv() => {}
-                }
-                let _ = stop_tx_sig.send(true);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = stop_tx_sig.send(true);
-        }
-    });
+    let task_stop_file = (payload.run_id > 0).then(|| stop_marker_path(&wal_dir, payload.task_id));
 
     let stop_tx_file = stop_tx.clone();
     let stop_rx_file = stop_rx.clone();
@@ -444,7 +599,19 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
             if *stop_rx_file.borrow() {
                 break;
             }
-            if stop_file.exists() {
+            #[cfg(unix)]
+            {
+                let cur_ppid = std::os::unix::process::parent_id();
+                if parent_process_exited(initial_ppid, cur_ppid) {
+                    warn!(
+                        "Parent manager process exited (ppid {} -> {}); initiating worker graceful stop",
+                        initial_ppid, cur_ppid
+                    );
+                    let _ = stop_tx_file.send(true);
+                    break;
+                }
+            }
+            if stop_file.exists() || task_stop_file.as_ref().is_some_and(|p| p.exists()) {
                 let _ = stop_tx_file.send(true);
                 break;
             }
@@ -461,10 +628,12 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
     let legacy_dyn_file = dynamic_command_file_path(&wal_dir, payload.task_id);
     let mut stop_rx_dyn = stop_rx.clone();
     tokio::spawn(async move {
+        let mut rejected_files: HashSet<PathBuf> = HashSet::new();
         loop {
             if *stop_rx_dyn.borrow() {
                 break;
             }
+            rejected_files.retain(|p| p.exists());
             if let Ok(entries) = fs::read_dir(&dyn_dir) {
                 let mut cmd_files: Vec<PathBuf> = entries
                     .flatten()
@@ -480,19 +649,30 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
                     if *stop_rx_dyn.borrow() {
                         break;
                     }
+                    if rejected_files.contains(&path) {
+                        continue;
+                    }
                     match fs::read_to_string(&path) {
                         Ok(content) => {
-                            let consumed = dispatch_dynamic_command_file(
+                            match dispatch_dynamic_command_file_detailed(
                                 &content,
                                 expected_consumers,
                                 &dyn_tx,
                                 &mut stop_rx_dyn,
                             )
-                            .await;
-                            if consumed {
-                                let _ = fs::remove_file(&path);
-                            } else {
-                                break;
+                            .await
+                            {
+                                DynamicDispatchOutcome::Consumed => {
+                                    let _ = fs::remove_file(&path);
+                                }
+                                DynamicDispatchOutcome::Malformed => {
+                                    // Keep the file intact so Manager never falsely ACKs `done`,
+                                    // while avoiding repeated log spam or head-of-line blocking.
+                                    rejected_files.insert(path);
+                                }
+                                DynamicDispatchOutcome::Aborted => {
+                                    break;
+                                }
                             }
                         }
                         Err(e) => {
@@ -501,17 +681,26 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
                     }
                 }
             }
-            if !*stop_rx_dyn.borrow() && legacy_dyn_file.exists() {
+            if !*stop_rx_dyn.borrow()
+                && legacy_dyn_file.exists()
+                && !rejected_files.contains(&legacy_dyn_file)
+            {
                 if let Ok(content) = fs::read_to_string(&legacy_dyn_file) {
-                    let consumed = dispatch_dynamic_command_file(
+                    match dispatch_dynamic_command_file_detailed(
                         &content,
                         expected_consumers,
                         &dyn_tx,
                         &mut stop_rx_dyn,
                     )
-                    .await;
-                    if consumed {
-                        let _ = fs::remove_file(&legacy_dyn_file);
+                    .await
+                    {
+                        DynamicDispatchOutcome::Consumed => {
+                            let _ = fs::remove_file(&legacy_dyn_file);
+                        }
+                        DynamicDispatchOutcome::Malformed => {
+                            rejected_files.insert(legacy_dyn_file.clone());
+                        }
+                        DynamicDispatchOutcome::Aborted => {}
                     }
                 }
             }
@@ -808,29 +997,40 @@ pub async fn run_worker_from_stdin() -> Result<i32> {
         Ok(()) => Ok(0),
         Err(e) => {
             let msg = format!("{:#}", e);
-            if msg.contains("LOCAL_LEASE_EXPIRED") {
-                warn!("Worker exiting with code 50 (local lease self-fence): {}", msg);
-                Ok(50)
-            } else if msg.contains("FENCING_CONFLICT") {
-                warn!("Worker exiting with code 49 (fencing conflict): {}", msg);
-                Ok(49)
-            } else if rustcdc_engine::is_fatal_realtime_error(&msg) {
-                let fatal_msg = if msg.contains(FATAL_POLICY_PREFIX) {
-                    msg
-                } else {
-                    format!("{} {}", FATAL_POLICY_PREFIX, msg)
-                };
-                error!(
-                    "Worker task={} exiting with code 42 (non-retryable policy/config error): {}",
-                    payload.task_id, fatal_msg
-                );
-                // Always guarantee primary control-plane handle reports terminal `failed` status
-                // before returning code 42 (including errors originating from extra shards or early checks).
-                report_worker_terminal_failure(&api, &payload, &fatal_msg).await;
-                Ok(42)
-            } else {
-                error!("Worker task={} failed: {}", payload.task_id, msg);
-                Ok(1)
+            match classify_worker_error(payload.sync_mode, !payload.extra_source_ds.is_empty(), &msg)
+            {
+                WorkerErrorDisposition::LocalLeaseExpired => {
+                    warn!("Worker exiting with code 50 (local lease self-fence): {}", msg);
+                    Ok(50)
+                }
+                WorkerErrorDisposition::FencingConflict => {
+                    warn!("Worker exiting with code 49 (fencing conflict): {}", msg);
+                    Ok(49)
+                }
+                WorkerErrorDisposition::FatalRealtimePolicy => {
+                    let fatal_msg = if msg.contains(FATAL_POLICY_PREFIX) {
+                        msg
+                    } else {
+                        format!("{} {}", FATAL_POLICY_PREFIX, msg)
+                    };
+                    error!(
+                        "Worker task={} exiting with code 42 (non-retryable policy/config error): {}",
+                        payload.task_id, fatal_msg
+                    );
+                    // Always guarantee primary control-plane handle reports terminal `failed` status
+                    // before returning code 42 (including errors originating from extra shards or early checks).
+                    report_worker_terminal_failure(&api, &payload, &fatal_msg).await;
+                    Ok(42)
+                }
+                WorkerErrorDisposition::ErrorExit {
+                    report_terminal_failure,
+                } => {
+                    error!("Worker task={} failed: {}", payload.task_id, msg);
+                    if report_terminal_failure {
+                        report_worker_terminal_failure(&api, &payload, &msg).await;
+                    }
+                    Ok(1)
+                }
             }
         }
     }
@@ -973,5 +1173,182 @@ mod tests {
         assert!(!shard_dir.join("task_99.wal.json").exists());
         assert!(!shard_dir.join("task_99.checkpoint.json").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_dynamic_commands_supports_server_action_and_legacy_schemas() {
+        // Server-originated `action: add_tables` with both `database`/`table` and `source_db`/`source_table`
+        let add_payload = r#"{"action":"add_tables","tables":[{"database":"shop","table":"orders"},{"source_db":"shop","source_table":"items"}]}"#;
+        let cmds = parse_dynamic_commands(add_payload);
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DynamicTableCommand::AddTables(tbls) => {
+                assert_eq!(
+                    tbls,
+                    &vec![
+                        ("shop".to_string(), "orders".to_string()),
+                        ("shop".to_string(), "items".to_string())
+                    ]
+                );
+            }
+            other => panic!("expected AddTables, got {:?}", other),
+        }
+
+        // Server-originated `action: recover_table`
+        let rec_payload =
+            r#"{"action":"recover_table","source_db":"crm","source_table":"users"}"#;
+        let cmds = parse_dynamic_commands(rec_payload);
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DynamicTableCommand::RecoverTable {
+                source_db,
+                source_table,
+            } => {
+                assert_eq!(source_db, "crm");
+                assert_eq!(source_table, "users");
+            }
+            other => panic!("expected RecoverTable, got {:?}", other),
+        }
+
+        // Server-originated `action: resnapshot_table` using database/table fallback
+        let resnap_payload =
+            r#"{"action":"resnapshot_table","database":"erp","table":"invoices"}"#;
+        let cmds = parse_dynamic_commands(resnap_payload);
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DynamicTableCommand::ResnapshotTable {
+                source_db,
+                source_table,
+            } => {
+                assert_eq!(source_db, "erp");
+                assert_eq!(source_table, "invoices");
+            }
+            other => panic!("expected ResnapshotTable, got {:?}", other),
+        }
+
+        // Legacy schemas continue working
+        let legacy = r#"{"added_tables":[{"database":"a","table":"b"}],"recover_tables":[{"database":"c","table":"d"}],"resnapshot_tables":[{"database":"e","table":"f"}]}"#;
+        assert_eq!(parse_dynamic_commands(legacy).len(), 3);
+
+        // Unknown / malformed payload yields empty
+        assert!(parse_dynamic_commands(r#"{"action":"bogus","foo":1}"#).is_empty());
+        assert!(parse_dynamic_commands("not-json").is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_dynamic_command_file_rejects_nonempty_malformed_payload() {
+        let (dyn_tx, _dyn_rx) = mpsc::channel::<DynamicTableCommand>(4);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+
+        // Truly empty/whitespace payload is safely consumed
+        assert_eq!(
+            dispatch_dynamic_command_file_detailed("   \n\t ", 1, &dyn_tx, &mut stop_rx).await,
+            DynamicDispatchOutcome::Consumed
+        );
+
+        // Unknown action or invalid JSON MUST NOT be silently treated as consumed (AGT-01)
+        assert_eq!(
+            dispatch_dynamic_command_file_detailed(
+                r#"{"action":"unknown_op","source_db":"a","source_table":"b"}"#,
+                1,
+                &dyn_tx,
+                &mut stop_rx
+            )
+            .await,
+            DynamicDispatchOutcome::Malformed
+        );
+        assert_eq!(
+            dispatch_dynamic_command_file_detailed("{broken json", 1, &dyn_tx, &mut stop_rx).await,
+            DynamicDispatchOutcome::Malformed
+        );
+    }
+
+    #[test]
+    fn worker_error_classification_protects_offline_and_reports_multi_source_failures() {
+        let fatal_msg = format!("{} invalid regex", FATAL_POLICY_PREFIX);
+        // AGT-06: Offline tasks must NOT hit FatalRealtimePolicy (would double-report rows_written=0)
+        assert_eq!(
+            classify_worker_error(SyncMode::Offline, false, &fatal_msg),
+            WorkerErrorDisposition::ErrorExit {
+                report_terminal_failure: false
+            }
+        );
+        // Realtime single-source fatal policy error hits FatalRealtimePolicy (exit 42)
+        assert_eq!(
+            classify_worker_error(SyncMode::Realtime, false, &fatal_msg),
+            WorkerErrorDisposition::FatalRealtimePolicy
+        );
+        // Single-source non-fatal error returns exit 1 without duplicate terminal report
+        assert_eq!(
+            classify_worker_error(SyncMode::Realtime, false, "connection reset by peer"),
+            WorkerErrorDisposition::ErrorExit {
+                report_terminal_failure: false
+            }
+        );
+        // AGT-16: Multi-source non-fatal error/panic MUST report terminal failure before exit 1
+        assert_eq!(
+            classify_worker_error(SyncMode::Realtime, true, "shard worker task panicked: boom"),
+            WorkerErrorDisposition::ErrorExit {
+                report_terminal_failure: true
+            }
+        );
+        assert_eq!(
+            classify_worker_error(SyncMode::Realtime, true, "LOCAL_LEASE_EXPIRED"),
+            WorkerErrorDisposition::LocalLeaseExpired
+        );
+        assert_eq!(
+            classify_worker_error(SyncMode::Realtime, true, "FENCING_CONFLICT"),
+            WorkerErrorDisposition::FencingConflict
+        );
+    }
+
+    #[test]
+    fn multi_source_checkpoint_drops_stale_local_shard_wal_absent_from_newer_remote() {
+        // AGT-09: Remote has strictly higher fencing_token and omits shard "202" ->
+        // local stale shard WAL MUST be ignored and deleted rather than resurrected.
+        let dir = std::env::temp_dir().join(format!(
+            "xsync_multi_wal_agt09_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let shard_dir = dir.join("shard_202");
+        fs::create_dir_all(&shard_dir).unwrap();
+
+        let s_wal = LocalCheckpointStore::new(shard_dir.join("task_77.wal.json"));
+        let mut stale_shard = CheckpointState::new(77, 5);
+        stale_shard.phase = TaskPhase::Incremental;
+        stale_shard.binlog = Some(BinlogPosition {
+            file: "mysql-bin.000001".into(),
+            pos: 123,
+            gtid_set: Some("old-gtid:1-5".into()),
+        });
+        s_wal.save(&stale_shard).unwrap();
+
+        let mut remote_newer = CheckpointState::new(77, 8);
+        remote_newer.phase = TaskPhase::Incremental;
+        remote_newer.binlog = Some(BinlogPosition {
+            file: "mysql-bin.000010".into(),
+            pos: 999,
+            gtid_set: Some("new-gtid:1-99".into()),
+        });
+
+        let built =
+            build_multi_source_initial_checkpoint(&dir, 77, 9, &[202], Some(&remote_newer));
+        assert!(
+            !built.shards.contains_key("202"),
+            "stale pre-reset shard WAL must not be resurrected"
+        );
+        assert!(
+            !shard_dir.join("task_77.wal.json").exists(),
+            "stale local shard WAL file should be removed from disk"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_process_exited_detects_ppid_change() {
+        assert!(!parent_process_exited(1234, 1234));
+        assert!(parent_process_exited(1234, 1));
+        assert!(parent_process_exited(1234, 5678));
     }
 }

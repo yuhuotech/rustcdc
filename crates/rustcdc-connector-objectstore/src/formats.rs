@@ -1,9 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use parquet::basic::{Compression as ParquetCompression, ConvertedType, Repetition, Type as PhysicalType};
+use parquet::basic::{
+    Compression as ParquetCompression, ConvertedType, LogicalType, Repetition,
+    Type as PhysicalType,
+};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::ByteArray;
 use parquet::file::properties::WriterProperties;
@@ -205,7 +208,7 @@ pub fn decompress_bounded(key: &str, raw: Vec<u8>, max_uncompressed: u64) -> Res
     match FileCompression::detect_from_key_and_magic(key, &raw) {
         FileCompression::None => Ok(raw),
         FileCompression::Gzip => {
-            let dec = GzDecoder::new(raw.as_slice());
+            let dec = MultiGzDecoder::new(raw.as_slice());
             let mut limited = dec.take(max_uncompressed.saturating_add(1));
             let mut out = Vec::new();
             limited
@@ -317,6 +320,12 @@ pub fn maybe_gzip(compress: bool, raw: Vec<u8>) -> Result<Vec<u8>> {
 /// record outside of quoted fields, so multiline quoted fields truncated mid-record never poison parsing.
 /// Returns `None` if no complete record boundary exists within `sample`.
 pub fn truncate_delimited_head_sample(sample: &[u8]) -> Option<usize> {
+    truncate_delimited_head_sample_with_delim(sample, b',')
+}
+
+/// Delimiter-aware variant of [`truncate_delimited_head_sample`] for arbitrary single-byte field delimiters
+/// (e.g. `,`, `\t`, `|`, `\x01`).
+pub fn truncate_delimited_head_sample_with_delim(sample: &[u8], delim: u8) -> Option<usize> {
     let mut i = if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
     } else {
@@ -355,7 +364,7 @@ pub fn truncate_delimited_head_sample(sample: &[u8]) -> Option<usize> {
             i += 1;
             last_complete_end = Some(i);
             at_field_start = true;
-        } else if b == b',' || b == b'\t' {
+        } else if b == delim {
             at_field_start = true;
             i += 1;
         } else {
@@ -400,6 +409,14 @@ pub fn parse_delimited_with_options(
         opts.field_delimiter.as_str()
     };
     let delim_bytes = delim.as_bytes();
+    let custom_line_delim = if !opts.line_delimiter.is_empty()
+        && opts.line_delimiter != "\n"
+        && opts.line_delimiter != "\r\n"
+    {
+        Some(opts.line_delimiter.as_bytes())
+    } else {
+        None
+    };
     let mut raw_rows: Vec<Vec<(String, bool)>> = Vec::new();
     let mut cur_row: Vec<(String, bool)> = Vec::new();
     let mut cur_field = String::new();
@@ -428,36 +445,57 @@ pub fn parse_delimited_with_options(
             in_quotes = true;
             cur_was_quoted = true;
             i += 1;
-        } else if bytes[i..].starts_with(delim_bytes) {
-            cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
-            cur_was_quoted = false;
-            i += delim_bytes.len();
-        } else if b == b'\r' {
-            cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
-            cur_was_quoted = false;
-            if !cur_row.is_empty() && !(cur_row.len() == 1 && cur_row[0].0.is_empty() && !cur_row[0].1) {
-                raw_rows.push(std::mem::take(&mut cur_row));
-            } else {
-                cur_row.clear();
-            }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else if b == b'\n' {
-            cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
-            cur_was_quoted = false;
-            if !cur_row.is_empty() && !(cur_row.len() == 1 && cur_row[0].0.is_empty() && !cur_row[0].1) {
-                raw_rows.push(std::mem::take(&mut cur_row));
-            } else {
-                cur_row.clear();
-            }
-            i += 1;
         } else {
-            let ch = text[i..].chars().next().unwrap();
-            cur_field.push(ch);
-            i += ch.len_utf8();
+            let match_delim = bytes[i..].starts_with(delim_bytes);
+            let match_custom_ld = custom_line_delim.filter(|ld| bytes[i..].starts_with(ld));
+            if let Some(ld) =
+                match_custom_ld.filter(|ld| !match_delim || ld.len() > delim_bytes.len())
+            {
+                cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
+                cur_was_quoted = false;
+                if !cur_row.is_empty()
+                    && !(cur_row.len() == 1 && cur_row[0].0.is_empty() && !cur_row[0].1)
+                {
+                    raw_rows.push(std::mem::take(&mut cur_row));
+                } else {
+                    cur_row.clear();
+                }
+                i += ld.len();
+            } else if match_delim {
+                cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
+                cur_was_quoted = false;
+                i += delim_bytes.len();
+            } else if custom_line_delim.is_none() && b == b'\r' {
+                cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
+                cur_was_quoted = false;
+                if !cur_row.is_empty()
+                    && !(cur_row.len() == 1 && cur_row[0].0.is_empty() && !cur_row[0].1)
+                {
+                    raw_rows.push(std::mem::take(&mut cur_row));
+                } else {
+                    cur_row.clear();
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if custom_line_delim.is_none() && b == b'\n' {
+                cur_row.push((std::mem::take(&mut cur_field), cur_was_quoted));
+                cur_was_quoted = false;
+                if !cur_row.is_empty()
+                    && !(cur_row.len() == 1 && cur_row[0].0.is_empty() && !cur_row[0].1)
+                {
+                    raw_rows.push(std::mem::take(&mut cur_row));
+                } else {
+                    cur_row.clear();
+                }
+                i += 1;
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                cur_field.push(ch);
+                i += ch.len_utf8();
+            }
         }
     }
     if in_quotes {
@@ -496,7 +534,7 @@ pub fn parse_delimited_with_options(
                 Some((s, was_quoted)) => {
                     let is_null = match null_marker {
                         Some(nf) => !was_quoted && s == nf,
-                        None => s.is_empty(),
+                        None => !was_quoted && s.is_empty(),
                     };
                     if is_null {
                         vals.push(CellValue::Null);
@@ -555,8 +593,15 @@ pub fn encode_delimited_with_options(
         return Ok(Vec::new());
     }
     let mut out = String::with_capacity(rows.len() * 64);
-    let write_cell = |buf: &mut String, s: &str| {
-        if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
+    let write_cell = |buf: &mut String, s: &str, is_header: bool| {
+        let needs_quote = s.contains(delim)
+            || s.contains('"')
+            || s.contains('\n')
+            || s.contains('\r')
+            || s.contains(line_delim)
+            || (!is_header && opts.null_format.as_deref() == Some(s))
+            || (!is_header && opts.null_format.is_none() && s.is_empty());
+        if needs_quote {
             buf.push('"');
             buf.push_str(&s.replace('"', "\"\""));
             buf.push('"');
@@ -569,7 +614,7 @@ pub fn encode_delimited_with_options(
             if i > 0 {
                 out.push_str(delim);
             }
-            write_cell(&mut out, c);
+            write_cell(&mut out, c, true);
         }
         out.push_str(line_delim);
     }
@@ -584,7 +629,7 @@ pub fn encode_delimited_with_options(
                 }
                 Some(v) => {
                     if let Some(s) = v.to_display_string() {
-                        write_cell(&mut out, &s);
+                        write_cell(&mut out, &s, false);
                     } else {
                         out.push_str(null_str);
                     }
@@ -816,6 +861,70 @@ fn parse_integer_decimal_i64(raw: &str) -> Option<i64> {
         }
     }
     None
+}
+
+fn parquet_schema_field_sql_type(field: &Type) -> &'static str {
+    let basic = field.get_basic_info();
+    let logical = basic.logical_type();
+    let converted = basic.converted_type();
+    if field.is_group() {
+        return match (logical, converted) {
+            (Some(LogicalType::List), _) | (_, ConvertedType::LIST) => "array",
+            _ => "json",
+        };
+    }
+    match logical {
+        Some(LogicalType::Decimal { .. }) => return "decimal",
+        Some(LogicalType::Date) => return "date",
+        Some(LogicalType::Timestamp { .. }) => return "timestamp",
+        Some(LogicalType::Time { .. }) => return "time",
+        Some(LogicalType::String) => return "string",
+        Some(LogicalType::Json) => return "json",
+        Some(LogicalType::Uuid) => return "string",
+        Some(LogicalType::Integer { bit_width, .. }) => {
+            return if bit_width <= 32 { "int" } else { "bigint" };
+        }
+        _ => {}
+    }
+    match converted {
+        ConvertedType::DECIMAL => return "decimal",
+        ConvertedType::DATE => return "date",
+        ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIMESTAMP_MICROS => return "timestamp",
+        ConvertedType::TIME_MILLIS | ConvertedType::TIME_MICROS => return "time",
+        ConvertedType::UTF8 | ConvertedType::ENUM => return "string",
+        ConvertedType::JSON | ConvertedType::BSON => return "json",
+        _ => {}
+    }
+    match field.get_physical_type() {
+        PhysicalType::BOOLEAN => "boolean",
+        PhysicalType::INT32 => "int",
+        PhysicalType::INT64 => "bigint",
+        PhysicalType::FLOAT => "float",
+        PhysicalType::DOUBLE => "double",
+        PhysicalType::INT96 => "timestamp",
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => "binary",
+    }
+}
+
+/// Introspects column schemas directly from the Parquet footer `SchemaDescriptor`
+/// so empty (0-row) Parquet files still yield complete schemas.
+pub fn introspect_parquet_schema(data: Vec<u8>) -> Result<Vec<ColumnSchema>> {
+    let reader = SerializedFileReader::new(Bytes::from(data))
+        .context("failed to parse Parquet file footer")?;
+    let root_fields = reader
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .root_schema()
+        .get_fields();
+    let mut cols = Vec::with_capacity(root_fields.len());
+    for field in root_fields {
+        let dt = parquet_schema_field_sql_type(field);
+        let mut col = ColumnSchema::from_raw_type(field.name(), dt);
+        col.nullable = field.get_basic_info().repetition() != Repetition::REQUIRED;
+        cols.push(col);
+    }
+    Ok(cols)
 }
 
 /// Reads a pure-Rust Apache Parquet binary buffer into `RowRecord`s.
@@ -1426,5 +1535,113 @@ mod tests {
         let mut expected_group = BTreeMap::new();
         expected_group.insert("nested_k".to_string(), CellValue::String("v".into()));
         assert_eq!(nested_rows[0].get("meta"), Some(&CellValue::Map(expected_group)));
+    }
+
+    #[test]
+    fn os3_os5_os7_os8_multigz_custom_delim_trunc_empty_str_null_roundtrip_and_empty_parquet_schema()
+    {
+        // OS-5: Multi-member GZIP stream is decompressed completely (not truncated after member 1)
+        let mut multi_gz = compress_bytes(FileCompression::Gzip, b"a,b\n1,hello\n".to_vec()).unwrap();
+        let member2 = compress_bytes(FileCompression::Gzip, b"2,world\n".to_vec()).unwrap();
+        multi_gz.extend_from_slice(&member2);
+        let decompressed = decompress_bounded("multi.csv.gz", multi_gz, 65_536).unwrap();
+        assert_eq!(decompressed, b"a,b\n1,hello\n2,world\n");
+
+        // OS-3: truncate_delimited_head_sample_with_delim respects custom delimiter `|`
+        let pipe_sample = b"id|bio\n1|\"line1\nline2\"\n2|\"broken\nmid";
+        let cut = truncate_delimited_head_sample_with_delim(pipe_sample, b'|').unwrap();
+        assert_eq!(&pipe_sample[..cut], b"id|bio\n1|\"line1\nline2\"\n");
+
+        // OS-7: Quoted "" stays empty string (not Null), literal \N stays "\N" when null_format=\N,
+        // and custom line_delimiter round-trips losslessly even when cell contains line_delimiter
+        let rows_no_nf = vec![RowRecord {
+            columns: vec!["id".into(), "empty_s".into(), "null_v".into()],
+            values: vec![
+                CellValue::Int(1),
+                CellValue::String(String::new()),
+                CellValue::Null,
+            ],
+        }];
+        let opts_default = TextFormatOptions::default();
+        let enc = encode_delimited_with_options(&rows_no_nf, &opts_default).unwrap();
+        let back = parse_delimited_with_options(&enc, &opts_default).unwrap();
+        assert_eq!(back[0].get("empty_s"), Some(&CellValue::String(String::new())));
+        assert_eq!(back[0].get("null_v"), Some(&CellValue::Null));
+
+        let rows_custom = vec![
+            RowRecord {
+                columns: vec!["id".into(), "note".into(), "missing".into()],
+                values: vec![
+                    CellValue::Int(1),
+                    CellValue::String("\\N".into()),
+                    CellValue::Null,
+                ],
+            },
+            RowRecord {
+                columns: vec!["id".into(), "note".into(), "missing".into()],
+                values: vec![
+                    CellValue::Int(2),
+                    CellValue::String("has||ld".into()),
+                    CellValue::String("ok".into()),
+                ],
+            },
+        ];
+        let opts_custom = TextFormatOptions {
+            encoding: "UTF-8".into(),
+            field_delimiter: "|".into(),
+            line_delimiter: "||".into(),
+            null_format: Some("\\N".into()),
+            has_header: true,
+        };
+        let enc_custom = encode_delimited_with_options(&rows_custom, &opts_custom).unwrap();
+        let back_custom = parse_delimited_with_options(&enc_custom, &opts_custom).unwrap();
+        assert_eq!(back_custom.len(), 2);
+        assert_eq!(
+            back_custom[0].get("note"),
+            Some(&CellValue::String("\\N".into()))
+        );
+        assert_eq!(back_custom[0].get("missing"), Some(&CellValue::Null));
+        assert_eq!(
+            back_custom[1].get("note"),
+            Some(&CellValue::String("has||ld".into()))
+        );
+
+        // OS-8: Empty (0-row) Parquet file still yields complete schema via SchemaDescriptor
+        let empty_schema = Arc::new(
+            Type::group_type_builder("empty_root")
+                .with_fields(vec![
+                    Arc::new(
+                        Type::primitive_type_builder("id", PhysicalType::INT64)
+                            .with_repetition(Repetition::REQUIRED)
+                            .build()
+                            .unwrap(),
+                    ),
+                    Arc::new(
+                        Type::primitive_type_builder("name", PhysicalType::BYTE_ARRAY)
+                            .with_repetition(Repetition::OPTIONAL)
+                            .with_converted_type(ConvertedType::UTF8)
+                            .build()
+                            .unwrap(),
+                    ),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let mut empty_pq = Vec::new();
+        let writer = SerializedFileWriter::new(
+            &mut empty_pq,
+            empty_schema,
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        writer.close().unwrap();
+
+        assert!(parse_parquet(empty_pq.clone()).unwrap().is_empty());
+        let cols = introspect_parquet_schema(empty_pq).unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "id");
+        assert!(!cols[0].nullable);
+        assert_eq!(cols[1].name, "name");
+        assert!(cols[1].nullable);
     }
 }

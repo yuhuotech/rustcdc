@@ -100,7 +100,7 @@ export const zhCNMessages = {
   "header.newPassword": "新密码",
   "header.newPasswordPlaceholder": "请输入至少 6 位新密码",
   "header.newPasswordRequired": "新密码至少 6 位",
-  "header.pwdSuccess": "密码修改成功",
+  "header.pwdSuccess": "密码修改成功，请重新登录",
   "header.pwdFailed": "密码修改失败",
 
   // Multi-Tab Bar
@@ -195,6 +195,7 @@ export const zhCNMessages = {
   "overview.status.running_snapshot": "全量快照",
   "overview.status.running": "运行中",
   "overview.status.starting": "启动中",
+  "overview.status.pausing": "暂停中",
   "overview.status.paused": "已暂停",
   "overview.status.stopped": "已停止",
   "overview.status.failed": "异常",

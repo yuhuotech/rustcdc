@@ -797,3 +797,355 @@ async fn doris_copy_into_executes_upload_307_stage_put_and_copy_query_commit() {
     assert!(reqs[2].0.starts_with("POST /copy/query"));
     assert!(reqs[2].1.contains("COPY INTO `ods`.`users`"));
 }
+
+#[tokio::test]
+async fn fe_probe_strips_two_phase_commit_and_aborts_unexpected_2pc_probe_txn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        // 0: empty probe -> must NOT send `two_phase_commit`; simulate proxy unexpectedly returning 2PC TxnId=777
+        // 1: automatic best-effort 2PC abort for TxnId=777
+        // 2: actual payload PUT -> MUST send `two_phase_commit: true`
+        let mut seen: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+        for req_idx in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let he = header_end.unwrap_or(buf.len());
+            let hdr_str = String::from_utf8_lossy(&buf[..he]);
+            let path = hdr_str
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            let mut hdr_map = BTreeMap::new();
+            for line in hdr_str.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    hdr_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            seen.push((path, hdr_map));
+
+            let json = match req_idx {
+                0 => r#"{"TxnId":777,"Status":"Success","TwoPhaseCommit":"true","Label":"lbl_probe","NumberLoadedRows":0}"#,
+                1 => r#"{"status":"Success","msg":"aborted"}"#,
+                _ => r#"{"TxnId":778,"Status":"Success","Label":"lbl_biz","NumberLoadedRows":1}"#,
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+        seen
+    });
+
+    let ds = DataSourceSpec {
+        id: 1,
+        name: "doris-2pc-probe".into(),
+        engine_type: rustcdc_protocol::EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let loader = DorisStreamLoader::new(ds, &EffectiveAdvancedParams::default()).unwrap();
+    let rows = [DorisBatchRow {
+        columns: vec!["id".into()],
+        values: vec![CellValue::Int(1)],
+        op: DmlOp::Insert,
+    }];
+    let out = loader
+        .load_batch("ods", "t1", "lbl_biz", &rows, WriteMode::Upsert, true, true)
+        .await
+        .unwrap();
+    assert_eq!(out.response.txn_id, 778);
+
+    let seen = server.await.unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(
+        !seen[0].1.contains_key("two_phase_commit"),
+        "probe headers must NOT contain two_phase_commit: {:?}",
+        seen[0].1
+    );
+    assert_eq!(seen[1].1.get("txn_operation").map(String::as_str), Some("abort"));
+    assert_eq!(seen[1].1.get("txn_id").map(String::as_str), Some("777"));
+    assert_eq!(
+        seen[2].1.get("two_phase_commit").map(String::as_str),
+        Some("true")
+    );
+}
+
+#[tokio::test]
+async fn csv_headers_preserve_raw_tab_newline_and_copy_into_forces_json_and_resolves_relative_redirect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. D-4: CSV Stream Load with raw "\t" / "\n" delimiters emits hex-escaped headers + enclose/escape
+    let csv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let csv_port = csv_listener.local_addr().unwrap().port();
+    let csv_server = tokio::spawn(async move {
+        let mut captured_headers: BTreeMap<String, String> = BTreeMap::new();
+        let mut captured_body = String::new();
+        for req_idx in 0..2 {
+            let (mut sock, _) = csv_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if hdr.to_ascii_lowercase().contains("expect: 100-continue") {
+                            let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let he = header_end.unwrap_or(buf.len());
+            if req_idx == 1 {
+                let hdr = String::from_utf8_lossy(&buf[..he]);
+                for line in hdr.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        captured_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                captured_body = String::from_utf8_lossy(&buf[he..he + content_len]).into_owned();
+            }
+            let json = r#"{"Status":"Success","Label":"csv_ok","NumberLoadedRows":1}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+        (captured_headers, captured_body)
+    });
+
+    let ds_csv = DataSourceSpec {
+        id: 1,
+        name: "doris-csv".into(),
+        engine_type: rustcdc_protocol::EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(csv_port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let mut adv_csv = EffectiveAdvancedParams::default();
+    adv_csv
+        .doris_stream_load_props
+        .insert("format".into(), "csv".into());
+    adv_csv
+        .doris_stream_load_props
+        .insert("column_separator".into(), "\t".into());
+    adv_csv
+        .doris_stream_load_props
+        .insert("line_delimiter".into(), "\n".into());
+    let loader_csv = DorisStreamLoader::new(ds_csv, &adv_csv).unwrap();
+    let rows_csv = [DorisBatchRow {
+        columns: vec!["a".into(), "b".into()],
+        values: vec![CellValue::String("\\N".into()), CellValue::Null],
+        op: DmlOp::Insert,
+    }];
+    loader_csv
+        .load_batch("ods", "t1", "csv_ok", &rows_csv, WriteMode::Append, false, false)
+        .await
+        .unwrap();
+    let (hdrs, body) = csv_server.await.unwrap();
+    assert_eq!(hdrs.get("format").map(String::as_str), Some("csv"));
+    assert_eq!(
+        hdrs.get("column_separator").map(String::as_str),
+        Some("\\x09")
+    );
+    assert_eq!(
+        hdrs.get("line_delimiter").map(String::as_str),
+        Some("\\x0a")
+    );
+    assert_eq!(hdrs.get("enclose").map(String::as_str), Some("\""));
+    assert_eq!(hdrs.get("escape").map(String::as_str), Some("\\"));
+    assert_eq!(body, "\"\\\\N\"\t\\N\n");
+
+    // 2. D-5: COPY INTO with `format=csv` in extra_props still encodes JSON, resolves relative Location
+    let copy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let copy_port = copy_listener.local_addr().unwrap().port();
+    let copy_server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for step in 0..3 {
+            let (mut sock, _) = copy_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or_default().to_string();
+            let body = req
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default();
+            seen.push((first, body));
+            let resp = match step {
+                0 => "HTTP/1.1 307 Temporary Redirect\r\nLocation: /stage/rel_copy.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                1 => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                _ => {
+                    let json = r#"{"code":0,"msg":"Success","data":{"result":{"state":"FINISHED","loadedRows":"1","filterRows":"0"}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    )
+                }
+            };
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        seen
+    });
+
+    let ds_copy = DataSourceSpec {
+        id: 2,
+        name: "doris-copy-csv-guard".into(),
+        engine_type: rustcdc_protocol::EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(copy_port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let mut adv_copy = EffectiveAdvancedParams::from_maps(&[&BTreeMap::from([(
+        "doris.load_method".to_string(),
+        "copy_into".to_string(),
+    )])]);
+    adv_copy
+        .doris_stream_load_props
+        .insert("format".into(), "csv".into());
+    let loader_copy = DorisStreamLoader::new(ds_copy, &adv_copy).unwrap();
+    let rows_copy = [DorisBatchRow {
+        columns: vec!["id".into(), "name".into()],
+        values: vec![CellValue::Int(7), CellValue::String("alice".into())],
+        op: DmlOp::Insert,
+    }];
+    loader_copy
+        .load_batch("ods", "users", "rel_copy", &rows_copy, WriteMode::Append, false, false)
+        .await
+        .unwrap();
+    let copy_reqs = copy_server.await.unwrap();
+    assert!(copy_reqs[1].0.starts_with("PUT /stage/rel_copy.json"));
+    let uploaded_json: serde_json::Value = serde_json::from_str(copy_reqs[1].1.trim()).unwrap();
+    assert_eq!(uploaded_json["name"], "alice");
+}
+
+#[tokio::test]
+async fn finish_2pc_retries_truncated_body_read_error_and_succeeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut tmp = [0u8; 4096];
+            let _ = sock.read(&mut tmp).await.unwrap();
+            if attempt == 0 {
+                // Advertise Content-Length: 100 but close immediately after 5 bytes -> body read Err!
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"st")
+                    .await;
+            } else {
+                let json = r#"{"status":"Success","msg":"commit ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let ds = DataSourceSpec {
+        id: 3,
+        name: "doris-2pc-body-err".into(),
+        engine_type: rustcdc_protocol::EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let loader = DorisStreamLoader::new(ds, &EffectiveAdvancedParams::default()).unwrap();
+    loader.finish_2pc("ods", 999, true).await.unwrap();
+    server.await.unwrap();
+}

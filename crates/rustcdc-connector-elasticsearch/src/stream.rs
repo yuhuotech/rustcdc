@@ -1,4 +1,7 @@
-use crate::client::{parse_es_u64_config, urlencoding_seg, ElasticsearchConnector};
+use crate::client::{
+    ensure_es_shards_complete, parse_es_u64_config, urlencoding_seg, ElasticsearchConnector,
+    PitGuard,
+};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -7,7 +10,7 @@ use serde_json::{Map, Value as JsonValue};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::watch;
-use tracing::warn;
+use tracing::{error, warn};
 use rustcdc_connector_api::{CatalogClient, StreamCallback, StreamMessage, StreamingSource};
 use rustcdc_protocol::{ChangeEvent, DmlOp, ResourceId};
 
@@ -154,9 +157,21 @@ impl EsSeenTracker {
     }
 
     pub(crate) fn insert(&mut self, doc_id: String, wm_bucket: i64) {
+        let _ = self.insert_protected(doc_id, wm_bucket, None);
+    }
+
+    /// Inserts `(doc_id, wm_bucket)` while protecting entries at or above `protected_wm`
+    /// from silent eviction. Returns `true` when the active `protected_wm` bucket itself
+    /// overflows `max_entries` (so callers can abort/warn instead of triggering a duplicate storm).
+    pub(crate) fn insert_protected(
+        &mut self,
+        doc_id: String,
+        wm_bucket: i64,
+        protected_wm: Option<i64>,
+    ) -> bool {
         if let Some(prev_wm) = self.id_to_wm.insert(doc_id.clone(), wm_bucket) {
             if prev_wm == wm_bucket {
-                return;
+                return false;
             }
             if let Some(set) = self.by_wm.get_mut(&prev_wm) {
                 set.remove(&doc_id);
@@ -166,7 +181,7 @@ impl EsSeenTracker {
             }
         }
         self.by_wm.entry(wm_bucket).or_default().insert(doc_id);
-        self.evict_excess();
+        self.evict_excess(protected_wm)
     }
 
     pub(crate) fn prune_before(&mut self, min_wm: i64) {
@@ -186,12 +201,15 @@ impl EsSeenTracker {
         self.id_to_wm.clear();
     }
 
-    fn evict_excess(&mut self) {
+    fn evict_excess(&mut self, protected_wm: Option<i64>) -> bool {
         while self.id_to_wm.len() > self.max_entries {
             let Some(&oldest_wm) = self.by_wm.keys().next() else {
                 self.id_to_wm.clear();
                 break;
             };
+            if protected_wm.is_some_and(|pw| oldest_wm >= pw) {
+                return true;
+            }
             let removed_id = self
                 .by_wm
                 .get(&oldest_wm)
@@ -210,6 +228,11 @@ impl EsSeenTracker {
                 }
             }
         }
+        false
+    }
+
+    pub(crate) fn bucket_len(&self, wm_bucket: i64) -> usize {
+        self.by_wm.get(&wm_bucket).map_or(0, HashSet::len)
     }
 
     pub(crate) fn boundary_ids_for(&self, wm_bucket: i64, limit: usize) -> Vec<String> {
@@ -372,6 +395,46 @@ pub(crate) fn build_es_stream_query(
     })
 }
 
+pub(crate) fn effective_es_query_wm_kind(
+    wm_field: &str,
+    wm_kind: EsWatermarkKind,
+    wm_kind_confirmed: bool,
+) -> EsWatermarkKind {
+    if wm_kind_confirmed || wm_field == "@timestamp" {
+        wm_kind
+    } else {
+        EsWatermarkKind::NonDate
+    }
+}
+
+pub(crate) fn handle_es_seen_bucket_overflow(
+    index: &str,
+    wm_field: &str,
+    last_wm: Option<&JsonValue>,
+    bucket_len: usize,
+    max_seen_ids: usize,
+    has_tie_breaker: bool,
+) -> Result<()> {
+    if !has_tie_breaker {
+        error!(
+            "Elasticsearch index '{}' watermark field '{}' single bucket ({:?}) exceeded max_seen_ids={} (current={}) without tie_breaker_field; refusing silent eviction that would cause an infinite duplicate storm",
+            index, wm_field, last_wm, max_seen_ids, bucket_len
+        );
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: Elasticsearch index '{}' has >{} documents sharing identical watermark '{}'={:?} without 'tie_breaker_field'. Configure extra_config.tie_breaker_field (monotonic keyword/numeric field) or a higher-resolution watermark_field to prevent duplicate storms.",
+            index,
+            max_seen_ids,
+            wm_field,
+            last_wm
+        ));
+    }
+    warn!(
+        "Elasticsearch index '{}' watermark field '{}' active bucket ({:?}) exceeded max_seen_ids={} (current={}) while lookback deduplication is active",
+        index, wm_field, last_wm, max_seen_ids, bucket_len
+    );
+    Ok(())
+}
+
 pub(crate) fn is_es_missing_sort_sentinel(val: &JsonValue) -> bool {
     matches!(val.as_i64(), Some(i64::MAX) | Some(i64::MIN))
 }
@@ -457,11 +520,24 @@ impl StreamingSource for ElasticsearchConnector {
                     break;
                 }
                 let index = self.index_name(res).to_string();
+                // E-2: Re-introspect mapping at the start of each poll round while unconfirmed,
+                // BEFORE constructing `base_query` / `sort_spec`.
+                if !wm_kind_confirmed.get(&index).copied().unwrap_or(false) {
+                    if let Ok(ts) = self.introspect_schema(res).await {
+                        if let Some(col) = ts.column(&wm_field) {
+                            let detected = classify_es_watermark_kind(&col.raw_column_type);
+                            wm_kind_map.insert(index.clone(), detected);
+                            wm_kind_confirmed.insert(index.clone(), true);
+                        }
+                    }
+                }
+                let confirmed = wm_kind_confirmed.get(&index).copied().unwrap_or(false);
                 let mut wm_kind = wm_kind_map
                     .get(&index)
                     .copied()
                     .unwrap_or(EsWatermarkKind::DateMillis);
-                let unmapped_type = match wm_kind {
+                let query_wm_kind = effective_es_query_wm_kind(&wm_field, wm_kind, confirmed);
+                let unmapped_type = match query_wm_kind {
                     EsWatermarkKind::DateMillis => "date",
                     EsWatermarkKind::DateNanos => "date_nanos",
                     EsWatermarkKind::NonDate => "long",
@@ -494,9 +570,10 @@ impl StreamingSource for ElasticsearchConnector {
                         }
                     }
                 };
+                let mut pit_guard = PitGuard::new(self.clone(), active_pit);
 
                 let use_lookback_range =
-                    lookback_secs > 0 && wm_kind != EsWatermarkKind::NonDate;
+                    lookback_secs > 0 && query_wm_kind != EsWatermarkKind::NonDate;
                 let use_range_mode = tie_field.is_none() || use_lookback_range;
                 let round_now_ns = Utc::now().timestamp_nanos_opt().unwrap_or_else(|| {
                     Utc::now().timestamp_millis().saturating_mul(1_000_000)
@@ -505,7 +582,7 @@ impl StreamingSource for ElasticsearchConnector {
                     build_es_stream_query(
                         &wm_field,
                         offsets.get(&index).and_then(|o| o.last_wm.as_ref()),
-                        wm_kind,
+                        query_wm_kind,
                         lookback_secs,
                         refresh_delay_secs,
                         round_now_ns,
@@ -514,7 +591,7 @@ impl StreamingSource for ElasticsearchConnector {
                     build_es_stream_query(
                         &wm_field,
                         None,
-                        wm_kind,
+                        query_wm_kind,
                         0,
                         refresh_delay_secs,
                         round_now_ns,
@@ -532,6 +609,7 @@ impl StreamingSource for ElasticsearchConnector {
 
                 // Drain ALL available pages within this single short-lived PIT without sleeping between full pages.
                 let poll_res: Result<()> = async {
+                    let mut warned_bucket_overflow = false;
                     loop {
                         if *stop_rx.borrow() {
                             break;
@@ -541,7 +619,7 @@ impl StreamingSource for ElasticsearchConnector {
                             "query": base_query,
                             "sort": sort_spec
                         });
-                        if let Some(ref pid) = active_pit {
+                        if let Some(pid) = pit_guard.id() {
                             body["pit"] = serde_json::json!({ "id": pid, "keep_alive": "2m" });
                         }
                         if let Some(ref sa) = round_search_after {
@@ -567,8 +645,12 @@ impl StreamingSource for ElasticsearchConnector {
                             ));
                         }
                         if let Some(new_pit) = resp_json.get("pit_id").and_then(|v| v.as_str()) {
-                            active_pit = Some(new_pit.to_string());
+                            pit_guard.update(new_pit.to_string());
                         }
+                        ensure_es_shards_complete(
+                            &resp_json,
+                            &format!("streaming poll on '{}'", index),
+                        )?;
                         let hits = resp_json
                             .pointer("/hits/hits")
                             .and_then(|v| v.as_array())
@@ -643,15 +725,13 @@ impl StreamingSource for ElasticsearchConnector {
                                         seen_ids.clear();
                                     }
                                     entry.last_wm = Some(wm.clone());
+                                    warned_bucket_overflow = false;
                                 }
                                 if use_range_mode {
                                     if let Some(wm_i64) = es_wm_as_i64(&wm) {
-                                        if !doc_id.is_empty() {
-                                            seen_ids.insert(doc_id.to_string(), wm_i64);
-                                        }
-                                        if let Some(max_wm_i64) =
-                                            entry.last_wm.as_ref().and_then(es_wm_as_i64)
-                                        {
+                                        let active_wm =
+                                            entry.last_wm.as_ref().and_then(es_wm_as_i64);
+                                        if let Some(max_wm_i64) = active_wm {
                                             let lb_units: i64 = match wm_kind {
                                                 EsWatermarkKind::DateMillis => {
                                                     i64::try_from(lookback_secs.saturating_mul(1_000))
@@ -665,8 +745,43 @@ impl StreamingSource for ElasticsearchConnector {
                                             };
                                             seen_ids.prune_before(max_wm_i64.saturating_sub(lb_units));
                                         }
-                                    } else if !doc_id.is_empty() {
-                                        seen_ids.insert(doc_id.to_string(), 0);
+                                        if !doc_id.is_empty()
+                                            && seen_ids.insert_protected(
+                                                doc_id.to_string(),
+                                                wm_i64,
+                                                active_wm,
+                                            )
+                                            && (!warned_bucket_overflow || tie_field.is_none())
+                                        {
+                                            warned_bucket_overflow = true;
+                                            let blen = seen_ids.bucket_len(active_wm.unwrap_or(wm_i64));
+                                            handle_es_seen_bucket_overflow(
+                                                &index,
+                                                &wm_field,
+                                                entry.last_wm.as_ref(),
+                                                blen,
+                                                max_seen_ids,
+                                                tie_field.is_some(),
+                                            )?;
+                                        }
+                                    } else if !doc_id.is_empty()
+                                        && seen_ids.insert_protected(
+                                            doc_id.to_string(),
+                                            0,
+                                            Some(0),
+                                        )
+                                        && (!warned_bucket_overflow || tie_field.is_none())
+                                    {
+                                        warned_bucket_overflow = true;
+                                        let blen = seen_ids.bucket_len(0);
+                                        handle_es_seen_bucket_overflow(
+                                            &index,
+                                            &wm_field,
+                                            entry.last_wm.as_ref(),
+                                            blen,
+                                            max_seen_ids,
+                                            tie_field.is_some(),
+                                        )?;
                                     }
                                 }
                             }
@@ -734,9 +849,7 @@ impl StreamingSource for ElasticsearchConnector {
                 }
                 .await;
 
-                if let Some(ref pid) = active_pit {
-                    self.close_pit(pid).await;
-                }
+                pit_guard.close().await;
                 poll_res?;
             }
             on_message(StreamMessage::Heartbeat {

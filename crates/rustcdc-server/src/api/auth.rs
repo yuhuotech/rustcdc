@@ -13,6 +13,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+use tokio::sync::Mutex;
+
+static INITIAL_SETUP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -59,6 +63,7 @@ async fn initial_setup(
     headers: HeaderMap,
     Json(body): Json<SetupIn>,
 ) -> ApiResult<Json<Value>> {
+    let _setup_guard = INITIAL_SETUP_LOCK.get_or_init(|| Mutex::new(())).lock().await;
     let cnt = state
         .db
         .fetch_count("SELECT COUNT(*) AS cnt FROM users", vec![])
@@ -178,7 +183,7 @@ pub(crate) async fn issue_session(
     let ua = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s[..s.len().min(250)].to_string());
+        .map(|s| s.chars().take(250).collect::<String>());
     let ip = extract_client_ip(headers);
     let now = now_iso();
     let exp = iso_after_secs(state.crypto.refresh_token_ttl_secs);
@@ -236,17 +241,18 @@ async fn login(
 
     let pw_hash = row.get_str("password_hash")?;
     if !state.crypto.verify_password(&body.password, &pw_hash) {
-        let fails = row.get_i64("failed_login_count")? + 1;
-        let lock_until = if fails >= 5 {
-            Some(iso_after_secs(60 * 15))
-        } else {
-            None
-        };
+        let lock_until = iso_after_secs(60 * 15);
+        // Evaluate locked_until BEFORE incrementing failed_login_count so SQLite, Postgres,
+        // and MySQL (left-to-right SET evaluation) all lock atomically on the 5th failure.
         let _ = state
             .db
             .execute(
-                "UPDATE users SET failed_login_count = ?, locked_until = ?, updated_at = ? WHERE id = ?",
-                vec![fails.into(), lock_until.into(), now.into(), uid.into()],
+                "UPDATE users \
+                 SET locked_until = CASE WHEN failed_login_count >= 4 THEN ? ELSE locked_until END, \
+                     failed_login_count = failed_login_count + 1, \
+                     updated_at = ? \
+                 WHERE id = ?",
+                vec![lock_until.into(), now.into(), uid.into()],
             )
             .await;
         return Err(ApiError::unauthorized("用户名或密码错误"));
@@ -324,13 +330,16 @@ async fn refresh_token(
     let uid = row.get_i64("user_id")?;
     let user = load_auth_user(&state.db, uid, None, None).await?;
 
-    state
+    let revoked = state
         .db
         .execute(
-            "UPDATE refresh_tokens SET revoked_at = ? WHERE id = ?",
+            "UPDATE refresh_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
             vec![now.into(), old_id.into()],
         )
         .await?;
+    if revoked != 1 {
+        return Err(ApiError::unauthorized("刷新令牌已失效"));
+    }
     let tokens = issue_session(&state, user.id, &user.username, user.is_super_admin, &headers).await?;
 
     Ok(Json(json!({

@@ -45,6 +45,7 @@ import { MigrationAssistantModal } from "../components/MigrationAssistantModal";
 import { SourceTablePicker, type TableRefItem } from "../components/SourceTablePicker";
 import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
 import { useAuth } from "../context/AuthContext";
+import { useTabs } from "../context/TabsContext";
 import { useI18n } from "../i18n";
 
 type OfflineEditorTab = "basic" | "mapping" | "schedule" | "script" | "preview";
@@ -111,7 +112,10 @@ function formatScheduleBrief(sched: any): string {
 }
 
 export const OfflinePage: React.FC = () => {
-  const { currentProjectId } = useAuth();
+  const { currentProjectId, hasProjectPerm } = useAuth();
+  const canWriteTask = hasProjectPerm("task:write");
+  const canOperateTask = hasProjectPerm("task:operate");
+  const { dataRevision } = useTabs();
   const { t } = useI18n();
   const { message, modal } = AntdApp.useApp();
   const [tasks, setTasks] = useState<any[]>([]);
@@ -203,7 +207,7 @@ export const OfflinePage: React.FC = () => {
 
   useEffect(() => {
     loadAll();
-  }, [loadAll]);
+  }, [loadAll, dataRevision.datasources]);
 
   const dsNameById = useMemo(() => {
     const map = new Map<number, string>();
@@ -256,15 +260,27 @@ export const OfflinePage: React.FC = () => {
   const buildConfigAndScheduleFromForm = (v: any) => {
     const srcDs = dataSources.find((d) => d.id === v.source_ds_id);
     const tgtDs = dataSources.find((d) => d.id === v.target_ds_id);
-    const targetAdv: Record<string, string> = {};
+    const sourceAdv: Record<string, any> = {
+      ...(editing?.config?.source?.advanced_params || {}),
+    };
+    const targetAdv: Record<string, any> = {
+      ...(editing?.config?.target?.advanced_params || {}),
+    };
     if (v.atomic_swap) {
       targetAdv["sink.atomic-swap"] = "true";
+    } else {
+      delete targetAdv["sink.atomic-swap"];
     }
     if (v.doris_atomic_partition_overwrite) {
       targetAdv["autoPartitionOverwriteMode"] = "atomic";
       if (v.doris_overwrite_partitions?.trim()) {
         targetAdv["doris.overwrite.partitions"] = v.doris_overwrite_partitions.trim();
+      } else {
+        delete targetAdv["doris.overwrite.partitions"];
       }
+    } else {
+      delete targetAdv["autoPartitionOverwriteMode"];
+      delete targetAdv["doris.overwrite.partitions"];
     }
     return {
       config: {
@@ -279,7 +295,7 @@ export const OfflinePage: React.FC = () => {
           row_filter: v.row_filter?.trim() || null,
           custom_sql: v.custom_sql?.trim() || null,
           mandatory_encoding: v.mandatory_encoding?.trim() || null,
-          advanced_params: {},
+          advanced_params: sourceAdv,
         },
         target: {
           engine_type: tgtDs?.engine_type || "doris",
@@ -315,7 +331,7 @@ export const OfflinePage: React.FC = () => {
         cron_expression: v.cron_expression || null,
         self_dependency: v.self_dependency,
         max_retries: v.max_retries ?? 3,
-        retry_wait_minutes: 5,
+        retry_wait_minutes: editing?.schedule?.retry_wait_minutes ?? 5,
         callback_webhook_url: v.callback_webhook_url?.trim() || null,
         callback_webhook_secret: v.callback_webhook_secret?.trim() || null,
       },
@@ -435,8 +451,13 @@ export const OfflinePage: React.FC = () => {
       setEditorTab("script");
       return;
     }
-    // Sync script -> form when leaving JSON script tab
-    if (editorTab === "script" && nextTab !== "script") {
+    // Sync script -> form when leaving script tab or switching into a form tab from preview in script mode
+    const enteringFormTab =
+      nextTab === "basic" || nextTab === "mapping" || nextTab === "schedule";
+    if (
+      (configMode === "script" && enteringFormTab) ||
+      (editorTab === "script" && nextTab !== "script")
+    ) {
       try {
         const parsed = JSON.parse(scriptText || "{}");
         const c = parsed.config || {};
@@ -456,7 +477,9 @@ export const OfflinePage: React.FC = () => {
           truncate_before_write: Boolean(c.target?.truncate_before_write),
           auto_create_table: c.target?.auto_create_table ?? true,
           empty_as_null: Boolean(c.target?.empty_as_null),
-          atomic_swap: c.target?.advanced_params?.["sink.atomic-swap"] === "true",
+          atomic_swap:
+            c.target?.advanced_params?.["sink.atomic-swap"] === "true" ||
+            c.target?.advanced_params?.["sink.atomic-swap"] === true,
           doris_atomic_partition_overwrite:
             String(c.target?.advanced_params?.["autoPartitionOverwriteMode"] || "").toLowerCase() ===
             "atomic",
@@ -486,7 +509,9 @@ export const OfflinePage: React.FC = () => {
         if (Array.isArray(c.field_mappings)) {
           setFieldMappings(c.field_mappings);
         }
-        setConfigMode("form");
+        if (enteringFormTab) {
+          setConfigMode("form");
+        }
       } catch {
         message.error("JSON 脚本格式无效，请修正后再切换页签");
         return;
@@ -597,6 +622,7 @@ export const OfflinePage: React.FC = () => {
       } else {
         const res = await api.post(`/api/v1/projects/${currentProjectId}/tasks`, payload);
         tid = res.id;
+        setEditing(res);
       }
       if (andSubmit && tid) {
         await api.post(`/api/v1/projects/${currentProjectId}/tasks/${tid}/submit`, {
@@ -717,7 +743,22 @@ export const OfflinePage: React.FC = () => {
         ],
         [
           "通道并发 / 限流",
-          `${allVals.concurrency ?? 2} 并发 · 脏数据容忍 ${allVals.dirty_threshold ?? 0} 行 · 限流 ${allVals.rate_limit === -1 || allVals.rate_limit == null ? "不限速" : `${allVals.rate_limit} 行/s`}`,
+          (() => {
+            const parts: string[] = [];
+            if (Number(allVals.rate_limit_rows_per_sec) > 0) {
+              parts.push(`${allVals.rate_limit_rows_per_sec} 行/s`);
+            }
+            if (Number(allVals.rate_limit_mb_per_sec) > 0) {
+              parts.push(`${allVals.rate_limit_mb_per_sec} MB/s`);
+            }
+            const rateStr =
+              parts.length > 0
+                ? parts.join(" + ")
+                : allVals.rate_limit != null && Number(allVals.rate_limit) > 0
+                ? `${allVals.rate_limit} 行/s`
+                : "不限速";
+            return `${allVals.concurrency ?? 2} 并发 · 脏数据容忍 ${allVals.dirty_threshold ?? 0} 行 · 限流 ${rateStr}`;
+          })(),
         ],
         ["完成回调", allVals.callback_webhook_url?.trim() || "未配置"],
       ],
@@ -806,7 +847,7 @@ export const OfflinePage: React.FC = () => {
             <Button size="small" icon={<ReloadOutlined />} onClick={loadAll} loading={loading}>
               {t("common.refresh")}
             </Button>
-            <Button size="small" icon={<SwapOutlined />} onClick={() => setMigrationOpen(true)}>
+            <Button size="small" icon={<SwapOutlined />} disabled={!canWriteTask} onClick={() => setMigrationOpen(true)}>
               迁移助手
             </Button>
             <Button size="small" icon={<UnorderedListOutlined />} onClick={openBatchJobs}>
@@ -815,6 +856,7 @@ export const OfflinePage: React.FC = () => {
             <Button
               size="small"
               icon={<TableOutlined />}
+              disabled={!canWriteTask}
               onClick={() => {
                 batchForm.resetFields();
                 setBatchSelectedTables([]);
@@ -823,7 +865,7 @@ export const OfflinePage: React.FC = () => {
             >
               {t("offline.batchCreate")}
             </Button>
-            <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => openEditor()}>
+            <Button size="small" type="primary" icon={<PlusOutlined />} disabled={!canWriteTask} onClick={() => openEditor()}>
               {t("offline.createBtn")}
             </Button>
           </div>
@@ -1005,6 +1047,7 @@ export const OfflinePage: React.FC = () => {
                   <button
                     type="button"
                     className="rt-action-link"
+                    disabled={!canOperateTask}
                     onClick={() => {
                       modal.confirm({
                         title: "确认立即触发一次离线执行？",
@@ -1031,13 +1074,14 @@ export const OfflinePage: React.FC = () => {
                   <button
                     type="button"
                     className="rt-action-link"
-                    onClick={() => openEditor(r)}
+                    onClick={() => openEditor(r, canWriteTask ? undefined : "preview")}
                   >
-                    {t("common.edit")}
+                    {canWriteTask ? t("common.edit") : "查看"}
                   </button>
                   <button
                     type="button"
                     className="rt-action-link"
+                    disabled={!canOperateTask}
                     onClick={() => {
                       setBackfillTask(r);
                       setBackfillRange(null);
@@ -1056,6 +1100,7 @@ export const OfflinePage: React.FC = () => {
                                 key: "submit",
                                 icon: <CheckOutlined />,
                                 label: t("offline.submitSchedule"),
+                                disabled: !canWriteTask,
                                 onClick: () => {
                                   modal.confirm({
                                     title: "确认提交发布并启用定时调度？",
@@ -1089,6 +1134,7 @@ export const OfflinePage: React.FC = () => {
                           key: "promote-realtime",
                           icon: <ThunderboltOutlined />,
                           label: "一键转为实时任务",
+                          disabled: !canWriteTask,
                           onClick: () => {
                             modal.confirm({
                               title: "将离线任务升级为实时 CDC 任务？",
@@ -1119,6 +1165,7 @@ export const OfflinePage: React.FC = () => {
                           key: "copy",
                           icon: <CopyOutlined />,
                           label: "复制为新任务",
+                          disabled: !canWriteTask,
                           onClick: async () => {
                             try {
                               await api.post(
@@ -1138,6 +1185,7 @@ export const OfflinePage: React.FC = () => {
                           icon: <DeleteOutlined />,
                           label: t("offline.deleteTask"),
                           danger: true,
+                          disabled: !canWriteTask,
                           onClick: () => {
                             modal.confirm({
                               title: t("offline.deleteConfirmTitle", { name: r.name }),
@@ -1146,11 +1194,15 @@ export const OfflinePage: React.FC = () => {
                               cancelText: "取消",
                               okButtonProps: { danger: true },
                               onOk: async () => {
-                                await api.delete(
-                                  `/api/v1/projects/${currentProjectId}/tasks/${r.id}`,
-                                );
-                                message.success(t("cluster.deleted"));
-                                loadAll();
+                                try {
+                                  await api.delete(
+                                    `/api/v1/projects/${currentProjectId}/tasks/${r.id}`,
+                                  );
+                                  message.success(t("cluster.deleted"));
+                                  loadAll();
+                                } catch (e: any) {
+                                  message.error(e.message || "删除失败");
+                                }
                               },
                             });
                           },
@@ -1213,7 +1265,7 @@ export const OfflinePage: React.FC = () => {
                     版本
                   </Button>
                 )}
-                <Button size="small" loading={saving} onClick={() => void handleSave(false)}>
+                <Button size="small" loading={saving} disabled={!canWriteTask} onClick={() => void handleSave(false)}>
                   保存草稿
                 </Button>
                 <Button
@@ -1221,6 +1273,7 @@ export const OfflinePage: React.FC = () => {
                   type="primary"
                   icon={<SendOutlined />}
                   loading={saving}
+                  disabled={!canWriteTask}
                   onClick={() => void handleSave(true)}
                 >
                   提交调度
@@ -1776,13 +1829,14 @@ export const OfflinePage: React.FC = () => {
               <Button size="small" onClick={() => setEditorOpen(false)}>
                 取消
               </Button>
-              <Button size="small" loading={saving} onClick={() => void handleSave(false)}>
+              <Button size="small" loading={saving} disabled={!canWriteTask} onClick={() => void handleSave(false)}>
                 保存草稿
               </Button>
               <Button
                 size="small"
                 type="primary"
                 loading={saving}
+                disabled={!canWriteTask}
                 onClick={() => void handleSave(true)}
               >
                 保存并提交调度
@@ -1873,18 +1927,33 @@ export const OfflinePage: React.FC = () => {
                             )}
                             <Popconfirm
                               title={`确认基于 v${v.version} 回滚生成新版本？`}
+                              disabled={!canWriteTask}
                               onConfirm={async () => {
                                 if (!currentProjectId || !verTask) return;
-                                await api.post(
-                                  `/api/v1/projects/${currentProjectId}/tasks/${verTask.id}/versions/${v.version}/rollback`,
-                                  {},
-                                );
-                                message.success("已回滚生成新版本");
-                                void openVersionsDrawer(verTask);
-                                loadAll();
+                                try {
+                                  const rb = await api.post(
+                                    `/api/v1/projects/${currentProjectId}/tasks/${verTask.id}/versions/${v.version}/rollback`,
+                                    {},
+                                  );
+                                  const nextTask = {
+                                    ...verTask,
+                                    current_version:
+                                      rb?.new_version ?? Number(verTask.current_version || 0) + 1,
+                                  };
+                                  setVerTask(nextTask);
+                                  message.success("已回滚生成新版本");
+                                  void openVersionsDrawer(nextTask);
+                                  loadAll();
+                                } catch (e: any) {
+                                  message.error(e.message || "回滚失败");
+                                }
                               }}
                             >
-                              <button type="button" className="ddp-ops-link ddp-ops-link--blue">
+                              <button
+                                type="button"
+                                className="ddp-ops-link ddp-ops-link--blue"
+                                disabled={!canWriteTask}
+                              >
                                 回滚
                               </button>
                             </Popconfirm>
@@ -2127,7 +2196,12 @@ export const OfflinePage: React.FC = () => {
                 loading={batchSubmitting}
                 disabled={batchSubmitting || batchSelectedTables.length === 0}
                 onClick={async () => {
-                  const v = await batchForm.validateFields();
+                  let v: any;
+                  try {
+                    v = await batchForm.validateFields();
+                  } catch {
+                    return;
+                  }
                   if (batchSelectedTables.length === 0) {
                     message.error("请至少选择一张源表");
                     return;
@@ -2184,10 +2258,13 @@ export const OfflinePage: React.FC = () => {
                   showSearch
                   optionFilterProp="label"
                   placeholder="选择源数据源"
-                  options={dataSources.map((d) => ({
-                    value: d.id,
-                    label: `${d.name} (${formatEngineLabel(d.engine_type)})`,
-                  }))}
+                  onChange={() => setBatchSelectedTables([])}
+                  options={dataSources
+                    .filter((d) => d.allowed_role !== "target_only")
+                    .map((d) => ({
+                      value: d.id,
+                      label: `${d.name} (${formatEngineLabel(d.engine_type)})`,
+                    }))}
                 />
               </Form.Item>
             </Col>
@@ -2197,10 +2274,12 @@ export const OfflinePage: React.FC = () => {
                   showSearch
                   optionFilterProp="label"
                   placeholder="选择目标数据源"
-                  options={dataSources.map((d) => ({
-                    value: d.id,
-                    label: `${d.name} (${formatEngineLabel(d.engine_type)})`,
-                  }))}
+                  options={dataSources
+                    .filter((d) => d.allowed_role !== "source_only")
+                    .map((d) => ({
+                      value: d.id,
+                      label: `${d.name} (${formatEngineLabel(d.engine_type)})`,
+                    }))}
                 />
               </Form.Item>
             </Col>
@@ -2228,7 +2307,7 @@ export const OfflinePage: React.FC = () => {
             projectId={currentProjectId}
             sourceDsId={watchBatchSrcDsId || 0}
             sourceEngine={batchSrcDsObj?.engine_type || "mysql"}
-            sourceDsDatabase={batchSrcDsObj?.database || ""}
+            sourceDsDatabase={batchSrcDsObj?.database_name || ""}
             selectedTables={batchSelectedTables}
             setSelectedTables={setBatchSelectedTables}
             rightPaneTitle="待批量生成任务的源表"
@@ -2244,14 +2323,18 @@ export const OfflinePage: React.FC = () => {
         onClose={() => setPrecheckTarget(null)}
         proceedLabel="确认并立即执行"
         onProceedStart={
-          precheckTarget
+          canOperateTask && precheckTarget
             ? async () => {
-                await api.post(
-                  `/api/v1/projects/${currentProjectId}/tasks/${precheckTarget.id}/run-now`,
-                  {},
-                );
-                message.success(t("offline.runNowSuccess"));
-                loadAll();
+                try {
+                  await api.post(
+                    `/api/v1/projects/${currentProjectId}/tasks/${precheckTarget.id}/run-now`,
+                    {},
+                  );
+                  message.success(t("offline.runNowSuccess"));
+                  loadAll();
+                } catch (e: any) {
+                  message.error(e.message || "触发执行失败");
+                }
               }
             : undefined
         }

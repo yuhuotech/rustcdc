@@ -26,7 +26,11 @@ pub(crate) fn is_single_target_truncate_sql(
         tokens[1]
     };
     fn clean(s: &str) -> &str {
-        s.trim().trim_matches('`').trim_matches('"')
+        s.trim()
+            .trim_matches('`')
+            .trim_matches('"')
+            .trim_start_matches('[')
+            .trim_end_matches(']')
     }
     if let Some((db_part, tbl_part)) = ident.split_once('.') {
         clean(db_part).eq_ignore_ascii_case(target_db)
@@ -318,26 +322,17 @@ pub(super) async fn execute_offline_pipeline(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(Arc::from);
-        let read_cols: Vec<String> = if config.field_mappings.is_empty() {
-            src_schema.columns.iter().map(|c| c.name.clone()).collect()
-        } else if row_filter_opt.is_some() {
-            // Fetch all source columns when row_filter is configured so filters on unmapped columns still work
-            src_schema.columns.iter().map(|c| c.name.clone()).collect()
-        } else {
-            let mut set = Vec::new();
-            for m in &config.field_mappings {
-                if let Some(sc) = m.source_column.as_deref().filter(|s| !s.is_empty()) {
-                    if !set.iter().any(|x: &String| x.eq_ignore_ascii_case(sc)) {
-                        set.push(sc.to_string());
-                    }
-                }
-            }
-            if set.is_empty() {
-                src_schema.columns.iter().map(|c| c.name.clone()).collect()
-            } else {
-                set
-            }
-        };
+        let read_cols = resolve_offline_read_columns(
+            &src_schema,
+            &config.field_mappings,
+            row_filter_opt.is_some(),
+            source_ds.engine_type,
+        );
+        let target_is_idempotent = is_target_write_idempotent(
+            config.target.write_mode,
+            target_ds.engine_type,
+            &target_schema,
+        );
 
         let limiter = TokenBucketLimiter::from_offline_channel(&config.channel);
         let concurrency = config.channel.concurrency.max(1) as usize;
@@ -455,7 +450,8 @@ pub(super) async fn execute_offline_pipeline(
                             let mut stop_w = stop_c.clone();
                             let failed_w = failed_c.clone();
                             let fencing_w = fencing_c.clone();
-                            let writer_handle = tokio::spawn(async move {
+                            let writer_guard = AbortOnDropGuard::new(tokio::spawn(async move {
+                                let mut batch_idx: u64 = 0;
                                 loop {
                                     let t_wait_r = std::time::Instant::now();
                                     let next_batch = rx.recv().await;
@@ -478,6 +474,8 @@ pub(super) async fn execute_offline_pipeline(
                                         task_id,
                                         run_id,
                                         fencing_token,
+                                        chunk_idx,
+                                        batch_idx,
                                         prepared,
                                         &cfg_w,
                                         &sink_w,
@@ -491,10 +489,11 @@ pub(super) async fn execute_offline_pipeline(
                                         &mut stop_w,
                                     )
                                     .await?;
+                                    batch_idx += 1;
                                     bw_w.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Ok::<(), anyhow::Error>(())
-                            });
+                            }));
 
                             // Reader + transformer pushes bounded batches into `tx`
                             let last_cb_end =
@@ -577,7 +576,7 @@ pub(super) async fn execute_offline_pipeline(
                             )
                             .await;
                             drop(tx);
-                            let writer_res = match writer_handle.await {
+                            let writer_res = match writer_guard.into_inner().await {
                                 Ok(r) => r,
                                 Err(je) => Err(anyhow!("offline writer task panicked: {}", je)),
                             };
@@ -595,7 +594,11 @@ pub(super) async fn execute_offline_pipeline(
                                         && !failed_c.load(Ordering::Relaxed)
                                         && !fencing_c.load(Ordering::Acquire)
                                         && is_transient_split_error(&e)
-                                        && can_retry_split(bw, cfg_c.target.write_mode);
+                                        && can_retry_split(
+                                            bw,
+                                            cfg_c.target.write_mode,
+                                            target_is_idempotent,
+                                        );
                                     if retryable {
                                         attempt += 1;
                                         counters_c.split_retries.fetch_add(1, Ordering::Relaxed);
@@ -788,7 +791,8 @@ pub(super) async fn execute_offline_pipeline(
                             let mut stop_w = stop_c.clone();
                             let failed_w = failed_c.clone();
                             let fencing_w = fencing_c.clone();
-                            let writer_handle = tokio::spawn(async move {
+                            let writer_guard = AbortOnDropGuard::new(tokio::spawn(async move {
+                                let mut batch_idx: u64 = 0;
                                 loop {
                                     let t_wait_r = std::time::Instant::now();
                                     let next_batch = rx.recv().await;
@@ -811,6 +815,8 @@ pub(super) async fn execute_offline_pipeline(
                                         task_id,
                                         run_id,
                                         fencing_token,
+                                        chunk_idx,
+                                        batch_idx,
                                         prepared,
                                         &cfg_w,
                                         &sink_w,
@@ -824,10 +830,11 @@ pub(super) async fn execute_offline_pipeline(
                                         &mut stop_w,
                                     )
                                     .await?;
+                                    batch_idx += 1;
                                     bw_w.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Ok::<(), anyhow::Error>(())
-                            });
+                            }));
 
                             let last_cb_end =
                                 Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
@@ -914,7 +921,7 @@ pub(super) async fn execute_offline_pipeline(
                                 )
                                 .await;
                             drop(tx);
-                            let writer_res = match writer_handle.await {
+                            let writer_res = match writer_guard.into_inner().await {
                                 Ok(r) => r,
                                 Err(je) => Err(anyhow!("offline writer task panicked: {}", je)),
                             };
@@ -932,7 +939,11 @@ pub(super) async fn execute_offline_pipeline(
                                         && !failed_c.load(Ordering::Relaxed)
                                         && !fencing_c.load(Ordering::Acquire)
                                         && is_transient_split_error(&e)
-                                        && can_retry_split(bw, cfg_c.target.write_mode);
+                                        && can_retry_split(
+                                            bw,
+                                            cfg_c.target.write_mode,
+                                            target_is_idempotent,
+                                        );
                                     if retryable {
                                         attempt += 1;
                                         counters_c.split_retries.fetch_add(1, Ordering::Relaxed);

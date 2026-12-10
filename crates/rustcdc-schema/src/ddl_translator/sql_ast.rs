@@ -11,7 +11,7 @@ pub(super) fn extract_fallback_ddl_target(sql: &str, default_db: &str) -> Option
     static RE_FALLBACK: OnceLock<Regex> = OnceLock::new();
     let re = RE_FALLBACK.get_or_init(|| {
         Regex::new(
-            r#"(?i)^(?:ALTER|DROP|TRUNCATE|CREATE)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_$]+)(?:\s*\.\s*(`[^`]+`|"[^"]+"|[A-Za-z0-9_$]+))?"#,
+            r#"(?i)^(?:ALTER|DROP|TRUNCATE|CREATE)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+)(?:\s*\.\s*(`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+))?"#,
         )
         .expect("valid fallback ddl regex")
     });
@@ -63,7 +63,11 @@ pub(super) fn parse_mysql_bit_literal(raw: &str) -> Option<u128> {
     u128::from_str_radix(inner, 2).ok()
 }
 
-pub(super) fn format_mysql_alter_default(col: &ColumnSchema, default_is_sql_null: bool) -> String {
+pub(super) fn format_mysql_alter_default(
+    col: &ColumnSchema,
+    default_is_sql_null: bool,
+    target_sql_type: &str,
+) -> String {
     if default_is_sql_null {
         return if col.nullable {
             " DEFAULT NULL".to_string()
@@ -76,8 +80,47 @@ pub(super) fn format_mysql_alter_default(col: &ColumnSchema, default_is_sql_null
     };
     let trimmed = raw_def.trim();
     let upper = trimmed.to_ascii_uppercase();
+    if upper == "NULL" {
+        return if col.nullable {
+            " DEFAULT NULL".to_string()
+        } else {
+            String::new()
+        };
+    }
+    let target_parsed = crate::types::parse_sql_type(target_sql_type);
+    let target_base = target_parsed.base_type.as_str();
+    // MySQL forbids literal DEFAULT values on TEXT/BLOB/JSON columns
+    if !col.default_is_expr
+        && matches!(
+            target_base,
+            "tinytext"
+                | "text"
+                | "mediumtext"
+                | "longtext"
+                | "tinyblob"
+                | "blob"
+                | "mediumblob"
+                | "longblob"
+                | "json"
+        )
+    {
+        return String::new();
+    }
     if upper.starts_with("CURRENT_TIMESTAMP") {
-        return format!(" DEFAULT {}", trimmed);
+        // Align CURRENT_TIMESTAMP(fsp) precision with the mapped DATETIME/TIMESTAMP(fsp).
+        if !matches!(target_base, "datetime" | "timestamp") {
+            return String::new();
+        }
+        let fsp = target_parsed.args.first().copied().unwrap_or(0).min(6);
+        let ts_expr = if fsp > 0 {
+            format!("CURRENT_TIMESTAMP({})", fsp)
+        } else {
+            "CURRENT_TIMESTAMP".to_string()
+        };
+        if upper.contains("ON UPDATE") {
+            return format!(" DEFAULT {} ON UPDATE {}", ts_expr, ts_expr);
+        }
+        return format!(" DEFAULT {}", ts_expr);
     }
     if parse_mysql_bit_literal(trimmed).is_some() {
         return format!(" DEFAULT {}", trimmed);
@@ -89,21 +132,33 @@ pub(super) fn format_mysql_alter_default(col: &ColumnSchema, default_is_sql_null
         return format!(" DEFAULT ({})", trimmed);
     }
     if trimmed.starts_with("0000-00-00") {
-        if matches!(col.data_type.as_str(), "datetime" | "timestamp") {
+        if matches!(target_base, "datetime" | "timestamp") {
             return " DEFAULT '1970-01-01 00:00:00'".to_string();
         }
-        if col.data_type == "date" {
+        if target_base == "date" {
             return " DEFAULT '1970-01-01'".to_string();
         }
     }
     format!(" DEFAULT '{}'", escape_mysql_single_quoted(raw_def))
 }
+
+/// Strips exactly one matching outer quote pair (`` `...` `` or `"..."`) and unescapes doubled quotes.
 pub(super) fn unquote_ident(s: &str) -> String {
-    s.trim().trim_matches('`').trim_matches('"').to_string()
+    let t = s.trim();
+    if t.len() >= 2 {
+        if let Some(inner) = t.strip_prefix('`').and_then(|rest| rest.strip_suffix('`')) {
+            return inner.replace("``", "`");
+        }
+        if let Some(inner) = t.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+            return inner.replace("\"\"", "\"");
+        }
+    }
+    t.to_string()
 }
 
 pub(super) fn split_object_name(name: &ObjectName, default_db: &str) -> (String, String) {
-    let parts: Vec<String> = name.0.iter().map(|i| unquote_ident(&i.value)).collect();
+    // `sqlparser::ast::Ident.value` is already unquoted and unescaped by `sqlparser`.
+    let parts: Vec<String> = name.0.iter().map(|i| i.value.clone()).collect();
     match parts.as_slice() {
         [db, tbl] => (db.clone(), tbl.clone()),
         [tbl] => (default_db.to_string(), tbl.clone()),
@@ -125,10 +180,29 @@ pub(super) fn escape_ident(s: &str) -> String {
 
 pub(super) fn escape_ident_for_engine(s: &str, target_engine: EngineType) -> String {
     match target_engine {
-        EngineType::Postgres | EngineType::Kingbase => format!("\"{}\"", s.replace('"', "\"\"")),
+        EngineType::Postgres | EngineType::Kingbase | EngineType::Snowflake => {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        }
         EngineType::Sqlserver => format!("[{}]", s.replace(']', "]]")),
         _ => escape_ident(s),
     }
+}
+
+pub(super) fn format_sqlserver_rename_column_sql(
+    target_db: &str,
+    target_table: &str,
+    old_col: &str,
+    new_col: &str,
+) -> String {
+    let obj = format!(
+        "{}.{}.{}",
+        escape_ident_for_engine(target_db, EngineType::Sqlserver),
+        escape_ident_for_engine(target_table, EngineType::Sqlserver),
+        escape_ident_for_engine(old_col, EngineType::Sqlserver)
+    )
+    .replace('\'', "''");
+    let new_lit = new_col.replace('\'', "''");
+    format!("EXEC sp_rename N'{}', N'{}', N'COLUMN';", obj, new_lit)
 }
 
 /// Matches MySQL `VIRTUAL` generated columns directly via AST (`generation_expr_mode != Stored`),
@@ -259,7 +333,7 @@ pub(super) fn format_postgres_rename_table_sql(
 
 pub(super) fn extract_column_from_def(col_def: &sqlparser::ast::ColumnDef) -> (ColumnSchema, bool) {
     let raw_type = col_def.data_type.to_string();
-    let mut col = ColumnSchema::from_raw_type(unquote_ident(&col_def.name.value), raw_type);
+    let mut col = ColumnSchema::from_raw_type(col_def.name.value.clone(), raw_type);
     let mut default_is_sql_null = false;
     for opt in &col_def.options {
         match &opt.option {
@@ -279,11 +353,4 @@ pub(super) fn extract_column_from_def(col_def: &sqlparser::ast::ColumnDef) -> (C
         }
     }
     (col, default_is_sql_null)
-}
-pub(super) fn split_dotted(raw: &str, default_db: &str) -> (String, String) {
-    if let Some((db, tbl)) = raw.split_once('.') {
-        (unquote_ident(db), unquote_ident(tbl))
-    } else {
-        (default_db.to_string(), unquote_ident(raw))
-    }
 }

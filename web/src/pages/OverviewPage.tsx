@@ -10,7 +10,7 @@ import {
   SyncOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
-import { Button, Card, Col, Row, Space, Table, Tag, Typography } from "antd";
+import { App as AntdApp, Button, Card, Col, Row, Space, Table, Tag, Typography } from "antd";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { MetricsChart } from "../components/MetricsChart";
@@ -23,6 +23,7 @@ const STATUS_META: Record<string, { color: string; labelKey: MessageKey }> = {
   running_snapshot: { color: "processing", labelKey: "overview.status.running_snapshot" },
   running: { color: "green", labelKey: "overview.status.running" },
   starting: { color: "blue", labelKey: "overview.status.starting" },
+  pausing: { color: "orange", labelKey: "overview.status.pausing" },
   paused: { color: "default", labelKey: "overview.status.paused" },
   stopped: { color: "default", labelKey: "overview.status.stopped" },
   failed: { color: "red", labelKey: "overview.status.failed" },
@@ -35,6 +36,7 @@ export const OverviewPage: React.FC = () => {
   const { currentProjectId } = useAuth();
   const { openRealtimeCreateTab } = useTabs();
   const { t } = useI18n();
+  const { message } = AntdApp.useApp();
   const isTabActive = useTabActive();
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
@@ -51,10 +53,12 @@ export const OverviewPage: React.FC = () => {
       ]);
       setData(ovRes);
       setSeries(mRes.items || []);
+    } catch (e: any) {
+      message.error(e?.message || "加载总览数据失败");
     } finally {
       setLoading(false);
     }
-  }, [currentProjectId]);
+  }, [currentProjectId, message]);
 
   useEffect(() => {
     if (!isTabActive) return;

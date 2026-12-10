@@ -8,13 +8,14 @@
 //!   renames, row `filter` -> `where_filter`, and `Checkpoint` -> cutover position).
 
 use super::{
-    aliyun_acs3::{normalize_host, AliyunAcs3Client},
-    apply_name_affixes, build_default_realtime_runtime, map_external_engine, resolve_mapped_ds,
-    resolve_realtime_cutover, ConversionOptions, ConvertedTaskPreview, DiscoverInventoryResult,
-    ExternalDataSource, ExternalTaskSummary, MigrationConnectionConfig, MigrationProvider,
-    TestConnectionResult,
+    aliyun_acs3::AliyunAcs3Client, apply_name_affixes, build_default_realtime_runtime,
+    fold_selected_tables_into_db_rules, map_external_engine, resolve_mapped_ds,
+    resolve_realtime_cutover, validate_cloud_endpoint, validate_cloud_region, ConversionOptions,
+    ConvertedTaskPreview, DiscoverInventoryResult, ExternalDataSource, ExternalTaskSummary,
+    MigrationConnectionConfig, MigrationProvider, TestConnectionResult,
 };
 use anyhow::Result;
+use futures::stream::{self, StreamExt};
 use rustcdc_protocol::{
     CaseStrategy, ConsistencySemantics, DatabaseTableRule, DdlPolicyConfig, EngineType,
     NameMatchStrategy, ReadMode, RealtimeSourceConfig, RealtimeTargetConfig, RealtimeTaskConfig,
@@ -28,13 +29,18 @@ const DTS_VERSION: &str = "2020-01-01";
 const ALLOWED_ACTIONS: &[&str] = &["DescribeDtsJobs", "DescribeDtsJobDetail"];
 
 fn build_client(cfg: &MigrationConnectionConfig) -> Result<(AliyunAcs3Client, String)> {
-    let region = if cfg.region.trim().is_empty() {
-        "cn-hangzhou".to_string()
+    let raw_region = if cfg.region.trim().is_empty() {
+        MigrationProvider::AliyunDts.default_region()
     } else {
-        cfg.region.trim().to_string()
+        cfg.region.as_str()
     };
-    let default_host = format!("dts.{}.aliyuncs.com", region);
-    let (host, scheme) = normalize_host(cfg.endpoint.as_deref(), &default_host);
+    let region = validate_cloud_region(raw_region)?;
+    let default_host = MigrationProvider::AliyunDts.default_host(&region);
+    let (host, scheme) = validate_cloud_endpoint(
+        cfg.endpoint.as_deref(),
+        &default_host,
+        MigrationProvider::AliyunDts.allowed_endpoint_suffixes(),
+    )?;
     let client = AliyunAcs3Client::new(
         host,
         scheme,
@@ -45,6 +51,26 @@ fn build_client(cfg: &MigrationConnectionConfig) -> Result<(AliyunAcs3Client, St
         ALLOWED_ACTIONS,
     )?;
     Ok((client, region))
+}
+
+fn dts_list_jobs_params(
+    region: &str,
+    job_type: &str,
+    page: i64,
+    page_size: i64,
+    project_ref: &str,
+) -> Vec<(String, String)> {
+    let mut params = vec![
+        ("RegionId".into(), region.to_string()),
+        ("JobType".into(), job_type.to_string()),
+        ("PageNumber".into(), page.to_string()),
+        ("PageSize".into(), page_size.to_string()),
+    ];
+    let rg = project_ref.trim();
+    if rg.starts_with("rg-") {
+        params.push(("ResourceGroupId".into(), rg.to_string()));
+    }
+    params
 }
 
 fn str_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -125,32 +151,16 @@ fn endpoint_to_external_ds(ep: Option<&Value>) -> Option<ExternalDataSource> {
 
 pub async fn test_connection(cfg: &MigrationConnectionConfig) -> Result<TestConnectionResult> {
     let (client, region) = build_client(cfg)?;
-    let sync_resp = client
-        .call_readonly(
-            "DescribeDtsJobs",
-            &[
-                ("RegionId".into(), region.clone()),
-                ("JobType".into(), "SYNC".into()),
-                ("PageNumber".into(), "1".into()),
-                ("PageSize".into(), "1".into()),
-            ],
-        )
-        .await?;
+    let sync_params = dts_list_jobs_params(&region, "SYNC", 1, 1, &cfg.project_ref);
+    let sync_resp = client.call_readonly("DescribeDtsJobs", &sync_params).await?;
     let sync_total = sync_resp
         .get("TotalRecordCount")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
 
+    let mig_params = dts_list_jobs_params(&region, "MIGRATION", 1, 1, &cfg.project_ref);
     let mig_total = client
-        .call_readonly(
-            "DescribeDtsJobs",
-            &[
-                ("RegionId".into(), region.clone()),
-                ("JobType".into(), "MIGRATION".into()),
-                ("PageNumber".into(), "1".into()),
-                ("PageSize".into(), "1".into()),
-            ],
-        )
+        .call_readonly("DescribeDtsJobs", &mig_params)
         .await
         .ok()
         .and_then(|r| r.get("TotalRecordCount").and_then(|v| v.as_u64()))
@@ -199,24 +209,22 @@ pub async fn discover_inventory(
     let mut tasks = Vec::new();
     let mut seen_jobs: HashSet<String> = HashSet::new();
     let mut ds_by_id: HashMap<String, ExternalDataSource> = HashMap::new();
+    let mut cloud_total: usize = 0;
+    let mut truncated = false;
 
     for job_type in ["SYNC", "MIGRATION"] {
+        if tasks.len() >= cap {
+            truncated = true;
+            break;
+        }
         let mut page = 1i64;
+        let mut fetched_for_type: usize = 0;
         loop {
-            let mut params = vec![
-                ("RegionId".into(), region.clone()),
-                ("JobType".into(), job_type.to_string()),
-                ("PageNumber".into(), page.to_string()),
-                ("PageSize".into(), "50".into()),
-            ];
-            if let Some(rg) = cfg
-                .project_ref
-                .trim()
-                .strip_prefix("rg-")
-                .map(|_| cfg.project_ref.trim())
-            {
-                params.push(("ResourceGroupId".into(), rg.to_string()));
+            if tasks.len() >= cap {
+                truncated = true;
+                break;
             }
+            let params = dts_list_jobs_params(&region, job_type, page, 50, &cfg.project_ref);
 
             let resp = match client.call_readonly("DescribeDtsJobs", &params).await {
                 Ok(v) => v,
@@ -238,9 +246,17 @@ pub async fn discover_inventory(
                 .get("TotalRecordCount")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(list.len() as i64);
+            if page == 1 && total > 0 {
+                cloud_total = cloud_total.saturating_add(total as usize);
+            }
             let batch_len = list.len();
+            fetched_for_type = fetched_for_type.saturating_add(batch_len);
 
             for job in list {
+                if tasks.len() >= cap {
+                    truncated = true;
+                    break;
+                }
                 let Some(jid) = str_field(&job, &["DtsJobId"]).map(ToString::to_string) else {
                     continue;
                 };
@@ -314,16 +330,32 @@ pub async fn discover_inventory(
                     business_latency_ms: delay_ms,
                     description: str_field(&job, &["DtsInstanceID"]).map(|id| format!("实例: {}", id)),
                 });
-                if tasks.len() >= cap {
-                    break;
-                }
             }
 
-            if tasks.len() >= cap || batch_len == 0 || (page * 50) >= total || page >= 15 {
+            let more_pages = batch_len > 0 && (fetched_for_type as i64) < total;
+            if tasks.len() >= cap {
+                if more_pages {
+                    truncated = true;
+                }
+                break;
+            }
+            if !more_pages || page >= 15 {
+                if more_pages {
+                    truncated = true;
+                }
                 break;
             }
             page += 1;
         }
+    }
+
+    if truncated || (kw_lower.is_none() && cloud_total > tasks.len()) {
+        warnings.push(format!(
+            "阿里云 DTS 存在更多作业（云端报告 {} 个，当前受单次上限 {} 或分页限制仅返回 {} 个），建议输入关键词缩小范围",
+            cloud_total.max(tasks.len()),
+            cap,
+            tasks.len()
+        ));
     }
 
     let mut external_data_sources: Vec<ExternalDataSource> = ds_by_id.into_values().collect();
@@ -449,6 +481,7 @@ pub fn convert_dts_job_detail(
     let mut selected_tables: Vec<SelectedTableRef> = Vec::new();
     let mut table_overrides: Vec<TableMappingOverride> = Vec::new();
     let mut target_dbs_renamed: HashSet<String> = HashSet::new();
+    let mut whole_db_renames: Vec<(String, String)> = Vec::new();
     let mut any_same_db = false;
 
     let db_obj_val: Option<Value> = match detail.get("DbObject") {
@@ -465,16 +498,17 @@ pub fn convert_dts_job_detail(
             let tgt_db = str_field(&db_cfg, &["newname"])
                 .filter(|n| !n.eq_ignore_ascii_case(&src_db))
                 .map(ToString::to_string);
-            if let Some(ref td) = tgt_db {
-                target_dbs_renamed.insert(td.clone());
-            } else {
-                any_same_db = true;
-            }
 
             let is_all = db_cfg.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
             let tbl_map = db_cfg.get("Table").and_then(|v| v.as_object());
 
-            if is_all || tbl_map.is_none_or(|m| m.is_empty()) {
+            if is_all {
+                if let Some(ref td) = tgt_db {
+                    target_dbs_renamed.insert(td.clone());
+                    whole_db_renames.push((src_db.clone(), td.clone()));
+                } else {
+                    any_same_db = true;
+                }
                 database_rules.push(DatabaseTableRule {
                     data_source_id: None,
                     database: src_db.clone(),
@@ -507,7 +541,12 @@ pub fn convert_dts_job_detail(
                         }
                     }
                 }
-            } else if let Some(tm) = tbl_map {
+            } else if let Some(tm) = tbl_map.filter(|m| !m.is_empty()) {
+                if let Some(ref td) = tgt_db {
+                    target_dbs_renamed.insert(td.clone());
+                } else {
+                    any_same_db = true;
+                }
                 for (tkey, tcfg) in tm {
                     let stbl = str_field(tcfg, &["name"]).unwrap_or(tkey).to_string();
                     let ttbl = str_field(tcfg, &["newname"])
@@ -537,35 +576,22 @@ pub fn convert_dts_job_detail(
                         });
                     }
                 }
+            } else {
+                warnings.push(format!(
+                    "DTS DbObject 中库 '{}' 未启用整库同步 (all=false) 且 Table 清单为空，已跳过该库，请人工确认同步范围",
+                    src_db
+                ));
             }
         }
     } else {
         warnings.push("未能解析阿里云 DTS DbObject 对象列表，导入草稿后请在向导中手动选择同步库表".to_string());
     }
 
-    // If mixed whole-DB + explicit tables exist, normalize explicit tables into database_rules or keep selected_tables
+    // If mixed whole-DB + explicit tables exist, fold explicit tables into anchored database_rules
     let scope_mode = if !selected_tables.is_empty() && database_rules.is_empty() {
         TableScopeMode::SelectedTables
     } else if !database_rules.is_empty() {
-        if !selected_tables.is_empty() {
-            // Group remaining explicit tables per db as anchored regexes so nothing is lost
-            let mut by_db: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for st in &selected_tables {
-                by_db
-                    .entry(st.database.clone())
-                    .or_default()
-                    .push(regex::escape(&st.table));
-            }
-            for (db, tbls) in by_db {
-                database_rules.push(DatabaseTableRule {
-                    data_source_id: None,
-                    database: db,
-                    table_regex: format!("^({})$", tbls.join("|")),
-                    exclude_table_regex: None,
-                });
-            }
-            selected_tables.clear();
-        }
+        fold_selected_tables_into_db_rules(&mut database_rules, &mut selected_tables);
         TableScopeMode::SelectedDatabases
     } else {
         TableScopeMode::SelectedDatabases
@@ -588,9 +614,20 @@ pub fn convert_dts_job_detail(
         });
         (NameMatchStrategy::Custom, Some(single_tdb))
     } else {
-        if !database_rules.is_empty() && !target_dbs_renamed.is_empty() {
+        if !whole_db_renames.is_empty() {
+            let pairs: Vec<String> = whole_db_renames
+                .iter()
+                .map(|(s, t)| format!("{} -> {}", s, t))
+                .collect();
+            warnings.push(format!(
+                "检测到多源整库规则重命名到不同目标库（{}），单任务整库模式无法自动保留不同的库级重命名，请按目标库拆分为多个独立任务",
+                pairs.join("、")
+            ));
+        } else if !target_dbs_renamed.is_empty()
+            && table_overrides.iter().any(|ov| ov.target_db.is_some())
+        {
             warnings.push(
-                "检测到多源库各自重命名到不同目标库，已保留表级 target_db 覆盖，请在草稿中确认整库规则目标库映射"
+                "检测到多源库各自重命名到不同目标库，已在显式表的表级 target_db 覆盖中保留，请在草稿中确认"
                     .to_string(),
             );
         }
@@ -602,16 +639,26 @@ pub fn convert_dts_job_detail(
     let (mut read_mode, mut startup_position, mut cutover_summary) =
         resolve_realtime_cutover(checkpoint.as_deref(), &opts.cutover, &mut warnings);
 
-    // If user chose initial_snapshot or DTS itself has DataInitialization=true and DataSynchronization=false
-    let data_init = detail
-        .get("DataInitialization")
+    // If DTS itself has DataInitialization=true and DataSynchronization=false (under MigrationMode or top-level)
+    let migration_mode = detail.get("MigrationMode");
+    let data_init = migration_mode
+        .and_then(|m| m.get("DataInitialization"))
+        .or_else(|| detail.get("DataInitialization"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let data_sync = detail
-        .get("DataSynchronization")
+    let data_sync = migration_mode
+        .and_then(|m| m.get("DataSynchronization"))
+        .or_else(|| detail.get("DataSynchronization"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    if !data_sync && data_init && opts.cutover.mode == "from_sync_position" {
+    if !data_sync
+        && data_init
+        && opts
+            .cutover
+            .mode
+            .trim()
+            .eq_ignore_ascii_case("from_sync_position")
+    {
         read_mode = ReadMode::FullAndIncremental;
         startup_position = StartupPosition {
             mode: StartupMode::Initial,
@@ -714,30 +761,35 @@ pub async fn preview_tasks(
     opts: &ConversionOptions,
 ) -> Result<Vec<ConvertedTaskPreview>> {
     let (client, region) = build_client(cfg)?;
-    let mut results = Vec::with_capacity(external_ids.len());
+    let client_ref = &client;
+    let region_ref = &region;
 
-    for ext_id in external_ids {
-        let hint = task_hints.get(ext_id);
-        let resp = client
-            .call_readonly(
-                "DescribeDtsJobDetail",
-                &[
-                    ("DtsJobId".into(), ext_id.clone()),
-                    ("RegionId".into(), region.clone()),
-                ],
-            )
-            .await;
+    let results = stream::iter(external_ids.iter().cloned())
+        .map(|ext_id| async move {
+            let hint = task_hints.get(&ext_id);
+            let resp = client_ref
+                .call_readonly(
+                    "DescribeDtsJobDetail",
+                    &[
+                        ("DtsJobId".into(), ext_id.clone()),
+                        ("RegionId".into(), region_ref.clone()),
+                    ],
+                )
+                .await;
 
-        match resp {
-            Ok(v) => results.push(convert_dts_job_detail(&v, hint, opts)),
-            Err(e) => {
-                let mut item = convert_dts_job_detail(&json!({ "DtsJobId": ext_id }), hint, opts);
-                item.errors.push(format!("拉取 DTS 作业详情失败: {}", e));
-                item.can_import = false;
-                results.push(item);
+            match resp {
+                Ok(v) => convert_dts_job_detail(&v, hint, opts),
+                Err(e) => {
+                    let mut item = convert_dts_job_detail(&json!({ "DtsJobId": ext_id }), hint, opts);
+                    item.errors.push(format!("拉取 DTS 作业详情失败: {}", e));
+                    item.can_import = false;
+                    item
+                }
             }
-        }
-    }
+        })
+        .buffered(6)
+        .collect()
+        .await;
 
     Ok(results)
 }
@@ -851,5 +903,129 @@ mod tests {
         );
         // Checkpoint 1765353600 sec - 10 min = 1765353000000 ms
         assert_eq!(parsed.source.startup_position.timestamp_ms, Some(1765353000000));
+    }
+
+    #[test]
+    fn dts_mig10_migration_mode_empty_db_and_multi_whole_db_renames() {
+        let mut ds_map = HashMap::new();
+        ds_map.insert("dts:mysql:10.10.1.5:3306".to_string(), 1);
+        ds_map.insert("dts:doris:10.10.2.8:9030".to_string(), 2);
+
+        let mut local_by_id = HashMap::new();
+        local_by_id.insert(
+            1,
+            LocalDataSourceInfo {
+                id: 1,
+                name: "rds".into(),
+                engine_type: "mysql".into(),
+                allowed_role: "source_only".into(),
+                host: "10.10.1.5".into(),
+                port: 3306,
+                database_name: "a".into(),
+            },
+        );
+        local_by_id.insert(
+            2,
+            LocalDataSourceInfo {
+                id: 2,
+                name: "doris".into(),
+                engine_type: "doris".into(),
+                allowed_role: "target_only".into(),
+                host: "10.10.2.8".into(),
+                port: 9030,
+                database_name: "ods".into(),
+            },
+        );
+
+        let db_obj = json!({
+            "db_empty": { "name": "db_empty", "all": false, "Table": {} },
+            "db_a": { "name": "db_a", "newname": "ods_a", "all": true },
+            "db_b": { "name": "db_b", "newname": "ods_b", "all": true }
+        });
+
+        let detail = json!({
+            "DtsJobId": "dts-mig10",
+            "DtsJobName": "DTS 多库整库测试",
+            "Checkpoint": "1765353600",
+            "MigrationMode": {
+                "DataInitialization": true,
+                "DataSynchronization": false
+            },
+            "SourceEndpoint": { "EngineName": "MySQL", "Ip": "10.10.1.5", "Port": "3306" },
+            "DestinationEndpoint": { "EngineName": "Doris", "Ip": "10.10.2.8", "Port": "9030" },
+            "DbObject": db_obj.to_string(),
+        });
+
+        let opts = ConversionOptions {
+            ds_mapping: ds_map,
+            local_ds_by_id: local_by_id,
+            cutover: CutoverOptions {
+                mode: " FROM_SYNC_POSITION ".into(),
+                backtrack_minutes: 5,
+                custom_timestamp_ms: None,
+            },
+            resource_group_id: Some(1),
+            name_prefix: "".into(),
+            name_suffix: "".into(),
+            existing_task_names: HashSet::new(),
+        };
+
+        let preview = convert_dts_job_detail(&detail, None, &opts);
+        let parsed: RealtimeTaskConfig = serde_json::from_value(preview.config).unwrap();
+
+        // db_empty (all=false, empty Table) MUST NOT become whole-DB .*
+        assert_eq!(parsed.source.database_rules.len(), 2);
+        assert!(parsed
+            .source
+            .database_rules
+            .iter()
+            .all(|r| r.database != "db_empty"));
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("db_empty") && w.contains("all=false")));
+
+        // Multi whole-DB distinct newname emits honest split-task warning (not claiming table_overrides preserved them)
+        assert!(parsed.target.table_overrides.is_empty());
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("拆分") && !w.contains("已保留表级")));
+
+        // Nested MigrationMode + case-insensitive from_sync_position switches to Initial snapshot
+        assert_eq!(parsed.source.read_mode, ReadMode::FullAndIncremental);
+        assert_eq!(parsed.source.startup_position.mode, StartupMode::Initial);
+    }
+
+    #[test]
+    fn dts_list_jobs_params_includes_resource_group_id_for_rg_prefix() {
+        let p1 = dts_list_jobs_params("cn-hangzhou", "SYNC", 1, 1, "rg-abc123");
+        assert!(p1.contains(&("ResourceGroupId".into(), "rg-abc123".into())));
+        let p2 = dts_list_jobs_params("cn-hangzhou", "SYNC", 1, 1, "other-id");
+        assert!(!p2.iter().any(|(k, _)| k == "ResourceGroupId"));
+    }
+
+    #[test]
+    fn dts_build_client_rejects_injected_region_and_bad_endpoint() {
+        let bad_region_cfg = MigrationConnectionConfig {
+            provider: MigrationProvider::AliyunDts,
+            region: "x@169.254.169.254/#".into(),
+            endpoint: None,
+            project_ref: String::new(),
+            credentials: crate::services::migration::MigrationCredentials {
+                access_key_id: "ak".into(),
+                access_key_secret: "sk".into(),
+                security_token: None,
+            },
+            extra: json!({}),
+        };
+        assert!(build_client(&bad_region_cfg).is_err());
+
+        let bad_ep_cfg = MigrationConnectionConfig {
+            region: "cn-hangzhou".into(),
+            endpoint: Some("http://dts.cn-hangzhou.aliyuncs.com".into()),
+            ..bad_region_cfg
+        };
+        assert!(build_client(&bad_ep_cfg).is_err());
     }
 }

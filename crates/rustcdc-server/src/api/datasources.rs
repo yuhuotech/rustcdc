@@ -17,9 +17,12 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use rustcdc_protocol::{DataSourceRole, DatabaseTableRule, RealtimeTargetConfig, SelectedTableRef};
+use rustcdc_protocol::{
+    DataSourceRole, DatabaseTableRule, EngineType, RealtimeTargetConfig, SelectedTableRef,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::{Component, Path as StdPath, PathBuf};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -239,6 +242,209 @@ fn parse_allowed_role(raw: Option<&str>) -> ApiResult<DataSourceRole> {
     }
 }
 
+fn is_local_file_protocol(protocol: Option<&str>, port: i64, extra_config: &Value) -> bool {
+    let raw = protocol
+        .or_else(|| extra_config.get("protocol").and_then(|v| v.as_str()))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match raw.as_str() {
+        "sftp" | "ssh" | "ftp" | "ftps" | "ftps_implicit" | "ftpsi" => false,
+        "local" | "file" | "fs" => true,
+        _ => !matches!(port, 21 | 22 | 990),
+    }
+}
+
+fn canonicalize_best_effort(path: &StdPath) -> ApiResult<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Ok(c);
+    }
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing_tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    let mut base = if cur.exists() {
+        std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf())
+    } else {
+        cur.to_path_buf()
+    };
+    for seg in missing_tail.into_iter().rev() {
+        base.push(seg);
+    }
+    Ok(base)
+}
+
+fn validate_local_file_path(state: &AppState, raw_base_path: &str) -> ApiResult<()> {
+    if raw_base_path
+        .bytes()
+        .any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+    {
+        return Err(ApiError::bad_request("本地文件路径包含非法控制字符"));
+    }
+    let trimmed = raw_base_path.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("本地文件 base_path 不能为空"));
+    }
+    let raw_path = StdPath::new(trimmed);
+    for comp in raw_path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(ApiError::bad_request(
+                "本地文件路径禁止包含 '..' 目录穿越片段",
+            ));
+        }
+    }
+    let abs_raw = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(raw_path)
+    };
+    let resolved = canonicalize_best_effort(&abs_raw)?;
+
+    if resolved == StdPath::new("/") {
+        return Err(ApiError::forbidden("禁止将文件系统根目录 '/' 配置为本地数据源"));
+    }
+
+    let blocked_prefixes = [
+        "/etc",
+        "/private/etc",
+        "/proc",
+        "/sys",
+        "/root",
+        "/private/var/root",
+        "/dev",
+        "/boot",
+        "/run",
+        "/var/run",
+        "/private/var/run",
+        "/System",
+        "/Library/Keychains",
+    ];
+    for blocked in blocked_prefixes {
+        let bp = StdPath::new(blocked);
+        if resolved == bp || resolved.starts_with(bp) || abs_raw == bp || abs_raw.starts_with(bp) {
+            return Err(ApiError::forbidden(format!(
+                "出于安全限制，禁止将系统敏感目录 '{}' 配置为本地文件数据源",
+                blocked
+            )));
+        }
+    }
+
+    // Reject the server's own config file directory (or any directory containing it)
+    if let Some(ref cfg_path) = state.config_path {
+        if let Ok(cfg_canon) = canonicalize_best_effort(cfg_path) {
+            if let Some(cfg_dir) = cfg_canon.parent() {
+                if resolved == cfg_dir
+                    || resolved.starts_with(cfg_dir)
+                    || cfg_canon.starts_with(&resolved)
+                {
+                    return Err(ApiError::forbidden(
+                        "出于安全限制，禁止将 RustCDC 服务配置目录配置为本地文件数据源",
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Ok(roots_env) = std::env::var("RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let allowed_roots: Vec<PathBuf> = roots_env
+            .split(sep)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|r| canonicalize_best_effort(StdPath::new(r)).ok())
+            .collect();
+        if !allowed_roots.is_empty()
+            && !allowed_roots.iter().any(|root| resolved.starts_with(root))
+        {
+            return Err(ApiError::forbidden(
+                "本地文件路径不在允许的根目录白名单内 (RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS)",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_file_datasource_access(
+    state: &AppState,
+    user: &AuthUser,
+    engine: EngineType,
+    protocol: Option<&str>,
+    port: i64,
+    database_name: &str,
+    extra_config: &Value,
+) -> ApiResult<()> {
+    if engine != EngineType::File {
+        return Ok(());
+    }
+    if !is_local_file_protocol(protocol, port, extra_config) {
+        return Ok(());
+    }
+    if !user.is_super_admin {
+        return Err(ApiError::forbidden(
+            "本地文件系统数据源仅限超级管理员配置与访问",
+        ));
+    }
+    let base_path = extra_config
+        .get("base_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let db = database_name.trim();
+            if db.is_empty() {
+                None
+            } else {
+                Some(db)
+            }
+        })
+        .unwrap_or("/tmp/rustcdc_files");
+    validate_local_file_path(state, base_path)
+}
+
+fn validate_loaded_file_spec_access(
+    state: &AppState,
+    user: &AuthUser,
+    spec: &rustcdc_protocol::DataSourceSpec,
+) -> ApiResult<()> {
+    let extra_val = serde_json::to_value(&spec.extra_config).unwrap_or(json!({}));
+    validate_file_datasource_access(
+        state,
+        user,
+        spec.engine_type,
+        spec.protocol.as_deref(),
+        spec.port as i64,
+        &spec.database,
+        &extra_val,
+    )
+}
+
+fn enforce_ds_allowed_role_str(ds_name: &str, allowed_role_raw: &str, is_source: bool) -> ApiResult<()> {
+    let role = DataSourceRole::parse_str(allowed_role_raw);
+    if is_source && !role.can_be_source() {
+        return Err(ApiError::bad_request(format!(
+            "数据源 '{}' 已限制为「仅目标端 (target_only)」，不允许作为同步源端使用",
+            ds_name
+        )));
+    }
+    if !is_source && !role.can_be_target() {
+        return Err(ApiError::bad_request(format!(
+            "数据源 '{}' 已限制为「仅源端 (source_only)」，不允许作为同步目标端写入",
+            ds_name
+        )));
+    }
+    Ok(())
+}
+
 async fn create_data_source(
     State(state): State<AppState>,
     user: AuthUser,
@@ -254,10 +460,21 @@ async fn create_data_source(
         return Err(ApiError::bad_request("数据源名称不能为空"));
     }
     let allowed_role = parse_allowed_role(body.allowed_role.as_deref())?;
+    let extra_val = body.extra_config.unwrap_or(json!({}));
+    let db_name = body.database_name.unwrap_or_default();
+    validate_file_datasource_access(
+        &state,
+        &user,
+        eng,
+        body.protocol.as_deref(),
+        body.port,
+        &db_name,
+        &extra_val,
+    )?;
     let pw_enc = state
         .crypto
         .encrypt_secret(body.password.as_deref().unwrap_or(""))?;
-    let extra_str = serde_json::to_string(&body.extra_config.unwrap_or(json!({})))?;
+    let extra_str = serde_json::to_string(&extra_val)?;
     let extra_enc = state.crypto.encrypt_secret(&extra_str)?;
     let now = now_iso();
 
@@ -277,7 +494,7 @@ async fn create_data_source(
                 body.host.trim().into(),
                 body.port.into(),
                 body.http_port.into(),
-                body.database_name.unwrap_or_default().into(),
+                db_name.into(),
                 body.username.unwrap_or_default().into(),
                 pw_enc.into(),
                 body.verify_ssl.unwrap_or(false).into(),
@@ -327,6 +544,31 @@ async fn update_data_source(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("数据源不存在"))?;
+
+    if let Some(EngineType::File) = parse_engine_type(&existing.get_str("engine_type")?) {
+        let extra_raw = existing
+            .get_str("extra_config_encrypted")
+            .unwrap_or_else(|_| "{}".into());
+        let extra_plain = if extra_raw.starts_with("v1:") {
+            state
+                .crypto
+                .decrypt_secret(&extra_raw)
+                .unwrap_or_else(|_| "{}".into())
+        } else {
+            extra_raw
+        };
+        let extra_val: Value = serde_json::from_str(&extra_plain).unwrap_or(json!({}));
+        if is_local_file_protocol(
+            existing.get_opt_str("protocol")?.as_deref(),
+            existing.get_i64("port")?,
+            &extra_val,
+        ) && !user.is_super_admin
+        {
+            return Err(ApiError::forbidden(
+                "仅超级管理员可修改本地文件（local）数据源",
+            ));
+        }
+    }
     let eng = parse_engine_type(&body.engine_type)
         .ok_or_else(|| ApiError::bad_request(format!("不支持的数据源类型: {}", body.engine_type)))?;
 
@@ -351,6 +593,16 @@ async fn update_data_source(
         Some(inc) => merge_masked_json_secrets(&inc, &prev_extra_val),
         None => prev_extra_val,
     };
+    let db_name = body.database_name.unwrap_or_default();
+    validate_file_datasource_access(
+        &state,
+        &user,
+        eng,
+        body.protocol.as_deref(),
+        body.port,
+        &db_name,
+        &merged_extra,
+    )?;
     let extra_enc = state
         .crypto
         .encrypt_secret(&serde_json::to_string(&merged_extra)?)?;
@@ -373,7 +625,7 @@ async fn update_data_source(
                 body.host.trim().into(),
                 body.port.into(),
                 body.http_port.into(),
-                body.database_name.unwrap_or_default().into(),
+                db_name.into(),
                 body.username.unwrap_or_default().into(),
                 pw_enc.into(),
                 body.verify_ssl.unwrap_or(false).into(),
@@ -430,6 +682,25 @@ async fn clone_data_source(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("数据源不存在"))?;
+
+    if let Some(eng) = parse_engine_type(&existing.get_str("engine_type")?) {
+        let extra_raw = existing.get_str("extra_config_encrypted").unwrap_or_else(|_| "{}".into());
+        let extra_plain = if extra_raw.starts_with("v1:") {
+            state.crypto.decrypt_secret(&extra_raw).unwrap_or_else(|_| "{}".into())
+        } else {
+            extra_raw
+        };
+        let extra_val: Value = serde_json::from_str(&extra_plain).unwrap_or(json!({}));
+        validate_file_datasource_access(
+            &state,
+            &user,
+            eng,
+            existing.get_opt_str("protocol")?.as_deref(),
+            existing.get_i64("port")?,
+            &existing.get_str("database_name")?,
+            &extra_val,
+        )?;
+    }
 
     let orig_name = existing.get_str("name")?;
     let requested_name = body
@@ -575,6 +846,7 @@ async fn test_data_source(
 ) -> ApiResult<Json<Value>> {
     require_resource_perm(&state.db, &user, pid, "datasource", id, "read", "datasource:read").await?;
     let (spec, _) = load_data_source_spec(&state.db, &state.crypto, id, Some(pid)).await?;
+    validate_loaded_file_spec_access(&state, &user, &spec)?;
     let now = now_iso();
     match ping_data_source(&spec).await {
         Ok(fp) => {
@@ -609,8 +881,9 @@ async fn preflight_data_source(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    require_resource_perm(&state.db, &user, pid, "datasource", id, "read", "datasource:read").await?;
     let (spec, _) = load_data_source_spec(&state.db, &state.crypto, id, Some(pid)).await?;
+    validate_loaded_file_spec_access(&state, &user, &spec)?;
     let checks = preflight_check_data_source(&spec).await;
     let passed = checks.iter().all(|c| c.status != "fail");
     Ok(Json(json!({ "ok": passed, "checks": checks })))
@@ -627,8 +900,9 @@ async fn get_namespaces(
     Path((pid, id)): Path<(i64, i64)>,
     Query(q): Query<NamespaceQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    require_resource_perm(&state.db, &user, pid, "datasource", id, "read", "datasource:read").await?;
     let (spec, _) = load_data_source_spec(&state.db, &state.crypto, id, Some(pid)).await?;
+    validate_loaded_file_spec_access(&state, &user, &spec)?;
     let namespaces = list_namespaces_filtered(&spec, q.exclude_system.unwrap_or(false)).await?;
     Ok(Json(json!({ "items": namespaces })))
 }
@@ -644,8 +918,9 @@ async fn get_resources(
     Path((pid, id)): Path<(i64, i64)>,
     Query(q): Query<ResourceQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    require_resource_perm(&state.db, &user, pid, "datasource", id, "read", "datasource:read").await?;
     let (spec, _) = load_data_source_spec(&state.db, &state.crypto, id, Some(pid)).await?;
+    validate_loaded_file_spec_access(&state, &user, &spec)?;
     let resources = list_resources(&spec, &q.namespace).await?;
     Ok(Json(json!({ "items": resources })))
 }
@@ -662,8 +937,9 @@ async fn get_resource_schema(
     Path((pid, id)): Path<(i64, i64)>,
     Query(q): Query<SchemaQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    require_resource_perm(&state.db, &user, pid, "datasource", id, "read", "datasource:read").await?;
     let (spec, _) = load_data_source_spec(&state.db, &state.crypto, id, Some(pid)).await?;
+    validate_loaded_file_spec_access(&state, &user, &spec)?;
     let schema = introspect_schema(&spec, &q.namespace, &q.resource).await?;
     Ok(Json(serde_json::to_value(schema)?))
 }
@@ -683,10 +959,32 @@ async fn preview_mapping(
     Json(body): Json<MappingPreviewReq>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.source_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.target_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let (src_spec, _) =
         load_data_source_spec(&state.db, &state.crypto, body.source_ds_id, Some(pid)).await?;
     let (tgt_spec, _) =
         load_data_source_spec(&state.db, &state.crypto, body.target_ds_id, Some(pid)).await?;
+    validate_loaded_file_spec_access(&state, &user, &src_spec)?;
+    validate_loaded_file_spec_access(&state, &user, &tgt_spec)?;
     let items =
         preview_table_mappings(&src_spec, &tgt_spec, &body.tables, &body.target_config).await?;
     Ok(Json(json!({ "items": items })))
@@ -716,9 +1014,20 @@ async fn preview_source_rules(
     Json(body): Json<SourceRulePreviewReq>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.source_data_source_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let (src_spec, _) =
         load_data_source_spec(&state.db, &state.crypto, body.source_data_source_id, Some(pid))
             .await?;
+    validate_loaded_file_spec_access(&state, &user, &src_spec)?;
     let res = preview_source_scope_rules(
         &src_spec,
         &body.scope_mode,
@@ -737,10 +1046,58 @@ async fn batch_create_tables(
     Json(body): Json<MappingPreviewReq>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "task:write").await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.source_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.target_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    let src_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![body.source_ds_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("源数据源不存在"))?;
+    let tgt_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![body.target_ds_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("目标数据源不存在"))?;
+    enforce_ds_allowed_role_str(
+        &src_row.get_str("name").unwrap_or_default(),
+        &src_row.get_opt_str("allowed_role")?.unwrap_or_else(|| "both".into()),
+        true,
+    )?;
+    enforce_ds_allowed_role_str(
+        &tgt_row.get_str("name").unwrap_or_default(),
+        &tgt_row.get_opt_str("allowed_role")?.unwrap_or_else(|| "both".into()),
+        false,
+    )?;
     let (src_spec, _) =
         load_data_source_spec(&state.db, &state.crypto, body.source_ds_id, Some(pid)).await?;
     let (tgt_spec, _) =
         load_data_source_spec(&state.db, &state.crypto, body.target_ds_id, Some(pid)).await?;
+    validate_loaded_file_spec_access(&state, &user, &src_spec)?;
+    validate_loaded_file_spec_access(&state, &user, &tgt_spec)?;
     let results =
         execute_batch_create_tables(&src_spec, &tgt_spec, &body.tables, &body.target_config)
             .await?;
@@ -844,12 +1201,27 @@ async fn import_data_sources(
                 continue;
             }
         };
+        let extra_val = item.extra_config.unwrap_or(json!({}));
+        let db_name = item.database_name.unwrap_or_default();
+        if let Err(e) = validate_file_datasource_access(
+            &state,
+            &user,
+            eng,
+            item.protocol.as_deref(),
+            item.port,
+            &db_name,
+            &extra_val,
+        ) {
+            failed_count += 1;
+            details.push(json!({ "name": name, "status": "failed", "error": e.to_string() }));
+            continue;
+        }
         let pw_plain = match item.password.as_deref() {
             None | Some(REDACTED_MASK) => "",
             Some(p) => p,
         };
         let pw_enc = state.crypto.encrypt_secret(pw_plain)?;
-        let extra_str = serde_json::to_string(&item.extra_config.unwrap_or(json!({})))?;
+        let extra_str = serde_json::to_string(&extra_val)?;
         let extra_enc = state.crypto.encrypt_secret(&extra_str)?;
         match state
             .db
@@ -867,7 +1239,7 @@ async fn import_data_sources(
                     item.host.trim().into(),
                     item.port.into(),
                     item.http_port.into(),
-                    item.database_name.unwrap_or_default().into(),
+                    db_name.into(),
                     item.username.unwrap_or_default().into(),
                     pw_enc.into(),
                     item.verify_ssl.unwrap_or(false).into(),

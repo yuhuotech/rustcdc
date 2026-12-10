@@ -23,7 +23,17 @@ import {
 import * as echarts from "echarts";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { useTabActive } from "../context/TabsContext";
 import { useTheme } from "../context/ThemeContext";
+
+function escapeHtml(s: unknown): string {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 interface LineageNode {
   id: string;
@@ -144,6 +154,7 @@ function computeLayeredPositions(nodes: LineageNode[], edges: LineageEdge[]) {
 
 export const LineagePage: React.FC = () => {
   const { currentProjectId } = useAuth();
+  const isTabActive = useTabActive();
   const { resolvedTheme } = useTheme();
   const { message } = AntdApp.useApp();
 
@@ -151,6 +162,7 @@ export const LineagePage: React.FC = () => {
   const [engineFilter, setEngineFilter] = useState<string | undefined>(undefined);
   const [dsFilter, setDsFilter] = useState<number | undefined>(undefined);
   const [keyword, setKeyword] = useState("");
+  const [debouncedKeyword, setDebouncedKeyword] = useState("");
   const [loading, setLoading] = useState(false);
 
   const [dataSources, setDataSources] = useState<any[]>([]);
@@ -160,6 +172,19 @@ export const LineagePage: React.FC = () => {
 
   const chartElRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    setDsFilter(undefined);
+    setSelectedEdge(null);
+  }, [currentProjectId]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(keyword);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
 
   const loadDataSources = useCallback(async () => {
     if (!currentProjectId) return;
@@ -173,24 +198,29 @@ export const LineagePage: React.FC = () => {
 
   const loadLineage = useCallback(async () => {
     if (!currentProjectId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const qs = new URLSearchParams();
       qs.set("granularity", granularity);
       if (engineFilter) qs.set("engine_type", engineFilter);
       if (dsFilter) qs.set("data_source_id", String(dsFilter));
-      if (keyword.trim()) qs.set("keyword", keyword.trim());
+      if (debouncedKeyword.trim()) qs.set("keyword", debouncedKeyword.trim());
       const res = await api.get<{ nodes: LineageNode[]; edges: LineageEdge[] }>(
         `/api/v1/projects/${currentProjectId}/lineage?${qs.toString()}`,
       );
+      if (seq !== loadSeqRef.current) return;
       setNodes(res.nodes || []);
       setEdges(res.edges || []);
     } catch (e: any) {
+      if (seq !== loadSeqRef.current) return;
       message.error(e?.message || "加载数据血缘图谱失败");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [currentProjectId, granularity, engineFilter, dsFilter, keyword, message]);
+  }, [currentProjectId, granularity, engineFilter, dsFilter, debouncedKeyword, message]);
 
   useEffect(() => {
     void loadDataSources();
@@ -297,17 +327,17 @@ export const LineagePage: React.FC = () => {
           if (params.dataType === "node") {
             const n: LineageNode = params.data.rawNode;
             return `<div style="font-size:12px">
-              <b>${n.label}</b><br/>
-              数据源：${n.data_source_name} (${n.engine_type.toUpperCase()})<br/>
+              <b>${escapeHtml(n.label)}</b><br/>
+              数据源：${escapeHtml(n.data_source_name)} (${escapeHtml(String(n.engine_type || "").toUpperCase())})<br/>
               粒度：${n.node_type === "table" ? "表级" : "库级"}
             </div>`;
           }
           if (params.dataType === "edge") {
             const e: LineageEdge = params.data.rawEdge;
             return `<div style="font-size:12px">
-              <b>任务：${e.task_name}</b> (#${e.task_id})<br/>
-              模式：${e.sync_mode === "realtime" ? "实时 CDC" : "离线批量"} · 状态：${e.task_status}<br/>
-              显式字段映射：${e.field_mappings?.length || 0} 条<br/>
+              <b>任务：${escapeHtml(e.task_name)}</b> (#${escapeHtml(e.task_id)})<br/>
+              模式：${e.sync_mode === "realtime" ? "实时 CDC" : "离线批量"} · 状态：${escapeHtml(e.task_status)}<br/>
+              显式字段映射：${escapeHtml(e.field_mappings?.length || 0)} 条<br/>
               <span style="color:#3b82f6">点击连线查看字段级血缘详情</span>
             </div>`;
           }
@@ -340,12 +370,24 @@ export const LineagePage: React.FC = () => {
 
     const onResize = () => chart.resize();
     window.addEventListener("resize", onResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => chart.resize());
+      ro.observe(el);
+    }
     return () => {
       window.removeEventListener("resize", onResize);
+      ro?.disconnect();
       chart.dispose();
       chartRef.current = null;
     };
   }, [nodes, edges, resolvedTheme]);
+
+  useEffect(() => {
+    if (isTabActive) {
+      window.requestAnimationFrame(() => chartRef.current?.resize());
+    }
+  }, [isTabActive]);
 
   return (
     <div className="rustcdc-page">
@@ -389,7 +431,7 @@ export const LineagePage: React.FC = () => {
               placeholder="搜索任务 / 库名 / 表名"
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
-              onPressEnter={() => void loadLineage()}
+              onPressEnter={() => setDebouncedKeyword(keyword)}
             />
           </Space>
           <Space size={8}>

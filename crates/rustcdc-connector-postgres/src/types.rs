@@ -328,8 +328,9 @@ pub(crate) fn pg_param_placeholder(idx: usize, cast: Option<&str>) -> String {
     match cast {
         Some("text") | None => format!("${}", idx),
         Some("bytea") => format!("decode(${}::text, 'hex')", idx),
-        Some("geography") => format!("ST_GeomFromEWKT(${}::text)::geography", idx),
-        Some("geometry") => format!("ST_GeomFromEWKT(${}::text)", idx),
+        // PostGIS `::geometry` / `::geography` casts accept both Hex-EWKB and EWKT natively.
+        Some("geography") => format!("${}::text::geography", idx),
+        Some("geometry") => format!("${}::text::geometry", idx),
         Some(ty) => format!("${}::text::{}", idx, ty),
     }
 }
@@ -464,7 +465,7 @@ pub fn cell_to_pg_param(val: &CellValue, cast: Option<&str>) -> Option<String> {
                 // Only treat explicit `\x` / `\X` prefixed strings as hex literals;
                 // plain strings (including even-length hex-like digits such as "2026") are encoded as raw UTF-8 bytes.
                 if let Some(hex_body) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("\\X")) {
-                    if hex_body.len() % 2 == 0
+                    if hex_body.len().is_multiple_of(2)
                         && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
                     {
                         return Some(hex_body.to_string());
@@ -497,6 +498,28 @@ pub(crate) enum PgTimestampOrder {
     PosInfinity,
 }
 
+/// Normalizes PostgreSQL `timestamptz::text` short timezone offsets (e.g. `+00`, `+08`, `-05`,
+/// `+0530`) and space separator into strict RFC3339 format so `chrono` and `split_timestamp_range`
+/// preserve exact offsets reliably.
+pub(crate) fn normalize_pg_timestamptz_offset(raw: &str) -> String {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("infinity") || s.eq_ignore_ascii_case("-infinity") {
+        return s.to_ascii_lowercase();
+    }
+    let mut normalized = s.replacen(' ', "T", 1);
+    if let Some(sign_pos) = normalized.rfind(['+', '-']) {
+        if sign_pos >= 10 {
+            let tz_part = &normalized[sign_pos + 1..];
+            if tz_part.len() == 2 && tz_part.bytes().all(|b| b.is_ascii_digit()) {
+                normalized.push_str(":00");
+            } else if tz_part.len() == 4 && tz_part.bytes().all(|b| b.is_ascii_digit()) {
+                normalized.insert(sign_pos + 3, ':');
+            }
+        }
+    }
+    normalized
+}
+
 pub(crate) fn parse_pg_timestamp_comparable(raw: &str) -> Option<PgTimestampOrder> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("infinity") {
@@ -509,17 +532,7 @@ pub(crate) fn parse_pg_timestamp_comparable(raw: &str) -> Option<PgTimestampOrde
         return Some(PgTimestampOrder::Finite(dt.with_timezone(&Utc)));
     }
     // PostgreSQL `timestamptz::text` commonly emits `2026-12-06 00:00:00.123456+00` or `+08` (short TZ offset)
-    let mut normalized = s.replacen(' ', "T", 1);
-    if let Some(sign_pos) = normalized.rfind(['+', '-']) {
-        if sign_pos >= 10 {
-            let tz_part = &normalized[sign_pos + 1..];
-            if tz_part.len() == 2 && tz_part.bytes().all(|b| b.is_ascii_digit()) {
-                normalized.push_str(":00");
-            } else if tz_part.len() == 4 && tz_part.bytes().all(|b| b.is_ascii_digit()) {
-                normalized.insert(sign_pos + 3, ':');
-            }
-        }
-    }
+    let normalized = normalize_pg_timestamptz_offset(s);
     if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
         return Some(PgTimestampOrder::Finite(dt.with_timezone(&Utc)));
     }

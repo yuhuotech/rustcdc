@@ -629,7 +629,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
     };
   }, [open, taskId, taskStatus, isAutoRestarting, pollActive]);
 
-  // Live SSE log stream subscription when toggled ON
+  // Live SSE log stream subscription when toggled ON (always stream unfiltered logs and filter on display)
   useEffect(() => {
     stopLogStream();
     if (!open || !liveTail || !projectId || !activeRunId) return;
@@ -638,8 +638,6 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
       projectId,
       runId: activeRunId,
       afterId: lastId,
-      level: logLevelFilter === "ALL" ? undefined : logLevelFilter,
-      keyword: logKeyword.trim() || undefined,
       onBatch: (batch) => {
         if (batch.length > 0) {
           lastLogIdRef.current = batch[batch.length - 1].id;
@@ -659,7 +657,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
     });
     return () => stopLogStream();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, liveTail, projectId, activeRunId, logLevelFilter, logKeyword]);
+  }, [open, liveTail, projectId, activeRunId]);
 
   const doAction = async (label: string, fn: () => Promise<unknown>): Promise<boolean> => {
     if (!taskId || acting) return false;

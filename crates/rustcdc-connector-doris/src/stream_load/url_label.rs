@@ -5,14 +5,9 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-/// Sanitizes a Doris Stream Load label to `[A-Za-z0-9_-]` and caps length to `max_len` bytes (<= 128).
-pub fn sanitize_doris_label_with_max(raw: &str, max_len: usize) -> String {
-    let cap = max_len.clamp(1, 128);
-    let mut out = String::with_capacity(raw.len().min(cap));
+fn sanitize_label_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if out.len() >= cap {
-            break;
-        }
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
             out.push(ch);
         } else {
@@ -25,38 +20,54 @@ pub fn sanitize_doris_label_with_max(raw: &str, max_len: usize) -> String {
     out
 }
 
+fn label_hash_suffix(full_unsanitized: &str) -> String {
+    let full_hex = rustcdc_protocol::body_sha256_hex(full_unsanitized.as_bytes());
+    format!("_{}", &full_hex[..16])
+}
+
+/// Sanitizes a Doris Stream Load label to `[A-Za-z0-9_-]` and caps length to `max_len` bytes (<= 128).
+/// When truncation is required, appends a deterministic `_<16-hex-sha256>` suffix computed over
+/// the full unsanitized input so distinct long labels never collide.
+pub fn sanitize_doris_label_with_max(raw: &str, max_len: usize) -> String {
+    let cap = max_len.clamp(1, 128);
+    let sanitized = sanitize_label_chars(raw);
+    if sanitized.len() <= cap {
+        return sanitized;
+    }
+    let hash_suffix = label_hash_suffix(raw);
+    if cap > hash_suffix.len() {
+        let prefix_len = cap - hash_suffix.len();
+        format!("{}{}", &sanitized[..prefix_len], hash_suffix)
+    } else {
+        sanitized[..cap].to_string()
+    }
+}
+
 pub fn sanitize_doris_label(raw: &str) -> String {
     sanitize_doris_label_with_max(raw, 128)
 }
 
 /// Derives a retry label `{base}_r{rev}` guaranteed to satisfy Doris 128-byte limit and charset.
+/// When truncation is required, preserves uniqueness via a deterministic hash over `base_label`.
 pub fn build_retry_label(base_label: &str, rev: u32) -> String {
-    let clean = sanitize_doris_label(base_label);
     if rev == 0 {
-        return clean;
+        return sanitize_doris_label(base_label);
     }
     let suffix = format!("_r{}", rev);
     let max_prefix = 128usize.saturating_sub(suffix.len());
-    let prefix = if clean.len() <= max_prefix {
-        clean
-    } else {
-        clean[..max_prefix].to_string()
-    };
+    let prefix = sanitize_doris_label_with_max(base_label, max_prefix);
     format!("{}{}", prefix, suffix)
 }
 
 /// Derives a dedicated probe-only label (<= 128 chars) for the empty FE 307 redirect probe so
 /// non-redirecting direct BE/proxy endpoints never consume the real business batch label.
+/// When truncation is required, preserves uniqueness via a deterministic hash over `business_label`.
 pub(super) fn build_probe_label(business_label: &str) -> String {
     const SUFFIX: &str = "_probe";
     const MAX_LEN: usize = 128;
-    let clean = sanitize_doris_label(business_label);
-    if clean.len() + SUFFIX.len() <= MAX_LEN {
-        format!("{}{}", clean, SUFFIX)
-    } else {
-        let prefix = &clean[..MAX_LEN - SUFFIX.len()];
-        format!("{}{}", prefix, SUFFIX)
-    }
+    let max_prefix = MAX_LEN - SUFFIX.len();
+    let prefix = sanitize_doris_label_with_max(business_label, max_prefix);
+    format!("{}{}", prefix, SUFFIX)
 }
 
 pub(super) fn format_host_for_url(host: &str) -> String {
@@ -110,9 +121,9 @@ pub fn rewrite_be_url_with_base(
         }
     };
     if let Some(ov) = override_host.map(str::trim).filter(|s| !s.is_empty()) {
-        // Support `host:port` override as well as plain `host`
+        // Support `host:port` (including `[ipv6]:port`) override as well as plain `host` / bare IPv6
         if let Some((h, p_str)) = ov.rsplit_once(':') {
-            if !h.is_empty() && !ov.ends_with(']') {
+            if !h.is_empty() && (!h.contains(':') || (h.starts_with('[') && h.ends_with(']'))) {
                 if let Ok(port) = p_str.parse::<u16>() {
                     parsed
                         .set_host(Some(&format_host_for_url(h)))

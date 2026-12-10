@@ -30,6 +30,25 @@ enum KafkaTransport {
 }
 
 impl KafkaTransport {
+    fn is_healthy_for_reuse(&self) -> bool {
+        match self {
+            Self::Plain(tcp) => {
+                if !matches!(tcp.take_error(), Ok(None)) {
+                    return false;
+                }
+                let mut probe = [0u8; 1];
+                matches!(
+                    tcp.try_read(&mut probe),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                )
+            }
+            Self::Tls(tls) => {
+                let (tcp, _) = tls.get_ref();
+                matches!(tcp.take_error(), Ok(None))
+            }
+        }
+    }
+
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
         match self {
             Self::Plain(s) => s.read_exact(buf).await?,
@@ -130,14 +149,21 @@ impl KafkaConn {
         let _ = tcp.set_nodelay(true);
 
         let stream = if use_tls {
+            #[allow(deprecated)] // Workspace Cargo.toml explicitly enables rustls `ring`.
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+            let builder = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow!("Kafka TLS config error: {}", e))?;
             let cfg = if verify_ssl {
                 let mut roots = rustls::RootCertStore::empty();
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                rustls::ClientConfig::builder()
+                builder
                     .with_root_certificates(roots)
                     .with_no_client_auth()
             } else {
-                rustls::ClientConfig::builder()
+                builder
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
                     .with_no_client_auth()
@@ -169,34 +195,41 @@ impl KafkaConn {
         if let Some(mech) = sasl_mechanism.map(str::trim).filter(|s| !s.is_empty()) {
             conn.authenticate_sasl(mech, username, password).await?;
         }
-        conn.probe_api_versions().await;
+        conn.probe_api_versions().await?;
         Ok(conn)
     }
 
-    /// Probes broker `ApiVersions (key=18, v0)` to negotiate Kafka 4.0+ compatible versions;
-    /// gracefully falls back to legacy defaults if an older broker or mock endpoint omits ApiVersions.
-    async fn probe_api_versions(&mut self) {
-        match self.rpc(18, 0, &[]).await {
-            Ok(resp) => match parse_api_versions_v0_response(&resp) {
-                Ok(ranges) if !ranges.is_empty() => {
-                    self.api_versions = negotiate_api_versions(&ranges);
-                    debug!("Kafka negotiated API versions: {:?}", self.api_versions);
-                }
-                Ok(_) => {
-                    debug!("Kafka ApiVersions returned empty map; using default versions");
-                }
-                Err(e) => {
-                    debug!(
-                        "Kafka ApiVersions probe ignored (falling back to default versions): {}",
-                        e
-                    );
-                }
-            },
+    pub(crate) fn is_healthy_for_reuse(&self) -> bool {
+        self.stream.is_healthy_for_reuse()
+    }
+
+    /// Probes broker `ApiVersions (key=18, v0)` to negotiate Kafka 4.0+ compatible versions.
+    /// Propagates transport/timeout/EOF errors so a dead or desynchronized stream is never returned;
+    /// falls back to legacy defaults only when a valid protocol frame arrives with
+    /// `error_code == 35` (UNSUPPORTED_VERSION) or an empty version map.
+    async fn probe_api_versions(&mut self) -> Result<()> {
+        let resp = self.rpc(18, 0, &[]).await?;
+        match parse_api_versions_v0_response(&resp) {
+            Ok(ranges) if !ranges.is_empty() => {
+                self.api_versions = negotiate_api_versions(&ranges);
+                debug!("Kafka negotiated API versions: {:?}", self.api_versions);
+                Ok(())
+            }
+            Ok(_) => {
+                debug!("Kafka ApiVersions returned empty map; using default versions");
+                Ok(())
+            }
             Err(e) => {
-                debug!(
-                    "Kafka ApiVersions RPC skipped (falling back to default versions): {}",
-                    e
-                );
+                if e.downcast_ref::<KafkaProtocolError>()
+                    .is_some_and(|pe| pe.error_code == 35)
+                {
+                    debug!(
+                        "Kafka ApiVersions v0 unsupported (error_code=35); falling back to default versions"
+                    );
+                    Ok(())
+                } else {
+                    Err(e)
+                }
             }
         }
     }

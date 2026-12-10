@@ -1,15 +1,188 @@
 use crate::api::middleware::{parse_json_body, verify_agent_request};
-use crate::db::{iso_after_secs, now_iso};
+use crate::db::{iso_after_secs, now_iso, DbRow, MetaDb};
 use crate::error::{ApiError, ApiResult};
 use crate::services::alerting::{
     emit_alert, resolve_alert_if_firing, resolve_rule_threshold, AlertEmitInput,
 };
 use crate::services::catalog::load_data_source_spec;
+use crate::services::http_guard::{notify_semaphore, shared_http_client, validate_outbound_url};
 use crate::services::orchestrator::{
     build_worker_bootstrap_payload, close_open_realtime_runs, is_non_idempotent_append_offline,
     TASK_LEASE_TTL_SECS,
 };
 use crate::AppState;
+
+const MAX_AGENT_LOG_BATCH_ENTRIES: usize = 2_000;
+
+fn effective_task_schedule_json(task: &DbRow) -> Value {
+    task.get_opt_str("published_schedule_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| task.get_json("schedule_json"))
+}
+
+fn effective_task_config_json(task: &DbRow) -> Value {
+    task.get_opt_str("published_config_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| task.get_json("config_json"))
+}
+
+fn json_references_extra_ds(raw: Option<&str>, ds_id: i64) -> bool {
+    let Some(s) = raw else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(s) else {
+        return false;
+    };
+    val.get("source")
+        .and_then(|src| src.get("extra_data_source_ids"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|x| x.as_i64() == Some(ds_id)))
+}
+
+fn task_row_references_ds(row: &DbRow, ds_id: i64) -> bool {
+    if row.get_opt_i64("source_ds_id").ok().flatten() == Some(ds_id)
+        || row.get_opt_i64("target_ds_id").ok().flatten() == Some(ds_id)
+        || row.get_opt_i64("published_source_ds_id").ok().flatten() == Some(ds_id)
+        || row.get_opt_i64("published_target_ds_id").ok().flatten() == Some(ds_id)
+    {
+        return true;
+    }
+    let pub_cfg = row.get_opt_str("published_config_json").ok().flatten();
+    let cfg = row.get_opt_str("config_json").ok().flatten();
+    let snap_cfg = row.get_opt_str("config_snapshot_json").ok().flatten();
+    json_references_extra_ds(pub_cfg.as_deref(), ds_id)
+        || json_references_extra_ds(cfg.as_deref(), ds_id)
+        || json_references_extra_ds(snap_cfg.as_deref(), ds_id)
+}
+
+async fn verify_node_authorized_for_datasource(
+    db: &MetaDb,
+    node_id: i64,
+    ds_id: i64,
+) -> ApiResult<()> {
+    let test_cmds = db
+        .fetch_all(
+            "SELECT payload_json FROM agent_commands \
+             WHERE node_id = ? AND command_type = 'test_connection' AND status IN ('pending', 'dispatched', 'acked')",
+            vec![node_id.into()],
+        )
+        .await?;
+    for cmd in test_cmds {
+        if cmd
+            .get_json("payload_json")
+            .get("data_source_id")
+            .and_then(|v| v.as_i64())
+            == Some(ds_id)
+        {
+            return Ok(());
+        }
+    }
+
+    let active_tasks = db
+        .fetch_all(
+            "SELECT source_ds_id, target_ds_id, published_source_ds_id, published_target_ds_id, config_json, published_config_json \
+             FROM sync_tasks \
+             WHERE assigned_node_id = ? AND status IN ('starting', 'running', 'running_snapshot', 'running_incremental', 'pausing', 'recovering')",
+            vec![node_id.into()],
+        )
+        .await?;
+    if active_tasks.iter().any(|r| task_row_references_ds(r, ds_id)) {
+        return Ok(());
+    }
+
+    let active_runs = db
+        .fetch_all(
+            "SELECT t.source_ds_id, t.target_ds_id, t.published_source_ds_id, t.published_target_ds_id, t.config_json, t.published_config_json, r.config_snapshot_json \
+             FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id \
+             WHERE r.node_id = ? AND r.status IN ('pending', 'starting', 'running', 'running_snapshot', 'running_incremental')",
+            vec![node_id.into()],
+        )
+        .await?;
+    if active_runs.iter().any(|r| task_row_references_ds(r, ds_id)) {
+        return Ok(());
+    }
+
+    let reconcile_cmds = db
+        .fetch_all(
+            "SELECT t.source_ds_id, t.target_ds_id, t.published_source_ds_id, t.published_target_ds_id, t.config_json, t.published_config_json \
+             FROM agent_commands c JOIN sync_tasks t ON t.id = c.task_id \
+             WHERE c.node_id = ? AND c.command_type = 'reconcile' AND c.status IN ('pending', 'dispatched', 'acked')",
+            vec![node_id.into()],
+        )
+        .await?;
+    if reconcile_cmds.iter().any(|r| task_row_references_ds(r, ds_id)) {
+        return Ok(());
+    }
+
+    Err(ApiError::forbidden(
+        "Node is not authorized to access this data source",
+    ))
+}
+
+async fn verify_node_owns_task_or_run(
+    db: &MetaDb,
+    node_id: i64,
+    task_id: i64,
+    run_id: Option<i64>,
+    allow_reconcile_cmd: bool,
+) -> ApiResult<()> {
+    if let Some(rid) = run_id.filter(|&r| r > 0) {
+        let owns_run = db
+            .fetch_optional(
+                "SELECT id FROM sync_runs WHERE id = ? AND task_id = ? AND node_id = ?",
+                vec![rid.into(), task_id.into(), node_id.into()],
+            )
+            .await?
+            .is_some();
+        if owns_run {
+            return Ok(());
+        }
+        return Err(ApiError::forbidden("Run is not assigned to this node"));
+    }
+
+    let task = db
+        .fetch_optional(
+            "SELECT assigned_node_id FROM sync_tasks WHERE id = ?",
+            vec![task_id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("Task not found"))?;
+    if task.get_opt_i64("assigned_node_id")? == Some(node_id) {
+        return Ok(());
+    }
+
+    let has_active_run = db
+        .fetch_optional(
+            "SELECT id FROM sync_runs WHERE task_id = ? AND node_id = ? \
+             AND status IN ('pending', 'starting', 'running', 'running_snapshot', 'running_incremental') LIMIT 1",
+            vec![task_id.into(), node_id.into()],
+        )
+        .await?
+        .is_some();
+    if has_active_run {
+        return Ok(());
+    }
+
+    if allow_reconcile_cmd {
+        let has_rec = db
+            .fetch_optional(
+                "SELECT id FROM agent_commands WHERE node_id = ? AND task_id = ? \
+                 AND command_type = 'reconcile' AND status IN ('pending', 'dispatched', 'acked') LIMIT 1",
+                vec![node_id.into(), task_id.into()],
+            )
+            .await?
+            .is_some();
+        if has_rec {
+            return Ok(());
+        }
+    }
+
+    Err(ApiError::forbidden("Task is not assigned to this node"))
+}
 use axum::{
     extract::{Path, Query, Request, State},
     routing::{get, post},
@@ -317,21 +490,24 @@ async fn agent_heartbeat(
             let created_dt = chrono::DateTime::parse_from_rfc3339(&cr.get_str("created_at")?)
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            state
+            let claimed = state
                 .db
                 .execute(
-                    "UPDATE agent_commands SET status = 'dispatched', dispatched_at = ?, delivery_attempts = delivery_attempts + 1, updated_at = ? WHERE id = ?",
+                    "UPDATE agent_commands SET status = 'dispatched', dispatched_at = ?, delivery_attempts = delivery_attempts + 1, updated_at = ? \
+                     WHERE id = ? AND status = 'pending'",
                     vec![now.clone().into(), now.clone().into(), cid.into()],
                 )
                 .await?;
-            commands.push(NodeCommand {
-                command_id: cid,
-                task_id: cr.get_opt_i64("task_id")?,
-                run_id: cr.get_opt_i64("run_id")?,
-                command_type: ct,
-                payload: payload_val,
-                created_at: created_dt,
-            });
+            if claimed == 1 {
+                commands.push(NodeCommand {
+                    command_id: cid,
+                    task_id: cr.get_opt_i64("task_id")?,
+                    run_id: cr.get_opt_i64("run_id")?,
+                    command_type: ct,
+                    payload: payload_val,
+                    created_at: created_dt,
+                });
+            }
         }
     }
 
@@ -403,14 +579,16 @@ async fn agent_command_ack(
         if cmd_type == "pause" && payload.status == "done" {
             let is_drain = cmd_payload.get("reason").and_then(|v| v.as_str()) == Some("node_drain");
             let next_st = if is_drain { "recovering" } else { "paused" };
-            let _ = state
+            let updated = state
                 .db
                 .execute(
                     "UPDATE sync_tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'pausing'",
                     vec![next_st.into(), now.clone().into(), tid.into()],
                 )
-                .await;
-            let _ = close_open_realtime_runs(&state.db, tid, "paused", "任务已暂停").await;
+                .await?;
+            if updated == 1 {
+                let _ = close_open_realtime_runs(&state.db, tid, "paused", "任务已暂停").await;
+            }
         } else if payload.status == "failed"
             && matches!(cmd_type.as_str(), "start" | "resume" | "restart")
         {
@@ -459,7 +637,8 @@ async fn agent_get_datasource(
     Path(ds_id): Path<i64>,
     req: Request,
 ) -> ApiResult<Json<Value>> {
-    let (_node, _) = verify_agent_request(&state, req).await?;
+    let (node, _) = verify_agent_request(&state, req).await?;
+    verify_node_authorized_for_datasource(&state.db, node.id, ds_id).await?;
     let (spec, _) = load_data_source_spec(&state.db, &state.crypto, ds_id, None).await?;
     Ok(Json(serde_json::to_value(spec)?))
 }
@@ -589,10 +768,21 @@ async fn agent_report_checkpoint(
     let dump_str = serde_json::to_string(&payload)?;
 
     if existing_cp.is_some() {
-        state
+        let updated = state
             .db
             .execute(
-                "UPDATE sync_checkpoints SET fencing_token = ?, phase = ?, binlog_file = ?, binlog_pos = ?, gtid_set = ?, checkpoint_json = ?, updated_at = ? WHERE task_id = ?",
+                "UPDATE sync_checkpoints \
+                 SET fencing_token = ?, phase = ?, binlog_file = ?, binlog_pos = ?, gtid_set = ?, checkpoint_json = ?, updated_at = ? \
+                 WHERE task_id = ? \
+                   AND NOT (phase = 'reset' AND fencing_token >= ?) \
+                   AND fencing_token <= ? \
+                   AND EXISTS ( \
+                       SELECT 1 FROM sync_tasks t \
+                       WHERE t.id = sync_checkpoints.task_id \
+                         AND t.fencing_token = ? \
+                         AND t.assigned_node_id = ? \
+                         AND t.status NOT IN ('draft', 'stopped', 'paused', 'recovering') \
+                   )",
                 vec![
                     fencing_token.into(),
                     phase.into(),
@@ -602,10 +792,34 @@ async fn agent_report_checkpoint(
                     dump_str.into(),
                     now.into(),
                     task_id.into(),
+                    fencing_token.into(),
+                    fencing_token.into(),
+                    fencing_token.into(),
+                    node.id.into(),
                 ],
             )
             .await?;
+        if updated != 1 {
+            return Err(ApiError::conflict(
+                "Stale checkpoint or fencing_token rejected",
+            ));
+        }
     } else {
+        // Re-check task lease/token before initial insert; unique constraint on task_id prevents clobbering concurrent reset.
+        let still_owner = state
+            .db
+            .fetch_optional(
+                "SELECT id FROM sync_tasks WHERE id = ? AND fencing_token = ? AND assigned_node_id = ? \
+                 AND status NOT IN ('draft', 'stopped', 'paused', 'recovering')",
+                vec![task_id.into(), fencing_token.into(), node.id.into()],
+            )
+            .await?
+            .is_some();
+        if !still_owner {
+            return Err(ApiError::conflict(
+                "Stale fencing_token rejected during checkpoint insert",
+            ));
+        }
         state
             .db
             .execute(
@@ -648,8 +862,15 @@ async fn agent_report_status(
     let project_id = task.get_i64("project_id")?;
     let task_name = task.get_str("name")?;
 
-    if sync_mode == "realtime" && task.get_i64("fencing_token")? != report.fencing_token {
-        return Err(ApiError::conflict("Stale fencing_token rejected"));
+    if sync_mode == "realtime" {
+        if task.get_opt_i64("assigned_node_id")? != Some(node.id) {
+            return Err(ApiError::forbidden("Task is not assigned to this node"));
+        }
+        if task.get_i64("fencing_token")? != report.fencing_token {
+            return Err(ApiError::conflict("Stale fencing_token rejected"));
+        }
+    } else if report.run_id <= 0 {
+        return Err(ApiError::bad_request("Offline status report requires run_id"));
     }
 
     let is_crash_event = matches!(report.status.as_str(), "worker_crash" | "restart_burst");
@@ -679,13 +900,22 @@ async fn agent_report_status(
     }
 
     let prev_run = if report.run_id > 0 {
-        state
+        let run = state
             .db
             .fetch_optional(
-                "SELECT status, retry_count, restart_count, rows_read, rows_written, bytes_written, dirty_rows, error_summary, finished_at, config_snapshot_json FROM sync_runs WHERE id = ? AND task_id = ?",
+                "SELECT node_id, fencing_token, status, retry_count, restart_count, rows_read, rows_written, bytes_written, dirty_rows, error_summary, finished_at, config_snapshot_json \
+                 FROM sync_runs WHERE id = ? AND task_id = ?",
                 vec![report.run_id.into(), report.task_id.into()],
             )
             .await?
+            .ok_or_else(|| ApiError::not_found("Run not found"))?;
+        if run.get_opt_i64("node_id")? != Some(node.id) {
+            return Err(ApiError::forbidden("Run is not assigned to this node"));
+        }
+        if run.get_i64("fencing_token")? != report.fencing_token {
+            return Err(ApiError::conflict("Stale run fencing_token rejected"));
+        }
+        Some(run)
     } else {
         None
     };
@@ -773,7 +1003,7 @@ async fn agent_report_status(
         // Offline auto-retry with non-idempotent append guard
         if sync_mode == "offline" && norm_status == "failed" {
             if let Some(ref run_row) = prev_run {
-                let sched_val = task.get_json("schedule_json");
+                let sched_val = effective_task_schedule_json(&task);
                 let max_retries = sched_val
                     .get("max_retries")
                     .and_then(|v| v.as_i64())
@@ -792,10 +1022,12 @@ async fn agent_report_status(
             }
         }
 
-        state
+        let updated_run = state
             .db
             .execute(
-                "UPDATE sync_runs SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, restart_count = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = ?, next_retry_at = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+                "UPDATE sync_runs \
+                 SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, restart_count = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = ?, next_retry_at = ?, finished_at = ?, updated_at = ? \
+                 WHERE id = ? AND task_id = ? AND node_id = ? AND fencing_token = ?",
                 vec![
                     final_run_status.clone().into(),
                     report.worker_pid.map(|p| p as i64).into(),
@@ -814,14 +1046,24 @@ async fn agent_report_status(
                     next_finished_at.into(),
                     now.clone().into(),
                     report.run_id.into(),
+                    report.task_id.into(),
+                    node.id.into(),
+                    report.fencing_token.into(),
                 ],
             )
             .await?;
+        if updated_run != 1 {
+            return Err(ApiError::conflict("Stale run status update rejected"));
+        }
 
         // Fire optional external scheduler completion webhook callback for terminal offline runs
         if sync_mode == "offline" && matches!(final_run_status.as_str(), "success" | "failed") {
-            let sched_val = task.get_json("schedule_json");
-            let cfg_val = task.get_json("config_json");
+            let sched_val = effective_task_schedule_json(&task);
+            let cfg_val = prev_run
+                .as_ref()
+                .map(|r| r.get_json("config_snapshot_json"))
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| effective_task_config_json(&task));
             let cb_url = sched_val
                 .get("callback_webhook_url")
                 .or_else(|| cfg_val.get("callback_webhook_url"))
@@ -850,20 +1092,23 @@ async fn agent_report_status(
                     "finished_at": now,
                 });
                 tokio::spawn(async move {
-                    if let Ok(client) = reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(10))
-                        .build()
-                    {
-                        let mut req = client
-                            .post(&url)
-                            .header("X-RustCDC-Event", "offline_run.completed")
-                            .json(&payload);
-                        if let Some(sec) = cb_secret.filter(|s| !s.is_empty()) {
-                            req = req.header("X-RustCDC-Webhook-Secret", sec);
-                        }
-                        if let Err(e) = req.send().await {
-                            tracing::warn!("Offline completion webhook to {} failed: {}", url, e);
-                        }
+                    let _permit = match notify_semaphore().acquire().await {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    };
+                    if let Err(e) = validate_outbound_url(&url).await {
+                        tracing::warn!("Blocked unsafe offline completion webhook URL {}: {}", url, e);
+                        return;
+                    }
+                    let mut req = shared_http_client()
+                        .post(&url)
+                        .header("X-RustCDC-Event", "offline_run.completed")
+                        .json(&payload);
+                    if let Some(sec) = cb_secret.filter(|s| !s.is_empty()) {
+                        req = req.header("X-RustCDC-Webhook-Secret", sec);
+                    }
+                    if let Err(e) = req.send().await {
+                        tracing::warn!("Offline completion webhook to {} failed: {}", url, e);
                     }
                 });
             }
@@ -888,19 +1133,29 @@ async fn agent_report_status(
         } else {
             effective_error.clone()
         };
-        state
+        let updated_task = state
             .db
             .execute(
-                "UPDATE sync_tasks SET status = ?, lease_expires_at = COALESCE(?, lease_expires_at), last_error = ?, updated_at = ? WHERE id = ?",
+                "UPDATE sync_tasks \
+                 SET status = ?, lease_expires_at = COALESCE(?, lease_expires_at), last_error = ?, updated_at = ? \
+                 WHERE id = ? AND fencing_token = ? AND assigned_node_id = ? \
+                   AND status NOT IN ('draft', 'stopped', 'paused', 'recovering')",
                 vec![
                     norm_status.into(),
                     lease_exp.into(),
                     task_last_error.into(),
                     now.clone().into(),
                     report.task_id.into(),
+                    report.fencing_token.into(),
+                    node.id.into(),
                 ],
             )
             .await?;
+        if updated_task != 1 {
+            return Err(ApiError::conflict(
+                "Stale task status update rejected (fencing_token or state changed)",
+            ));
+        }
     }
 
     // Upsert table-level progress
@@ -1045,7 +1300,7 @@ async fn agent_report_status(
     }
 
     if sync_mode == "realtime" && norm_status == "running_incremental" {
-        let cfg_val = task.get_json("config_json");
+        let cfg_val = effective_task_config_json(&task);
         let (biz_en, biz_rule_secs, biz_cd) =
             resolve_rule_threshold(&state.db, Some(project_id), "realtime", "business_lag", 600.0).await;
         let lag_threshold_secs = cfg_val
@@ -1179,8 +1434,9 @@ async fn agent_report_ddl(
     State(state): State<AppState>,
     req: Request,
 ) -> ApiResult<Json<Value>> {
-    let (_node, body) = verify_agent_request(&state, req).await?;
+    let (node, body) = verify_agent_request(&state, req).await?;
     let report: DdlAuditReport = parse_json_body(&body)?;
+    verify_node_owns_task_or_run(&state.db, node.id, report.task_id, None, false).await?;
     state
         .db
         .execute(
@@ -1209,6 +1465,14 @@ async fn agent_report_dirty(
 ) -> ApiResult<Json<Value>> {
     let (node, body) = verify_agent_request(&state, req).await?;
     let report: DirtyRecordReport = parse_json_body(&body)?;
+    verify_node_owns_task_or_run(
+        &state.db,
+        node.id,
+        report.task_id,
+        (report.run_id > 0).then_some(report.run_id),
+        false,
+    )
+    .await?;
     let sample_str = report
         .raw_sample
         .as_ref()
@@ -1271,14 +1535,23 @@ async fn agent_report_reconcile(
 ) -> ApiResult<Json<Value>> {
     let (node, body) = verify_agent_request(&state, req).await?;
     let report: ReconcileReportRequest = parse_json_body(&body)?;
+    verify_node_owns_task_or_run(
+        &state.db,
+        node.id,
+        report.task_id,
+        report.run_id.filter(|&r| r > 0),
+        true,
+    )
+    .await?;
     let now = now_iso();
     let details_str = serde_json::to_string(&report.details)?;
 
     if let Some(jid) = report.reconcile_job_id {
-        state
+        let updated = state
             .db
             .execute(
-                "UPDATE sync_reconcile_jobs SET status = ?, total_tables = ?, matched_tables = ?, diff_tables = ?, details_json = ?, finished_at = ? WHERE id = ?",
+                "UPDATE sync_reconcile_jobs SET status = ?, total_tables = ?, matched_tables = ?, diff_tables = ?, details_json = ?, finished_at = ? \
+                 WHERE id = ? AND task_id = ?",
                 vec![
                     report.status.clone().into(),
                     (report.total_tables as i64).into(),
@@ -1287,9 +1560,13 @@ async fn agent_report_reconcile(
                     details_str.into(),
                     now.into(),
                     jid.into(),
+                    report.task_id.into(),
                 ],
             )
             .await?;
+        if updated != 1 {
+            return Err(ApiError::not_found("Reconcile job not found for task"));
+        }
     } else {
         state
             .db
@@ -1352,8 +1629,22 @@ async fn agent_report_logs(
     State(state): State<AppState>,
     req: Request,
 ) -> ApiResult<Json<Value>> {
-    let (_node, body) = verify_agent_request(&state, req).await?;
+    let (node, body) = verify_agent_request(&state, req).await?;
     let batch: LogBatchRequest = parse_json_body(&body)?;
+    if batch.entries.len() > MAX_AGENT_LOG_BATCH_ENTRIES {
+        return Err(ApiError::bad_request(format!(
+            "单批日志上报条数不能超过 {} 条",
+            MAX_AGENT_LOG_BATCH_ENTRIES
+        )));
+    }
+    verify_node_owns_task_or_run(
+        &state.db,
+        node.id,
+        batch.task_id,
+        (batch.run_id > 0).then_some(batch.run_id),
+        true,
+    )
+    .await?;
     for entry in batch.entries {
         let fields_str = if entry.fields.is_empty() {
             None

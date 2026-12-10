@@ -333,7 +333,12 @@ fn check_single_table(input: &PrecheckTableInput<'_>, out: &mut Vec<TaskPrecheck
             (
                 CanonicalLogicalType::Decimal { precision: sp, scale: ss },
                 CanonicalLogicalType::Decimal { precision: tp, scale: ts },
-            ) if *tp > 0 && (*sp == 0 || *sp > *tp || *ss > *ts) => {
+            ) if *tp > 0
+                && (*sp == 0
+                    || *sp > *tp
+                    || *ss > *ts
+                    || sp.saturating_sub(*ss) > tp.saturating_sub(*ts)) =>
+            {
                 out.push(TaskPrecheckItem {
                     code: "PC102".to_string(),
                     severity: TaskPrecheckSeverity::Warn,
@@ -421,7 +426,24 @@ fn check_single_table(input: &PrecheckTableInput<'_>, out: &mut Vec<TaskPrecheck
             }
             _ => None,
         };
-        if let (Some(sl), Some(tl)) = (src_len, tgt_len) {
+        if matches!(sc, CanonicalLogicalType::String) {
+            if let Some(tl) = tgt_len {
+                out.push(TaskPrecheckItem {
+                    code: "PC103".to_string(),
+                    severity: TaskPrecheckSeverity::Warn,
+                    table: input.table_label.clone(),
+                    column: Some(format!("{} -> {}", src_col.name, tgt_col.name)),
+                    message: format!(
+                        "无界文本写入限长字符串列存在截断风险：源 `{}`（{}）-> 目标 `{}`（上限 {}）",
+                        src_col.name, src_col.raw_column_type, tgt_col.name, tl
+                    ),
+                    suggestion: Some(format!(
+                        "建议将目标列扩宽为 TEXT/STRING，或配置 truncate:{} 转换",
+                        tl
+                    )),
+                });
+            }
+        } else if let (Some(sl), Some(tl)) = (src_len, tgt_len) {
             if is_char_semantic_engine(input.source_engine)
                 && is_byte_semantic_varchar_engine(input.target_engine)
             {
@@ -549,5 +571,76 @@ mod tests {
             .items
             .iter()
             .any(|i| i.code == "PC105" && i.severity == TaskPrecheckSeverity::Error));
+    }
+
+    #[test]
+    fn precheck_catches_decimal_integer_digit_narrowing_and_unbounded_text_to_bounded_varchar() {
+        let src = mk_table(
+            vec![
+                ColumnSchema::from_raw_type("amount", "decimal(10, 2)"),
+                ColumnSchema::from_raw_type("safe_amount", "decimal(10, 2)"),
+                ColumnSchema::from_raw_type("body", "text"),
+                ColumnSchema::from_raw_type("notes", "text"),
+            ],
+            vec![],
+        );
+        let tgt = mk_table(
+            vec![
+                // Same total precision (10), wider scale (6) -> integer digits shrink from 8 to 4!
+                ColumnSchema::from_raw_type("amount", "decimal(10, 6)"),
+                // Wider total precision (14) and scale (6) -> integer digits stay 8, safe!
+                ColumnSchema::from_raw_type("safe_amount", "decimal(14, 6)"),
+                // Unbounded TEXT -> bounded VARCHAR(100) must warn PC103
+                ColumnSchema::from_raw_type("body", "varchar(100)"),
+                // Unbounded TEXT -> unbounded LONGTEXT is safe
+                ColumnSchema::from_raw_type("notes", "longtext"),
+            ],
+            vec![],
+        );
+        let res = run_schema_precheck(&[PrecheckTableInput {
+            table_label: "db.t".into(),
+            source_engine: EngineType::Mysql,
+            target_engine: EngineType::Mysql,
+            source_schema: &src,
+            target_schema: Some(&tgt),
+            field_mappings: &[],
+            excluded_columns: &[],
+            case_strategy: CaseStrategy::KeepSource,
+            is_realtime: false,
+            allow_update_or_delete: false,
+        }]);
+        assert!(res.ok);
+        assert!(
+            res.items.iter().any(|i| {
+                i.code == "PC102"
+                    && i.severity == TaskPrecheckSeverity::Warn
+                    && i.column.as_deref() == Some("amount -> amount")
+            }),
+            "items={:?}",
+            res.items
+        );
+        assert!(
+            !res.items
+                .iter()
+                .any(|i| i.column.as_deref() == Some("safe_amount -> safe_amount")),
+            "safe_amount should not warn: {:?}",
+            res.items
+        );
+        assert!(
+            res.items.iter().any(|i| {
+                i.code == "PC103"
+                    && i.severity == TaskPrecheckSeverity::Warn
+                    && i.column.as_deref() == Some("body -> body")
+            }),
+            "items={:?}",
+            res.items
+        );
+        assert!(
+            !res.items
+                .iter()
+                .any(|i| i.column.as_deref() == Some("notes -> notes")),
+            "notes should not warn: {:?}",
+            res.items
+        );
     }
 }

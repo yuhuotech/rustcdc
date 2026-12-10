@@ -1,12 +1,13 @@
 use crate::api::middleware::{extract_client_ip, require_resource_perm};
-use crate::db::now_iso;
-use crate::domain::cron_sched::expand_backfill_occurrences;
+use crate::db::{iso_before_secs, now_iso};
+use crate::domain::cron_sched::{expand_backfill_occurrences, shanghai_today_biz_date};
 use crate::domain::rbac::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::services::audit::record_audit;
 use crate::services::orchestrator::{
-    close_open_realtime_runs, enqueue_command, is_active_realtime_status, is_node_reachable_row,
-    select_best_node, start_realtime_task, trigger_offline_run,
+    close_open_realtime_runs, enqueue_command, enqueue_pending_offline_run,
+    is_active_realtime_status, is_node_reachable_row, select_best_node, start_realtime_task,
+    trigger_offline_run, trigger_offline_run_on_node, NODE_HEARTBEAT_TIMEOUT_SECS,
 };
 use crate::AppState;
 use axum::{
@@ -15,7 +16,6 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -75,6 +75,203 @@ async fn verify_task_in_project(state: &AppState, pid: i64, id: i64) -> ApiResul
         )
         .await?
         .ok_or_else(|| ApiError::not_found("任务不存在"))
+}
+
+fn effective_task_config_json(task: &crate::db::DbRow) -> Value {
+    task.get_opt_str("published_config_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| task.get_json("config_json"))
+}
+
+fn effective_task_schedule_json(task: &crate::db::DbRow) -> Value {
+    task.get_opt_str("published_schedule_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| task.get_json("schedule_json"))
+}
+
+fn require_active_realtime_node(task: &crate::db::DbRow, err_msg: &str) -> ApiResult<i64> {
+    if task.get_str("sync_mode")? != "realtime" {
+        return Err(ApiError::bad_request("仅实时同步任务支持该操作"));
+    }
+    let status = task.get_str("status")?;
+    if !is_active_realtime_status(&status) && status != "recovering" {
+        return Err(ApiError::conflict(err_msg));
+    }
+    task.get_opt_i64("assigned_node_id")?
+        .ok_or_else(|| ApiError::conflict("任务未分配运行节点"))
+}
+
+fn matches_realtime_source_scope_any_ds(
+    source_cfg: &rustcdc_protocol::RealtimeSourceConfig,
+    source_db: &str,
+    source_table: &str,
+    include_extra_ds: bool,
+) -> ApiResult<bool> {
+    let primary_matcher = rustcdc_schema::CompiledScopeMatcher::try_from_config(source_cfg)
+        .map_err(|e| ApiError::bad_request(format!("任务源表匹配规则无效: {}", e)))?;
+    if primary_matcher.matches(source_db, source_table) {
+        return Ok(true);
+    }
+    if include_extra_ds {
+        for extra_ds_id in &source_cfg.extra_data_source_ids {
+            let mut cloned = source_cfg.clone();
+            cloned.data_source_id = *extra_ds_id;
+            let m = rustcdc_schema::CompiledScopeMatcher::try_from_config(&cloned)
+                .map_err(|e| ApiError::bad_request(format!("任务源表匹配规则无效: {}", e)))?;
+            if m.matches(source_db, source_table) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Validates that `(source_db, source_table)` belongs to the task's configured scope
+/// and that `(target_db, target_table)` matches the authoritative target mapping.
+fn validate_task_reconcile_table_pair(
+    task: &crate::db::DbRow,
+    source_db: &str,
+    source_table: &str,
+    target_db: &str,
+    target_table: &str,
+) -> ApiResult<()> {
+    let sdb = source_db.trim();
+    let stbl = source_table.trim();
+    let tdb = target_db.trim();
+    let ttbl = target_table.trim();
+    if sdb.is_empty() || stbl.is_empty() || tdb.is_empty() || ttbl.is_empty() {
+        return Err(ApiError::bad_request("源表和目标表名均不能为空"));
+    }
+
+    let sync_mode = task.get_str("sync_mode")?;
+    let cfg_val = effective_task_config_json(task);
+    let (expected_tdb, expected_ttbl) = if sync_mode == "realtime" {
+        let rt_cfg: rustcdc_protocol::RealtimeTaskConfig = serde_json::from_value(cfg_val)
+            .map_err(|e| ApiError::bad_request(format!("解析实时任务配置失败: {}", e)))?;
+        if !matches_realtime_source_scope_any_ds(&rt_cfg.source, sdb, stbl, false)? {
+            return Err(ApiError::forbidden(format!(
+                "源表 {}.{} 不在该任务的同步范围配置内",
+                sdb, stbl
+            )));
+        }
+        rustcdc_schema::resolve_target_names(sdb, stbl, &rt_cfg.target)
+    } else {
+        let off_cfg: rustcdc_protocol::OfflineTaskConfig = serde_json::from_value(cfg_val)
+            .map_err(|e| ApiError::bad_request(format!("解析离线任务配置失败: {}", e)))?;
+        if off_cfg
+            .source
+            .custom_sql
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(ApiError::forbidden(
+                "自定义 SQL 离线任务不支持按任意源表执行对账或修复",
+            ));
+        }
+        let pairs = rustcdc_connector_api::split_util::expand_db_table_patterns(
+            &off_cfg.source.database,
+            &off_cfg.source.table,
+        )
+        .map_err(|e| ApiError::bad_request(format!("解析离线源表范围失败: {}", e)))?;
+        let matched = pairs
+            .iter()
+            .any(|(d, t)| d.eq_ignore_ascii_case(sdb) && t.eq_ignore_ascii_case(stbl));
+        if !matched {
+            return Err(ApiError::forbidden(format!(
+                "源表 {}.{} 不在该任务的同步范围配置内",
+                sdb, stbl
+            )));
+        }
+        (off_cfg.target.database, off_cfg.target.table)
+    };
+
+    if tdb != expected_tdb || ttbl != expected_ttbl {
+        return Err(ApiError::forbidden(format!(
+            "目标表 {}.{} 与任务映射目标 {}.{} 不一致",
+            tdb, ttbl, expected_tdb, expected_ttbl
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves the authoritative target table for dirty record replay from the task config
+/// and rejects any client-supplied override that does not match.
+fn resolve_and_validate_dirty_replay_target(
+    task: &crate::db::DbRow,
+    source_db: &str,
+    source_table: &str,
+    req_target_db: Option<&str>,
+    req_target_table: Option<&str>,
+) -> ApiResult<(String, String)> {
+    let sync_mode = task.get_str("sync_mode")?;
+    let cfg_val = effective_task_config_json(task);
+
+    let (expected_tdb, expected_ttbl) = if sync_mode == "realtime" {
+        let sdb = source_db.trim();
+        let stbl = source_table.trim();
+        if sdb.is_empty() || stbl.is_empty() {
+            return Err(ApiError::forbidden("脏数据记录缺少合法的源库或源表标识"));
+        }
+        let rt_cfg: rustcdc_protocol::RealtimeTaskConfig = serde_json::from_value(cfg_val)
+            .map_err(|e| ApiError::bad_request(format!("解析实时任务配置失败: {}", e)))?;
+        if !matches_realtime_source_scope_any_ds(&rt_cfg.source, sdb, stbl, true)? {
+            return Err(ApiError::forbidden(format!(
+                "脏数据记录源表 {}.{} 不在该任务的同步范围配置内",
+                sdb, stbl
+            )));
+        }
+        rustcdc_schema::resolve_target_names(sdb, stbl, &rt_cfg.target)
+    } else {
+        let off_cfg: rustcdc_protocol::OfflineTaskConfig = serde_json::from_value(cfg_val)
+            .map_err(|e| ApiError::bad_request(format!("解析离线任务配置失败: {}", e)))?;
+        if !off_cfg
+            .source
+            .custom_sql
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            let sdb = source_db.trim();
+            let stbl = source_table.trim();
+            let pairs = rustcdc_connector_api::split_util::expand_db_table_patterns(
+                &off_cfg.source.database,
+                &off_cfg.source.table,
+            )
+            .map_err(|e| ApiError::bad_request(format!("解析离线源表范围失败: {}", e)))?;
+            let matched = pairs
+                .iter()
+                .any(|(d, t)| d.eq_ignore_ascii_case(sdb) && t.eq_ignore_ascii_case(stbl));
+            if !matched {
+                return Err(ApiError::forbidden(format!(
+                    "脏数据记录源表 {}.{} 不在该任务的同步范围配置内",
+                    sdb, stbl
+                )));
+            }
+        }
+        (off_cfg.target.database, off_cfg.target.table)
+    };
+
+    if let Some(tdb) = req_target_db.map(str::trim).filter(|s| !s.is_empty()) {
+        if tdb != expected_tdb {
+            return Err(ApiError::forbidden(format!(
+                "禁止重放写入任务配置之外的目标库: {}",
+                tdb
+            )));
+        }
+    }
+    if let Some(ttbl) = req_target_table.map(str::trim).filter(|s| !s.is_empty()) {
+        if ttbl != expected_ttbl {
+            return Err(ApiError::forbidden(format!(
+                "禁止重放写入任务配置之外的目标表: {}",
+                ttbl
+            )));
+        }
+    }
+
+    Ok((expected_tdb, expected_ttbl))
 }
 
 async fn start_task(
@@ -269,6 +466,15 @@ async fn stop_task(
     let node_id = task.get_opt_i64("assigned_node_id")?;
     let now = now_iso();
 
+    let active_runs = state
+        .db
+        .fetch_all(
+            "SELECT id, node_id, fencing_token FROM sync_runs \
+             WHERE task_id = ? AND status IN ('pending', 'starting', 'running', 'running_snapshot', 'running_incremental')",
+            vec![id.into()],
+        )
+        .await?;
+
     state
         .db
         .execute(
@@ -282,25 +488,62 @@ async fn stop_task(
     state
         .db
         .execute(
+            "UPDATE sync_runs SET status = 'stopped', error_summary = COALESCE(error_summary, '用户手动停止'), finished_at = ?, updated_at = ? \
+             WHERE task_id = ? AND status = 'retry_waiting'",
+            vec![now.clone().into(), now.clone().into(), id.into()],
+        )
+        .await?;
+    state
+        .db
+        .execute(
             "UPDATE sync_tasks SET status = 'stopped', fencing_token = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
             vec![new_tok.into(), now.into(), id.into()],
         )
         .await?;
 
     let mut cmd_id: Option<i64> = None;
+    let mut signaled_assigned_node = false;
+    for r in &active_runs {
+        if let Some(rnid) = r.get_opt_i64("node_id")? {
+            let rid = r.get_i64("id")?;
+            let rtok = r.get_i64("fencing_token").unwrap_or(old_tok);
+            if node_id == Some(rnid) && rtok == old_tok {
+                signaled_assigned_node = true;
+            }
+            if let Ok(cid) = enqueue_command(
+                &state.db,
+                rnid,
+                Some(id),
+                Some(rid),
+                "stop",
+                json!({ "fencing_token": rtok, "run_id": rid }),
+                Some(user.id),
+            )
+            .await
+            {
+                if cmd_id.is_none() {
+                    cmd_id = Some(cid);
+                }
+            }
+        }
+    }
     if let Some(nid) = node_id {
-        if let Ok(cid) = enqueue_command(
-            &state.db,
-            nid,
-            Some(id),
-            None,
-            "stop",
-            json!({ "fencing_token": old_tok }),
-            Some(user.id),
-        )
-        .await
-        {
-            cmd_id = Some(cid);
+        if !signaled_assigned_node {
+            if let Ok(cid) = enqueue_command(
+                &state.db,
+                nid,
+                Some(id),
+                None,
+                "stop",
+                json!({ "fencing_token": old_tok }),
+                Some(user.id),
+            )
+            .await
+            {
+                if cmd_id.is_none() {
+                    cmd_id = Some(cid);
+                }
+            }
         }
     }
 
@@ -365,9 +608,10 @@ async fn add_tables(
             "当前仅 MySQL / OceanBase 实时同步源支持运行中在线动态加表",
         ));
     }
-    let node_id = task
-        .get_opt_i64("assigned_node_id")?
-        .ok_or_else(|| ApiError::conflict("任务未在运行中，请直接在任务配置中添加表后重启"))?;
+    let node_id = require_active_realtime_node(
+        &task,
+        "任务未在运行中，请直接在任务配置中添加表后重启",
+    )?;
     let cmd_id = enqueue_command(
         &state.db,
         node_id,
@@ -407,9 +651,7 @@ async fn recover_table(
 ) -> ApiResult<Json<Value>> {
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
-    let node_id = task
-        .get_opt_i64("assigned_node_id")?
-        .ok_or_else(|| ApiError::conflict("任务未分配运行节点"))?;
+    let node_id = require_active_realtime_node(&task, "任务未在运行中，无法执行在线单表恢复")?;
     let cmd_id = enqueue_command(
         &state.db,
         node_id,
@@ -435,9 +677,7 @@ async fn resnapshot_table(
 ) -> ApiResult<Json<Value>> {
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
-    let node_id = task
-        .get_opt_i64("assigned_node_id")?
-        .ok_or_else(|| ApiError::conflict("任务未分配运行节点"))?;
+    let node_id = require_active_realtime_node(&task, "任务未在运行中，无法执行在线单表重采")?;
     let cmd_id = enqueue_command(
         &state.db,
         node_id,
@@ -690,7 +930,29 @@ async fn trigger_reconcile(
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let rg_id = task.get_opt_i64("resource_group_id")?;
-    let node_id = match task.get_opt_i64("assigned_node_id")? {
+    let assigned_online_node = if let Some(nid) = task.get_opt_i64("assigned_node_id")? {
+        if let Some(nrow) = state
+            .db
+            .fetch_optional(
+                "SELECT status, last_heartbeat_at FROM agent_nodes WHERE id = ?",
+                vec![nid.into()],
+            )
+            .await?
+        {
+            let nst = nrow.get_str("status").unwrap_or_default();
+            let hb = nrow.get_opt_str("last_heartbeat_at").ok().flatten();
+            if is_node_reachable_row(&nst, hb.as_deref()) {
+                Some(nid)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let node_id = match assigned_online_node {
         Some(nid) => nid,
         None => select_best_node(&state.db, rg_id, None)
             .await?
@@ -703,7 +965,7 @@ async fn trigger_reconcile(
     let job_id = state
         .db
         .insert_returning_id(
-            "INSERT INTO sync_reconcile_jobs (task_id, trigger_type, mode, status, started_at) VALUES (?, 'manual', ?, 'running', ?)",
+            "INSERT INTO sync_reconcile_jobs (task_id, trigger_type, mode, status, details_json, started_at) VALUES (?, 'manual', ?, 'running', '[]', ?)",
             vec![id.into(), mode.clone().into(), now.into()],
         )
         .await?;
@@ -742,17 +1004,30 @@ async fn inspect_reconcile_diff_detail(
 ) -> ApiResult<Json<Value>> {
     require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
+    validate_task_reconcile_table_pair(
+        &task,
+        &body.source_db,
+        &body.source_table,
+        &body.target_db,
+        &body.target_table,
+    )?;
+    let src_ds_id = task
+        .get_opt_i64("published_source_ds_id")?
+        .unwrap_or(task.get_i64("source_ds_id")?);
+    let tgt_ds_id = task
+        .get_opt_i64("published_target_ds_id")?
+        .unwrap_or(task.get_i64("target_ds_id")?);
     let (src_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
-        task.get_i64("source_ds_id")?,
+        src_ds_id,
         Some(pid),
     )
     .await?;
     let (tgt_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
-        task.get_i64("target_ds_id")?,
+        tgt_ds_id,
         Some(pid),
     )
     .await?;
@@ -794,17 +1069,30 @@ async fn repair_reconcile_diff(
 ) -> ApiResult<Json<Value>> {
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
+    validate_task_reconcile_table_pair(
+        &task,
+        &body.source_db,
+        &body.source_table,
+        &body.target_db,
+        &body.target_table,
+    )?;
+    let src_ds_id = task
+        .get_opt_i64("published_source_ds_id")?
+        .unwrap_or(task.get_i64("source_ds_id")?);
+    let tgt_ds_id = task
+        .get_opt_i64("published_target_ds_id")?
+        .unwrap_or(task.get_i64("target_ds_id")?);
     let (src_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
-        task.get_i64("source_ds_id")?,
+        src_ds_id,
         Some(pid),
     )
     .await?;
     let (tgt_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
-        task.get_i64("target_ds_id")?,
+        tgt_ds_id,
         Some(pid),
     )
     .await?;
@@ -880,17 +1168,19 @@ async fn precheck_task(
         .create_catalog(&tgt_spec, &adv)
         .map_err(|e| ApiError::bad_request(format!("初始化目标目录客户端失败: {}", e)))?;
 
+    struct PrecheckEntry {
+        label: String,
+        src_schema: rustcdc_schema::TableSchema,
+        tgt_schema: Option<rustcdc_schema::TableSchema>,
+        field_mappings: Vec<rustcdc_protocol::FieldMappingItem>,
+        excluded_columns: Vec<String>,
+        case_strategy: rustcdc_protocol::CaseStrategy,
+        is_realtime: bool,
+        allow_update_or_delete: bool,
+    }
+
     let mut extra_items: Vec<rustcdc_protocol::TaskPrecheckItem> = Vec::new();
-    let mut table_entries: Vec<(
-        String,
-        rustcdc_schema::TableSchema,
-        Option<rustcdc_schema::TableSchema>,
-        Vec<rustcdc_protocol::FieldMappingItem>,
-        Vec<String>,
-        rustcdc_protocol::CaseStrategy,
-        bool,
-        bool,
-    )> = Vec::new();
+    let mut table_entries: Vec<PrecheckEntry> = Vec::new();
 
     if sync_mode == "realtime" {
         let rt_cfg: rustcdc_protocol::RealtimeTaskConfig =
@@ -967,16 +1257,16 @@ async fn precheck_task(
                 .introspect_schema(&rustcdc_protocol::ResourceId::new(&tdb, &ttbl))
                 .await
                 .ok();
-            table_entries.push((
-                format!("{}.{} -> {}.{}", sdb, stbl, tdb, ttbl),
+            table_entries.push(PrecheckEntry {
+                label: format!("{}.{} -> {}.{}", sdb, stbl, tdb, ttbl),
                 src_schema,
                 tgt_schema,
-                ov.map(|o| o.field_mappings.clone()).unwrap_or_default(),
-                ov.map(|o| o.excluded_columns.clone()).unwrap_or_default(),
-                rt_cfg.target.case_strategy,
-                true,
-                allow_upd_del,
-            ));
+                field_mappings: ov.map(|o| o.field_mappings.clone()).unwrap_or_default(),
+                excluded_columns: ov.map(|o| o.excluded_columns.clone()).unwrap_or_default(),
+                case_strategy: rt_cfg.target.case_strategy,
+                is_realtime: true,
+                allow_update_or_delete: allow_upd_del,
+            });
         }
     } else {
         let off_cfg: rustcdc_protocol::OfflineTaskConfig =
@@ -1111,37 +1401,33 @@ async fn precheck_task(
                 ))
                 .await
                 .ok();
-            table_entries.push((
-                table_label,
+            table_entries.push(PrecheckEntry {
+                label: table_label,
                 src_schema,
                 tgt_schema,
-                off_cfg.field_mappings,
-                vec![],
-                rustcdc_protocol::CaseStrategy::KeepSource,
-                false,
-                false,
-            ));
+                field_mappings: off_cfg.field_mappings,
+                excluded_columns: vec![],
+                case_strategy: rustcdc_protocol::CaseStrategy::KeepSource,
+                is_realtime: false,
+                allow_update_or_delete: false,
+            });
         }
     }
 
     let inputs: Vec<rustcdc_schema::PrecheckTableInput<'_>> = table_entries
         .iter()
-        .map(
-            |(label, src_s, tgt_s, fms, excl, case_s, is_rt, allow_ud)| {
-                rustcdc_schema::PrecheckTableInput {
-                    table_label: label.clone(),
-                    source_engine: src_spec.engine_type,
-                    target_engine: tgt_spec.engine_type,
-                    source_schema: src_s,
-                    target_schema: tgt_s.as_ref(),
-                    field_mappings: fms,
-                    excluded_columns: excl,
-                    case_strategy: *case_s,
-                    is_realtime: *is_rt,
-                    allow_update_or_delete: *allow_ud,
-                }
-            },
-        )
+        .map(|entry| rustcdc_schema::PrecheckTableInput {
+            table_label: entry.label.clone(),
+            source_engine: src_spec.engine_type,
+            target_engine: tgt_spec.engine_type,
+            source_schema: &entry.src_schema,
+            target_schema: entry.tgt_schema.as_ref(),
+            field_mappings: &entry.field_mappings,
+            excluded_columns: &entry.excluded_columns,
+            case_strategy: entry.case_strategy,
+            is_realtime: entry.is_realtime,
+            allow_update_or_delete: entry.allow_update_or_delete,
+        })
         .collect();
 
     let mut report = rustcdc_schema::run_schema_precheck(&inputs);
@@ -1192,31 +1478,21 @@ async fn replay_dirty_record(
 
     let source_db = dirty_row.get_str("source_db").unwrap_or_default();
     let source_table = dirty_row.get_str("source_table").unwrap_or_default();
-    let sync_mode = task.get_str("sync_mode")?;
-    let (default_tdb, default_ttbl) = if sync_mode == "realtime" {
-        serde_json::from_value::<rustcdc_protocol::RealtimeTaskConfig>(task.get_json("config_json"))
-            .map(|cfg| rustcdc_schema::resolve_target_names(&source_db, &source_table, &cfg.target))
-            .unwrap_or_else(|_| (source_db.clone(), source_table.clone()))
-    } else {
-        serde_json::from_value::<rustcdc_protocol::OfflineTaskConfig>(task.get_json("config_json"))
-            .map(|cfg| (cfg.target.database, cfg.target.table))
-            .unwrap_or_else(|_| (source_db.clone(), source_table.clone()))
-    };
-    let target_db = body
-        .target_db
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_tdb);
-    let target_table = body
-        .target_table
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_ttbl);
+    let (target_db, target_table) = resolve_and_validate_dirty_replay_target(
+        &task,
+        &source_db,
+        &source_table,
+        body.target_db.as_deref(),
+        body.target_table.as_deref(),
+    )?;
 
+    let tgt_ds_id = task
+        .get_opt_i64("published_target_ds_id")?
+        .unwrap_or(task.get_i64("target_ds_id")?);
     let (tgt_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
-        task.get_i64("target_ds_id")?,
+        tgt_ds_id,
         Some(pid),
     )
     .await?;
@@ -1328,7 +1604,7 @@ async fn run_offline_now(
     let biz_date = body
         .and_then(|b| b.biz_date)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+        .unwrap_or_else(shanghai_today_biz_date);
     let (run_id, cmd_id) = trigger_offline_run(
         &state.db,
         id,
@@ -1370,24 +1646,131 @@ async fn backfill_offline(
 ) -> ApiResult<Json<Value>> {
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
-    let sched = task.get_json("schedule_json");
+    if task.get_str("sync_mode")? != "offline" {
+        return Err(ApiError::bad_request("仅离线同步任务支持触发离线回填"));
+    }
+    if !task.get_bool("is_submitted")? {
+        return Err(ApiError::bad_request("任务尚未提交发布"));
+    }
+    let sched = effective_task_schedule_json(&task);
     let occurrences = expand_backfill_occurrences(&sched, &body.start_date, &body.end_date, 200)
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+
+    let rg_id = task.get_opt_i64("resource_group_id")?;
+    let cutoff = iso_before_secs(NODE_HEARTBEAT_TIMEOUT_SECS);
+    let node_rows = match rg_id {
+        Some(rg) => {
+            state
+                .db
+                .fetch_all(
+                    "SELECT id, max_slots, used_slots FROM agent_nodes \
+                     WHERE resource_group_id = ? AND status = 'online' AND last_heartbeat_at >= ? \
+                     ORDER BY used_slots ASC, cpu_usage ASC, id ASC",
+                    vec![rg.into(), cutoff.into()],
+                )
+                .await?
+        }
+        None => {
+            state
+                .db
+                .fetch_all(
+                    "SELECT id, max_slots, used_slots FROM agent_nodes \
+                     WHERE status = 'online' AND last_heartbeat_at >= ? \
+                     ORDER BY used_slots ASC, cpu_usage ASC, id ASC",
+                    vec![cutoff.into()],
+                )
+                .await?
+        }
+    };
+    if node_rows.is_empty() && !occurrences.is_empty() {
+        return Err(ApiError::conflict(
+            "所属资源组内暂无可用在线执行节点或槽位已满",
+        ));
+    }
+
+    let mut node_slots: Vec<(i64, i64, i64)> = node_rows
+        .iter()
+        .map(|r| {
+            Ok((
+                r.get_i64("id")?,
+                r.get_i64("used_slots")?,
+                r.get_i64("max_slots")?,
+            ))
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+
+    let self_dep = sched
+        .get("self_dependency")
+        .and_then(|v| v.as_str())
+        .unwrap_or("serial_on_success");
+    let has_active_run = state
+        .db
+        .fetch_optional(
+            "SELECT id FROM sync_runs WHERE task_id = ? AND status IN ('pending', 'starting', 'running') LIMIT 1",
+            vec![id.into()],
+        )
+        .await?
+        .is_some();
+
     let mut run_ids = Vec::with_capacity(occurrences.len());
+    let mut dispatched_count = 0usize;
+    let mut queued_count = 0usize;
+    let mut serial_dispatched = has_active_run;
+
     for (biz_date, dt) in occurrences {
         let sf = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let (rid, _) = trigger_offline_run(
-            &state.db,
-            id,
-            "backfill",
-            &biz_date,
-            Some(sf),
-            0,
-            None,
-            Some(user.id),
-        )
-        .await?;
-        run_ids.push(rid);
+        let chosen_node = if self_dep != "parallel" {
+            if serial_dispatched {
+                None
+            } else {
+                node_slots
+                    .iter_mut()
+                    .filter(|(_, used, max)| *used < *max)
+                    .min_by_key(|(nid, used, _)| (*used, *nid))
+                    .map(|(nid, used, _)| {
+                        *used += 1;
+                        serial_dispatched = true;
+                        *nid
+                    })
+            }
+        } else {
+            node_slots
+                .iter_mut()
+                .filter(|(_, used, max)| *used < *max)
+                .min_by_key(|(nid, used, _)| (*used, *nid))
+                .map(|(nid, used, _)| {
+                    *used += 1;
+                    *nid
+                })
+        };
+
+        if let Some(nid) = chosen_node {
+            let (rid, _) = trigger_offline_run_on_node(
+                &state.db,
+                id,
+                "backfill",
+                &biz_date,
+                Some(sf),
+                0,
+                None,
+                Some(user.id),
+                Some(nid),
+            )
+            .await?;
+            dispatched_count += 1;
+            run_ids.push(rid);
+        } else {
+            let rid = enqueue_pending_offline_run(
+                &state.db,
+                &task,
+                "backfill",
+                &biz_date,
+                Some(sf),
+            )
+            .await?;
+            queued_count += 1;
+            run_ids.push(rid);
+        }
     }
     record_audit(
         &state.db,
@@ -1398,8 +1781,20 @@ async fn backfill_offline(
         "task.backfill",
         "task",
         Some(id),
-        json!({ "start_date": body.start_date, "end_date": body.end_date, "run_count": run_ids.len() }),
+        json!({
+            "start_date": body.start_date,
+            "end_date": body.end_date,
+            "run_count": run_ids.len(),
+            "dispatched_count": dispatched_count,
+            "queued_count": queued_count,
+        }),
     )
     .await;
-    Ok(Json(json!({ "ok": true, "run_ids": run_ids, "count": run_ids.len() })))
+    Ok(Json(json!({
+        "ok": true,
+        "run_ids": run_ids,
+        "count": run_ids.len(),
+        "dispatched_count": dispatched_count,
+        "queued_count": queued_count,
+    })))
 }

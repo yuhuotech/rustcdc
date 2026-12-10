@@ -4,8 +4,8 @@
 //! brand-new unsubmitted draft task (`status = "draft"`, `is_submitted = false`) without
 //! modifying or deleting any original tasks.
 
-use crate::api::middleware::{extract_client_ip, require_project_perm};
-use crate::api::tasks::serialize_task;
+use crate::api::middleware::{extract_client_ip, require_project_perm, require_resource_perm};
+use crate::api::tasks::{has_doris_2pc_group_commit_conflict, serialize_task};
 use crate::db::{now_iso, DbRow};
 use crate::domain::rbac::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -97,6 +97,7 @@ pub(crate) struct MergeTaskInput {
     pub task_uid: String,
     pub name: String,
     pub sync_mode: String,
+    #[allow(dead_code)]
     pub task_type: String,
     pub status: String,
     pub source_ds_id: i64,
@@ -505,6 +506,7 @@ fn parse_case_strategy(s: &str) -> CaseStrategy {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_target_name_without_overrides(
     sdb: &str,
     stbl: &str,
@@ -612,12 +614,140 @@ fn extract_task_settings(task: &MergeTaskInput) -> BTreeMap<&'static str, Value>
     m
 }
 
+fn validate_merge_resolutions(resolutions: &Map<String, Value>) -> ApiResult<()> {
+    for (field, val) in resolutions {
+        match field.as_str() {
+            "write_mode" => {
+                let s = val
+                    .as_str()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(s.as_str(), "upsert" | "append" | "replace") {
+                    return Err(ApiError::unprocessable(format!(
+                        "无效的 write_mode 决议值: {}（允许 upsert / append / replace）",
+                        val
+                    )));
+                }
+            }
+            "consistency" => {
+                let s = val
+                    .as_str()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(s.as_str(), "at_least_once" | "exactly_once") {
+                    return Err(ApiError::unprocessable(format!(
+                        "无效的 consistency 决议值: {}（允许 at_least_once / exactly_once）",
+                        val
+                    )));
+                }
+            }
+            "case_strategy" => {
+                let s = val
+                    .as_str()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(s.as_str(), "keep_source" | "upper" | "lower") {
+                    return Err(ApiError::unprocessable(format!(
+                        "无效的 case_strategy 决议值: {}（允许 keep_source / upper / lower）",
+                        val
+                    )));
+                }
+            }
+            "write_error_policy" => {
+                let s = val
+                    .as_str()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(s.as_str(), "restart" | "partial_stop" | "ignore") {
+                    return Err(ApiError::unprocessable(format!(
+                        "无效的 write_error_policy 决议值: {}（允许 restart / partial_stop / ignore）",
+                        val
+                    )));
+                }
+            }
+            "timezone" => {
+                let valid = val.as_str().map(str::trim).is_some_and(|s| !s.is_empty());
+                if !valid {
+                    return Err(ApiError::unprocessable("timezone 决议值不能为空"));
+                }
+            }
+            "sync_ghost_temp_tables" | "reconcile_enabled" => {
+                if !val.is_boolean() {
+                    return Err(ApiError::unprocessable(format!(
+                        "{} 决议值必须为布尔类型",
+                        field
+                    )));
+                }
+            }
+            "filtered_ops" => {
+                let Some(arr) = val.as_array() else {
+                    return Err(ApiError::unprocessable("filtered_ops 决议值必须为数组"));
+                };
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !matches!(s.as_str(), "insert" | "update" | "delete") {
+                        return Err(ApiError::unprocessable(format!(
+                            "filtered_ops 包含无效 DML 类型: {}",
+                            item
+                        )));
+                    }
+                }
+            }
+            "ddl_policy" => {
+                let Some(obj) = val.as_object() else {
+                    return Err(ApiError::unprocessable("ddl_policy 决议值必须为对象"));
+                };
+                for (k, v) in obj {
+                    if !DDL_ACTION_FIELDS.contains(&k.as_str()) {
+                        return Err(ApiError::unprocessable(format!(
+                            "ddl_policy 包含未知字段: {}",
+                            k
+                        )));
+                    }
+                    let s = v
+                        .as_str()
+                        .map(|x| x.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if k == "error_policy" {
+                        if !matches!(
+                            s.as_str(),
+                            "all_error"
+                                | "ignore_if_consistent"
+                                | "ignore_if_compatible"
+                                | "ignore_all"
+                        ) {
+                            return Err(ApiError::unprocessable(format!(
+                                "ddl_policy.error_policy 值无效: {}",
+                                v
+                            )));
+                        }
+                    } else if !matches!(s.as_str(), "auto_apply" | "ignore" | "error_stop") {
+                        return Err(ApiError::unprocessable(format!(
+                            "ddl_policy.{} 值无效: {}（允许 auto_apply / ignore / error_stop）",
+                            k, v
+                        )));
+                    }
+                }
+            }
+            "system_metadata" if !val.is_object() => {
+                return Err(ApiError::unprocessable("system_metadata 决议值必须为对象"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn build_realtime_merge_plan(
     tasks: &[MergeTaskInput],
     src_ds: &MergeDataSourceInfo,
     tgt_ds: &MergeDataSourceInfo,
     opts: &MergePlanOptions,
 ) -> ApiResult<Value> {
+    validate_merge_resolutions(&opts.resolutions)?;
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -810,6 +940,12 @@ pub(crate) fn build_realtime_merge_plan(
                 "sync_ghost_temp_tables" | "reconcile_enabled" => {
                     json!(raw_chosen.as_bool().unwrap_or(false))
                 }
+                "write_mode" | "consistency" | "case_strategy" | "write_error_policy" => {
+                    json!(raw_chosen
+                        .as_str()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default())
+                }
                 _ => json!(raw_chosen.as_str().map(str::trim).unwrap_or("")),
             };
             resolved_settings.insert(field, selected_val.clone());
@@ -921,14 +1057,11 @@ pub(crate) fn build_realtime_merge_plan(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "keep_source".to_string());
 
-            let top_level_field_mappings: Vec<Value> = if task.task_type == "single_table" {
-                tgt.and_then(|t| t.get("field_mappings"))
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let top_level_field_mappings: Vec<Value> = tgt
+                .and_then(|t| t.get("field_mappings"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
 
             let mut task_ov_map: HashMap<(String, String), Value> = HashMap::new();
             if let Some(ovs) = tgt
@@ -1051,8 +1184,8 @@ pub(crate) fn build_realtime_merge_plan(
                     &eff_case,
                 );
                 let mut merged_ov = orig_ov.cloned();
-                let needs_db_ov = !orig_tdb.eq_ignore_ascii_case(&def_tdb);
-                let needs_tbl_ov = !orig_ttbl.eq_ignore_ascii_case(&def_ttbl);
+                let needs_db_ov = orig_tdb != def_tdb;
+                let needs_tbl_ov = orig_ttbl != def_ttbl;
                 let needs_lift_mappings = !top_level_field_mappings.is_empty()
                     && merged_ov
                         .as_ref()
@@ -1199,6 +1332,7 @@ pub(crate) fn build_realtime_merge_plan(
     } else {
         // selected_databases (regex rules)
         let mut seen_rule_keys: HashSet<(String, String, String)> = HashSet::new();
+        let mut seen_db_exclude: HashMap<String, (String, String)> = HashMap::new();
         for task in &ordered_tasks {
             let src = task.config.get("source");
             let tgt = task.config.get("target");
@@ -1266,11 +1400,23 @@ pub(crate) fn build_realtime_merge_plan(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .unwrap_or("");
-                    let rk = (
-                        db_pat.to_ascii_lowercase(),
-                        tbl_re.to_string(),
-                        ex_re.to_string(),
-                    );
+                    let db_key = db_pat.to_ascii_lowercase();
+                    if let Some((prev_ex, prev_task)) = seen_db_exclude.get(&db_key) {
+                        if prev_ex != ex_re {
+                            warnings.push(format!(
+                                "库规则 `{}` 在「{}」与「{}」中存在不同的排除表正则（`{}` vs `{}`）；多条规则按并集匹配，请合并后复核排除范围",
+                                db_pat,
+                                prev_task,
+                                task.name,
+                                if prev_ex.is_empty() { "(无)" } else { prev_ex.as_str() },
+                                if ex_re.is_empty() { "(无)" } else { ex_re }
+                            ));
+                        }
+                    } else {
+                        seen_db_exclude
+                            .insert(db_key.clone(), (ex_re.to_string(), task.name.clone()));
+                    }
+                    let rk = (db_key, tbl_re.to_string(), ex_re.to_string());
                     if !seen_rule_keys.insert(rk) {
                         continue;
                     }
@@ -1508,6 +1654,79 @@ pub(crate) fn build_realtime_merge_plan(
         .collect();
 
     let base_rec = base_task.config.get("reconcile");
+    let mut merged_reconcile_overrides: Vec<Value> = Vec::new();
+    let mut seen_rec_ov_keys: HashSet<(String, String)> = HashSet::new();
+    for task in &ordered_tasks {
+        if let Some(ovs) = task
+            .config
+            .get("reconcile")
+            .and_then(|r| r.get("table_overrides"))
+            .and_then(|v| v.as_array())
+        {
+            for ov in ovs {
+                let sdb = ov
+                    .get("source_db")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let stbl = ov
+                    .get("source_table")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if sdb.is_empty() || stbl.is_empty() {
+                    continue;
+                }
+                let rk = (sdb.to_ascii_lowercase(), stbl.to_ascii_lowercase());
+                if seen_rec_ov_keys.insert(rk) {
+                    merged_reconcile_overrides.push(ov.clone());
+                }
+            }
+        }
+    }
+    let mut reconcile_obj = Map::new();
+    reconcile_obj.insert("enabled".to_string(), resolved_settings["reconcile_enabled"].clone());
+    reconcile_obj.insert(
+        "mode".to_string(),
+        json!(base_rec
+            .and_then(|r| r.get("mode"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("row_count")),
+    );
+    if let Some(v) = base_rec.and_then(|r| r.get("schedule_cron")).filter(|v| !v.is_null()) {
+        reconcile_obj.insert("schedule_cron".to_string(), v.clone());
+    }
+    if let Some(v) = base_rec
+        .and_then(|r| r.get("schedule_interval_mins"))
+        .filter(|v| !v.is_null())
+    {
+        reconcile_obj.insert("schedule_interval_mins".to_string(), v.clone());
+    }
+    if let Some(v) = base_rec.and_then(|r| r.get("source_filter")).filter(|v| !v.is_null()) {
+        reconcile_obj.insert("source_filter".to_string(), v.clone());
+    }
+    if let Some(v) = base_rec.and_then(|r| r.get("target_filter")).filter(|v| !v.is_null()) {
+        reconcile_obj.insert("target_filter".to_string(), v.clone());
+    }
+    reconcile_obj.insert(
+        "lag_tolerance_secs".to_string(),
+        json!(base_rec
+            .and_then(|r| r.get("lag_tolerance_secs"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(120)),
+    );
+    reconcile_obj.insert(
+        "max_concurrency".to_string(),
+        json!(base_rec
+            .and_then(|r| r.get("max_concurrency"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2)),
+    );
+    reconcile_obj.insert(
+        "table_overrides".to_string(),
+        Value::Array(merged_reconcile_overrides),
+    );
+
     let mut merged_config = json!({
         "task_type": "whole_db",
         "source": {
@@ -1540,13 +1759,7 @@ pub(crate) fn build_realtime_merge_plan(
             "field_mappings": [],
             "advanced_params": merged_tgt_adv,
         },
-        "reconcile": {
-            "enabled": resolved_settings["reconcile_enabled"],
-            "mode": base_rec.and_then(|r| r.get("mode")).and_then(|v| v.as_str()).unwrap_or("row_count"),
-            "lag_tolerance_secs": base_rec.and_then(|r| r.get("lag_tolerance_secs")).and_then(|v| v.as_i64()).unwrap_or(120),
-            "max_concurrency": base_rec.and_then(|r| r.get("max_concurrency")).and_then(|v| v.as_i64()).unwrap_or(2),
-            "table_overrides": [],
-        },
+        "reconcile": Value::Object(reconcile_obj),
         "runtime": {
             "resource_alloc_mode": "by_phase",
             "snapshot_resource": {
@@ -1580,8 +1793,7 @@ pub(crate) fn build_realtime_merge_plan(
     }
 
     // Safety guard: Doris 2PC (exactly_once) vs group_commit mutual exclusion
-    let cfg_str = serde_json::to_string(&merged_config).unwrap_or_default();
-    if cfg_str.contains("\"exactly_once\"") && cfg_str.contains("group_commit") {
+    if has_doris_2pc_group_commit_conflict(&merged_config) {
         errors.push("Doris 2PC (exactly_once) 与 group_commit 不可同时启用".to_string());
     }
 
@@ -1665,6 +1877,7 @@ fn row_to_merge_task(r: &DbRow) -> ApiResult<MergeTaskInput> {
 
 async fn load_merge_inputs(
     state: &AppState,
+    user: &AuthUser,
     pid: i64,
     task_ids: &[i64],
     resource_group_id: Option<i64>,
@@ -1698,6 +1911,7 @@ async fn load_merge_inputs(
             )
             .await?
         {
+            require_resource_perm(&state.db, user, pid, "task", tid, "read", "task:read").await?;
             ordered.push(row_to_merge_task(&row)?);
         } else {
             missing.push(tid);
@@ -1734,6 +1948,26 @@ async fn load_merge_inputs(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("原任务关联的目标数据源不存在"))?;
+    require_resource_perm(
+        &state.db,
+        user,
+        pid,
+        "datasource",
+        ordered[0].source_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        user,
+        pid,
+        "datasource",
+        ordered[0].target_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
 
     if let Some(rg_id) = resource_group_id {
         let exists = state
@@ -1780,7 +2014,7 @@ async fn preview_merge_realtime_tasks(
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "task:read").await?;
     let (tasks, src_ds, tgt_ds) =
-        load_merge_inputs(&state, pid, &body.task_ids, body.resource_group_id).await?;
+        load_merge_inputs(&state, &user, pid, &body.task_ids, body.resource_group_id).await?;
     let opts = MergePlanOptions {
         base_task_id: body.base_task_id,
         new_name: body.name,
@@ -1808,7 +2042,7 @@ async fn merge_realtime_tasks(
     }
 
     let (tasks, src_ds, tgt_ds) =
-        load_merge_inputs(&state, pid, &body.task_ids, body.resource_group_id).await?;
+        load_merge_inputs(&state, &user, pid, &body.task_ids, body.resource_group_id).await?;
     let opts = MergePlanOptions {
         base_task_id: body.base_task_id,
         new_name: Some(trimmed_name.to_string()),
@@ -2126,5 +2360,129 @@ mod tests {
             .insert("filtered_ops".to_string(), json!(["delete"]));
         let plan = build_realtime_merge_plan(&[t_tbl, t_tbl2], &src, &tgt, &opts).unwrap();
         assert_eq!(plan["merged_config"]["source"]["filtered_ops"], json!(["delete"]));
+    }
+
+    #[test]
+    fn srv24_validates_resolutions_preserves_reconcile_case_ov_mappings_and_group_commit() {
+        let src = mk_ds(10, "MySQL-A", "mysql");
+        let tgt = mk_ds(20, "Doris-A", "doris");
+
+        let t1 = mk_task(
+            1,
+            "Task1",
+            json!({
+                "source": {
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [{"database": "app", "table": "Orders"}],
+                    "consistency": "exactly_once"
+                },
+                "target": {
+                    "case_strategy": "lower",
+                    "field_mappings": [{"source_column": "a", "target_column": "b"}],
+                    "advanced_params": {"group_commit": "off_mode"}
+                },
+                "reconcile": {
+                    "enabled": true,
+                    "mode": "checksum",
+                    "schedule_cron": "0 0 3 * * ? *",
+                    "schedule_interval_mins": 60,
+                    "source_filter": "deleted = 0",
+                    "target_filter": "deleted = 0",
+                    "table_overrides": [{"source_db": "app", "source_table": "Orders", "mode": "row_count"}]
+                }
+            }),
+        );
+        let t2 = mk_task(
+            2,
+            "Task2",
+            json!({
+                "source": {
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [{"database": "app", "table": "Users"}],
+                    "consistency": "exactly_once"
+                },
+                "target": {
+                    "case_strategy": "keep_source",
+                    "field_mappings": [{"source_column": "x", "target_column": "y"}]
+                },
+                "reconcile": {
+                    "enabled": true,
+                    "table_overrides": [{"source_db": "app", "source_table": "Users", "mode": "checksum"}]
+                }
+            }),
+        );
+
+        // 1. Invalid resolution enum must fail with error
+        let mut bad_opts = default_opts();
+        bad_opts
+            .resolutions
+            .insert("write_mode".into(), json!("invalid_mode"));
+        assert!(build_realtime_merge_plan(&[t1.clone(), t2.clone()], &src, &tgt, &bad_opts).is_err());
+
+        let mut bad_ddl = default_opts();
+        bad_ddl
+            .resolutions
+            .insert("ddl_policy".into(), json!({ "add_column": "drop_all" }));
+        assert!(build_realtime_merge_plan(&[t1.clone(), t2.clone()], &src, &tgt, &bad_ddl).is_err());
+
+        // 2. Valid merge: case-sensitive target override, top-level field_mappings lifted for whole_db,
+        // reconcile fields preserved & overrides merged, group_commit="off_mode" allowed with exactly_once
+        let mut ok_opts = default_opts();
+        ok_opts
+            .resolutions
+            .insert("case_strategy".into(), json!("lower"));
+        let plan = build_realtime_merge_plan(&[t1, t2], &src, &tgt, &ok_opts).unwrap();
+        assert_eq!(plan["can_merge"], true, "off_mode must not false-positive: {:?}", plan["errors"]);
+
+        let rec = &plan["merged_config"]["reconcile"];
+        assert_eq!(rec["schedule_cron"], "0 0 3 * * ? *");
+        assert_eq!(rec["schedule_interval_mins"], 60);
+        assert_eq!(rec["source_filter"], "deleted = 0");
+        assert_eq!(rec["target_filter"], "deleted = 0");
+        assert_eq!(rec["table_overrides"].as_array().unwrap().len(), 2);
+
+        let ovs = plan["merged_config"]["target"]["table_overrides"]
+            .as_array()
+            .unwrap();
+        let users_ov = ovs.iter().find(|o| o["source_table"] == "Users").unwrap();
+        // Original task 2 used keep_source -> "Users", merged uses lower -> "users": exact `!=` must emit override!
+        assert_eq!(users_ov["target_table"], "Users");
+        assert_eq!(users_ov["field_mappings"][0]["target_column"], "y");
+        let orders_ov = ovs.iter().find(|o| o["source_table"] == "Orders").unwrap();
+        assert_eq!(orders_ov["field_mappings"][0]["target_column"], "b");
+
+        // 3. Merging database_rules with same db_pat and different exclude_table_regex emits warning
+        let r1 = mk_task(
+            3,
+            "Rule1",
+            json!({
+                "source": {
+                    "scope_mode": "selected_databases",
+                    "database_rules": [{"database": "shop", "table_regex": ".*", "exclude_table_regex": "^tmp_"}]
+                },
+                "target": {}
+            }),
+        );
+        let r2 = mk_task(
+            4,
+            "Rule2",
+            json!({
+                "source": {
+                    "scope_mode": "selected_databases",
+                    "database_rules": [{"database": "shop", "table_regex": ".*", "exclude_table_regex": "^bak_"}]
+                },
+                "target": {}
+            }),
+        );
+        let rplan = build_realtime_merge_plan(&[r1, r2], &src, &tgt, &default_opts()).unwrap();
+        assert!(
+            rplan["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("排除表正则")),
+            "expected warning for differing exclude_table_regex, got {:?}",
+            rplan["warnings"]
+        );
     }
 }

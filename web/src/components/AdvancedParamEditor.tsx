@@ -189,6 +189,17 @@ export function AdvancedParamEditor({
     return filteredCatalog[0];
   }, [filteredCatalog, focusedKey]);
 
+  const syncTextDraftIfNeeded = (nextRows: AdvParamRow[]) => {
+    if (mode === "text") {
+      setTextDraft(
+        nextRows
+          .filter((r) => r.key.trim())
+          .map((r) => `${r.key.trim()}=${r.value}`)
+          .join("\n"),
+      );
+    }
+  };
+
   const upsertRows = (
     pairs: Array<{ scope: "source" | "target" | "runtime"; key: string; value: string; onlyIfMissing?: boolean }>,
   ) => {
@@ -203,6 +214,7 @@ export function AdvancedParamEditor({
       }
     }
     onChange(next);
+    syncTextDraftIfNeeded(next);
   };
 
   const handleAddDoc = (doc: AdvancedParamDocItem) => {
@@ -228,7 +240,9 @@ export function AdvancedParamEditor({
 
   const handleRemoveDoc = (doc: AdvancedParamDocItem) => {
     const rm = new Set([doc.key.toLowerCase(), ...(doc.wedata_aliases || []).map((a) => a.toLowerCase())]);
-    onChange(rows.filter((r) => !rm.has(r.key.trim().toLowerCase())));
+    const next = rows.filter((r) => !rm.has(r.key.trim().toLowerCase()));
+    onChange(next);
+    syncTextDraftIfNeeded(next);
   };
 
   const switchMode = (nextMode: "form" | "text") => {

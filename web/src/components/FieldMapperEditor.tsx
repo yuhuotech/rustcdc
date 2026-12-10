@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   App as AntdApp,
@@ -322,6 +322,11 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
   const [srcCols, setSrcCols] = useState<SchemaColumnMeta[]>([]);
   const [tgtCols, setTgtCols] = useState<SchemaColumnMeta[]>([]);
   const [loadingSchema, setLoadingSchema] = useState(false);
+
+  useEffect(() => {
+    setSrcCols([]);
+    setTgtCols([]);
+  }, [projectId, sourceDsId, sourceDb, sourceTable, targetDsId, targetDb, targetTable]);
   const [searchKw, setSearchKw] = useState("");
 
   // Paste JSON sample modal

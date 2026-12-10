@@ -839,3 +839,96 @@ fn datax_pad_replace_range_overflow_empty_as_null_and_mandatory_encoding_work() 
     let rf_reject = RowFilterExpr::parse("is_deleted = 1").unwrap();
     assert!(!eval_offline_row_filter(&rf_reject, &raw, &mapped));
 }
+
+#[test]
+fn eng_16_blank_processing_time_column_falls_back_to_default() {
+    let row = RowRecord {
+        columns: vec!["id".into()],
+        values: vec![CellValue::Int(1)],
+    };
+    let sys_meta = SystemMetadataConfig {
+        enabled: true,
+        include_processing_time: true,
+        processing_time_column: "   ".into(),
+        ..Default::default()
+    };
+    let out = prepare_realtime_target_row_with_ds(
+        &row,
+        None,
+        "app",
+        "orders",
+        DmlOp::Insert,
+        1_700_000_000_000,
+        CaseStrategy::KeepSource,
+        &[],
+        None,
+        NotNullEnforcer::Default,
+        &sys_meta,
+        "Asia/Shanghai",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        out.columns
+            .iter()
+            .any(|c| c == "processing_time_wedata_di"),
+        "blank processing_time_column must fall back to processing_time_wedata_di, got {:?}",
+        out.columns
+    );
+}
+
+#[test]
+fn eng_18_row_filter_rejects_nonfinite_and_nonnumeric_vs_num_and_compares_iso_chronologically() {
+    let num_row = RowRecord {
+        columns: vec!["amount".into()],
+        values: vec![CellValue::Int(10)],
+    };
+    // "inf", "infinity", "nan", and non-numeric strings must NOT satisfy numeric comparisons
+    for expr in [
+        "amount < 'inf'",
+        "amount < 'infinity'",
+        "amount != 'nan'",
+        "amount < 'abc'",
+        "amount > '2a'",
+    ] {
+        let rf = RowFilterExpr::parse(expr).unwrap();
+        assert_eq!(
+            rf.eval(&num_row),
+            Some(false),
+            "expr `{}` must evaluate false against numeric cell 10",
+            expr
+        );
+    }
+    assert_eq!(
+        RowFilterExpr::parse("amount > '9'").unwrap().eval(&num_row),
+        Some(true)
+    );
+
+    // Chronological ISO temporal comparison across formats and timezone offsets
+    let ts_row = RowRecord {
+        columns: vec!["created_at".into()],
+        values: vec![CellValue::String("2026-12-09 10:00:00.000".into())],
+    };
+    assert_eq!(
+        RowFilterExpr::parse("created_at = '2026-12-09T10:00:00'")
+            .unwrap()
+            .eval(&ts_row),
+        Some(true)
+    );
+    assert_eq!(
+        RowFilterExpr::parse("created_at > '2026-12-09'")
+            .unwrap()
+            .eval(&ts_row),
+        Some(true)
+    );
+    let tz_row = RowRecord {
+        columns: vec!["created_at".into()],
+        values: vec![CellValue::String("2026-12-09T10:00:00+08:00".into())],
+    };
+    assert_eq!(
+        RowFilterExpr::parse("created_at = '2026-12-09T02:00:00Z'")
+            .unwrap()
+            .eval(&tz_row),
+        Some(true)
+    );
+}

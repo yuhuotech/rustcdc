@@ -11,6 +11,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::info;
@@ -146,16 +147,200 @@ fn parse_stream_columns(ds: &DataSourceSpec) -> Result<Vec<StreamColumnSpec>> {
     Ok(specs)
 }
 
-fn logical_sql_type(col_type: &str) -> &'static str {
-    match col_type.trim().to_ascii_lowercase().as_str() {
-        "seq" | "int" | "bigint" | "long" => "bigint",
-        "float" | "double" => "double",
-        "decimal" | "numeric" => "decimal(18,4)",
-        "bool" | "boolean" => "boolean",
-        "timestamp" | "datetime" => "datetime",
-        "date" => "date",
-        "bytes" | "binary" => "binary",
-        _ => "varchar(255)",
+const MAX_PRINT_SAMPLE_ROWS: u64 = 10_000;
+
+fn parse_optional_u64(
+    extra: &BTreeMap<String, serde_json::Value>,
+    key: &str,
+    default: u64,
+) -> Result<u64> {
+    let Some(val) = extra.get(key) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    if let Some(n) = val.as_u64() {
+        return Ok(n);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(default);
+        }
+        return trimmed
+            .parse::<u64>()
+            .map_err(|e| anyhow!("invalid stream `{}` value '{}': {}", key, s, e));
+    }
+    Err(anyhow!(
+        "invalid stream `{}` value {}: expected non-negative integer",
+        key,
+        val
+    ))
+}
+
+fn effective_decimal_scale(spec: &StreamColumnSpec) -> usize {
+    spec.scale.unwrap_or(2).min(8)
+}
+
+fn effective_string_len(spec: &StreamColumnSpec) -> usize {
+    spec.length.unwrap_or(12).clamp(1, 4096)
+}
+
+fn effective_float_range(spec: &StreamColumnSpec) -> (f64, f64) {
+    let lo = spec
+        .min
+        .unwrap_or_else(|| spec.max.map(|m| m.min(0.0)).unwrap_or(0.0));
+    let hi = spec.max.unwrap_or_else(|| lo.max(10_000.0));
+    (lo, hi)
+}
+
+fn is_supported_col_type(col_type: &str) -> bool {
+    matches!(
+        col_type.trim().to_ascii_lowercase().as_str(),
+        "seq"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "long"
+            | "float"
+            | "double"
+            | "decimal"
+            | "numeric"
+            | "bool"
+            | "boolean"
+            | "uuid"
+            | "date"
+            | "timestamp"
+            | "datetime"
+            | "bytes"
+            | "binary"
+            | "enum"
+            | "const"
+            | "constant"
+            | "string"
+            | "varchar"
+            | "text"
+            | "char"
+    )
+}
+
+fn validate_stream_columns(specs: &[StreamColumnSpec]) -> Result<()> {
+    let mut seen_names = HashSet::with_capacity(specs.len());
+    for spec in specs {
+        let trimmed_name = spec.name.trim();
+        if trimmed_name.is_empty() {
+            return Err(anyhow!("stream column name must not be empty"));
+        }
+        let lower_name = trimmed_name.to_ascii_lowercase();
+        if !seen_names.insert(lower_name) {
+            return Err(anyhow!(
+                "duplicate stream column name '{}' (case-insensitive)",
+                spec.name
+            ));
+        }
+        if !is_supported_col_type(&spec.col_type) {
+            return Err(anyhow!(
+                "unsupported stream column type '{}' for column '{}'",
+                spec.col_type,
+                spec.name
+            ));
+        }
+        if let Some(mn) = spec.min {
+            if !mn.is_finite() {
+                return Err(anyhow!(
+                    "stream column '{}' has non-finite min value",
+                    spec.name
+                ));
+            }
+        }
+        if let Some(mx) = spec.max {
+            if !mx.is_finite() {
+                return Err(anyhow!(
+                    "stream column '{}' has non-finite max value",
+                    spec.name
+                ));
+            }
+        }
+        if let (Some(mn), Some(mx)) = (spec.min, spec.max) {
+            if mn > mx {
+                return Err(anyhow!(
+                    "stream column '{}' has min ({}) > max ({})",
+                    spec.name,
+                    mn,
+                    mx
+                ));
+            }
+            if !(mx - mn).is_finite() {
+                return Err(anyhow!(
+                    "stream column '{}' has overflowed range (max - min is not finite)",
+                    spec.name
+                ));
+            }
+        }
+        let ty = spec.col_type.trim().to_ascii_lowercase();
+        if matches!(ty.as_str(), "float" | "double" | "decimal" | "numeric") {
+            let (lo, hi) = effective_float_range(spec);
+            if !lo.is_finite() || !hi.is_finite() || lo > hi || !(hi - lo).is_finite() {
+                return Err(anyhow!(
+                    "stream column '{}' has invalid float/decimal range [{}..={}]",
+                    spec.name,
+                    lo,
+                    hi
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn logical_sql_type(spec: &StreamColumnSpec) -> String {
+    match spec.col_type.trim().to_ascii_lowercase().as_str() {
+        "seq" | "int" | "integer" | "bigint" | "long" => "bigint".to_string(),
+        "float" | "double" => "double".to_string(),
+        "decimal" | "numeric" => {
+            let scale = effective_decimal_scale(spec);
+            let precision = 18usize.max(scale + 10);
+            format!("decimal({},{})", precision, scale)
+        }
+        "bool" | "boolean" => "boolean".to_string(),
+        "timestamp" | "datetime" => "datetime".to_string(),
+        "date" => "date".to_string(),
+        "bytes" | "binary" => "binary".to_string(),
+        "enum" => {
+            let max_len = spec
+                .values
+                .as_ref()
+                .and_then(|vals| vals.iter().map(|s| s.len()).max())
+                .unwrap_or(1);
+            if max_len > 1024 {
+                "text".to_string()
+            } else {
+                format!("varchar({})", max_len.max(255))
+            }
+        }
+        "const" | "constant" => {
+            let len = spec
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .map(str::len)
+                .unwrap_or(0);
+            if len > 1024 {
+                "text".to_string()
+            } else {
+                format!("varchar({})", len.max(255))
+            }
+        }
+        "uuid" => "varchar(255)".to_string(),
+        _ => {
+            let len = effective_string_len(spec);
+            if len > 1024 {
+                "text".to_string()
+            } else {
+                format!("varchar({})", len.max(255))
+            }
+        }
     }
 }
 
@@ -165,24 +350,34 @@ fn generate_cell(spec: &StreamColumnSpec, row_idx: u64, rng: &mut StdRng) -> Cel
             let start = spec.min.map(|m| m as i64).unwrap_or(1);
             CellValue::Int(start.saturating_add(row_idx as i64))
         }
-        "int" | "bigint" | "long" => {
-            let lo = spec.min.map(|v| v as i64).unwrap_or(0);
-            let hi = spec.max.map(|v| v as i64).unwrap_or(1_000_000).max(lo);
-            CellValue::Int(rng.gen_range(lo..=hi))
+        "int" | "integer" | "bigint" | "long" => {
+            let lo = spec
+                .min
+                .map(|v| v as i64)
+                .unwrap_or_else(|| spec.max.map(|v| (v as i64).min(0)).unwrap_or(0));
+            let hi = spec
+                .max
+                .map(|v| v as i64)
+                .unwrap_or_else(|| lo.max(1_000_000))
+                .max(lo);
+            CellValue::Int(if hi > lo { rng.gen_range(lo..=hi) } else { lo })
         }
         "float" | "double" => {
-            let lo = spec.min.unwrap_or(0.0);
-            let hi = spec.max.unwrap_or(10_000.0).max(lo);
+            let (lo, hi) = effective_float_range(spec);
             let raw = if hi > lo { rng.gen_range(lo..=hi) } else { lo };
             let scale = spec.scale.unwrap_or(4).min(8) as i32;
             let factor = 10_f64.powi(scale);
-            CellValue::Float((raw * factor).round() / factor)
+            let scaled = raw * factor;
+            CellValue::Float(if scaled.is_finite() {
+                scaled.round() / factor
+            } else {
+                raw
+            })
         }
         "decimal" | "numeric" => {
-            let lo = spec.min.unwrap_or(0.0);
-            let hi = spec.max.unwrap_or(10_000.0).max(lo);
+            let (lo, hi) = effective_float_range(spec);
             let raw = if hi > lo { rng.gen_range(lo..=hi) } else { lo };
-            let scale = spec.scale.unwrap_or(2).min(8);
+            let scale = effective_decimal_scale(spec);
             CellValue::Decimal(format!("{:.prec$}", raw, prec = scale))
         }
         "bool" | "boolean" => CellValue::Bool(rng.gen_bool(0.5)),
@@ -223,7 +418,7 @@ fn generate_cell(spec: &StreamColumnSpec, row_idx: u64, rng: &mut StdRng) -> Cel
         },
         _ => {
             const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-            let len = spec.length.unwrap_or(12).clamp(1, 4096);
+            let len = effective_string_len(spec);
             let mut s = String::with_capacity(len);
             for _ in 0..len {
                 let idx = rng.gen_range(0..ALPHABET.len());
@@ -247,22 +442,12 @@ pub struct StreamConnector {
 
 impl StreamConnector {
     pub fn new(ds: &DataSourceSpec, _adv: &EffectiveAdvancedParams) -> Result<Self> {
-        let row_count = ds
-            .extra_config
-            .get("row_count")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-            .unwrap_or(1_000);
-        let seed = ds
-            .extra_config
-            .get("seed")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-            .unwrap_or(42);
-        let print_sample_rows = ds
-            .extra_config
-            .get("print_sample_rows")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-            .unwrap_or(10);
+        let row_count = parse_optional_u64(&ds.extra_config, "row_count", 1_000)?;
+        let seed = parse_optional_u64(&ds.extra_config, "seed", 42)?;
+        let print_sample_rows = parse_optional_u64(&ds.extra_config, "print_sample_rows", 10)?
+            .min(MAX_PRINT_SAMPLE_ROWS);
         let columns = parse_stream_columns(ds)?;
+        validate_stream_columns(&columns)?;
 
         Ok(Self {
             row_count,
@@ -307,7 +492,7 @@ impl CatalogClient for StreamConnector {
             .columns
             .iter()
             .map(|c| {
-                let raw_ty = logical_sql_type(&c.col_type);
+                let raw_ty = logical_sql_type(c);
                 let mut col = ColumnSchema::from_raw_type(&c.name, raw_ty);
                 if c.col_type.eq_ignore_ascii_case("seq") && pks.is_empty() {
                     col.is_primary_key = true;
@@ -391,19 +576,26 @@ impl BatchSource for StreamConnector {
         let active_specs: Vec<&StreamColumnSpec> = if columns.is_empty() {
             self.columns.iter().collect()
         } else {
-            let filtered: Vec<&StreamColumnSpec> = columns
-                .iter()
-                .filter_map(|name| {
-                    self.columns
-                        .iter()
-                        .find(|c| c.name.eq_ignore_ascii_case(name))
-                })
-                .collect();
-            if filtered.is_empty() {
-                self.columns.iter().collect()
-            } else {
-                filtered
+            let mut selected = Vec::with_capacity(columns.len());
+            let mut unknown = Vec::new();
+            for name in columns {
+                if let Some(col) = self
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    selected.push(col);
+                } else {
+                    unknown.push(name.as_str());
+                }
             }
+            if !unknown.is_empty() {
+                return Err(anyhow!(
+                    "unknown stream column(s) requested in read_split: {}",
+                    unknown.join(", ")
+                ));
+            }
+            selected
         };
         let col_names: Vec<String> = active_specs.iter().map(|c| c.name.clone()).collect();
         let mut rng = StdRng::seed_from_u64(spec.seed);
@@ -424,6 +616,9 @@ impl BatchSource for StreamConnector {
             if buf.len() >= bsize {
                 let batch = std::mem::take(&mut buf);
                 on_batch(batch).await?;
+            }
+            if total.is_multiple_of(1024) {
+                tokio::task::yield_now().await;
             }
         }
         if !buf.is_empty() {
@@ -463,7 +658,9 @@ impl BatchSink for StreamConnector {
                     _ => 12,
                 })
                 .sum::<u64>();
-            if self.print_sample_rows > 0 {
+            if self.print_sample_rows > 0
+                && self.printed_rows.load(Ordering::Relaxed) < self.print_sample_rows
+            {
                 let prev = self.printed_rows.fetch_add(1, Ordering::Relaxed);
                 if prev < self.print_sample_rows {
                     info!(
@@ -612,5 +809,153 @@ mod tests {
         assert_eq!(out.written_rows, 250);
         assert_eq!(conn.received_row_count(), 250);
         assert_eq!(conn.sampled_records().len(), 3);
+    }
+
+    fn make_stream_ds(extra: BTreeMap<String, serde_json::Value>) -> DataSourceSpec {
+        DataSourceSpec {
+            id: 1,
+            name: "stream_test".into(),
+            engine_type: EngineType::Stream,
+            protocol: Some("memory".into()),
+            host: "localhost".into(),
+            port: 0,
+            http_port: None,
+            database: "stream".into(),
+            username: String::new(),
+            password: String::new(),
+            verify_ssl: false,
+            extra_config: extra,
+        }
+    }
+
+    #[test]
+    fn str1_rejects_invalid_and_overflowing_min_max_ranges() {
+        // min > max
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "columns".into(),
+            serde_json::json!([{"name": "f", "type": "float", "min": 100.0, "max": 10.0}]),
+        );
+        assert!(StreamConnector::new(&make_stream_ds(extra), &EffectiveAdvancedParams::default()).is_err());
+
+        // (max - min) overflows to infinity
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "columns".into(),
+            serde_json::json!([{"name": "f", "type": "float", "min": -1e308, "max": 1e308}]),
+        );
+        assert!(StreamConnector::new(&make_stream_ds(extra), &EffectiveAdvancedParams::default()).is_err());
+
+        // direct validation rejects NaN / infinity
+        let nan_spec = StreamColumnSpec {
+            name: "x".into(),
+            col_type: "float".into(),
+            min: Some(f64::NAN),
+            max: Some(10.0),
+            length: None,
+            scale: None,
+            value: None,
+            values: None,
+        };
+        assert!(validate_stream_columns(&[nan_spec]).is_err());
+
+        let inf_spec = StreamColumnSpec {
+            name: "x".into(),
+            col_type: "decimal".into(),
+            min: Some(0.0),
+            max: Some(f64::INFINITY),
+            length: None,
+            scale: None,
+            value: None,
+            values: None,
+        };
+        assert!(validate_stream_columns(&[inf_spec]).is_err());
+    }
+
+    #[tokio::test]
+    async fn str2_logical_sql_type_matches_length_and_scale() {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "columns".into(),
+            serde_json::json!([
+                {"name": "short_s", "type": "string", "length": 32},
+                {"name": "med_s", "type": "string", "length": 512},
+                {"name": "long_s", "type": "string", "length": 2048},
+                {"name": "dec_default", "type": "decimal"},
+                {"name": "dec_6", "type": "decimal", "scale": 6},
+                {"name": "int_alias", "type": "integer", "min": 1, "max": 10}
+            ]),
+        );
+        let conn =
+            StreamConnector::new(&make_stream_ds(extra), &EffectiveAdvancedParams::default())
+                .unwrap();
+        let schema = conn
+            .introspect_schema(&ResourceId::new("stream", "synthetic"))
+            .await
+            .unwrap();
+        assert_eq!(schema.column("short_s").unwrap().raw_column_type, "varchar(255)");
+        assert_eq!(schema.column("med_s").unwrap().raw_column_type, "varchar(512)");
+        assert_eq!(schema.column("long_s").unwrap().raw_column_type, "text");
+        assert_eq!(schema.column("dec_default").unwrap().raw_column_type, "decimal(18,2)");
+        assert_eq!(schema.column("dec_6").unwrap().raw_column_type, "decimal(18,6)");
+        assert_eq!(schema.column("int_alias").unwrap().raw_column_type, "bigint");
+    }
+
+    #[tokio::test]
+    async fn str3_validates_config_caps_samples_and_rejects_unknown_columns() {
+        // Invalid row_count / seed
+        let mut bad_rc = BTreeMap::new();
+        bad_rc.insert("row_count".into(), serde_json::json!("not_a_num"));
+        assert!(StreamConnector::new(&make_stream_ds(bad_rc), &EffectiveAdvancedParams::default()).is_err());
+
+        let mut bad_seed = BTreeMap::new();
+        bad_seed.insert("seed".into(), serde_json::json!(-5));
+        assert!(StreamConnector::new(&make_stream_ds(bad_seed), &EffectiveAdvancedParams::default()).is_err());
+
+        // Unknown col_type
+        let mut bad_type = BTreeMap::new();
+        bad_type.insert(
+            "columns".into(),
+            serde_json::json!([{"name": "a", "type": "bogus_type"}]),
+        );
+        assert!(StreamConnector::new(&make_stream_ds(bad_type), &EffectiveAdvancedParams::default()).is_err());
+
+        // Empty column name & duplicate column names
+        let mut empty_name = BTreeMap::new();
+        empty_name.insert(
+            "columns".into(),
+            serde_json::json!([{"name": "   ", "type": "string"}]),
+        );
+        assert!(StreamConnector::new(&make_stream_ds(empty_name), &EffectiveAdvancedParams::default()).is_err());
+
+        let mut dup_name = BTreeMap::new();
+        dup_name.insert(
+            "columns".into(),
+            serde_json::json!([
+                {"name": "Id", "type": "seq"},
+                {"name": "id", "type": "int"}
+            ]),
+        );
+        assert!(StreamConnector::new(&make_stream_ds(dup_name), &EffectiveAdvancedParams::default()).is_err());
+
+        // Cap print_sample_rows at MAX_PRINT_SAMPLE_ROWS and avoid excess fetch_add
+        let mut huge_samples = BTreeMap::new();
+        huge_samples.insert("print_sample_rows".into(), serde_json::json!(999_999));
+        let conn = StreamConnector::new(
+            &make_stream_ds(huge_samples),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+        assert_eq!(conn.print_sample_rows, MAX_PRINT_SAMPLE_ROWS);
+
+        // read_split must reject unknown requested columns
+        let res = ResourceId::new("stream", "synthetic");
+        let splits = conn.plan_splits(&res, None, None, 1).await.unwrap();
+        let mut cb: BatchCallback<'_> = Box::new(|_| Box::pin(async { Ok(()) }));
+        let err = conn
+            .read_split(&res, &["id".to_string(), "no_such_col".to_string()], &splits[0], 10, &mut cb)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no_such_col"));
     }
 }

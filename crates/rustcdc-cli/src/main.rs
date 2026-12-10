@@ -10,11 +10,13 @@ use rustcdc_agent::{manager, resolve_runtime_worker_threads, worker};
 use rustcdc_engine::ControlPlaneClient;
 use rustcdc_protocol::NodeMaintenanceRequest;
 use rustcdc_server::{
-    bootstrap::{load_persisted_config, DEFAULT_CONFIG_PATH},
+    bootstrap::{
+        load_persisted_config, save_persisted_config, PersistedConfig, DEFAULT_CONFIG_PATH,
+    },
     ensure_embedded_agent_credentials, init_app_state_with_meta, run_server_with_bootstrap,
     run_server_with_state, AppState, BootstrapOptions, OnInstalledHook, ServerConfig,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -71,8 +73,10 @@ enum Commands {
     },
     /// Safely re-encrypt all stored datasource/node/alert/SSO credentials under a new master key.
     RotateMasterKey {
-        #[arg(long, env = "RUSTCDC_DATABASE_URL", default_value = "sqlite://./rustcdc.db")]
-        db: String,
+        #[arg(long, env = "RUSTCDC_CONFIG_PATH", default_value = DEFAULT_CONFIG_PATH)]
+        config: PathBuf,
+        #[arg(long, env = "RUSTCDC_DATABASE_URL")]
+        db: Option<String>,
         #[arg(long, env = "RUSTCDC_OLD_MASTER_KEY")]
         old_key: String,
         #[arg(long, env = "RUSTCDC_NEW_MASTER_KEY")]
@@ -148,7 +152,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    rt.block_on(async move {
+    let exit_code: Result<i32> = rt.block_on(async move {
         match cli.command {
             Commands::Server {
                 listen,
@@ -162,6 +166,14 @@ fn main() -> Result<()> {
                 admin_pass,
                 metrics_token,
             } => {
+                // PROTO-17: Filter empty/whitespace env var overrides so e.g. RUSTCDC_MASTER_KEY=""
+                // never clobbers persisted secrets or config values.
+                let master_key = non_empty(master_key);
+                let public_url = non_empty(public_url);
+                let metrics_token = non_empty(metrics_token);
+                let admin_user = non_empty(admin_user);
+                let admin_pass = non_empty(admin_pass);
+
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 tokio::spawn(async move {
                     let _ = wait_shutdown().await;
@@ -171,13 +183,14 @@ fn main() -> Result<()> {
                 // Priority 1: explicit --db / RUSTCDC_DATABASE_URL
                 // Priority 2: existing persisted config file (--config / RUSTCDC_CONFIG_PATH) -> auto-migrates on upgrade
                 // Priority 3: first-boot visual installation wizard mode -> hot-switches live after completion
-                if let Some(explicit_db) = db.filter(|s| !s.trim().is_empty()) {
+                if let Some(explicit_db) = non_empty(db) {
                     let resolved_public_url =
-                        public_url.unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+                        public_url.unwrap_or_else(|| derive_default_public_url(&listen));
                     let resolved_wal = wal_dir.unwrap_or_else(|| PathBuf::from("./wal"));
-                    let resolved_key = master_key.unwrap_or_else(|| {
-                        "rustcdc-dev-master-key-change-me-in-production".to_string()
-                    });
+                    let resolved_key = resolve_explicit_db_master_key(
+                        master_key,
+                        env_flag_enabled("RUSTCDC_ALLOW_DEV_MASTER_KEY"),
+                    )?;
                     let cfg = ServerConfig {
                         listen_addr: listen.clone(),
                         database_url: explicit_db,
@@ -199,7 +212,8 @@ fn main() -> Result<()> {
                         )
                         .await?;
                     }
-                    return run_server_with_state(state, &listen, shutdown_rx).await;
+                    run_server_with_state(state, &listen, shutdown_rx).await?;
+                    return Ok(0);
                 }
 
                 if let Some(saved) = load_persisted_config(&config)? {
@@ -208,21 +222,18 @@ fn main() -> Result<()> {
                         config.display(),
                         saved.db_dialect
                     );
-                    let resolved_public_url = public_url.unwrap_or(saved.public_url);
-                    let resolved_wal = wal_dir.unwrap_or_else(|| PathBuf::from(saved.wal_dir));
-                    let resolved_key = master_key.unwrap_or(saved.master_key);
-                    let effective_embedded = embedded_agent || saved.embedded_agent;
-                    let effective_metrics_token = metrics_token.or(saved.metrics_token);
-                    let cfg = ServerConfig {
-                        listen_addr: listen.clone(),
-                        database_url: saved.database_url,
-                        master_key: resolved_key,
-                        public_api_url: resolved_public_url.clone(),
-                        wal_dir: resolved_wal.to_string_lossy().to_string(),
-                        bootstrap_admin_user: admin_user,
-                        bootstrap_admin_pass: admin_pass,
-                        metrics_token: effective_metrics_token,
-                    };
+                    let (cfg, resolved_wal, effective_embedded) = build_server_config_from_persisted(
+                        &listen,
+                        saved,
+                        master_key,
+                        public_url,
+                        wal_dir,
+                        embedded_agent,
+                        admin_user,
+                        admin_pass,
+                        metrics_token,
+                    );
+                    let resolved_public_url = cfg.public_api_url.clone();
                     let state =
                         init_app_state_with_meta(&cfg, Some(config), effective_embedded).await?;
                     if effective_embedded {
@@ -235,12 +246,13 @@ fn main() -> Result<()> {
                         )
                         .await?;
                     }
-                    return run_server_with_state(state, &listen, shutdown_rx).await;
+                    run_server_with_state(state, &listen, shutdown_rx).await?;
+                    return Ok(0);
                 }
 
                 // First launch detected: start visual installation wizard and hot-switch once complete
                 let default_public =
-                    public_url.unwrap_or_else(|| format!("http://{}", listen.replace("0.0.0.0", "127.0.0.1")));
+                    public_url.unwrap_or_else(|| derive_default_public_url(&listen));
                 let default_wal = wal_dir
                     .unwrap_or_else(|| PathBuf::from("./wal"))
                     .to_string_lossy()
@@ -276,10 +288,11 @@ fn main() -> Result<()> {
                     shutdown_rx,
                     Some(on_installed),
                 )
-                .await
+                .await?;
+                Ok(0)
             }
             Commands::Migrate { config, db } => {
-                let db_url = if let Some(explicit) = db.filter(|s| !s.trim().is_empty()) {
+                let db_url = if let Some(explicit) = non_empty(db) {
                     explicit
                 } else if let Some(saved) = load_persisted_config(&config)? {
                     saved.database_url
@@ -294,19 +307,42 @@ fn main() -> Result<()> {
                     report.newly_applied,
                     report.current_version.as_deref().unwrap_or("none")
                 );
-                Ok(())
+                Ok(0)
             }
             Commands::RotateMasterKey {
+                config,
                 db,
                 old_key,
                 new_key,
                 dry_run,
             } => {
-                let meta = rustcdc_server::db::MetaDb::connect(&db).await?;
+                let (db_url, persisted_to_update) = resolve_rotate_target(&config, db)?;
+                if persisted_to_update.is_some() && new_key.trim().len() < 16 {
+                    anyhow::bail!(
+                        "new_key 长度不足 16 字符，持久化配置 {} 拒绝保存弱主密钥",
+                        config.display()
+                    );
+                }
+                let meta = rustcdc_server::db::MetaDb::connect(&db_url).await?;
                 meta.run_migrations().await?;
-                let report =
-                    rustcdc_server::crypto::rotate_master_key_in_db(&meta, &old_key, &new_key, dry_run)
-                        .await?;
+                let report = rustcdc_server::crypto::rotate_master_key_in_db(
+                    &meta, &old_key, &new_key, dry_run,
+                )
+                .await?;
+                if !dry_run {
+                    if let Some(mut saved_cfg) = persisted_to_update {
+                        saved_cfg.master_key = new_key.clone();
+                        save_persisted_config(&config, &saved_cfg)?;
+                        println!(
+                            "OK: updated persisted master_key in {}",
+                            config.display()
+                        );
+                    } else {
+                        println!(
+                            "NOTICE: database secrets rotated; remember to update RUSTCDC_MASTER_KEY / --master-key in your deployment config before restarting rustcdc server."
+                        );
+                    }
+                }
                 println!(
                     "OK: master key rotation {} (data_sources={}, agent_nodes={}, alert_channels={}, sso_providers={})",
                     if dry_run { "dry-run passed" } else { "completed" },
@@ -315,9 +351,12 @@ fn main() -> Result<()> {
                     report.alert_channels_rotated,
                     report.sso_providers_rotated
                 );
-                Ok(())
+                Ok(0)
             }
-            Commands::Validate { file } => validate_task_file(&file),
+            Commands::Validate { file } => {
+                validate_task_file(&file)?;
+                Ok(0)
+            }
             Commands::Agent {
                 api_url,
                 node_key,
@@ -334,15 +373,10 @@ fn main() -> Result<()> {
                     wal_dir,
                     heartbeat_interval_secs: heartbeat_secs,
                 })
-                .await
+                .await?;
+                Ok(0)
             }
-            Commands::Worker => {
-                let code = worker::run_worker_from_stdin().await?;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-                Ok(())
-            }
+            Commands::Worker => worker::run_worker_from_stdin().await,
             Commands::Check {
                 api_url,
                 node_key,
@@ -356,7 +390,7 @@ fn main() -> Result<()> {
                     resp.server_time,
                     resp.lease_ttl_secs
                 );
-                Ok(())
+                Ok(0)
             }
             Commands::Maintenance {
                 api_url,
@@ -383,30 +417,171 @@ fn main() -> Result<()> {
                     resp.maintenance_until.as_deref().unwrap_or("-"),
                     resp.active_workers.unwrap_or(0)
                 );
-                Ok(())
+                Ok(0)
             }
         }
-    })
+    });
+    // PROTO-27: Drop Tokio runtime cleanly BEFORE calling std::process::exit so ZeroizeOnDrop
+    // secret destructors and log buffers flush properly.
+    drop(rt);
+    let code = exit_code?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
-fn validate_task_file(path: &PathBuf) -> Result<()> {
+const DEV_MASTER_KEY: &str = "rustcdc-dev-master-key-change-me-in-production";
+
+fn non_empty(opt: Option<String>) -> Option<String> {
+    opt.filter(|s| !s.trim().is_empty())
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+fn resolve_explicit_db_master_key(
+    master_key: Option<String>,
+    allow_dev_key: bool,
+) -> Result<String> {
+    if let Some(key) = non_empty(master_key) {
+        return Ok(key);
+    }
+    if allow_dev_key {
+        tracing::warn!(
+            "SECURITY WARNING: RUSTCDC_ALLOW_DEV_MASTER_KEY is enabled; using weak static dev master key. NEVER use this in production!"
+        );
+        return Ok(DEV_MASTER_KEY.to_string());
+    }
+    tracing::error!(
+        "SECURITY ERROR: --db / RUSTCDC_DATABASE_URL requires an explicit --master-key / RUSTCDC_MASTER_KEY (refusing weak static default)"
+    );
+    anyhow::bail!(
+        "Refusing to start in --db mode without --master-key (or RUSTCDC_MASTER_KEY). \
+         Provide a strong random master key (>=16 chars), or set RUSTCDC_ALLOW_DEV_MASTER_KEY=1 for local development only."
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_server_config_from_persisted(
+    listen: &str,
+    saved: PersistedConfig,
+    master_key: Option<String>,
+    public_url: Option<String>,
+    wal_dir: Option<PathBuf>,
+    embedded_agent: bool,
+    admin_user: Option<String>,
+    admin_pass: Option<String>,
+    metrics_token: Option<String>,
+) -> (ServerConfig, PathBuf, bool) {
+    let resolved_public_url = non_empty(public_url).unwrap_or(saved.public_url);
+    let resolved_wal = wal_dir.unwrap_or_else(|| PathBuf::from(saved.wal_dir));
+    let resolved_key = non_empty(master_key).unwrap_or(saved.master_key);
+    let effective_embedded = embedded_agent || saved.embedded_agent;
+    let effective_metrics_token = non_empty(metrics_token).or(saved.metrics_token);
+    let cfg = ServerConfig {
+        listen_addr: listen.to_string(),
+        database_url: saved.database_url,
+        master_key: resolved_key,
+        public_api_url: resolved_public_url,
+        wal_dir: resolved_wal.to_string_lossy().to_string(),
+        bootstrap_admin_user: non_empty(admin_user),
+        bootstrap_admin_pass: non_empty(admin_pass),
+        metrics_token: effective_metrics_token,
+    };
+    (cfg, resolved_wal, effective_embedded)
+}
+
+fn resolve_rotate_target(
+    config: &Path,
+    db: Option<String>,
+) -> Result<(String, Option<PersistedConfig>)> {
+    if let Some(explicit_db) = non_empty(db) {
+        let matching_saved = load_persisted_config(config)
+            .ok()
+            .flatten()
+            .filter(|s| s.database_url == explicit_db);
+        return Ok((explicit_db, matching_saved));
+    }
+    if let Some(saved_cfg) = load_persisted_config(config)? {
+        return Ok((saved_cfg.database_url.clone(), Some(saved_cfg)));
+    }
+    anyhow::bail!(
+        "未指定 --db / RUSTCDC_DATABASE_URL 且配置文件 {} 不存在；请显式传入 --db 或指定有效的 --config 路径",
+        config.display()
+    )
+}
+
+fn derive_default_public_url(listen: &str) -> String {
+    normalize_local_agent_url(listen, "http://127.0.0.1:8080")
+}
+
+fn validate_task_file(path: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("无法读取文件 {}: {}", path.display(), e))?;
-    let val: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("JSON 语法错误: {}", e))?;
+    let checks = validate_task_json(&raw)?;
+    println!("OK: {} 校验通过 [{}]", path.display(), checks.join("; "));
+    Ok(())
+}
 
-    let sync_mode = val
-        .get("sync_mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or(if val.get("schedule").is_some() { "offline" } else { "realtime" });
+fn validate_task_json(raw: &str) -> Result<Vec<String>> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| anyhow::anyhow!("JSON 语法错误: {}", e))?;
+
     let cfg = val.get("config").unwrap_or(&val);
+    let schedule_val = val
+        .get("schedule")
+        .filter(|v| !v.is_null())
+        .or_else(|| cfg.get("schedule").filter(|v| !v.is_null()));
+
+    // PROTO-19: Validate sync_mode explicitly and infer offline only when a non-null schedule exists.
+    let sync_mode = match val.get("sync_mode") {
+        Some(v) if !v.is_null() => match v.as_str().map(str::trim) {
+            Some("realtime") => "realtime",
+            Some("offline") => "offline",
+            Some(other) => anyhow::bail!(
+                "非法的 sync_mode {:?}，仅支持 \"realtime\" 或 \"offline\"",
+                other
+            ),
+            None => anyhow::bail!("非法的 sync_mode 类型，必须为字符串 \"realtime\" 或 \"offline\""),
+        },
+        _ => {
+            if schedule_val.is_some() {
+                "offline"
+            } else {
+                "realtime"
+            }
+        }
+    };
 
     let mut checks = Vec::new();
     if sync_mode == "realtime" {
         let parsed: rustcdc_protocol::RealtimeTaskConfig = serde_json::from_value(cfg.clone())
             .map_err(|e| anyhow::anyhow!("实时任务配置 Schema 校验失败: {}", e))?;
-        let cfg_str = serde_json::to_string(cfg).unwrap_or_default();
-        if cfg_str.contains("\"exactly_once\"") && cfg_str.contains("group_commit") {
+        let adv = rustcdc_protocol::EffectiveAdvancedParams::from_maps(&[
+            &parsed.source.advanced_params,
+            &parsed.target.advanced_params,
+            &parsed.runtime.advanced_params,
+        ]);
+        let group_commit_enabled = adv
+            .doris_stream_load_props
+            .get("group_commit")
+            .map(|v| {
+                let s = v.trim();
+                !s.is_empty() && !s.eq_ignore_ascii_case("off_mode")
+            })
+            .unwrap_or(false);
+        if parsed.target.engine_type == rustcdc_protocol::EngineType::Doris
+            && parsed.source.consistency == rustcdc_protocol::ConsistencySemantics::ExactlyOnce
+            && group_commit_enabled
+        {
             anyhow::bail!("规则冲突: Doris 2PC (exactly_once) 与 group_commit 不可同时启用");
         }
         for ov in &parsed.target.table_overrides {
@@ -441,17 +616,14 @@ fn validate_task_file(path: &PathBuf) -> Result<()> {
             parsed.target.database,
             parsed.target.table
         ));
-        if let Some(sched) = val.get("schedule") {
-            if !sched.is_null() {
-                rustcdc_server::domain::cron_sched::compute_next_run_at(sched, chrono::Utc::now())
-                    .map_err(|e| anyhow::anyhow!("调度 Cron/周期配置非法: {}", e))?;
-                checks.push("schedule expression ok".to_string());
-            }
+        if let Some(sched) = schedule_val {
+            rustcdc_server::domain::cron_sched::compute_next_run_at(sched, chrono::Utc::now())
+                .map_err(|e| anyhow::anyhow!("调度 Cron/周期配置非法: {}", e))?;
+            checks.push("schedule expression ok".to_string());
         }
     }
 
-    println!("OK: {} 校验通过 [{}]", path.display(), checks.join("; "));
-    Ok(())
+    Ok(checks)
 }
 
 async fn spawn_embedded_agent(
@@ -490,8 +662,25 @@ async fn spawn_embedded_agent(
 }
 
 fn normalize_local_agent_url(listen: &str, fallback: &str) -> String {
-    if let Some((_, port)) = listen.rsplit_once(':') {
-        return format!("http://127.0.0.1:{}", port);
+    if let Ok(addr) = listen.trim().parse::<std::net::SocketAddr>() {
+        return match addr {
+            std::net::SocketAddr::V4(v4) => {
+                let ip = if v4.ip().is_unspecified() {
+                    std::net::Ipv4Addr::LOCALHOST
+                } else {
+                    *v4.ip()
+                };
+                format!("http://{}:{}", ip, v4.port())
+            }
+            std::net::SocketAddr::V6(v6) => {
+                let ip = if v6.ip().is_unspecified() {
+                    std::net::Ipv6Addr::LOCALHOST
+                } else {
+                    *v6.ip()
+                };
+                format!("http://[{}]:{}", ip, v6.port())
+            }
+        };
     }
     fallback.trim_end_matches('/').to_string()
 }
@@ -592,5 +781,247 @@ mod allocator_tests {
                 rss_after
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn proto_17_empty_env_flags_never_clobber_persisted_config_and_db_mode_requires_master_key() {
+        let saved = PersistedConfig {
+            config_version: 1,
+            database_url: "sqlite:///var/lib/rustcdc/meta.db".into(),
+            db_dialect: "sqlite".into(),
+            master_key: "persisted-super-secret-master-key-123456".into(),
+            public_url: "https://cdc.example.com".into(),
+            wal_dir: "/var/lib/rustcdc/wal".into(),
+            embedded_agent: true,
+            metrics_token: Some("persisted-metrics-token".into()),
+            installed_at: "2026-01-01T00:00:00Z".into(),
+            installed_version: "0.1.0".into(),
+        };
+
+        // Empty/whitespace env overrides MUST preserve persisted secrets & URLs
+        let (cfg, wal, emb) = build_server_config_from_persisted(
+            "0.0.0.0:9090",
+            saved.clone(),
+            Some("   ".into()),
+            Some("".into()),
+            None,
+            false,
+            Some("".into()),
+            Some("  ".into()),
+            Some("".into()),
+        );
+        assert_eq!(cfg.master_key, saved.master_key);
+        assert_eq!(cfg.public_api_url, saved.public_url);
+        assert_eq!(cfg.metrics_token, saved.metrics_token);
+        assert_eq!(wal, PathBuf::from("/var/lib/rustcdc/wal"));
+        assert!(emb);
+        assert!(cfg.bootstrap_admin_user.is_none());
+        assert!(cfg.bootstrap_admin_pass.is_none());
+
+        // --db mode without --master-key MUST fail fast unless dev override is explicitly set
+        assert!(resolve_explicit_db_master_key(None, false).is_err());
+        assert!(resolve_explicit_db_master_key(Some("   ".into()), false).is_err());
+        assert_eq!(
+            resolve_explicit_db_master_key(None, true).unwrap(),
+            DEV_MASTER_KEY
+        );
+        assert_eq!(
+            resolve_explicit_db_master_key(Some("strong-random-key-123456".into()), false).unwrap(),
+            "strong-random-key-123456"
+        );
+
+        // Fallback public_url derives port from listen (handling 0.0.0.0 and [::])
+        assert_eq!(
+            derive_default_public_url("0.0.0.0:16002"),
+            "http://127.0.0.1:16002"
+        );
+        assert_eq!(
+            derive_default_public_url("[::]:16002"),
+            "http://[::1]:16002"
+        );
+    }
+
+    #[test]
+    fn proto_18_normalize_local_agent_url_parses_ipv4_and_ipv6_socket_addrs() {
+        assert_eq!(
+            normalize_local_agent_url("0.0.0.0:8080", "http://fallback"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_local_agent_url("[::]:9090", "http://fallback"),
+            "http://[::1]:9090"
+        );
+        assert_eq!(
+            normalize_local_agent_url("10.10.1.5:16002", "http://fallback"),
+            "http://10.10.1.5:16002"
+        );
+        assert_eq!(
+            normalize_local_agent_url("[2001:db8::1]:16002", "http://fallback"),
+            "http://[2001:db8::1]:16002"
+        );
+        assert_eq!(
+            normalize_local_agent_url("[::1]:8080", "http://fallback"),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            normalize_local_agent_url("not-a-socket-addr", "https://cdc.internal/"),
+            "https://cdc.internal"
+        );
+    }
+
+    #[test]
+    fn proto_19_validate_task_json_handles_sync_mode_null_schedule_and_typed_group_commit() {
+        // 1. Unknown sync_mode must fail fast
+        let bad_mode = serde_json::json!({
+            "sync_mode": "streaming",
+            "config": {
+                "task_type": "whole_db",
+                "source": { "engine_type": "mysql", "data_source_id": 1 },
+                "target": { "engine_type": "doris", "data_source_id": 2 }
+            }
+        });
+        assert!(validate_task_json(&bad_mode.to_string()).is_err());
+
+        // 2. Omitted sync_mode with `"schedule": null` MUST infer realtime (not offline!)
+        let null_sched_rt = serde_json::json!({
+            "schedule": null,
+            "config": {
+                "task_type": "whole_db",
+                "source": { "engine_type": "mysql", "data_source_id": 1 },
+                "target": { "engine_type": "doris", "data_source_id": 2 }
+            }
+        });
+        let checks = validate_task_json(&null_sched_rt.to_string()).unwrap();
+        assert!(checks.iter().any(|c| c.starts_with("realtime schema ok")));
+
+        // 3. No false positive from substring "group_commit" in table name or off_mode or non-Doris target
+        let false_pos_tbl = serde_json::json!({
+            "sync_mode": "realtime",
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": 1,
+                    "consistency": "exactly_once",
+                    "selected_tables": [{"database": "app", "table": "group_commit_audit"}]
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": 2,
+                    "advanced_params": { "group_commit": "off_mode" }
+                }
+            }
+        });
+        assert!(validate_task_json(&false_pos_tbl.to_string()).is_ok());
+
+        let non_doris = serde_json::json!({
+            "sync_mode": "realtime",
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": 1,
+                    "consistency": "exactly_once"
+                },
+                "target": {
+                    "engine_type": "postgres",
+                    "data_source_id": 2,
+                    "advanced_params": { "group_commit": "async_mode" }
+                }
+            }
+        });
+        assert!(validate_task_json(&non_doris.to_string()).is_ok());
+
+        // 4. Real conflict: Doris + exactly_once + group_commit=async_mode MUST fail
+        let real_conflict = serde_json::json!({
+            "sync_mode": "realtime",
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": 1,
+                    "consistency": "exactly_once"
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": 2,
+                    "advanced_params": { "sink.properties.group_commit": "async_mode" }
+                }
+            }
+        });
+        assert!(validate_task_json(&real_conflict.to_string()).is_err());
+
+        // 5. Offline nested cfg["schedule"] is validated (rejects invalid cron, accepts valid cron)
+        let nested_bad_sched = serde_json::json!({
+            "sync_mode": "offline",
+            "config": {
+                "source": { "engine_type": "mysql", "data_source_id": 1, "database": "db", "table": "t" },
+                "target": { "engine_type": "doris", "data_source_id": 2, "database": "db", "table": "t" },
+                "schedule": { "schedule_type": "periodic", "cron_expression": "not-a-cron" }
+            }
+        });
+        assert!(validate_task_json(&nested_bad_sched.to_string()).is_err());
+
+        let nested_ok_sched = serde_json::json!({
+            "sync_mode": "offline",
+            "config": {
+                "source": { "engine_type": "mysql", "data_source_id": 1, "database": "db", "table": "t" },
+                "target": { "engine_type": "doris", "data_source_id": 2, "database": "db", "table": "t" },
+                "schedule": { "schedule_type": "periodic", "cron_expression": "0 0 * * * *" }
+            }
+        });
+        let off_checks = validate_task_json(&nested_ok_sched.to_string()).unwrap();
+        assert!(off_checks.iter().any(|c| c == "schedule expression ok"));
+    }
+
+    #[test]
+    fn proto_27_rotate_master_key_resolves_from_config_and_fails_cleanly_when_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcdc_cli_rotate_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("rustcdc.config.json");
+
+        // Missing both --db and --config MUST fail cleanly without inventing ./rustcdc.db
+        assert!(resolve_rotate_target(&cfg_path, None).is_err());
+
+        // Explicit --db works even without config file (and returns None for persisted config)
+        let (db_url, saved_opt) =
+            resolve_rotate_target(&cfg_path, Some("sqlite:///tmp/explicit.db".into())).unwrap();
+        assert_eq!(db_url, "sqlite:///tmp/explicit.db");
+        assert!(saved_opt.is_none());
+
+        // Persisted config resolves db_url automatically when --db is omitted
+        let persisted = PersistedConfig {
+            config_version: 1,
+            database_url: "sqlite:///tmp/persisted.db".into(),
+            db_dialect: "sqlite".into(),
+            master_key: "old-master-key-at-least-16-chars".into(),
+            public_url: "http://127.0.0.1:8080".into(),
+            wal_dir: "./wal".into(),
+            embedded_agent: false,
+            metrics_token: None,
+            installed_at: "2026-01-01T00:00:00Z".into(),
+            installed_version: "0.1.0".into(),
+        };
+        save_persisted_config(&cfg_path, &persisted).unwrap();
+
+        let (resolved_db, resolved_saved) = resolve_rotate_target(&cfg_path, None).unwrap();
+        assert_eq!(resolved_db, "sqlite:///tmp/persisted.db");
+        assert!(resolved_saved.is_some());
+
+        // Explicit --db pointing to a DIFFERENT database must NOT return the unrelated persisted config
+        let (other_db, other_saved) =
+            resolve_rotate_target(&cfg_path, Some("sqlite:///tmp/other.db".into())).unwrap();
+        assert_eq!(other_db, "sqlite:///tmp/other.db");
+        assert!(other_saved.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

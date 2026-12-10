@@ -1,7 +1,8 @@
 use super::*;
 use crate::offline::{
-    can_retry_split, is_transient_split_error, transform_and_chunk_offline_batch,
-    PreparedOfflineBatch,
+    can_retry_split, is_single_target_truncate_sql, is_target_write_idempotent,
+    is_transient_split_error, resolve_offline_read_columns, transform_and_chunk_offline_batch,
+    AbortOnDropGuard, PreparedOfflineBatch,
 };
 use rustcdc_connector_api::split_util::{
     effective_split_count, expand_db_table_patterns, expand_table_placeholder,
@@ -65,7 +66,18 @@ pub(crate) async fn run_generic_offline_pipeline(
     let src_batch = src_factory.create_batch_source(&effective_source_ds, adv_src)?;
     let tgt_sink = tgt_factory.create_batch_sink(target_ds, adv_tgt)?;
 
-    let use_atomic_swap = adv_tgt.atomic_swap && config.target.truncate_before_write;
+    let qual_tgt = format_qualified_table(
+        target_ds.engine_type,
+        &config.target.database,
+        &config.target.table,
+    );
+    let expanded_pre_sql = rendered_pre_sql.map(|s| expand_table_placeholder(s, &qual_tgt));
+    let expanded_post_sql = rendered_post_sql.map(|s| expand_table_placeholder(s, &qual_tgt));
+    let pre_sql_is_self_truncate = expanded_pre_sql.as_deref().is_some_and(|pre| {
+        is_single_target_truncate_sql(pre, &config.target.database, &config.target.table)
+    });
+    let effective_truncate = config.target.truncate_before_write || pre_sql_is_self_truncate;
+    let use_atomic_swap = adv_tgt.atomic_swap && effective_truncate;
     if use_atomic_swap && !tgt_sink.supports_atomic_swap() {
         return Err(anyhow!(
             "FATAL_POLICY_ERROR: 目标连接器 {:?} 暂不支持 sink.atomic-swap=true 原子换表，拒绝静默降级为原地清表 TRUNCATE ({}.{})",
@@ -95,14 +107,6 @@ pub(crate) async fn run_generic_offline_pipeline(
         .collect();
     let src_res = source_resources[0].clone();
     let tgt_res = ResourceId::new(&config.target.database, &config.target.table);
-
-    let qual_tgt = format_qualified_table(
-        target_ds.engine_type,
-        &config.target.database,
-        &config.target.table,
-    );
-    let expanded_pre_sql = rendered_pre_sql.map(|s| expand_table_placeholder(s, &qual_tgt));
-    let expanded_post_sql = rendered_post_sql.map(|s| expand_table_placeholder(s, &qual_tgt));
 
     let src_schema = match src_catalog.introspect_schema(&src_res).await {
         Ok(s) => s,
@@ -153,9 +157,33 @@ pub(crate) async fn run_generic_offline_pipeline(
     );
 
     let (write_res, staging_res) = if use_atomic_swap {
-        let stg = tgt_sink
-            .begin_atomic_swap(&tgt_res, run_id, expanded_pre_sql.as_deref())
-            .await?;
+        // ENG-09: Pass None for pre_sql to begin_atomic_swap so staging table is created FIRST
+        // without touching the live target table; skip single-target TRUNCATE pre_sql, and expand
+        // `@table` to the staging table before running any remaining pre_sql on staging.
+        let stg = tgt_sink.begin_atomic_swap(&tgt_res, run_id, None).await?;
+        if let Some(staging_pre) = resolve_atomic_swap_staging_pre_sql(
+            rendered_pre_sql,
+            target_ds.engine_type,
+            &config.target.database,
+            &config.target.table,
+            &stg,
+        ) {
+            if let Err(e) = tgt_sink.prepare_target(&stg, false, Some(&staging_pre)).await {
+                let _ = tgt_sink.abort_atomic_swap(&tgt_res, &stg).await;
+                return Err(e);
+            }
+        } else if pre_sql_is_self_truncate {
+            if let Some(cp) = control_plane {
+                cp.report_log_line(
+                    task_id,
+                    run_id,
+                    fencing_token,
+                    "INFO",
+                    "已跳过冗余的单表 TRUNCATE pre_sql，防止在原子换表完成前清空生产原表".to_string(),
+                )
+                .await;
+            }
+        }
         if let Some(cp) = control_plane {
             cp.report_log_line(
                 task_id,
@@ -198,33 +226,17 @@ pub(crate) async fn run_generic_offline_pipeline(
         .filter(|s| !s.is_empty())
         .map(Arc::from);
 
-    let read_cols: Vec<String> = if config.field_mappings.is_empty() || row_filter_opt.is_some() {
-        src_schema.columns.iter().map(|c| c.name.clone()).collect()
-    } else {
-        let mut set = Vec::new();
-        for m in &config.field_mappings {
-            if let Some(sc) = m.source_column.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let is_nested_path = sc.contains('.') || sc.contains('[') || sc.starts_with('$');
-                let col_to_read = if is_nested_path
-                    && source_ds.engine_type != EngineType::Elasticsearch
-                {
-                    // For MongoDB/SQL/Kafka/HDFS, fetch the top-level root column/document so
-                    // `RowRecord::get_path` can traverse nested objects & arrays cleanly.
-                    rustcdc_protocol::extract_root_column_name(sc)
-                } else {
-                    sc.strip_prefix("$.")
-                        .or_else(|| sc.strip_prefix('$'))
-                        .unwrap_or(sc)
-                };
-                if !col_to_read.is_empty()
-                    && !set.iter().any(|x: &String| x.eq_ignore_ascii_case(col_to_read))
-                {
-                    set.push(col_to_read.to_string());
-                }
-            }
-        }
-        set
-    };
+    let read_cols = resolve_offline_read_columns(
+        &src_schema,
+        &config.field_mappings,
+        row_filter_opt.is_some(),
+        source_ds.engine_type,
+    );
+    let target_is_idempotent = is_target_write_idempotent(
+        config.target.write_mode,
+        target_ds.engine_type,
+        &target_schema,
+    );
 
     let concurrency = config.channel.concurrency.max(1);
     let target_splits_per_table = if source_resources.len() > 1 {
@@ -368,7 +380,7 @@ pub(crate) async fn run_generic_offline_pipeline(
                 let failed_w = failed_c.clone();
                 let fencing_w = fencing_c.clone();
                 let cp_w = cp_c.clone();
-                let writer_handle = tokio::spawn(async move {
+                let writer_guard = AbortOnDropGuard::new(tokio::spawn(async move {
                     loop {
                         let t_wait_r = std::time::Instant::now();
                         let next_batch = rx.recv().await;
@@ -482,7 +494,7 @@ pub(crate) async fn run_generic_offline_pipeline(
                         }
                     }
                     Ok::<(), anyhow::Error>(())
-                });
+                }));
 
                 let last_cb_end = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
                 let mut cb: BatchCallback<'_> = Box::new({
@@ -566,7 +578,7 @@ pub(crate) async fn run_generic_offline_pipeline(
                     .await;
                 drop(cb);
                 drop(tx);
-                let writer_res = match writer_handle.await {
+                let writer_res = match writer_guard.into_inner().await {
                     Ok(r) => r,
                     Err(je) => Err(anyhow!("generic offline writer task panicked: {}", je)),
                 };
@@ -584,7 +596,11 @@ pub(crate) async fn run_generic_offline_pipeline(
                             && !failed_c.load(Ordering::Relaxed)
                             && !fencing_c.load(Ordering::Acquire)
                             && is_transient_split_error(&e)
-                            && can_retry_split(bw, cfg_c.target.write_mode);
+                            && can_retry_split(
+                                bw,
+                                cfg_c.target.write_mode,
+                                target_is_idempotent,
+                            );
                         if retryable {
                             attempt += 1;
                             counters_c.split_retries.fetch_add(1, Ordering::Relaxed);
@@ -738,4 +754,25 @@ pub(crate) async fn run_generic_offline_pipeline(
             .await?;
     }
     Ok(target_schema)
+}
+
+/// Resolves the `pre_sql` to execute on the newly created atomic-swap staging table (ENG-09).
+/// - Single-target `TRUNCATE` statements targeting the live table are skipped (`None`) so the live
+///   production table is never truncated before swap completes.
+/// - Any other non-empty `pre_sql` has `@table` expanded to the **staging** table identifier.
+pub(super) fn resolve_atomic_swap_staging_pre_sql(
+    rendered_pre_sql: Option<&str>,
+    target_engine: EngineType,
+    target_db: &str,
+    target_table: &str,
+    staging: &ResourceId,
+) -> Option<String> {
+    let raw = rendered_pre_sql.map(str::trim).filter(|s| !s.is_empty())?;
+    let qual_tgt = format_qualified_table(target_engine, target_db, target_table);
+    let expanded_live = expand_table_placeholder(raw, &qual_tgt);
+    if is_single_target_truncate_sql(&expanded_live, target_db, target_table) {
+        return None;
+    }
+    let qual_stg = format_qualified_table(target_engine, &staging.namespace, &staging.name);
+    Some(expand_table_placeholder(raw, &qual_stg))
 }

@@ -1,14 +1,18 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
+use futures::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::Ipv6Addr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
+use uuid::Uuid;
 use rustcdc_connector_api::{
     BatchCallback, BatchSink, BatchSource, CatalogClient, ConnectorCapabilities, ConnectorFactory,
     SinkWriteOutcome, SplitPlan,
@@ -25,6 +29,10 @@ use rustcdc_protocol::{
 use rustcdc_schema::{ColumnSchema, CreateTableOptions, TableSchema};
 
 const DEFAULT_WEBHDFS_PORT: u16 = 9870;
+const DEFAULT_MAX_OBJECT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_INTROSPECT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COUNT_ROWS_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TRAVERSE_DIRS: usize = 2048;
 static HDFS_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Deserialize)]
@@ -34,6 +42,12 @@ struct HdfsFileStatus {
     #[serde(rename = "type")]
     entry_type: String,
     length: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct FileStatusEnvelope {
+    file_status: HdfsFileStatus,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,35 +76,77 @@ fn is_hdfs_marker_file(name: &str) -> bool {
         || name.eq_ignore_ascii_case("SUCCESS")
 }
 
-fn normalize_hdfs_path(path: &str) -> String {
-    let parts: Vec<&str> = path
-        .split('/')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+fn normalize_hdfs_path(path: &str) -> Result<String> {
+    if path.contains('\0') {
+        return Err(anyhow!("FATAL_POLICY_ERROR: HDFS 路径包含非法 NUL 字节"));
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: HDFS 路径 '{}' 包含非法的 '..' 上级目录跳转",
+                path
+            ));
+        }
+        parts.push(s);
+    }
     if parts.is_empty() {
-        "/".to_string()
+        Ok("/".to_string())
     } else {
-        format!("/{}", parts.join("/"))
+        Ok(format!("/{}", parts.join("/")))
     }
 }
 
-fn join_hdfs_path(base: &str, child: &str) -> String {
-    let b = normalize_hdfs_path(base);
-    let c = child.trim_matches('/');
-    if c.is_empty() {
-        b
-    } else if b == "/" {
-        format!("/{}", c)
-    } else {
-        format!("{}/{}", b, c)
+fn join_hdfs_path(base: &str, child: &str) -> Result<String> {
+    let b = normalize_hdfs_path(base)?;
+    if child.contains('\0') {
+        return Err(anyhow!("FATAL_POLICY_ERROR: HDFS 子路径包含非法 NUL 字节"));
     }
+    let mut child_parts = Vec::new();
+    for seg in child.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: HDFS 子路径 '{}' 包含非法的 '..' 上级目录跳转",
+                child
+            ));
+        }
+        child_parts.push(s);
+    }
+    if child_parts.is_empty() {
+        Ok(b)
+    } else if b == "/" {
+        Ok(format!("/{}", child_parts.join("/")))
+    } else {
+        Ok(format!("{}/{}", b, child_parts.join("/")))
+    }
+}
+
+fn is_path_under_base(base: &str, candidate: &str) -> bool {
+    if base == "/" {
+        return candidate.starts_with('/');
+    }
+    candidate == base
+        || candidate
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Extracts Hive-style `key=value` partition columns from relative path segments under `table_root`.
 pub fn extract_hive_partitions(table_root: &str, full_file_path: &str) -> Vec<(String, String)> {
-    let root = normalize_hdfs_path(table_root);
-    let file = normalize_hdfs_path(full_file_path);
+    let Ok(root) = normalize_hdfs_path(table_root) else {
+        return Vec::new();
+    };
+    let Ok(file) = normalize_hdfs_path(full_file_path) else {
+        return Vec::new();
+    };
     let rel = file
         .strip_prefix(&root)
         .unwrap_or(&file)
@@ -112,17 +168,90 @@ pub fn extract_hive_partitions(table_root: &str, full_file_path: &str) -> Vec<(S
     parts
 }
 
+fn format_host_port_endpoint(scheme: &str, raw_host: &str, default_port: u16) -> String {
+    let h = raw_host.trim();
+    if h.starts_with("http://") || h.starts_with("https://") {
+        return h.trim_end_matches('/').to_string();
+    }
+    if h.starts_with('[') {
+        if let Some((_, rest)) = h.split_once(']') {
+            if let Some(port_str) = rest.strip_prefix(':') {
+                if !port_str.is_empty() && port_str.chars().all(|c| c.is_ascii_digit()) {
+                    return format!("{}://{}", scheme, h);
+                }
+            } else if rest.is_empty() {
+                return format!("{}://{}:{}", scheme, h, default_port);
+            }
+        }
+    }
+    if h.parse::<Ipv6Addr>().is_ok() {
+        return format!("{}://[{}]:{}", scheme, h, default_port);
+    }
+    if let Some((left, right)) = h.rsplit_once(':') {
+        if !right.is_empty()
+            && right.chars().all(|c| c.is_ascii_digit())
+            && !left.contains(':')
+        {
+            return format!("{}://{}", scheme, h);
+        }
+    }
+    format!("{}://{}:{}", scheme, h, default_port)
+}
+
+fn parse_host_and_optional_port(raw: &str) -> Result<(String, Option<u16>)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(anyhow!("empty host override"));
+    }
+    if let Some(after_open) = s.strip_prefix('[') {
+        let (addr, rest) = after_open
+            .split_once(']')
+            .ok_or_else(|| anyhow!("unclosed IPv6 bracket in '{}'", raw))?;
+        if addr.is_empty() {
+            return Err(anyhow!("empty IPv6 host in '{}'", raw));
+        }
+        let bracketed = format!("[{}]", addr);
+        if rest.is_empty() {
+            return Ok((bracketed, None));
+        }
+        let port_str = rest
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("unexpected suffix after IPv6 host in '{}'", raw))?;
+        let port = port_str
+            .parse::<u16>()
+            .with_context(|| format!("invalid port '{}' in '{}'", port_str, raw))?;
+        return Ok((bracketed, Some(port)));
+    }
+    if s.parse::<Ipv6Addr>().is_ok() {
+        return Ok((format!("[{}]", s), None));
+    }
+    if let Some((left, right)) = s.rsplit_once(':') {
+        if left.contains(':') {
+            return Err(anyhow!(
+                "ambiguous IPv6 host/port '{}' (use bracketed [addr]:port)",
+                raw
+            ));
+        }
+        if left.is_empty() {
+            return Err(anyhow!("empty host in '{}'", raw));
+        }
+        let port = right
+            .parse::<u16>()
+            .with_context(|| format!("invalid port '{}' in '{}'", right, raw))?;
+        return Ok((left.to_string(), Some(port)));
+    }
+    Ok((s.to_string(), None))
+}
+
 fn parse_namenode_endpoints(ds: &DataSourceSpec) -> Vec<String> {
     let scheme = match ds.protocol.as_deref().map(str::trim) {
         Some(p) if p.eq_ignore_ascii_case("https") || p.eq_ignore_ascii_case("swebhdfs") => "https",
         _ => "http",
     };
-    let default_port = ds.http_port.unwrap_or_else(|| {
-        if ds.port > 0 {
-            ds.port
-        } else {
-            DEFAULT_WEBHDFS_PORT
-        }
+    let default_port = ds.http_port.unwrap_or(if ds.port > 0 {
+        ds.port
+    } else {
+        DEFAULT_WEBHDFS_PORT
     });
     let mut raw_hosts = Vec::new();
     for h in ds.host.split(',') {
@@ -148,32 +277,22 @@ fn parse_namenode_endpoints(ds: &DataSourceSpec) -> Vec<String> {
     }
     raw_hosts
         .into_iter()
-        .map(|h| {
-            if h.starts_with("http://") || h.starts_with("https://") {
-                h.trim_end_matches('/').to_string()
-            } else if let Some((left, right)) = h.rsplit_once(':') {
-                if !right.is_empty()
-                    && right.chars().all(|c| c.is_ascii_digit())
-                    && !left.contains(':')
-                {
-                    format!("{}://{}", scheme, h)
-                } else {
-                    format!("{}://{}:{}", scheme, h, default_port)
-                }
-            } else {
-                format!("{}://{}:{}", scheme, h, default_port)
-            }
-        })
+        .map(|h| format_host_port_endpoint(scheme, &h, default_port))
         .collect()
 }
 
 #[derive(Debug, Default)]
-struct HdfsWriteBuffer {
+struct HdfsTableBuffer {
     rows: Vec<RowRecord>,
     approx_bytes: usize,
     target_schema: Option<TableSchema>,
     staged_renames: Vec<(String, String)>, // (staging_file_path, final_file_path)
     staging_dirs: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct HdfsWriteBuffer {
+    tables: HashMap<String, HdfsTableBuffer>,
 }
 
 /// Pure-Rust Apache HDFS / Hive storage connector over WebHDFS / HttpFS REST API v1.
@@ -184,7 +303,7 @@ pub struct HdfsConnector {
     namenodes: Vec<String>,
     active_nn: Arc<AtomicUsize>,
     base_path: String,
-    user_name: String,
+    user_name: Option<String>,
     file_format: ObjectFileFormat,
     compression: FileCompression,
     encoding: String,
@@ -192,12 +311,14 @@ pub struct HdfsConnector {
     line_delimiter: String,
     null_format: Option<String>,
     max_file_size_bytes: usize,
+    max_object_bytes: usize,
     write_conflict_mode: String,
     staging_commit: bool,
     hive_style: bool,
     parse_hive_partitions: bool,
     has_header: bool,
     datanode_host_override: Option<String>,
+    instance_nonce: String,
     write_buf: Arc<tokio::sync::Mutex<HdfsWriteBuffer>>,
 }
 
@@ -207,32 +328,41 @@ impl HdfsConnector {
         // Explicitly disable automatic redirects so WebHDFS 307 NameNode->DataNode handoff works
         // cleanly for PUT uploads and optional DataNode host overrides.
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(timeout)
             .redirect(Policy::none())
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
             .context("failed to build WebHDFS HTTP client")?;
         let namenodes = parse_namenode_endpoints(ds);
-        let base_path = ds
+        let base_path = if let Some(bp) = ds
             .extra_config
             .get("base_path")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(normalize_hdfs_path)
-            .or_else(|| {
-                let db = ds.database.trim();
-                if db.starts_with('/') {
-                    Some(normalize_hdfs_path(db))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "/user/hive/warehouse".to_string());
-        let user_name = if !ds.username.trim().is_empty() {
-            ds.username.trim().to_string()
+        {
+            normalize_hdfs_path(bp)?
         } else {
-            "hdfs".to_string()
+            let db = ds.database.trim();
+            if db.starts_with('/') {
+                normalize_hdfs_path(db)?
+            } else {
+                "/user/hive/warehouse".to_string()
+            }
+        };
+        let has_delegation_token = ds
+            .extra_config
+            .get("delegation_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let user_name = if !ds.username.trim().is_empty() {
+            Some(ds.username.trim().to_string())
+        } else if has_delegation_token {
+            None
+        } else {
+            Some("hdfs".to_string())
         };
         let configured_fmt = ds
             .extra_config
@@ -283,6 +413,12 @@ impl HdfsConnector {
             .and_then(|v| v.as_u64())
             .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
             .unwrap_or(0);
+        let max_object_bytes = ds
+            .extra_config
+            .get("max_object_bytes")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_OBJECT_BYTES);
         let write_conflict_mode = ds
             .extra_config
             .get("write_conflict_mode")
@@ -317,6 +453,7 @@ impl HdfsConnector {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let instance_nonce = Uuid::new_v4().simple().to_string();
 
         Ok(Self {
             http,
@@ -332,14 +469,28 @@ impl HdfsConnector {
             line_delimiter,
             null_format,
             max_file_size_bytes,
+            max_object_bytes,
             write_conflict_mode,
             staging_commit,
             hive_style,
             parse_hive_partitions,
             has_header,
             datanode_host_override,
+            instance_nonce,
             write_buf: Arc::new(tokio::sync::Mutex::new(HdfsWriteBuffer::default())),
         })
+    }
+
+    fn ensure_under_base_path(&self, path: &str) -> Result<String> {
+        let norm = normalize_hdfs_path(path)?;
+        if !is_path_under_base(&self.base_path, &norm) {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: HDFS 路径 '{}' 超出配置的 base_path '{}'",
+                norm,
+                self.base_path
+            ));
+        }
+        Ok(norm)
     }
 
     fn text_format_options(&self, default_delim: &str) -> TextFormatOptions {
@@ -379,7 +530,7 @@ impl HdfsConnector {
     }
 
     fn build_webhdfs_url(&self, nn_base: &str, hdfs_path: &str, op: &str, extra: &[(&str, &str)]) -> Result<url::Url> {
-        let norm = normalize_hdfs_path(hdfs_path);
+        let norm = normalize_hdfs_path(hdfs_path)?;
         let encoded_path = norm
             .split('/')
             .map(|seg| {
@@ -394,7 +545,9 @@ impl HdfsConnector {
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("op", op);
-            qp.append_pair("user.name", &self.user_name);
+            if let Some(ref user) = self.user_name {
+                qp.append_pair("user.name", user);
+            }
             if let Some(dt) = self
                 .ds
                 .extra_config
@@ -419,18 +572,26 @@ impl HdfsConnector {
         req
     }
 
-    fn rewrite_datanode_location(&self, raw_loc: &str) -> Result<String> {
-        let Some(ref override_host) = self.datanode_host_override else {
-            return Ok(raw_loc.to_string());
-        };
-        let mut parsed = url::Url::parse(raw_loc)?;
-        if let Some((host, port)) = override_host.rsplit_once(':') {
-            parsed.set_host(Some(host)).ok();
-            if let Ok(p) = port.parse::<u16>() {
-                parsed.set_port(Some(p)).ok();
+    fn rewrite_datanode_location(&self, raw_loc: &str, nn_base: &str) -> Result<String> {
+        let base = url::Url::parse(nn_base)
+            .with_context(|| format!("invalid active NameNode URL '{}'", nn_base))?;
+        let mut parsed = base
+            .join(raw_loc)
+            .with_context(|| format!("invalid WebHDFS Location header '{}'", raw_loc))?;
+        if let Some(ref override_host) = self.datanode_host_override {
+            let (host, port) = parse_host_and_optional_port(override_host)?;
+            parsed
+                .set_host(Some(&host))
+                .map_err(|_| anyhow!("invalid datanode_host_override host '{}'", override_host))?;
+            if let Some(p) = port {
+                parsed.set_port(Some(p)).map_err(|_| {
+                    anyhow!(
+                        "invalid datanode_host_override port '{}' in '{}'",
+                        p,
+                        override_host
+                    )
+                })?;
             }
-        } else {
-            parsed.set_host(Some(override_host)).ok();
         }
         Ok(parsed.to_string())
     }
@@ -442,7 +603,7 @@ impl HdfsConnector {
         hdfs_path: &str,
         op: &str,
         extra: &[(&str, &str)],
-    ) -> Result<reqwest::Response> {
+    ) -> Result<(reqwest::Response, String)> {
         let total = self.namenodes.len();
         let start = self.active_nn.load(Ordering::Relaxed) % total;
         let mut last_err = None;
@@ -471,7 +632,7 @@ impl HdfsConnector {
                         ));
                     }
                     self.active_nn.store(idx, Ordering::Relaxed);
-                    return Ok(resp);
+                    return Ok((resp, nn.clone()));
                 }
                 Err(e) => {
                     warn!("WebHDFS NameNode {} transport error: {}", nn, e);
@@ -482,8 +643,30 @@ impl HdfsConnector {
         Err(last_err.unwrap_or_else(|| anyhow!("All WebHDFS NameNodes unreachable")))
     }
 
+    async fn get_file_status(&self, path: &str) -> Result<Option<HdfsFileStatus>> {
+        let (resp, _) = self
+            .send_namenode_request(Method::GET, path, "GETFILESTATUS", &[])
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "WebHDFS GETFILESTATUS failed on {} (status={}): {}",
+                path,
+                status.as_u16(),
+                body
+            ));
+        }
+        let env: FileStatusEnvelope = serde_json::from_str(&body)
+            .with_context(|| format!("failed to parse WebHDFS GETFILESTATUS JSON for {}", path))?;
+        Ok(Some(env.file_status))
+    }
+
     async fn list_status(&self, dir_path: &str) -> Result<Vec<HdfsFileStatus>> {
-        let resp = self
+        let (resp, _) = self
             .send_namenode_request(Method::GET, dir_path, "LISTSTATUS", &[])
             .await?;
         let status = resp.status();
@@ -505,12 +688,12 @@ impl HdfsConnector {
     }
 
     async fn mkdirs(&self, dir_path: &str) -> Result<()> {
-        let resp = self
+        let (resp, _) = self
             .send_namenode_request(Method::PUT, dir_path, "MKDIRS", &[])
             .await?;
         let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(anyhow!(
                 "WebHDFS MKDIRS failed on {} (status={}): {}",
                 dir_path,
@@ -518,16 +701,27 @@ impl HdfsConnector {
                 body
             ));
         }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if v.get("boolean").and_then(|b| b.as_bool()) == Some(false) {
+                return Err(anyhow!(
+                    "WebHDFS MKDIRS on {} returned boolean=false",
+                    dir_path
+                ));
+            }
+        }
         Ok(())
     }
 
     async fn delete_recursive(&self, path: &str) -> Result<()> {
-        let resp = self
+        let (resp, _) = self
             .send_namenode_request(Method::DELETE, path, "DELETE", &[("recursive", "true")])
             .await?;
         let status = resp.status();
-        if !status.is_success() && status != StatusCode::NOT_FOUND {
-            let body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
             return Err(anyhow!(
                 "WebHDFS DELETE failed on {} (status={}): {}",
                 path,
@@ -535,11 +729,51 @@ impl HdfsConnector {
                 body
             ));
         }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if v.get("boolean").and_then(|b| b.as_bool()) == Some(false) {
+                return Err(anyhow!(
+                    "WebHDFS DELETE on {} returned boolean=false",
+                    path
+                ));
+            }
+        }
         Ok(())
     }
 
-    async fn read_file_bytes(&self, hdfs_path: &str) -> Result<Vec<u8>> {
-        let resp = self
+    async fn read_response_bounded(
+        resp: reqwest::Response,
+        hdfs_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        if let Some(cl) = resp.content_length() {
+            if cl > max_bytes as u64 {
+                return Err(anyhow!(
+                    "WebHDFS file '{}' size {} exceeds max_object_bytes limit ({} bytes)",
+                    hdfs_path,
+                    cl,
+                    max_bytes
+                ));
+            }
+        }
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .with_context(|| format!("WebHDFS stream read failed on '{}'", hdfs_path))?;
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(anyhow!(
+                    "WebHDFS file '{}' exceeded max_object_bytes limit ({} bytes)",
+                    hdfs_path,
+                    max_bytes
+                ));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
+    async fn read_file_bytes(&self, hdfs_path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let (resp, nn_base) = self
             .send_namenode_request(Method::GET, hdfs_path, "OPEN", &[])
             .await?;
         let status = resp.status();
@@ -549,7 +783,7 @@ impl HdfsConnector {
                 .get(LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| anyhow!("WebHDFS OPEN redirect missing Location header"))?;
-            let dn_url = self.rewrite_datanode_location(loc)?;
+            let dn_url = self.rewrite_datanode_location(loc, &nn_base)?;
             let dn_resp = self
                 .apply_auth(self.http.get(&dn_url))
                 .send()
@@ -558,9 +792,13 @@ impl HdfsConnector {
             if !dn_resp.status().is_success() {
                 let code = dn_resp.status().as_u16();
                 let body = dn_resp.text().await.unwrap_or_default();
-                return Err(anyhow!("WebHDFS DataNode OPEN error (status={}): {}", code, body));
+                return Err(anyhow!(
+                    "WebHDFS DataNode OPEN error (status={}): {}",
+                    code,
+                    body
+                ));
             }
-            return Ok(dn_resp.bytes().await?.to_vec());
+            return Self::read_response_bounded(dn_resp, hdfs_path, max_bytes).await;
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -571,11 +809,11 @@ impl HdfsConnector {
                 body
             ));
         }
-        Ok(resp.bytes().await?.to_vec())
+        Self::read_response_bounded(resp, hdfs_path, max_bytes).await
     }
 
     async fn write_file_bytes(&self, hdfs_path: &str, payload: Vec<u8>) -> Result<()> {
-        let resp = self
+        let (resp, nn_base) = self
             .send_namenode_request(
                 Method::PUT,
                 hdfs_path,
@@ -590,7 +828,7 @@ impl HdfsConnector {
                 .get(LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| anyhow!("WebHDFS CREATE redirect missing Location header"))?;
-            let dn_url = self.rewrite_datanode_location(loc)?;
+            let dn_url = self.rewrite_datanode_location(loc, &nn_base)?;
             debug!("WebHDFS CREATE redirecting {} -> {}", hdfs_path, dn_url);
             let dn_resp = self
                 .apply_auth(
@@ -614,7 +852,12 @@ impl HdfsConnector {
             return Ok(());
         }
         if status.is_success() {
-            return Ok(());
+            return Err(anyhow!(
+                "WebHDFS CREATE on {} returned unexpected {} without 3xx DataNode redirect; payload ({} bytes) was not written",
+                hdfs_path,
+                status.as_u16(),
+                payload.len()
+            ));
         }
         let body = resp.text().await.unwrap_or_default();
         Err(anyhow!(
@@ -625,42 +868,61 @@ impl HdfsConnector {
         ))
     }
 
-    async fn resolve_namespace_dir(&self, namespace: &str) -> String {
+    async fn resolve_namespace_dir(&self, namespace: &str) -> Result<String> {
         let ns = namespace.trim();
-        if ns.is_empty() || ns.eq_ignore_ascii_case("_default") || ns.eq_ignore_ascii_case("default") {
-            return self.base_path.clone();
+        if ns.is_empty()
+            || ns.eq_ignore_ascii_case("_default")
+            || ns.eq_ignore_ascii_case("default")
+        {
+            return Ok(self.base_path.clone());
         }
         if ns.starts_with('/') {
-            return normalize_hdfs_path(ns);
+            return self.ensure_under_base_path(ns);
         }
         if self.hive_style && !ns.ends_with(".db") {
-            let hive_candidate = join_hdfs_path(&self.base_path, &format!("{}.db", ns));
-            if let Ok(entries) = self.list_status(&hive_candidate).await {
-                if !entries.is_empty() {
-                    return hive_candidate;
+            let hive_candidate = join_hdfs_path(&self.base_path, &format!("{}.db", ns))?;
+            let hive_candidate = self.ensure_under_base_path(&hive_candidate)?;
+            if let Some(st) = self.get_file_status(&hive_candidate).await? {
+                if st.entry_type.eq_ignore_ascii_case("DIRECTORY") {
+                    return Ok(hive_candidate);
                 }
             }
         }
-        join_hdfs_path(&self.base_path, ns)
+        let joined = join_hdfs_path(&self.base_path, ns)?;
+        self.ensure_under_base_path(&joined)
     }
 
-    async fn resolve_table_dir(&self, resource: &ResourceId) -> String {
-        if resource.name.starts_with('/') {
-            return normalize_hdfs_path(&resource.name);
+    async fn resolve_table_dir(&self, resource: &ResourceId) -> Result<String> {
+        if resource.name.trim().starts_with('/') {
+            return self.ensure_under_base_path(resource.name.trim());
         }
-        let ns_dir = self.resolve_namespace_dir(&resource.namespace).await;
-        join_hdfs_path(&ns_dir, &resource.name)
+        let ns_dir = self.resolve_namespace_dir(&resource.namespace).await?;
+        let joined = join_hdfs_path(&ns_dir, &resource.name)?;
+        self.ensure_under_base_path(&joined)
     }
 
     async fn collect_data_files_recursive(&self, root_dir: &str) -> Result<Vec<(String, u64)>> {
+        self.collect_data_files_recursive_with_limit(root_dir, MAX_TRAVERSE_DIRS)
+            .await
+    }
+
+    async fn collect_data_files_recursive_with_limit(
+        &self,
+        root_dir: &str,
+        max_dirs: usize,
+    ) -> Result<Vec<(String, u64)>> {
+        let norm_root = self.ensure_under_base_path(root_dir)?;
         let mut files = Vec::new();
-        let mut stack = vec![normalize_hdfs_path(root_dir)];
+        let mut stack = vec![norm_root.clone()];
         let mut visited_dirs = 0usize;
-        const MAX_DIRS: usize = 2048;
 
         while let Some(dir) = stack.pop() {
-            if visited_dirs >= MAX_DIRS {
-                break;
+            if visited_dirs >= max_dirs {
+                return Err(anyhow!(
+                    "WebHDFS directory traversal on '{}' exceeded MAX_DIRS limit ({})",
+                    norm_root,
+                    max_dirs
+                ));
             }
             visited_dirs += 1;
             let entries = self.list_status(&dir).await?;
@@ -668,7 +930,8 @@ impl HdfsConnector {
                 if is_hdfs_marker_file(&entry.path_suffix) {
                     continue;
                 }
-                let child = join_hdfs_path(&dir, &entry.path_suffix);
+                let child = join_hdfs_path(&dir, &entry.path_suffix)?;
+                let child = self.ensure_under_base_path(&child)?;
                 if entry.entry_type.eq_ignore_ascii_case("DIRECTORY") {
                     stack.push(child);
                 } else if entry.length > 0 {
@@ -681,7 +944,7 @@ impl HdfsConnector {
     }
 
     async fn rename_path(&self, src_path: &str, dst_path: &str) -> Result<()> {
-        let resp = self
+        let (resp, _) = self
             .send_namenode_request(
                 Method::PUT,
                 src_path,
@@ -717,19 +980,20 @@ impl HdfsConnector {
             self.ds.extra_config.get("file_format").and_then(|v| v.as_str()),
             file_path,
         );
+        let max_uncompressed = self.max_object_bytes as u64;
         match fmt {
             ObjectFileFormat::Parquet => parse_parquet(raw_bytes),
             ObjectFileFormat::Jsonl => {
-                let data = decompress_bounded(file_path, raw_bytes, 512 * 1024 * 1024)?;
+                let data = decompress_bounded(file_path, raw_bytes, max_uncompressed)?;
                 parse_jsonl_with_encoding(&data, &self.encoding)
             }
             ObjectFileFormat::Csv => {
-                let data = decompress_bounded(file_path, raw_bytes, 512 * 1024 * 1024)?;
+                let data = decompress_bounded(file_path, raw_bytes, max_uncompressed)?;
                 let opts = self.text_format_options(",");
                 parse_delimited_with_options(&data, &opts)
             }
             ObjectFileFormat::Tsv => {
-                let data = decompress_bounded(file_path, raw_bytes, 512 * 1024 * 1024)?;
+                let data = decompress_bounded(file_path, raw_bytes, max_uncompressed)?;
                 let opts = self.text_format_options("\t");
                 parse_delimited_with_options(&data, &opts)
             }
@@ -767,8 +1031,8 @@ impl HdfsConnector {
         }
     }
 
-    async fn resolve_write_target_dir(&self, resource: &ResourceId) -> Result<String> {
-        let mut target_dir = self.resolve_table_dir(resource).await;
+    async fn resolve_write_target_dir_path(&self, resource: &ResourceId) -> Result<String> {
+        let mut target_dir = self.resolve_table_dir(resource).await?;
         if let Some(part_tpl) = self
             .ds
             .extra_config
@@ -777,34 +1041,41 @@ impl HdfsConnector {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if part_tpl.starts_with('/') {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: HDFS partition_path '{}' 必须为相对路径",
+                    part_tpl
+                ));
+            }
             let today = Utc::now().format("%Y-%m-%d").to_string();
             let rendered = part_tpl.replace("{{date}}", &today);
-            target_dir = join_hdfs_path(&target_dir, &rendered);
-            self.mkdirs(&target_dir).await?;
+            target_dir = join_hdfs_path(&target_dir, &rendered)?;
         }
-        Ok(target_dir)
+        self.ensure_under_base_path(&target_dir)
     }
 
     async fn flush_hdfs_rows_part(
         &self,
-        resource: &ResourceId,
+        target_dir: &str,
         rows: &[RowRecord],
         target_schema: Option<&TableSchema>,
     ) -> Result<(u64, Option<(String, String, String)>)> {
         if rows.is_empty() {
             return Ok((0, None));
         }
+        let target_dir = self.ensure_under_base_path(target_dir)?;
         let (payload, ext) = self.encode_rows_payload(rows, target_schema)?;
-        let target_dir = self.resolve_write_target_dir(resource).await?;
+        self.mkdirs(&target_dir).await?;
         let seq = HDFS_PART_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = Utc::now().format("%Y%m%dT%H%M%S%3f");
-        let file_name = format!("part_{}_p{}_{:06}.{}", ts, std::process::id(), seq, ext);
-        let final_path = join_hdfs_path(&target_dir, &file_name);
+        let file_name = format!("part_{}_{}_{:06}.{}", ts, self.instance_nonce, seq, ext);
+        let final_path = join_hdfs_path(&target_dir, &file_name)?;
         let bytes_written = payload.len() as u64;
         if self.staging_commit {
-            let stg_dir = join_hdfs_path(&target_dir, &format!("_rcdc_tmp_p{}", std::process::id()));
+            let stg_dir =
+                join_hdfs_path(&target_dir, &format!("_rcdc_tmp_{}", self.instance_nonce))?;
             self.mkdirs(&stg_dir).await?;
-            let stg_path = join_hdfs_path(&stg_dir, &file_name);
+            let stg_path = join_hdfs_path(&stg_dir, &file_name)?;
             self.write_file_bytes(&stg_path, payload).await?;
             Ok((bytes_written, Some((stg_dir, stg_path, final_path))))
         } else {
@@ -858,7 +1129,7 @@ fn infer_cell_logical_type(v: &CellValue) -> &'static str {
 #[async_trait]
 impl CatalogClient for HdfsConnector {
     async fn ping(&self) -> Result<()> {
-        let resp = self
+        let (resp, _) = self
             .send_namenode_request(Method::GET, "/", "GETFILESTATUS", &[])
             .await?;
         let status = resp.status();
@@ -906,7 +1177,7 @@ impl CatalogClient for HdfsConnector {
     }
 
     async fn list_resources(&self, namespace: &str) -> Result<Vec<String>> {
-        let ns_dir = self.resolve_namespace_dir(namespace).await;
+        let ns_dir = self.resolve_namespace_dir(namespace).await?;
         let entries = self.list_status(&ns_dir).await?;
         let mut out: Vec<String> = entries
             .into_iter()
@@ -919,9 +1190,9 @@ impl CatalogClient for HdfsConnector {
     }
 
     async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
-        let table_dir = self.resolve_table_dir(resource).await;
+        let table_dir = self.resolve_table_dir(resource).await?;
         let files = self.collect_data_files_recursive(&table_dir).await?;
-        let Some((sample_file, _)) = files.first() else {
+        let Some((sample_file, sample_len)) = files.first() else {
             return Ok(TableSchema {
                 database: resource.namespace.clone(),
                 table: resource.name.clone(),
@@ -932,7 +1203,16 @@ impl CatalogClient for HdfsConnector {
                 table_model: Some("HDFS".to_string()),
             });
         };
-        let raw = self.read_file_bytes(sample_file).await?;
+        let introspect_cap = self.max_object_bytes.min(MAX_INTROSPECT_BYTES);
+        if *sample_len > introspect_cap as u64 {
+            return Err(anyhow!(
+                "WebHDFS sample file '{}' size {} exceeds schema introspection limit ({} bytes)",
+                sample_file,
+                sample_len,
+                introspect_cap
+            ));
+        }
+        let raw = self.read_file_bytes(sample_file, introspect_cap).await?;
         let mut rows = self.decode_file_rows(sample_file, raw)?;
         if self.parse_hive_partitions {
             let parts = extract_hive_partitions(&table_dir, sample_file);
@@ -956,19 +1236,28 @@ impl CatalogClient for HdfsConnector {
         _source_schema: &TableSchema,
         _opts: &CreateTableOptions,
     ) -> Result<()> {
-        let dir = self.resolve_table_dir(resource).await;
+        let dir = self.resolve_table_dir(resource).await?;
         self.mkdirs(&dir).await
     }
 
     async fn count_rows(&self, resource: &ResourceId, _filter: Option<&str>) -> Result<Option<i64>> {
-        let table_dir = self.resolve_table_dir(resource).await;
+        let table_dir = self.resolve_table_dir(resource).await?;
         let files = self.collect_data_files_recursive(&table_dir).await?;
         if files.len() > 64 {
             return Ok(None);
         }
+        let total_cap = MAX_COUNT_ROWS_BYTES.min(self.max_object_bytes as u64);
+        let estimated_total: u64 = files
+            .iter()
+            .fold(0u64, |acc, (_, len)| acc.saturating_add(*len));
+        if estimated_total > total_cap {
+            return Ok(None);
+        }
         let mut total: i64 = 0;
+        let mut remaining_bytes = total_cap as usize;
         for (path, _) in files {
-            let raw = self.read_file_bytes(&path).await?;
+            let raw = self.read_file_bytes(&path, remaining_bytes).await?;
+            remaining_bytes = remaining_bytes.saturating_sub(raw.len());
             total += self.decode_file_rows(&path, raw)?.len() as i64;
         }
         Ok(Some(total))
@@ -984,7 +1273,7 @@ impl BatchSource for HdfsConnector {
         _filter: Option<&str>,
         concurrency: u32,
     ) -> Result<Vec<SplitPlan>> {
-        let table_dir = self.resolve_table_dir(resource).await;
+        let table_dir = self.resolve_table_dir(resource).await?;
         let files = self.collect_data_files_recursive(&table_dir).await?;
         if files.is_empty() {
             return Ok(Vec::new());
@@ -1022,15 +1311,17 @@ impl BatchSource for HdfsConnector {
     ) -> Result<u64> {
         let spec: HdfsSplitSpec = serde_json::from_value(split.spec.clone())
             .context("invalid HDFS split spec")?;
+        let table_root = self.ensure_under_base_path(&spec.table_root)?;
         let chunk_sz = batch_size.max(1);
         let mut buf: Vec<RowRecord> = Vec::with_capacity(chunk_sz);
         let mut total = 0u64;
 
         for file_path in &spec.files {
-            let raw = self.read_file_bytes(file_path).await?;
-            let rows = self.decode_file_rows(file_path, raw)?;
+            let safe_path = self.ensure_under_base_path(file_path)?;
+            let raw = self.read_file_bytes(&safe_path, self.max_object_bytes).await?;
+            let rows = self.decode_file_rows(&safe_path, raw)?;
             let parts = if self.parse_hive_partitions {
-                extract_hive_partitions(&spec.table_root, file_path)
+                extract_hive_partitions(&table_root, &safe_path)
             } else {
                 Vec::new()
             };
@@ -1081,19 +1372,25 @@ impl BatchSink for HdfsConnector {
                 "FATAL_POLICY_ERROR: HDFS 连接器不支持前置 SQL (pre_sql)"
             ));
         }
-        let dir = self.resolve_table_dir(resource).await;
+        let dir = self.resolve_write_target_dir_path(resource).await?;
         if self.write_conflict_mode == "non_conflict" || self.write_conflict_mode == "nonconflict" {
-            if let Ok(files) = self.collect_data_files_recursive(&dir).await {
-                if !files.is_empty() {
-                    return Err(anyhow!(
-                        "FATAL_POLICY_ERROR: HDFS 目标目录 '{}' 已存在 {} 个数据文件，write_conflict_mode=non_conflict 拒绝覆盖写入",
-                        dir,
-                        files.len()
-                    ));
-                }
+            let files = self.collect_data_files_recursive(&dir).await?;
+            if !files.is_empty() {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: HDFS 目标目录 '{}' 已存在 {} 个数据文件，write_conflict_mode=non_conflict 拒绝覆盖写入",
+                    dir,
+                    files.len()
+                ));
             }
         } else if truncate_before_write || self.write_conflict_mode == "truncate" {
-            self.delete_recursive(&dir).await?;
+            if dir == "/" {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: 拒绝截断 HDFS 根目录 '/'"
+                ));
+            }
+            if self.get_file_status(&dir).await?.is_some() {
+                self.delete_recursive(&dir).await?;
+            }
         }
         self.mkdirs(&dir).await
     }
@@ -1115,37 +1412,40 @@ impl BatchSink for HdfsConnector {
             return Ok(SinkWriteOutcome::default());
         }
         let row_count = rows.len() as u64;
+        let target_dir = self.resolve_write_target_dir_path(resource).await?;
 
         if self.max_file_size_bytes > 0 {
             let mut flush_rows: Option<(Vec<RowRecord>, Option<TableSchema>)> = None;
             {
                 let mut guard = self.write_buf.lock().await;
-                if guard.target_schema.is_none() {
-                    guard.target_schema = target_schema.cloned();
+                let entry = guard.tables.entry(target_dir.clone()).or_default();
+                if entry.target_schema.is_none() {
+                    entry.target_schema = target_schema.cloned();
                 }
                 for r in rows {
-                    guard.approx_bytes = guard
+                    entry.approx_bytes = entry
                         .approx_bytes
                         .saturating_add(r.values.len().saturating_mul(24).max(32));
-                    guard.rows.push(r);
+                    entry.rows.push(r);
                 }
-                if guard.approx_bytes >= self.max_file_size_bytes {
-                    let drained = std::mem::take(&mut guard.rows);
-                    guard.approx_bytes = 0;
-                    flush_rows = Some((drained, guard.target_schema.clone()));
+                if entry.approx_bytes >= self.max_file_size_bytes {
+                    let drained = std::mem::take(&mut entry.rows);
+                    entry.approx_bytes = 0;
+                    flush_rows = Some((drained, entry.target_schema.clone()));
                 }
             }
             let mut bytes_written = 0u64;
             if let Some((to_flush, schema_opt)) = flush_rows {
                 let (b, staged) = self
-                    .flush_hdfs_rows_part(resource, &to_flush, schema_opt.as_ref())
+                    .flush_hdfs_rows_part(&target_dir, &to_flush, schema_opt.as_ref())
                     .await?;
                 bytes_written = b;
                 if let Some((stg_dir, stg_path, final_path)) = staged {
                     let mut guard = self.write_buf.lock().await;
-                    guard.staged_renames.push((stg_path, final_path));
-                    if !guard.staging_dirs.contains(&stg_dir) {
-                        guard.staging_dirs.push(stg_dir);
+                    let entry = guard.tables.entry(target_dir).or_default();
+                    entry.staged_renames.push((stg_path, final_path));
+                    if !entry.staging_dirs.contains(&stg_dir) {
+                        entry.staging_dirs.push(stg_dir);
                     }
                 }
             }
@@ -1159,13 +1459,14 @@ impl BatchSink for HdfsConnector {
         }
 
         let (bytes_written, staged) = self
-            .flush_hdfs_rows_part(resource, &rows, target_schema)
+            .flush_hdfs_rows_part(&target_dir, &rows, target_schema)
             .await?;
         if let Some((stg_dir, stg_path, final_path)) = staged {
             let mut guard = self.write_buf.lock().await;
-            guard.staged_renames.push((stg_path, final_path));
-            if !guard.staging_dirs.contains(&stg_dir) {
-                guard.staging_dirs.push(stg_dir);
+            let entry = guard.tables.entry(target_dir).or_default();
+            entry.staged_renames.push((stg_path, final_path));
+            if !entry.staging_dirs.contains(&stg_dir) {
+                entry.staging_dirs.push(stg_dir);
             }
         }
         Ok(SinkWriteOutcome {
@@ -1187,30 +1488,28 @@ impl BatchSink for HdfsConnector {
                 "FATAL_POLICY_ERROR: HDFS 连接器不支持后置 SQL (post_sql)"
             ));
         }
-        let (rem_rows, schema_opt) = {
+        let target_dir = self.resolve_write_target_dir_path(resource).await?;
+        let table_buf = {
             let mut guard = self.write_buf.lock().await;
-            guard.approx_bytes = 0;
-            (std::mem::take(&mut guard.rows), guard.target_schema.clone())
+            guard.tables.remove(&target_dir).unwrap_or_default()
         };
-        if !rem_rows.is_empty() {
+        let mut renames = table_buf.staged_renames;
+        let mut stg_dirs = table_buf.staging_dirs;
+        if !table_buf.rows.is_empty() {
             let (_, staged) = self
-                .flush_hdfs_rows_part(resource, &rem_rows, schema_opt.as_ref())
+                .flush_hdfs_rows_part(
+                    &target_dir,
+                    &table_buf.rows,
+                    table_buf.target_schema.as_ref(),
+                )
                 .await?;
             if let Some((stg_dir, stg_path, final_path)) = staged {
-                let mut guard = self.write_buf.lock().await;
-                guard.staged_renames.push((stg_path, final_path));
-                if !guard.staging_dirs.contains(&stg_dir) {
-                    guard.staging_dirs.push(stg_dir);
+                renames.push((stg_path, final_path));
+                if !stg_dirs.contains(&stg_dir) {
+                    stg_dirs.push(stg_dir);
                 }
             }
         }
-        let (renames, stg_dirs) = {
-            let mut guard = self.write_buf.lock().await;
-            (
-                std::mem::take(&mut guard.staged_renames),
-                std::mem::take(&mut guard.staging_dirs),
-            )
-        };
         for (src_path, dst_path) in renames {
             self.rename_path(&src_path, &dst_path).await?;
         }
@@ -1278,10 +1577,19 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use tokio::sync::Mutex;
 
+    #[derive(Default)]
+    struct MockFaults {
+        create_returns_200: bool,
+        mkdirs_returns_false: bool,
+        delete_returns_false: bool,
+        liststatus_returns_500: bool,
+    }
+
     struct MockHdfsCluster {
         datanode_base: String,
         dirs: BTreeSet<String>,
         files: BTreeMap<String, Vec<u8>>,
+        faults: MockFaults,
     }
 
     async fn standby_nn_handler() -> Response {
@@ -1304,16 +1612,44 @@ mod tests {
         AxumPath(path_rest): AxumPath<String>,
         Query(params): Query<HashMap<String, String>>,
     ) -> Response {
-        let hdfs_path = normalize_hdfs_path(&path_rest);
+        let Ok(hdfs_path) = normalize_hdfs_path(&path_rest) else {
+            return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+        };
         let op = params.get("op").map(String::as_str).unwrap_or("");
         let mut g = st.lock().await;
         match op {
-            "GETFILESTATUS" => (
-                StatusCode::OK,
-                r#"{"FileStatus":{"pathSuffix":"","type":"DIRECTORY","length":0}}"#,
-            )
-                .into_response(),
+            "GETFILESTATUS" => {
+                if hdfs_path == "/" || g.dirs.contains(&hdfs_path) {
+                    (
+                        StatusCode::OK,
+                        r#"{"FileStatus":{"pathSuffix":"","type":"DIRECTORY","length":0}}"#,
+                    )
+                        .into_response()
+                } else if let Some(data) = g.files.get(&hdfs_path) {
+                    (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "FileStatus": {
+                                "pathSuffix": "",
+                                "type": "FILE",
+                                "length": data.len()
+                            }
+                        })
+                        .to_string(),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        r#"{"RemoteException":{"exception":"FileNotFoundException","message":"not found"}}"#,
+                    )
+                        .into_response()
+                }
+            }
             "MKDIRS" => {
+                if g.faults.mkdirs_returns_false {
+                    return (StatusCode::OK, r#"{"boolean":false}"#).into_response();
+                }
                 // Insert all ancestor dirs
                 let mut cur = String::new();
                 for seg in hdfs_path.split('/').filter(|s| !s.is_empty()) {
@@ -1324,6 +1660,9 @@ mod tests {
                 (StatusCode::OK, r#"{"boolean":true}"#).into_response()
             }
             "DELETE" => {
+                if g.faults.delete_returns_false {
+                    return (StatusCode::OK, r#"{"boolean":false}"#).into_response();
+                }
                 let prefix = format!("{}/", hdfs_path.trim_end_matches('/'));
                 g.files
                     .retain(|k, _| k != &hdfs_path && !k.starts_with(&prefix));
@@ -1331,7 +1670,31 @@ mod tests {
                     .retain(|d| d != &hdfs_path && !d.starts_with(&prefix));
                 (StatusCode::OK, r#"{"boolean":true}"#).into_response()
             }
+            "RENAME" => {
+                let Some(dst_raw) = params.get("destination") else {
+                    return (StatusCode::BAD_REQUEST, "missing destination").into_response();
+                };
+                let Ok(dst) = normalize_hdfs_path(dst_raw) else {
+                    return (StatusCode::BAD_REQUEST, "invalid destination").into_response();
+                };
+                if let Some(bytes) = g.files.remove(&hdfs_path) {
+                    g.files.insert(dst, bytes);
+                    (StatusCode::OK, r#"{"boolean":true}"#).into_response()
+                } else {
+                    (StatusCode::OK, r#"{"boolean":false}"#).into_response()
+                }
+            }
             "LISTSTATUS" => {
+                if g.faults.liststatus_returns_500 {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "namenode error").into_response();
+                }
+                if hdfs_path != "/" && !g.dirs.contains(&hdfs_path) && !g.files.contains_key(&hdfs_path) {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        r#"{"RemoteException":{"exception":"FileNotFoundException","message":"not found"}}"#,
+                    )
+                        .into_response();
+                }
                 let prefix = if hdfs_path == "/" {
                     "/".to_string()
                 } else {
@@ -1374,7 +1737,16 @@ mod tests {
                 )
                     .into_response()
             }
-            "CREATE" | "OPEN" => {
+            "CREATE" => {
+                if g.faults.create_returns_200 {
+                    return (StatusCode::OK, "").into_response();
+                }
+                let loc = format!("{}/dn{}", g.datanode_base, hdfs_path);
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert(LOCATION, loc.parse().unwrap());
+                (StatusCode::TEMPORARY_REDIRECT, hdrs, "").into_response()
+            }
+            "OPEN" => {
                 let loc = format!("{}/dn{}", g.datanode_base, hdfs_path);
                 let mut hdrs = HeaderMap::new();
                 hdrs.insert(LOCATION, loc.parse().unwrap());
@@ -1389,8 +1761,19 @@ mod tests {
         AxumPath(path_rest): AxumPath<String>,
         body: Bytes,
     ) -> StatusCode {
-        let hdfs_path = normalize_hdfs_path(&path_rest);
+        let Ok(hdfs_path) = normalize_hdfs_path(&path_rest) else {
+            return StatusCode::BAD_REQUEST;
+        };
         let mut g = st.lock().await;
+        // Record parent dirs so LISTSTATUS/GETFILESTATUS reflect stored files
+        if let Some((parent, _)) = hdfs_path.rsplit_once('/') {
+            let mut cur = String::new();
+            for seg in parent.split('/').filter(|s| !s.is_empty()) {
+                cur.push('/');
+                cur.push_str(seg);
+                g.dirs.insert(cur.clone());
+            }
+        }
         g.files.insert(hdfs_path, body.to_vec());
         StatusCode::CREATED
     }
@@ -1399,11 +1782,60 @@ mod tests {
         State(st): State<Arc<Mutex<MockHdfsCluster>>>,
         AxumPath(path_rest): AxumPath<String>,
     ) -> Response {
-        let hdfs_path = normalize_hdfs_path(&path_rest);
+        let Ok(hdfs_path) = normalize_hdfs_path(&path_rest) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
         let g = st.lock().await;
         match g.files.get(&hdfs_path) {
             Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn start_mock_cluster(
+        initial_dirs: Vec<String>,
+    ) -> (Arc<Mutex<MockHdfsCluster>>, u16) {
+        let dn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dn_addr = dn_listener.local_addr().unwrap();
+        let cluster = Arc::new(Mutex::new(MockHdfsCluster {
+            datanode_base: format!("http://127.0.0.1:{}", dn_addr.port()),
+            dirs: initial_dirs.into_iter().collect(),
+            files: BTreeMap::new(),
+            faults: MockFaults::default(),
+        }));
+        let dn_app = Router::new()
+            .route("/dn/{*path}", put(datanode_put).get(datanode_get))
+            .with_state(cluster.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(dn_listener, dn_app).await;
+        });
+
+        let nn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nn_addr = nn_listener.local_addr().unwrap();
+        let nn_app = Router::new()
+            .route("/webhdfs/v1/", any(active_nn_root_handler))
+            .route("/webhdfs/v1/{*path}", any(active_nn_handler))
+            .with_state(cluster.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(nn_listener, nn_app).await;
+        });
+        (cluster, nn_addr.port())
+    }
+
+    fn make_hdfs_ds(nn_port: u16, extra: BTreeMap<String, serde_json::Value>) -> DataSourceSpec {
+        DataSourceSpec {
+            id: 201,
+            name: "hdfs_test".into(),
+            engine_type: EngineType::Hdfs,
+            host: format!("127.0.0.1:{}", nn_port),
+            port: nn_port,
+            http_port: None,
+            username: "hive".into(),
+            password: String::new(),
+            database: "/user/hive/warehouse".into(),
+            protocol: Some("http".into()),
+            verify_ssl: false,
+            extra_config: extra,
         }
     }
 
@@ -1419,6 +1851,7 @@ mod tests {
                 "/user/hive/warehouse/dwd.db".to_string(),
             ]),
             files: BTreeMap::new(),
+            faults: MockFaults::default(),
         }));
         let dn_app = Router::new()
             .route("/dn/{*path}", put(datanode_put).get(datanode_get))
@@ -1507,6 +1940,18 @@ mod tests {
         assert_eq!(write_out.written_rows, 2);
         assert!(write_out.bytes_written > 0);
 
+        // Empty `dwd.db` directory must have been recognized via GETFILESTATUS (HDFS-7)
+        {
+            let g = cluster.lock().await;
+            assert!(
+                g.files
+                    .keys()
+                    .any(|k| k.starts_with("/user/hive/warehouse/dwd.db/orders/dt=2026-12-07/")),
+                "expected file under dwd.db, got {:?}",
+                g.files.keys().collect::<Vec<_>>()
+            );
+        }
+
         // Introspect schema from the real Parquet written on DataNode + verify Hive partition `dt`
         assert_eq!(conn.list_resources("dwd").await.unwrap(), vec!["orders"]);
         let schema = conn.introspect_schema(&res).await.unwrap();
@@ -1533,5 +1978,355 @@ mod tests {
         assert_eq!(rows[0].get("id"), Some(&CellValue::Int(1)));
         assert_eq!(rows[0].get("user"), Some(&CellValue::String("alice".into())));
         assert_eq!(rows[0].get("dt"), Some(&CellValue::String("2026-12-07".into())));
+    }
+
+    #[tokio::test]
+    async fn hdfs1_rejects_traversal_nul_and_base_path_escape() {
+        assert!(normalize_hdfs_path("/a/../b").is_err());
+        assert!(normalize_hdfs_path("/a/b\0c").is_err());
+        assert!(join_hdfs_path("/warehouse", "../etc/passwd").is_err());
+        assert!(join_hdfs_path("/warehouse", "ok/\0bad").is_err());
+
+        let (_cluster, nn_port) = start_mock_cluster(vec!["/warehouse".into()]).await;
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        let conn = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, extra),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+
+        // Leading `/` escaping base_path in namespace or resource.name must fail
+        assert!(conn.resolve_namespace_dir("/etc").await.is_err());
+        assert!(conn
+            .resolve_table_dir(&ResourceId::new("default", "/etc/shadow"))
+            .await
+            .is_err());
+        assert!(conn
+            .resolve_table_dir(&ResourceId::new("default", "../other"))
+            .await
+            .is_err());
+        // Prefix confusion (`/warehouse_evil` is NOT under `/warehouse`) must fail
+        assert!(conn.resolve_namespace_dir("/warehouse_evil").await.is_err());
+        // Valid absolute path inside base_path succeeds
+        assert_eq!(
+            conn.resolve_table_dir(&ResourceId::new("default", "/warehouse/tbl"))
+                .await
+                .unwrap(),
+            "/warehouse/tbl"
+        );
+
+        // partition_path traversal or leading `/` must fail
+        let mut bad_part = BTreeMap::new();
+        bad_part.insert("base_path".into(), serde_json::json!("/warehouse"));
+        bad_part.insert("partition_path".into(), serde_json::json!("../../escape"));
+        let conn_bad = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, bad_part),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+        assert!(conn_bad
+            .resolve_write_target_dir_path(&ResourceId::new("default", "tbl"))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn hdfs2_create_200_without_redirect_returns_err() {
+        let (cluster, nn_port) = start_mock_cluster(vec!["/warehouse".into()]).await;
+        cluster.lock().await.faults.create_returns_200 = true;
+
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        let conn = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, extra),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+
+        let err = conn
+            .write_file_bytes("/warehouse/part.csv", b"a,b\n1,2\n".to_vec())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("without 3xx DataNode redirect"));
+    }
+
+    #[tokio::test]
+    async fn hdfs3_and_hdfs4_multitable_buffer_isolation_and_unique_instance_nonce() {
+        let (cluster, nn_port) = start_mock_cluster(vec!["/warehouse".into()]).await;
+
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        extra.insert("file_format".into(), serde_json::json!("jsonl"));
+        extra.insert("max_file_size_mb".into(), serde_json::json!(1));
+        extra.insert("staging_commit".into(), serde_json::json!(true));
+        let ds = make_hdfs_ds(nn_port, extra);
+        let conn1 = HdfsConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let conn2 = HdfsConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        assert_ne!(conn1.instance_nonce, conn2.instance_nonce);
+
+        let res_a = ResourceId::new("default", "table_a");
+        let res_b = ResourceId::new("default", "table_b");
+        conn1
+            .write_batch(
+                &res_a,
+                &[(
+                    DmlOp::Insert,
+                    RowRecord {
+                        columns: vec!["a_col".into()],
+                        values: vec![CellValue::String("only_a".into())],
+                    },
+                )],
+                WriteMode::Append,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        conn1
+            .write_batch(
+                &res_b,
+                &[(
+                    DmlOp::Insert,
+                    RowRecord {
+                        columns: vec!["b_col".into()],
+                        values: vec![CellValue::String("only_b".into())],
+                    },
+                )],
+                WriteMode::Append,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Finalize ONLY table_a; table_b must stay isolated in buffer and not mix into table_a
+        conn1.finalize_target(&res_a, None).await.unwrap();
+        {
+            let g = cluster.lock().await;
+            let a_files: Vec<_> = g
+                .files
+                .iter()
+                .filter(|(k, _)| k.starts_with("/warehouse/table_a/"))
+                .collect();
+            let b_files: Vec<_> = g
+                .files
+                .iter()
+                .filter(|(k, _)| k.starts_with("/warehouse/table_b/"))
+                .collect();
+            assert_eq!(a_files.len(), 1);
+            assert!(a_files[0].0.contains(&conn1.instance_nonce));
+            assert!(String::from_utf8_lossy(a_files[0].1).contains("only_a"));
+            assert!(!String::from_utf8_lossy(a_files[0].1).contains("only_b"));
+            assert!(b_files.is_empty());
+        }
+
+        // Now finalize table_b
+        conn1.finalize_target(&res_b, None).await.unwrap();
+        {
+            let g = cluster.lock().await;
+            let b_files: Vec<_> = g
+                .files
+                .iter()
+                .filter(|(k, _)| k.starts_with("/warehouse/table_b/"))
+                .collect();
+            assert_eq!(b_files.len(), 1);
+            assert!(String::from_utf8_lossy(b_files[0].1).contains("only_b"));
+            assert!(!String::from_utf8_lossy(b_files[0].1).contains("only_a"));
+        }
+    }
+
+    #[tokio::test]
+    async fn hdfs5_prepare_target_truncates_only_partition_and_propagates_errors() {
+        let (cluster, nn_port) = start_mock_cluster(vec![
+            "/warehouse".into(),
+            "/warehouse/orders".into(),
+            "/warehouse/orders/dt=2026-12-06".into(),
+            "/warehouse/orders/dt=2026-12-07".into(),
+        ])
+        .await;
+        {
+            let mut g = cluster.lock().await;
+            g.files.insert(
+                "/warehouse/orders/dt=2026-12-06/old.jsonl".into(),
+                b"{\"id\":1}\n".to_vec(),
+            );
+            g.files.insert(
+                "/warehouse/orders/dt=2026-12-07/curr.jsonl".into(),
+                b"{\"id\":2}\n".to_vec(),
+            );
+        }
+
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        extra.insert("partition_path".into(), serde_json::json!("dt=2026-12-07"));
+        let conn = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, extra),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+        let res = ResourceId::new("default", "orders");
+        conn.prepare_target(&res, true, None).await.unwrap();
+
+        {
+            let g = cluster.lock().await;
+            assert!(
+                g.files
+                    .contains_key("/warehouse/orders/dt=2026-12-06/old.jsonl"),
+                "historical partition must NOT be deleted"
+            );
+            assert!(
+                !g.files
+                    .contains_key("/warehouse/orders/dt=2026-12-07/curr.jsonl"),
+                "target partition must be truncated"
+            );
+        }
+
+        // non_conflict must propagate 500 error instead of treating it as empty
+        let mut nc_extra = BTreeMap::new();
+        nc_extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        nc_extra.insert(
+            "write_conflict_mode".into(),
+            serde_json::json!("non_conflict"),
+        );
+        let nc_conn = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, nc_extra),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+        cluster.lock().await.faults.liststatus_returns_500 = true;
+        assert!(nc_conn.prepare_target(&res, false, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hdfs6_enforces_streaming_size_cap_and_max_dirs_error() {
+        let (cluster, nn_port) = start_mock_cluster(vec![
+            "/warehouse".into(),
+            "/warehouse/big".into(),
+            "/warehouse/many".into(),
+            "/warehouse/many/d1".into(),
+            "/warehouse/many/d2".into(),
+        ])
+        .await;
+        {
+            let mut g = cluster.lock().await;
+            g.files
+                .insert("/warehouse/big/part.jsonl".into(), vec![b'x'; 2048]);
+        }
+
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        extra.insert("file_format".into(), serde_json::json!("jsonl"));
+        extra.insert("max_object_bytes".into(), serde_json::json!(256));
+        let conn = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, extra),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+
+        // Streaming read cap rejects oversized object
+        let err = conn
+            .read_file_bytes("/warehouse/big/part.jsonl", 256)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("max_object_bytes"));
+
+        // introspect_schema respects cap
+        assert!(conn
+            .introspect_schema(&ResourceId::new("default", "big"))
+            .await
+            .is_err());
+
+        // count_rows returns Ok(None) when total exceeds cap
+        assert_eq!(
+            conn.count_rows(&ResourceId::new("default", "big"), None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Directory traversal exceeding MAX_DIRS returns Err instead of truncating silently
+        let dir_err = conn
+            .collect_data_files_recursive_with_limit("/warehouse/many", 2)
+            .await
+            .unwrap_err();
+        assert!(dir_err.to_string().contains("MAX_DIRS"));
+    }
+
+    #[tokio::test]
+    async fn hdfs7_boolean_false_ipv6_relative_location_and_delegation_token() {
+        let (cluster, nn_port) = start_mock_cluster(vec![
+            "/warehouse".into(),
+            "/warehouse/empty_hive.db".into(),
+        ])
+        .await;
+
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        extra.insert("delegation_token".into(), serde_json::json!("tok123"));
+        let mut ds = make_hdfs_ds(nn_port, extra);
+        ds.username = String::new();
+        let conn = HdfsConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+
+        // Delegation token with empty username must omit `user.name=hdfs`
+        let url = conn
+            .build_webhdfs_url("http://127.0.0.1:9870", "/warehouse", "LISTSTATUS", &[])
+            .unwrap();
+        let query = url.query().unwrap_or("");
+        assert!(query.contains("delegation=tok123"));
+        assert!(!query.contains("user.name="));
+
+        // Empty `.db` directory is recognized via GETFILESTATUS
+        assert_eq!(
+            conn.resolve_namespace_dir("empty_hive").await.unwrap(),
+            "/warehouse/empty_hive.db"
+        );
+
+        // MKDIRS / DELETE returning {"boolean": false} must error
+        cluster.lock().await.faults.mkdirs_returns_false = true;
+        assert!(conn.mkdirs("/warehouse/faildir").await.is_err());
+        cluster.lock().await.faults.mkdirs_returns_false = false;
+        cluster.lock().await.faults.delete_returns_false = true;
+        assert!(conn.delete_recursive("/warehouse/empty_hive.db").await.is_err());
+
+        // IPv6 NameNode endpoint bracketing
+        let mut ipv6_ds = make_hdfs_ds(9870, BTreeMap::new());
+        ipv6_ds.host = "::1, [2001:db8::2]:9871, [2001:db8::3]".into();
+        let eps = parse_namenode_endpoints(&ipv6_ds);
+        assert_eq!(
+            eps,
+            vec![
+                "http://[::1]:9870",
+                "http://[2001:db8::2]:9871",
+                "http://[2001:db8::3]:9870",
+            ]
+        );
+
+        // Relative Location resolution & IPv6 datanode_host_override & invalid port error
+        let mut ov_extra = BTreeMap::new();
+        ov_extra.insert("datanode_host_override".into(), serde_json::json!("[::1]:9864"));
+        let ov_conn = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, ov_extra),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+        let rewritten = ov_conn
+            .rewrite_datanode_location("/webhdfs/v1/data?op=OPEN", "http://nn1.local:9870")
+            .unwrap();
+        assert_eq!(rewritten, "http://[::1]:9864/webhdfs/v1/data?op=OPEN");
+
+        let mut bad_ov = BTreeMap::new();
+        bad_ov.insert(
+            "datanode_host_override".into(),
+            serde_json::json!("dn1.local:notaport"),
+        );
+        let bad_ov_conn = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, bad_ov),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+        assert!(bad_ov_conn
+            .rewrite_datanode_location("http://dn0:9864/webhdfs/v1/x", "http://nn1:9870")
+            .is_err());
     }
 }

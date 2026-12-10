@@ -376,7 +376,7 @@ fn md5_hex(input: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
     let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
             *w = u32::from_le_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
@@ -1103,8 +1103,13 @@ pub fn prepare_realtime_target_row_with_ds(
         let tz = parse_tz(timezone);
         let now_tz = Utc::now().with_timezone(&tz);
         if sys_meta.include_processing_time {
+            let pt_col = if sys_meta.processing_time_column.trim().is_empty() {
+                "processing_time_wedata_di"
+            } else {
+                sys_meta.processing_time_column.trim()
+            };
             upsert_meta(
-                apply_case(&sys_meta.processing_time_column, case_strategy),
+                apply_case(pt_col, case_strategy),
                 CellValue::String(now_tz.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
             );
         }

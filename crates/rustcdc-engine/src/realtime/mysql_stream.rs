@@ -122,11 +122,11 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
             let _fl_guard = flush_lock.lock().await;
             recover_pending_doris_2pc(
                 task_id,
-                &sink_client,
-                &checkpoint,
-                &persist_lock,
-                &wal,
-                Some(&buffers),
+                sink_client,
+                checkpoint,
+                persist_lock,
+                wal,
+                Some(buffers),
                 control_plane,
             )
             .await?;
@@ -134,26 +134,26 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                 task_id,
                 run_id,
                 fencing_token,
-                &buffers,
-                Some(&row_skip),
-                &schemas,
+                buffers,
+                Some(row_skip),
+                schemas,
                 target_ds,
-                &sink_client,
+                sink_client,
                 config,
-                &adv,
-                &checkpoint,
-                &persist_lock,
-                &wal,
-                &metrics,
+                adv,
+                checkpoint,
+                persist_lock,
+                wal,
+                metrics,
                 control_plane,
             )
             .await?;
             if let Some(pos) = outcome.committed_pos {
-                advance_safe_global_binlog_pos(&checkpoint, &buffers, &pos).await;
+                advance_safe_global_binlog_pos(checkpoint, buffers, &pos).await;
             }
             // Retry strict remote checkpoint sync on graceful shutdown so cross-node failover never loses tail state
             if let Err(strict_err) =
-                persist_checkpoint_strict(&checkpoint, &persist_lock, &wal, control_plane).await
+                persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await
             {
                 let err_s = format!("{:#}", strict_err);
                 if err_s.contains("FENCING_CONFLICT") {
@@ -165,7 +165,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                 );
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 if let Err(retry_err) =
-                    persist_checkpoint_strict(&checkpoint, &persist_lock, &wal, control_plane).await
+                    persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await
                 {
                     let r_s = format!("{:#}", retry_err);
                     if r_s.contains("FENCING_CONFLICT") {
@@ -183,8 +183,8 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                 run_id,
                 fencing_token,
                 exit_status,
-                &metrics,
-                &checkpoint,
+                metrics,
+                checkpoint,
                 None,
                 control_plane,
             )
@@ -202,11 +202,11 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
             let _fl_guard = flush_lock.lock().await;
             if let Err(rec_err) = recover_pending_doris_2pc(
                 task_id,
-                &sink_client,
-                &checkpoint,
-                &persist_lock,
-                &wal,
-                Some(&buffers),
+                sink_client,
+                checkpoint,
+                persist_lock,
+                wal,
+                Some(buffers),
                 control_plane,
             )
             .await
@@ -375,6 +375,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
         let src_ds_c = source_ds.clone();
         let row_img_c = source_row_image.clone();
         let active_ts_filter_m = active_ts_filter.clone();
+        let stop_cb_c = stop_rx.clone();
         let stream_started = Instant::now();
 
         let stream_res = consumer
@@ -409,6 +410,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                     let api_m = api_c.clone();
                     let row_img_m = row_img_c.clone();
                     let ts_filter_m = active_ts_filter_m.clone();
+                    let stop_cb_m = stop_cb_c.clone();
 
                     async move {
                         match msg {
@@ -600,38 +602,13 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         }
                                     };
 
-                                    let remap_synthetic = |raw: RowRecord| -> RowRecord {
-                                        if raw
-                                            .columns
-                                            .first()
-                                            .is_some_and(|c| c.starts_with("col_"))
-                                            && !meta.source_schema.columns.is_empty()
-                                        {
-                                            let cols: Vec<String> = raw
-                                                .columns
-                                                .iter()
-                                                .map(|c| {
-                                                    c.strip_prefix("col_")
-                                                        .and_then(|s| s.parse::<usize>().ok())
-                                                        .and_then(|ord| {
-                                                            meta.source_schema.columns.get(ord)
-                                                        })
-                                                        .map(|sc| sc.name.clone())
-                                                        .unwrap_or_else(|| c.clone())
-                                                })
-                                                .collect();
-                                            RowRecord {
-                                                columns: cols,
-                                                values: raw.values,
-                                            }
-                                        } else {
-                                            raw
-                                        }
-                                    };
-                                    let normalized_row = remap_synthetic(ev.row);
-                                    let normalized_before = ev.before_row.map(remap_synthetic);
+                                    let normalized_row =
+                                        remap_synthetic_row(ev.row, &meta.source_schema);
+                                    let normalized_before = ev
+                                        .before_row
+                                        .map(|b| remap_synthetic_row(b, &meta.source_schema));
 
-                                    let (effective_op, filtered_row) =
+                                    let (filtered_op, filtered_row) =
                                         if let Some(ref rf) = meta.row_filter {
                                             match apply_realtime_row_filter(
                                                 rf,
@@ -651,50 +628,17 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                     let now_ms = Utc::now().timestamp_millis();
                                     metrics_m.record_source_event(ev.event_ts_ms, now_ms);
 
-                                    let effective_row = if effective_op != DmlOp::Delete {
-                                        if let Some(custom_sql) = meta
-                                            .override_cfg
-                                            .as_ref()
-                                            .and_then(|o| o.custom_sql.as_deref())
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            let pk_col = meta
-                                                .override_cfg
-                                                .as_ref()
-                                                .and_then(|o| o.custom_sql_pk_column.as_deref())
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .or_else(|| meta.source_schema.primary_keys.first().map(String::as_str));
-                                            if let Some(pk_c) = pk_col {
-                                                if let Some(pk_val) = filtered_row
-                                                    .get(pk_c)
-                                                    .and_then(|v| v.to_display_string())
-                                                {
-                                                    match crate::custom_sql::hydrate_dql_row_by_pk(
-                                                        &src_ds_m,
-                                                        &adv_m,
-                                                        custom_sql,
-                                                        pk_c,
-                                                        &pk_val,
-                                                        &cfg_m.source.timezone,
-                                                    )
-                                                    .await?
-                                                    {
-                                                        Some(hydrated) => hydrated,
-                                                        None => continue,
-                                                    }
-                                                } else {
-                                                    filtered_row
-                                                }
-                                            } else {
-                                                filtered_row
-                                            }
-                                        } else {
-                                            filtered_row
-                                        }
-                                    } else {
-                                        filtered_row
+                                    let Some((effective_op, effective_row)) =
+                                        hydrate_realtime_dql_row(
+                                            &src_m,
+                                            src_ds_m.engine_type,
+                                            &meta,
+                                            filtered_op,
+                                            filtered_row,
+                                        )
+                                        .await?
+                                    else {
+                                        continue;
                                     };
 
                                     let mapped_base = if !meta.effective_field_mappings.is_empty() {
@@ -1024,31 +968,60 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                     min_ts,
                                 );
                                 if min_ts > 0 && ddl_ts_ms > 0 && ddl_ts_ms < min_ts {
-                                    // Historical DDL strictly BEFORE StartupMode::Timestamp cutoff (CORE-P0-11):
+                                    // Historical DDL strictly BEFORE StartupMode::Timestamp cutoff (CORE-P0-11 / ENG-12):
                                     // `meta.source_schema` already reflects the latest introspected schema at startup;
-                                    // NEVER re-apply days-old historical DDL onto it (would corrupt column ordinals).
+                                    // NEVER re-apply days-old historical DDL onto it, AND flush any buffered rows
+                                    // before advancing `cp.binlog` so buffered data is never skipped on crash.
                                     buffers_m.lock().await.latest_pos = Some(ddl_pos);
                                     let due_cp = last_cp_m.lock().await.elapsed() >= checkpoint_interval;
                                     if due_cp {
                                         let _fl_guard = flush_lock_m.lock().await;
-                                        let pos_opt = buffers_m.lock().await.latest_pos.take();
-                                        if let Some(pos) = pos_opt {
-                                            advance_safe_global_binlog_pos(&cp_m, &buffers_m, &pos)
+                                        let buf_empty = buffers_m.lock().await.is_empty();
+                                        if buf_empty {
+                                            let pos_opt = buffers_m.lock().await.latest_pos.take();
+                                            if let Some(pos) = pos_opt {
+                                                advance_safe_global_binlog_pos(&cp_m, &buffers_m, &pos)
+                                                    .await;
+                                            }
+                                        } else {
+                                            let outcome = flush_all_buffers(
+                                                task_id,
+                                                run_id,
+                                                fencing_token,
+                                                &buffers_m,
+                                                Some(&row_skip_m),
+                                                &schemas_m,
+                                                &tgt_m,
+                                                &sink_m,
+                                                &cfg_m,
+                                                &adv_m,
+                                                &cp_m,
+                                                &pl_m,
+                                                &wal_m,
+                                                &metrics_m,
+                                                api_m.as_ref(),
+                                            )
+                                            .await?;
+                                            *last_fl_m.lock().await = Instant::now();
+                                            if let Some(committed) = outcome.committed_pos {
+                                                advance_safe_global_binlog_pos(
+                                                    &cp_m, &buffers_m, &committed,
+                                                )
                                                 .await;
+                                            }
                                         }
                                         persist_checkpoint_locked(&cp_m, &pl_m, &wal_m, api_m.as_ref()).await?;
                                         *last_cp_m.lock().await = Instant::now();
                                     }
                                     return Ok(());
                                 }
-                                if crossed {
-                                    if ts_filter_m
+                                if crossed
+                                    && ts_filter_m
                                         .compare_exchange(min_ts, 0, Ordering::Relaxed, Ordering::Relaxed)
                                         .is_ok()
-                                    {
-                                        cp_m.lock().await.timestamp_filter_ms = None;
-                                        metrics_m.reset_lag_tracker();
-                                    }
+                                {
+                                    cp_m.lock().await.timestamp_filter_ms = None;
+                                    metrics_m.reset_lag_tracker();
                                 }
 
                                 // Fast-path pre-filter BEFORE acquiring `flush_lock`, flushing Doris, or
@@ -1122,6 +1095,44 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         }
                                     }
                                     return Ok(());
+                                }
+
+                                // ENG-06: If any target table of this live DDL is currently finishing
+                                // Pass-2 recovery (`deferred_snapshotting`) and `ddl_pos > handover_end`,
+                                // wait WITHOUT holding `flush_lock` until Pass-2 drains pre-DDL deferred
+                                // rows and clears `deferred_snapshotting`, ensuring causal row/DDL ordering.
+                                loop {
+                                    if *stop_cb_m.borrow() {
+                                        return Ok(());
+                                    }
+                                    let waiting_on_recover = {
+                                        let bstate = buffers_m.lock().await;
+                                        in_scope_ops.iter().any(|op| {
+                                            let lkey =
+                                                table_lookup_key(&op.source_db, &op.source_table);
+                                            let in_deferred = bstate
+                                                .deferred_snapshotting
+                                                .keys()
+                                                .any(|k| k.eq_ignore_ascii_case(&lkey));
+                                            if !in_deferred {
+                                                return false;
+                                            }
+                                            !bstate
+                                                .deferred_cutoff_watermarks
+                                                .get(&lkey)
+                                                .is_some_and(|wm| {
+                                                    is_tx_already_committed(
+                                                        ddl_tx_gtid.as_ref(),
+                                                        &ddl_pos,
+                                                        wm,
+                                                    )
+                                                })
+                                        })
+                                    };
+                                    if !waiting_on_recover {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
                                 }
 
                                 let _fl_guard = flush_lock_m.lock().await;
@@ -1343,8 +1354,8 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                         run_id,
                         fencing_token,
                         "failed",
-                        &metrics,
-                        &checkpoint,
+                        metrics,
+                        checkpoint,
                         Some(err_str.clone()),
                         control_plane,
                     )
@@ -1371,28 +1382,28 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                         task_id,
                         run_id,
                         fencing_token,
-                        &buffers,
-                        Some(&row_skip),
-                        &schemas,
+                        buffers,
+                        Some(row_skip),
+                        schemas,
                         target_ds,
-                        &sink_client,
+                        sink_client,
                         config,
-                        &adv,
-                        &checkpoint,
-                        &persist_lock,
-                        &wal,
-                        &metrics,
+                        adv,
+                        checkpoint,
+                        persist_lock,
+                        wal,
+                        metrics,
                         control_plane,
                     )
                     .await
                     {
                         Ok(outcome) => {
                             if let Some(committed) = outcome.committed_pos {
-                                advance_safe_global_binlog_pos(&checkpoint, &buffers, &committed)
+                                advance_safe_global_binlog_pos(checkpoint, buffers, &committed)
                                     .await;
                             }
                             if let Err(pe) =
-                                persist_checkpoint_locked(&checkpoint, &persist_lock, &wal, control_plane)
+                                persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane)
                                     .await
                             {
                                 if pe.to_string().contains("FENCING_CONFLICT") {

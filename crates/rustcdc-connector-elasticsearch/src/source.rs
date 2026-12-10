@@ -1,4 +1,7 @@
-use crate::client::{es_supports_pit_slice, urlencoding_seg, ElasticsearchConnector};
+use crate::client::{
+    ensure_es_shards_complete, es_supports_pit_slice, urlencoding_seg, ElasticsearchConnector,
+    PitGuard, ScrollGuard,
+};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -33,7 +36,7 @@ impl ElasticsearchConnector {
         batch_size: usize,
         on_batch: &mut BatchCallback<'_>,
     ) -> Result<Option<u64>> {
-        let owns_pit = spec.shared_pit_id.is_none();
+        let owns_pit = spec.shared_pit_id.as_deref().is_none_or(str::is_empty);
         let mut pit_id = match spec.shared_pit_id.as_deref() {
             Some(existing) if !existing.is_empty() => existing.to_string(),
             _ => match self.open_pit_detailed(index, "5m").await {
@@ -48,6 +51,10 @@ impl ElasticsearchConnector {
                 Err((_, e)) => return Err(e),
             },
         };
+        let mut pit_guard = PitGuard::new(
+            self.clone(),
+            if owns_pit { Some(pit_id.clone()) } else { None },
+        );
 
         let query = Self::parse_filter_query(spec.filter.as_deref());
         let mut search_after: Option<Vec<JsonValue>> = None;
@@ -106,7 +113,11 @@ impl ElasticsearchConnector {
                 }
                 if let Some(new_pit) = resp_json.get("pit_id").and_then(|v| v.as_str()) {
                     pit_id = new_pit.to_string();
+                    if owns_pit {
+                        pit_guard.update(pit_id.clone());
+                    }
                 }
+                ensure_es_shards_complete(&resp_json, &format!("PIT _search on '{}'", index))?;
 
                 let hits = resp_json
                     .pointer("/hits/hits")
@@ -142,9 +153,7 @@ impl ElasticsearchConnector {
         .await;
 
         // Release server-side PIT context if opened exclusively by this slice
-        if owns_pit {
-            self.close_pit(&pit_id).await;
-        }
+        pit_guard.close().await;
 
         read_result
     }
@@ -182,13 +191,15 @@ impl ElasticsearchConnector {
         if !st.is_success() {
             return Err(anyhow!("ES scroll init failed (HTTP {}): {}", st, resp_json));
         }
-        let mut scroll_id = resp_json
+        let scroll_id = resp_json
             .get("_scroll_id")
             .and_then(|v| v.as_str())
             .map(String::from);
+        let mut scroll_guard = ScrollGuard::new(self.clone(), scroll_id);
         let mut total = 0u64;
 
         let res: Result<u64> = async {
+            ensure_es_shards_complete(&resp_json, &format!("scroll init on '{}'", index))?;
             loop {
                 let hits = resp_json
                     .pointer("/hits/hits")
@@ -205,7 +216,7 @@ impl ElasticsearchConnector {
                 total += rows.len() as u64;
                 on_batch(rows).await?;
 
-                let Some(ref sid) = scroll_id else {
+                let Some(sid) = scroll_guard.id().map(str::to_string) else {
                     break;
                 };
                 let next_resp = self
@@ -226,22 +237,18 @@ impl ElasticsearchConnector {
                     ));
                 }
                 if let Some(new_sid) = resp_json.get("_scroll_id").and_then(|v| v.as_str()) {
-                    scroll_id = Some(new_sid.to_string());
+                    scroll_guard.update(new_sid.to_string());
                 }
+                ensure_es_shards_complete(
+                    &resp_json,
+                    &format!("scroll continuation on '{}'", index),
+                )?;
             }
             Ok(total)
         }
         .await;
 
-        if let Some(sid) = scroll_id {
-            let _ = self
-                .http
-                .delete(self.url("/_search/scroll"))
-                .headers(self.base_headers("application/json"))
-                .json(&serde_json::json!({ "scroll_id": [sid] }))
-                .send()
-                .await;
-        }
+        scroll_guard.close().await;
         res
     }
 }
@@ -269,7 +276,7 @@ impl BatchSource for ElasticsearchConnector {
         // exact same consistent cluster snapshot even when source documents are being updated.
         // PIT + `_shard_doc` + `slice` requires Elasticsearch >= 7.12.
         let shared_pit_id = if slice_max > 1 {
-            let (maj, min) = self.detect_version().await.unwrap_or((7, 10));
+            let (maj, min) = self.detect_version().await?;
             if es_supports_pit_slice(maj, min) {
                 self.open_pit(index, "10m").await.ok()
             } else {
@@ -278,6 +285,7 @@ impl BatchSource for ElasticsearchConnector {
         } else {
             None
         };
+        let mut shared_pit_guard = PitGuard::new(self.clone(), shared_pit_id.clone());
 
         let mut splits = Vec::with_capacity(slice_max as usize);
         for slice_id in 0..slice_max {
@@ -294,6 +302,7 @@ impl BatchSource for ElasticsearchConnector {
                 estimated_rows: per_slice,
             });
         }
+        shared_pit_guard.disarm();
         Ok(splits)
     }
 
@@ -308,7 +317,18 @@ impl BatchSource for ElasticsearchConnector {
         let index = self.index_name(resource);
         let spec: EsSplitSpec = serde_json::from_value(split.spec.clone())
             .context("invalid Elasticsearch split spec")?;
-        let (maj, min) = self.detect_version().await.unwrap_or((7, 10));
+        if spec.shared_pit_id.as_deref().is_some_and(|s| !s.is_empty()) {
+            if let Some(n) = self
+                .read_via_pit(index, columns, &spec, batch_size, on_batch)
+                .await?
+            {
+                return Ok(n);
+            }
+            return self
+                .read_via_scroll(index, columns, &spec, batch_size, on_batch)
+                .await;
+        }
+        let (maj, min) = self.detect_version().await?;
         let supports_pit = es_supports_pit_slice(maj, min);
         if supports_pit {
             if let Some(n) = self

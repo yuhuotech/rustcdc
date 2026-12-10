@@ -154,11 +154,58 @@ fn sharded_pattern_self_truncate_guard_and_split_retry_classifier_work() {
     assert!(!is_transient_split_error(&anyhow!("Dirty rows 5 exceeded configured threshold 0")));
     assert!(!is_transient_split_error(&anyhow!("NUMERIC_OVERFLOW: too big")));
 
-    // Idempotency guard for mid-split retries
-    assert!(can_retry_split(0, rustcdc_protocol::WriteMode::Append));
-    assert!(!can_retry_split(1, rustcdc_protocol::WriteMode::Append));
-    assert!(can_retry_split(5, rustcdc_protocol::WriteMode::Upsert));
-    assert!(can_retry_split(5, rustcdc_protocol::WriteMode::Replace));
+    // Idempotency guard for mid-split retries (ENG-13)
+    assert!(can_retry_split(0, rustcdc_protocol::WriteMode::Append, false));
+    assert!(!can_retry_split(1, rustcdc_protocol::WriteMode::Append, true));
+    assert!(!can_retry_split(1, rustcdc_protocol::WriteMode::Upsert, false));
+    assert!(can_retry_split(5, rustcdc_protocol::WriteMode::Upsert, true));
+    assert!(can_retry_split(5, rustcdc_protocol::WriteMode::Replace, true));
+
+    let pk_mysql = TableSchema {
+        database: "dw".into(),
+        table: "orders".into(),
+        columns: vec![],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let no_pk_mysql = TableSchema {
+        primary_keys: vec![],
+        ..pk_mysql.clone()
+    };
+    let doris_dup = TableSchema {
+        table_model: Some("DUPLICATE".into()),
+        ..pk_mysql.clone()
+    };
+    let doris_uniq = TableSchema {
+        table_model: Some("UNIQUE".into()),
+        ..pk_mysql.clone()
+    };
+    assert!(is_target_write_idempotent(
+        rustcdc_protocol::WriteMode::Upsert,
+        EngineType::Mysql,
+        &pk_mysql
+    ));
+    assert!(!is_target_write_idempotent(
+        rustcdc_protocol::WriteMode::Upsert,
+        EngineType::Mysql,
+        &no_pk_mysql
+    ));
+    assert!(!is_target_write_idempotent(
+        rustcdc_protocol::WriteMode::Upsert,
+        EngineType::Doris,
+        &doris_dup
+    ));
+    assert!(is_target_write_idempotent(
+        rustcdc_protocol::WriteMode::Upsert,
+        EngineType::Doris,
+        &doris_uniq
+    ));
+    assert_eq!(
+        deterministic_offline_doris_label(42, 7, 3, 12),
+        "xsync_off_42_7_s3_b12"
+    );
 }
 
 #[tokio::test]
@@ -501,4 +548,163 @@ async fn stream_to_file_offline_pipeline_e2e_covers_filter_transforms_gbk_zstd_a
     assert_eq!(read_summary.rows_written, 80);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn eng_19_abort_on_drop_guard_cancels_child_task_on_drop() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_c = cancelled.clone();
+    struct MarkOnDrop(Arc<AtomicBool>);
+    impl Drop for MarkOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let handle = tokio::spawn(async move {
+        let _mark = MarkOnDrop(cancelled_c);
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    });
+    let guard = AbortOnDropGuard::new(handle);
+    tokio::task::yield_now().await;
+    drop(guard);
+    for _ in 0..20 {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        cancelled.load(Ordering::Acquire),
+        "child task must be aborted when AbortOnDropGuard drops"
+    );
+}
+
+#[test]
+fn eng_20_read_columns_handles_template_and_nested_root_extraction() {
+    let schema = TableSchema {
+        database: "app".into(),
+        table: "users".into(),
+        columns: vec![
+            rustcdc_schema::ColumnSchema::from_raw_type("id", "bigint"),
+            rustcdc_schema::ColumnSchema::from_raw_type("first_name", "varchar(64)"),
+            rustcdc_schema::ColumnSchema::from_raw_type("last_name", "varchar(64)"),
+            rustcdc_schema::ColumnSchema::from_raw_type("payload", "json"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+
+    // Nested JSON path must project root column `payload` on MySQL
+    let nested_mappings = vec![
+        rustcdc_protocol::FieldMappingItem {
+            source_column: Some("id".into()),
+            source_type: None,
+            target_column: "id".into(),
+            target_type: None,
+            constant_expr: None,
+            transform: None,
+        },
+        rustcdc_protocol::FieldMappingItem {
+            source_column: Some("$.payload.user.email".into()),
+            source_type: None,
+            target_column: "email".into(),
+            target_type: None,
+            constant_expr: None,
+            transform: None,
+        },
+    ];
+    assert_eq!(
+        resolve_offline_read_columns(&schema, &nested_mappings, false, EngineType::Mysql),
+        vec!["id".to_string(), "payload".to_string()]
+    );
+
+    // Template mapping in constant_expr or transform must project ALL source columns
+    let tpl_mappings = vec![rustcdc_protocol::FieldMappingItem {
+        source_column: None,
+        source_type: None,
+        target_column: "full_name".into(),
+        target_type: None,
+        constant_expr: Some("template:${first_name}_${last_name}".into()),
+        transform: None,
+    }];
+    assert_eq!(
+        resolve_offline_read_columns(&schema, &tpl_mappings, false, EngineType::Mysql),
+        vec![
+            "id".to_string(),
+            "first_name".to_string(),
+            "last_name".to_string(),
+            "payload".to_string()
+        ]
+    );
+}
+
+#[test]
+fn eng_24_post_offline_reconcile_combines_row_filter_and_skips_custom_sql_or_sharded() {
+    let base_cfg: OfflineTaskConfig = serde_json::from_value(serde_json::json!({
+        "source": {
+            "engine_type": "mysql",
+            "data_source_id": 1,
+            "database": "app",
+            "table": "orders",
+            "row_filter": "status = 'paid' AND dt = '${bizdate}'"
+        },
+        "target": {
+            "engine_type": "doris",
+            "data_source_id": 2,
+            "database": "dw",
+            "table": "orders",
+            "truncate_before_write": false
+        }
+    }))
+    .unwrap();
+    let plan = build_post_offline_reconcile_plan(
+        &base_cfg,
+        Some("id > 100"),
+        "20261209",
+        None,
+        "Asia/Shanghai",
+        &["id".to_string()],
+    );
+    match plan {
+        PostOfflineReconcilePlan::Run(pair) => {
+            assert_eq!(
+                pair.where_clause.as_deref(),
+                Some("(id > 100) AND (status = 'paid' AND dt = '20261209')")
+            );
+            assert_eq!(pair.target_where_clause, pair.where_clause);
+        }
+        other => panic!("expected Run plan, got {:?}", other),
+    }
+
+    // custom_sql skips reconciliation cleanly
+    let mut custom_cfg = base_cfg.clone();
+    custom_cfg.source.custom_sql = Some("SELECT id FROM orders".into());
+    assert!(matches!(
+        build_post_offline_reconcile_plan(
+            &custom_cfg,
+            None,
+            "20261209",
+            None,
+            "Asia/Shanghai",
+            &["id".to_string()],
+        ),
+        PostOfflineReconcilePlan::Skip(_)
+    ));
+
+    // sharded table pattern skips reconciliation cleanly
+    let mut shard_cfg = base_cfg;
+    shard_cfg.source.table = "orders_[00-03]".into();
+    assert!(matches!(
+        build_post_offline_reconcile_plan(
+            &shard_cfg,
+            None,
+            "20261209",
+            None,
+            "Asia/Shanghai",
+            &["id".to_string()],
+        ),
+        PostOfflineReconcilePlan::Skip(_)
+    ));
 }

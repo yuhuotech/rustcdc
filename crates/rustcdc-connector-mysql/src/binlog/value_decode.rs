@@ -50,7 +50,8 @@ pub(super) fn format_unix_timestamp_in_tz(secs: i64, micros: u32, precision: u8,
     if secs == 0 && micros == 0 {
         return "1970-01-01 00:00:00".to_string();
     }
-    let nanos = micros.min(999_999) * 1_000;
+    let micros = micros.min(999_999);
+    let nanos = micros * 1_000;
     let Some(utc_dt) = DateTime::<Utc>::from_timestamp(secs, nanos) else {
         return "1970-01-01 00:00:00".to_string();
     };
@@ -62,6 +63,12 @@ pub(super) fn format_unix_timestamp_in_tz(secs: i64, micros: u32, precision: u8,
         let local = utc_dt.with_timezone(&offset);
         (local.format("%Y-%m-%d %H:%M:%S").to_string(), micros)
     } else {
+        if !trimmed.is_empty() {
+            tracing::warn!(
+                "Unrecognized MySQL binlog timezone '{}'; falling back to +08:00",
+                trimmed
+            );
+        }
         let shanghai = FixedOffset::east_opt(8 * 3600).unwrap();
         let local = utc_dt.with_timezone(&shanghai);
         (local.format("%Y-%m-%d %H:%M:%S").to_string(), micros)
@@ -80,7 +87,12 @@ pub(super) fn format_unix_timestamp_in_tz(secs: i64, micros: u32, precision: u8,
 }
 
 pub(super) fn parse_fixed_offset(s: &str) -> Option<FixedOffset> {
-    if s.eq_ignore_ascii_case("UTC") || s.eq_ignore_ascii_case("Etc/UTC") {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("UTC")
+        || s.eq_ignore_ascii_case("Etc/UTC")
+        || s.eq_ignore_ascii_case("GMT")
+        || s.eq_ignore_ascii_case("Z")
+    {
         return FixedOffset::east_opt(0);
     }
     let sign = match s.as_bytes().first()? {
@@ -89,9 +101,25 @@ pub(super) fn parse_fixed_offset(s: &str) -> Option<FixedOffset> {
         _ => return None,
     };
     let rest = &s[1..];
-    let (hh_s, mm_s) = rest.split_once(':')?;
+    let (hh_s, mm_s) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (&rest[..2], &rest[2..])
+    } else {
+        return None;
+    };
+    if hh_s.is_empty()
+        || mm_s.len() != 2
+        || !hh_s.bytes().all(|b| b.is_ascii_digit())
+        || !mm_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let hh: i32 = hh_s.parse().ok()?;
     let mm: i32 = mm_s.parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
     FixedOffset::east_opt(sign * (hh * 3600 + mm * 60))
 }
 

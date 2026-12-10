@@ -24,6 +24,7 @@ const RESP_MAX_DEPTH: usize = 16;
 const REDIS_PIPELINE_MAX_BYTES: usize = 256 * 1024;
 const REDIS_PIPELINE_MAX_CMDS: usize = 256;
 const REDIS_CONN_POOL_MAX: usize = 8;
+const REDIS_CONN_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
 
 pub fn format_host_port(host: &str, port: u16) -> String {
     let h = host.trim();
@@ -210,7 +211,7 @@ pub(crate) fn read_resp_value<'a, R: AsyncBufRead + Unpin + Send>(
                 if cnt < -1 {
                     return Err(anyhow!("invalid negative Redis RESP array length: {}", cnt));
                 }
-                if (cnt as usize) > RESP_MAX_ARRAY_LEN {
+                if (cnt as u64) > RESP_MAX_ARRAY_LEN as u64 {
                     return Err(anyhow!(
                         "Redis RESP array length {} exceeds safety limit ({})",
                         cnt,
@@ -268,6 +269,28 @@ impl RedisStream {
         .map_err(|_| anyhow!("Redis read reply timed out after {}ms", timeout.as_millis()))?
     }
 
+    fn remaining_until(deadline: tokio::time::Instant, op: &str) -> Result<Duration> {
+        deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| anyhow!("Redis {} timed out (pipeline deadline exceeded)", op))
+    }
+
+    async fn write_all_deadline(&mut self, buf: &[u8], deadline: tokio::time::Instant) -> Result<()> {
+        let rem = Self::remaining_until(deadline, "write")?;
+        self.write_all_timeout(buf, rem).await
+    }
+
+    async fn flush_deadline(&mut self, deadline: tokio::time::Instant) -> Result<()> {
+        let rem = Self::remaining_until(deadline, "flush")?;
+        self.flush_timeout(rem).await
+    }
+
+    async fn read_reply_deadline(&mut self, deadline: tokio::time::Instant) -> Result<RespValue> {
+        let rem = Self::remaining_until(deadline, "read reply")?;
+        self.read_reply_timeout(rem).await
+    }
+
     /// Checks whether an idle pooled connection is still clean and open (no buffered desync bytes,
     /// no peer EOF, and no pending socket error).
     fn is_healthy_for_reuse(&self) -> bool {
@@ -295,6 +318,27 @@ impl RedisStream {
             }
         }
     }
+}
+
+pub(crate) fn is_redis_stale_conn_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ) {
+                return true;
+            }
+        }
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("unexpected eof")
+        || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+        || msg.contains("connection aborted")
 }
 
 /// Whitelist of deterministic per-row Redis data/type errors eligible for dirty-row isolation
@@ -374,7 +418,7 @@ pub fn render_redis_key(
             if col_name.is_empty() {
                 return Err(anyhow!("Redis key_template '{}' 包含空占位符 ${{}}", tpl));
             }
-            let Some(val) = row.get(col_name) else {
+            let Some(val) = row.get_path(col_name) else {
                 return Err(anyhow!(
                     "Redis key_template '{}' 引用了行中缺失的列 '{}'",
                     tpl,
@@ -401,7 +445,7 @@ pub fn render_redis_key(
         let mut parts = Vec::with_capacity(pks.len());
         for pk in pks {
             let Some(v) = row
-                .get(pk)
+                .get_path(pk)
                 .and_then(|v| v.to_display_string())
                 .filter(|s| !s.is_empty())
             else {
@@ -441,7 +485,7 @@ pub fn render_redis_key(
 pub struct RedisConnector {
     ds: DataSourceSpec,
     timeout: Duration,
-    conn_pool: Arc<Mutex<Vec<(u32, RedisStream)>>>,
+    conn_pool: Arc<Mutex<Vec<(u32, tokio::time::Instant, RedisStream)>>>,
 }
 
 impl RedisConnector {
@@ -453,23 +497,34 @@ impl RedisConnector {
         })
     }
 
-    async fn take_or_connect(&self, db_index: u32) -> Result<RedisStream> {
+    fn effective_port(&self) -> u16 {
+        if self.ds.port > 0 {
+            self.ds.port
+        } else {
+            6379
+        }
+    }
+
+    async fn take_or_connect(&self, db_index: u32) -> Result<(RedisStream, bool)> {
         loop {
             let candidate = {
                 let mut guard = self.conn_pool.lock().await;
                 guard
                     .iter()
-                    .rposition(|(db, _)| *db == db_index)
-                    .map(|idx| guard.swap_remove(idx).1)
+                    .rposition(|(db, _, _)| *db == db_index)
+                    .map(|idx| {
+                        let (_, ts, stream) = guard.swap_remove(idx);
+                        (ts, stream)
+                    })
             };
-            let Some(stream) = candidate else {
+            let Some((returned_at, stream)) = candidate else {
                 break;
             };
-            if stream.is_healthy_for_reuse() {
-                return Ok(stream);
+            if returned_at.elapsed() <= REDIS_CONN_POOL_IDLE_TTL && stream.is_healthy_for_reuse() {
+                return Ok((stream, true));
             }
         }
-        self.connect(db_index).await
+        Ok((self.connect(db_index).await?, false))
     }
 
     async fn return_conn(&self, db_index: u32, stream: RedisStream) {
@@ -477,8 +532,9 @@ impl RedisConnector {
             return;
         }
         let mut guard = self.conn_pool.lock().await;
+        guard.retain(|(_, ts, _)| ts.elapsed() <= REDIS_CONN_POOL_IDLE_TTL);
         if guard.len() < REDIS_CONN_POOL_MAX {
-            guard.push((db_index, stream));
+            guard.push((db_index, tokio::time::Instant::now(), stream));
         }
     }
 
@@ -502,7 +558,7 @@ impl RedisConnector {
     }
 
     async fn connect(&self, db_index: u32) -> Result<RedisStream> {
-        let addr = format_host_port(&self.ds.host, self.ds.port);
+        let addr = format_host_port(&self.ds.host, self.effective_port());
         let tcp = tokio::time::timeout(self.timeout, TcpStream::connect(&addr))
             .await
             .map_err(|_| anyhow!("Redis connect timed out: {}", addr))?
@@ -516,14 +572,21 @@ impl RedisConnector {
             .is_some_and(|p| p.eq_ignore_ascii_case("rediss"))
             || self.ds.verify_ssl;
         let mut stream = if use_tls {
+            #[allow(deprecated)] // Workspace Cargo.toml explicitly enables rustls `ring`.
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+            let builder = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow!("Redis TLS config error: {}", e))?;
             let cfg = if self.ds.verify_ssl {
                 let mut roots = rustls::RootCertStore::empty();
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                rustls::ClientConfig::builder()
+                builder
                     .with_root_certificates(roots)
                     .with_no_client_auth()
             } else {
-                rustls::ClientConfig::builder()
+                builder
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
                     .with_no_client_auth()
@@ -547,7 +610,7 @@ impl RedisConnector {
             RedisStream::Plain(BufReader::new(tcp))
         };
 
-        if !self.ds.password.is_empty() {
+        if !self.ds.password.is_empty() || !self.ds.username.trim().is_empty() {
             let cmd = if !self.ds.username.trim().is_empty() {
                 encode_resp_cmd(&[
                     b"AUTH",
@@ -586,7 +649,7 @@ pub fn resolve_redis_set_member(
     key_template: &str,
 ) -> Result<String> {
     if let Some(col) = member_column.map(str::trim).filter(|s| !s.is_empty()) {
-        let val = row.get(col).ok_or_else(|| {
+        let val = row.get_path(col).ok_or_else(|| {
             anyhow!("Redis SET 配置的 member_column '{}' 在行中不存在", col)
         })?;
         return val
@@ -596,7 +659,7 @@ pub fn resolve_redis_set_member(
     }
     // Prefer standard `member` or `value` column when present
     for preferred in ["member", "value"] {
-        if let Some(val) = row.get(preferred) {
+        if let Some(val) = row.get_path(preferred) {
             return val
                 .to_display_string()
                 .filter(|s| !s.is_empty())
@@ -636,17 +699,28 @@ pub fn resolve_redis_set_member(
 impl CatalogClient for RedisConnector {
     async fn ping(&self) -> Result<()> {
         let db = self.db_index(None);
-        let mut s = self.take_or_connect(db).await?;
-        s.write_all_timeout(&encode_resp_cmd(&[b"PING"]), self.timeout)
-            .await?;
-        s.flush_timeout(self.timeout).await?;
-        match s.read_reply_timeout(self.timeout).await? {
-            RespValue::Simple(v) if v.eq_ignore_ascii_case("PONG") => {
-                self.return_conn(db, s).await;
-                Ok(())
+        let (mut s, mut from_pool) = self.take_or_connect(db).await?;
+        loop {
+            let ping_res: Result<RespValue> = async {
+                s.write_all_timeout(&encode_resp_cmd(&[b"PING"]), self.timeout)
+                    .await?;
+                s.flush_timeout(self.timeout).await?;
+                s.read_reply_timeout(self.timeout).await
             }
-            RespValue::Error(e) => Err(anyhow!("Redis PING failed: {}", e)),
-            other => Err(anyhow!("Unexpected Redis PING reply: {:?}", other)),
+            .await;
+            match ping_res {
+                Ok(RespValue::Simple(v)) if v.eq_ignore_ascii_case("PONG") => {
+                    self.return_conn(db, s).await;
+                    return Ok(());
+                }
+                Ok(RespValue::Error(e)) => return Err(anyhow!("Redis PING failed: {}", e)),
+                Ok(other) => return Err(anyhow!("Unexpected Redis PING reply: {:?}", other)),
+                Err(e) if from_pool && is_redis_stale_conn_error(&e) => {
+                    s = self.connect(db).await?;
+                    from_pool = false;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -712,7 +786,7 @@ impl BatchSink for RedisConnector {
             .unwrap_or_default();
 
         let db_idx = self.db_index(Some(resource));
-        let mut stream = self.take_or_connect(db_idx).await?;
+        let (mut stream, mut from_pool) = self.take_or_connect(db_idx).await?;
         let timeout = self.timeout;
         let mut written = 0u64;
         let mut bytes_written = 0u64;
@@ -725,7 +799,10 @@ impl BatchSink for RedisConnector {
 
         #[allow(clippy::too_many_arguments)]
         async fn flush_pipeline(
+            connector: &RedisConnector,
+            db_idx: u32,
             stream: &mut RedisStream,
+            from_pool: &mut bool,
             timeout: Duration,
             events: &[(DmlOp, RowRecord)],
             pipe_buf: &mut Vec<u8>,
@@ -742,9 +819,30 @@ impl BatchSink for RedisConnector {
                 *pipe_cmd_cnt = 0;
                 return Ok(());
             }
+            // R-1 + R-3: Use a single deadline for the entire pipeline flush; if the very first
+            // I/O on a pooled socket fails with EOF/BrokenPipe/reset, transparently reconnect once.
+            let (mut first_reply, deadline) = loop {
+                let deadline = tokio::time::Instant::now() + timeout;
+                let first_io: Result<RespValue> = async {
+                    stream.write_all_deadline(pipe_buf, deadline).await?;
+                    stream.flush_deadline(deadline).await?;
+                    stream.read_reply_deadline(deadline).await
+                }
+                .await;
+                match first_io {
+                    Ok(reply) => {
+                        *from_pool = false;
+                        break (Some(reply), deadline);
+                    }
+                    Err(e) if *from_pool && is_redis_stale_conn_error(&e) => {
+                        *stream = connector.connect(db_idx).await?;
+                        *from_pool = false;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+
             *bytes_written += pipe_buf.len() as u64;
-            stream.write_all_timeout(pipe_buf, timeout).await?;
-            stream.flush_timeout(timeout).await?;
             pipe_buf.clear();
             *pipe_cmd_cnt = 0;
 
@@ -752,7 +850,11 @@ impl BatchSink for RedisConnector {
             for (orig_idx, cmd_cnt, ttl_key) in dispatched_rows.drain(..) {
                 let mut row_err: Option<String> = None;
                 for _ in 0..cmd_cnt {
-                    if let RespValue::Error(e) = stream.read_reply_timeout(timeout).await? {
+                    let reply = match first_reply.take() {
+                        Some(r) => r,
+                        None => stream.read_reply_deadline(deadline).await?,
+                    };
+                    if let RespValue::Error(e) = reply {
                         if !is_redis_deterministic_dirty_error(&e) {
                             return Err(anyhow!(
                                 "Redis infrastructure/command error (not isolating as dirty row): {}",
@@ -790,10 +892,10 @@ impl BatchSink for RedisConnector {
                     ]));
                 }
                 *bytes_written += ttl_buf.len() as u64;
-                stream.write_all_timeout(&ttl_buf, timeout).await?;
-                stream.flush_timeout(timeout).await?;
+                stream.write_all_deadline(&ttl_buf, deadline).await?;
+                stream.flush_deadline(deadline).await?;
                 for _ in 0..succeeded_ttl_keys.len() {
-                    if let RespValue::Error(e) = stream.read_reply_timeout(timeout).await? {
+                    if let RespValue::Error(e) = stream.read_reply_deadline(deadline).await? {
                         return Err(anyhow!("Redis EXPIRE error: {}", e));
                     }
                 }
@@ -950,7 +1052,10 @@ impl BatchSink for RedisConnector {
                     || pipe_cmd_cnt + row_cmds > REDIS_PIPELINE_MAX_CMDS)
             {
                 flush_pipeline(
+                    self,
+                    db_idx,
                     &mut stream,
+                    &mut from_pool,
                     timeout,
                     events,
                     &mut pipe_buf,
@@ -970,7 +1075,10 @@ impl BatchSink for RedisConnector {
         }
 
         flush_pipeline(
+            self,
+            db_idx,
             &mut stream,
+            &mut from_pool,
             timeout,
             events,
             &mut pipe_buf,
@@ -1802,5 +1910,251 @@ mod tests {
         assert!(conn.write_batch(&res, &ev_err, WriteMode::Upsert, None, true).await.is_err());
         conn.write_batch(&res, &ev_ok, WriteMode::Upsert, None, false).await.unwrap();
         assert_eq!(accept_count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn redis_r1_r2_r3_r4_pool_ttl_reconnect_acl_nopass_deadline_and_nested_paths() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // R-4: port == 0 defaults to 6379; oversized >u32::MAX RESP array length rejected;
+        // render_redis_key and resolve_redis_set_member resolve nested dotted paths via get_path
+        let ds_zero_port = DataSourceSpec {
+            id: 47,
+            name: "redis_default_port".into(),
+            engine_type: EngineType::Redis,
+            protocol: Some("redis".into()),
+            host: "127.0.0.1".into(),
+            port: 0,
+            http_port: None,
+            username: String::new(),
+            password: String::new(),
+            database: "0".into(),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let conn_zero =
+            RedisConnector::new(&ds_zero_port, &EffectiveAdvancedParams::default()).unwrap();
+        assert_eq!(conn_zero.effective_port(), 6379);
+
+        let mut big_arr = std::io::Cursor::new(b"*4294967297\r\n".as_slice());
+        assert!(read_resp_value(&mut big_arr, 0).await.is_err());
+
+        let mut user_map = BTreeMap::new();
+        user_map.insert("id".into(), CellValue::Int(88));
+        user_map.insert("tag".into(), CellValue::String("gold".into()));
+        let nested_row = RowRecord {
+            columns: vec!["user".into()],
+            values: vec![CellValue::Map(user_map)],
+        };
+        assert_eq!(
+            render_redis_key("u:${user.id}", &nested_row, &[], "p").unwrap(),
+            "u:88"
+        );
+        assert_eq!(
+            render_redis_key("", &nested_row, &["user.id".into()], "p").unwrap(),
+            "p:88"
+        );
+        assert_eq!(
+            resolve_redis_set_member(&nested_row, Some("user.tag"), &[], "u:${user.id}").unwrap(),
+            "gold"
+        );
+
+        // R-1 + R-2: ACL nopass user sends AUTH <user> ""; pooled conn TTL eviction & transparent reconnect on first-I/O EOF
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let received_cmds = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let acc_srv = accepts.clone();
+        let cmd_srv = received_cmds.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_no = acc_srv.fetch_add(1, Ordering::Relaxed) + 1;
+                let store = cmd_srv.clone();
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(sock);
+                    let mut cmd_no = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if !line.starts_with('*') {
+                            break;
+                        }
+                        let argc: usize = line[1..].trim().parse().unwrap_or(0);
+                        let mut args = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            let mut hdr = String::new();
+                            if r.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let blen: usize = hdr[1..].trim().parse().unwrap_or(0);
+                            let mut b = vec![0u8; blen + 2];
+                            if r.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                            b.truncate(blen);
+                            args.push(String::from_utf8_lossy(&b).to_string());
+                        }
+                        cmd_no += 1;
+                        store.lock().await.push(args.clone());
+                        let verb = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+                        // Conn 1: serve AUTH + first PING, then abruptly EOF on second command (pooled PING)
+                        // Conn 2: serve AUTH + PING + first SET, then abruptly EOF on next command (pooled write_batch)
+                        if (conn_no == 1 && cmd_no == 3) || (conn_no == 2 && cmd_no == 4) {
+                            break;
+                        }
+                        let reply = if verb == "PING" { "+PONG\r\n" } else { "+OK\r\n" };
+                        if r.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("data_structure".into(), serde_json::json!("string"));
+        extra.insert("key_template".into(), serde_json::json!("k:${id}"));
+        let ds_acl = DataSourceSpec {
+            id: 48,
+            name: "redis_acl_nopass".into(),
+            engine_type: EngineType::Redis,
+            protocol: Some("redis".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: "acl_nopass".into(),
+            password: String::new(),
+            database: "0".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = RedisConnector::new(&ds_acl, &EffectiveAdvancedParams::default()).unwrap();
+
+        // Ping #1 opens conn 1 (sends AUTH acl_nopass "" + PING), returns conn 1 to pool
+        conn.ping().await.unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        {
+            let cmds = received_cmds.lock().await;
+            assert_eq!(cmds[0], vec!["AUTH", "acl_nopass", ""]);
+        }
+
+        // Ping #2 takes pooled conn 1, hits EOF on first I/O, transparently reconnects to conn 2 & succeeds!
+        conn.ping().await.unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+
+        // write_batch #1 reuses pooled conn 2 (cmd_no=3) & succeeds
+        let res = ResourceId::new("0", "k");
+        let ev = vec![(
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int(1)],
+            },
+        )];
+        let out1 = conn
+            .write_batch(&res, &ev, WriteMode::Upsert, None, false)
+            .await
+            .unwrap();
+        assert_eq!(out1.written_rows, 1);
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+
+        // write_batch #2 takes pooled conn 2, hits EOF on first I/O (cmd_no=4), reconnects to conn 3 & succeeds!
+        let out2 = conn
+            .write_batch(&res, &ev, WriteMode::Upsert, None, false)
+            .await
+            .unwrap();
+        assert_eq!(out2.written_rows, 1);
+        assert_eq!(accepts.load(Ordering::Relaxed), 3);
+
+        // Pool idle TTL (>45s) evicts expired pooled connection -> opens conn 4
+        {
+            let mut guard = conn.conn_pool.lock().await;
+            assert_eq!(guard.len(), 1);
+            guard[0].1 = tokio::time::Instant::now()
+                .checked_sub(Duration::from_secs(50))
+                .unwrap();
+        }
+        conn.ping().await.unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 4);
+
+        // R-3: Single deadline per flush_pipeline bounds total time across slow trickled replies
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = slow_listener.accept().await {
+                let mut r = BufReader::new(sock);
+                for _ in 0..5 {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let argc: usize = line[1..].trim().parse().unwrap_or(0);
+                    for _ in 0..argc {
+                        let mut hdr = String::new();
+                        if r.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let blen: usize = hdr[1..].trim().parse().unwrap_or(0);
+                        let mut b = vec![0u8; blen + 2];
+                        if r.read_exact(&mut b).await.is_err() {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    if r.get_mut().write_all(b"+OK\r\n").await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut slow_extra = BTreeMap::new();
+        slow_extra.insert("data_structure".into(), serde_json::json!("string"));
+        slow_extra.insert("key_template".into(), serde_json::json!("s:${id}"));
+        let ds_slow = DataSourceSpec {
+            id: 49,
+            name: "redis_slow_pipeline".into(),
+            engine_type: EngineType::Redis,
+            protocol: Some("redis".into()),
+            host: "127.0.0.1".into(),
+            port: slow_port,
+            http_port: None,
+            username: String::new(),
+            password: String::new(),
+            database: "0".into(),
+            verify_ssl: false,
+            extra_config: slow_extra,
+        };
+        let mut slow_conn =
+            RedisConnector::new(&ds_slow, &EffectiveAdvancedParams::default()).unwrap();
+        slow_conn.timeout = Duration::from_millis(220);
+        let five_events: Vec<(DmlOp, RowRecord)> = (1..=5)
+            .map(|i| {
+                (
+                    DmlOp::Insert,
+                    RowRecord {
+                        columns: vec!["id".into()],
+                        values: vec![CellValue::Int(i)],
+                    },
+                )
+            })
+            .collect();
+        let start = tokio::time::Instant::now();
+        let err = slow_conn
+            .write_batch(&res, &five_events, WriteMode::Upsert, None, false)
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(err.to_string().contains("timed out"), "got: {}", err);
+        assert!(
+            elapsed < Duration::from_millis(420),
+            "R-3: flush_pipeline must enforce a single shared deadline, elapsed={:?}",
+            elapsed
+        );
     }
 }

@@ -199,6 +199,7 @@ impl DbConnectionInput {
                     }
                     DbDialect::Postgres => {
                         let host = require_non_empty(self.host.as_deref(), "数据库主机地址")?;
+                        validate_db_host(host)?;
                         let port = self.port.unwrap_or(5432);
                         let database = require_non_empty(self.database.as_deref(), "数据库名")?;
                         let username = require_non_empty(self.username.as_deref(), "用户名")?;
@@ -220,6 +221,7 @@ impl DbConnectionInput {
                     }
                     DbDialect::MySql => {
                         let host = require_non_empty(self.host.as_deref(), "数据库主机地址")?;
+                        validate_db_host(host)?;
                         let port = self.port.unwrap_or(3306);
                         let database = require_non_empty(self.database.as_deref(), "数据库名")?;
                         let username = require_non_empty(self.username.as_deref(), "用户名")?;
@@ -287,6 +289,18 @@ fn require_non_empty<'a>(val: Option<&'a str>, field_label: &str) -> Result<&'a 
     val.map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("请填写{}", field_label))
+}
+
+fn validate_db_host(host: &str) -> Result<()> {
+    if host.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
+    }) {
+        return Err(anyhow!(
+            "数据库主机地址 '{}' 包含非法字符（不允许空白或 / ? # @）",
+            host
+        ));
+    }
+    Ok(())
 }
 
 fn format_host_for_url(host: &str) -> String {
@@ -432,6 +446,35 @@ mod tests {
     }
 
     #[test]
+    fn form_mode_rejects_injected_host_chars() {
+        for bad_host in [
+            "10.0.0.1/evil",
+            "10.0.0.1?sslmode=disable",
+            "10.0.0.1#frag",
+            "user@10.0.0.1",
+            "10.0.0.1 5432",
+        ] {
+            let input = DbConnectionInput {
+                connect_mode: "form".into(),
+                dialect: Some("postgres".into()),
+                database_url: None,
+                sqlite_path: None,
+                host: Some(bad_host.into()),
+                port: Some(5432),
+                database: Some("rustcdc".into()),
+                username: Some("cdc".into()),
+                password: Some("pass".into()),
+                ssl_mode: None,
+            };
+            assert!(
+                input.resolve().is_err(),
+                "expected host '{}' to be rejected",
+                bad_host
+            );
+        }
+    }
+
+    #[test]
     fn persisted_config_atomic_roundtrip() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "rustcdc-cfg-test-{}",
@@ -464,7 +507,7 @@ mod tests {
         let loaded = load_persisted_config(&cfg_path).unwrap().unwrap();
         assert_eq!(loaded.database_url, cfg.database_url);
         assert_eq!(loaded.master_key, cfg.master_key);
-        assert_eq!(loaded.embedded_agent, true);
+        assert!(loaded.embedded_agent);
         assert_eq!(loaded.metrics_token.as_deref(), Some("tok_123"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

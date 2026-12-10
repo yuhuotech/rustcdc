@@ -1,8 +1,12 @@
-use crate::client::MysqlClient;
-use crate::snapshot::{plan_mysql_chunks, read_mysql_chunk_in_batches, SnapshotChunkPlan};
+use crate::client::{mysql_value_to_cell_with_opts, MysqlClient};
+use crate::snapshot::{
+    estimate_snapshot_cell_bytes, estimate_snapshot_row_fixed_heap_bytes, plan_mysql_chunks,
+    read_mysql_chunk_in_batches, SnapshotChunkPlan,
+};
 use crate::writer::write_mysql_batch_with_schema;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use mysql_async::prelude::Queryable;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use rustcdc_connector_api::{
@@ -35,6 +39,25 @@ struct MysqlSplitSpec {
     avg_row_bytes: u64,
     #[serde(default)]
     custom_sql: Option<String>,
+}
+
+const MAX_CUSTOM_SQL_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+fn build_custom_sql_query(custom_sql: &str, custom_where: Option<&str>) -> String {
+    let trimmed = custom_sql.trim().trim_end_matches(';');
+    match custom_where.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(w) => format!("SELECT * FROM ({trimmed}) _rcdc_q WHERE ({w})"),
+        None => format!("SELECT * FROM ({trimmed}) _rcdc_q"),
+    }
+}
+
+fn should_flush_custom_sql_batch(
+    buf_len: usize,
+    batch_bytes: usize,
+    batch_size: usize,
+    max_batch_bytes: usize,
+) -> bool {
+    buf_len >= batch_size.max(1) || batch_bytes >= max_batch_bytes.max(1)
 }
 
 fn resolve_connector_timezone(ds: &DataSourceSpec) -> String {
@@ -228,16 +251,58 @@ impl BatchSource for MysqlConnector {
         let spec: MysqlSplitSpec = serde_json::from_value(split.spec.clone())
             .map_err(|e| anyhow!("invalid MySQL split spec: {}", e))?;
         if let Some(ref csql) = spec.custom_sql {
-            let trimmed = csql.trim().trim_end_matches(';');
-            let sql = match spec.custom_where.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(w) => format!("SELECT * FROM ({trimmed}) _rcdc_q WHERE ({w})"),
-                None => format!("SELECT * FROM ({trimmed}) _rcdc_q"),
-            };
-            let rows = self.client.query_records(&sql).await?;
-            let total = rows.len() as u64;
+            let sql = build_custom_sql_query(csql, spec.custom_where.as_deref());
+            let mut conn = self.client.get_initialized_conn().await?;
+            let _ = conn.query_drop("SET SESSION max_execution_time = 0").await;
+            let _ = conn.query_drop("SET SESSION net_write_timeout = 600").await;
             let chunk_sz = batch_size.max(1);
-            for chunk in rows.chunks(chunk_sz) {
-                on_batch(chunk.to_vec()).await?;
+            let init_cap = chunk_sz.min(4_096);
+            let enable_time_adjuster = self.client.enable_time_adjuster();
+            let mut stream = conn.query_iter(&sql).await?;
+            let mut col_names: Option<Vec<String>> = None;
+            let mut fixed_row_bytes = 0usize;
+            let mut buf: Vec<RowRecord> = Vec::with_capacity(init_cap);
+            let mut batch_bytes = 0usize;
+            let mut total = 0u64;
+
+            while let Some(row) = stream.next().await? {
+                let cols = col_names.get_or_insert_with(|| {
+                    let names: Vec<String> = row
+                        .columns_ref()
+                        .iter()
+                        .map(|cm| cm.name_str().to_string())
+                        .collect();
+                    fixed_row_bytes = estimate_snapshot_row_fixed_heap_bytes(&names);
+                    names
+                });
+                let mut values = Vec::with_capacity(cols.len());
+                let mut row_bytes = fixed_row_bytes;
+                for i in 0..cols.len() {
+                    let cell =
+                        mysql_value_to_cell_with_opts(row.as_ref(i), None, enable_time_adjuster);
+                    row_bytes += estimate_snapshot_cell_bytes(&cell);
+                    values.push(cell);
+                }
+                buf.push(RowRecord {
+                    columns: cols.clone(),
+                    values,
+                });
+                total += 1;
+                batch_bytes += row_bytes;
+                if should_flush_custom_sql_batch(
+                    buf.len(),
+                    batch_bytes,
+                    chunk_sz,
+                    MAX_CUSTOM_SQL_BATCH_BYTES,
+                ) {
+                    let batch = std::mem::replace(&mut buf, Vec::with_capacity(init_cap));
+                    batch_bytes = 0;
+                    on_batch(batch).await?;
+                }
+            }
+            drop(stream);
+            if !buf.is_empty() {
+                on_batch(buf).await?;
             }
             return Ok(total);
         }
@@ -479,5 +544,18 @@ mod tests {
             OceanbaseConnectorFactory.engine_type(),
             EngineType::Oceanbase
         );
+
+        // M-16: custom_sql streaming wrapper and row/byte flush thresholds
+        assert_eq!(
+            build_custom_sql_query("SELECT id FROM t;", None),
+            "SELECT * FROM (SELECT id FROM t) _rcdc_q"
+        );
+        assert_eq!(
+            build_custom_sql_query("SELECT id FROM t;", Some("id > 10")),
+            "SELECT * FROM (SELECT id FROM t) _rcdc_q WHERE (id > 10)"
+        );
+        assert!(!should_flush_custom_sql_batch(99, 1024, 100, MAX_CUSTOM_SQL_BATCH_BYTES));
+        assert!(should_flush_custom_sql_batch(100, 1024, 100, MAX_CUSTOM_SQL_BATCH_BYTES));
+        assert!(should_flush_custom_sql_batch(1, MAX_CUSTOM_SQL_BATCH_BYTES, 100, MAX_CUSTOM_SQL_BATCH_BYTES));
     }
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   App,
   Button,
@@ -157,6 +157,10 @@ export function CheckpointViewer({
   const [fullTableCache, setFullTableCache] = useState<Record<string, any>>({});
   const [loadingTableKey, setLoadingTableKey] = useState<string | null>(null);
   const [downloadingFull, setDownloadingFull] = useState(false);
+
+  useEffect(() => {
+    setFullTableCache({});
+  }, [taskId, checkpoint?.updated_at]);
 
   const { rows: allRows, shards } = useMemo(() => extractTableRows(checkpoint), [checkpoint]);
 

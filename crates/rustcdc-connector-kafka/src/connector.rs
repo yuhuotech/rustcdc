@@ -17,7 +17,9 @@ use rustcdc_connector_api::{
 use rustcdc_protocol::{CellValue, DataSourceSpec, EffectiveAdvancedParams, EngineType, ResourceId};
 use rustcdc_schema::{ColumnSchema, TableSchema};
 
-pub(crate) type BrokerConnPool = Arc<Mutex<BTreeMap<(String, u16), Vec<KafkaConn>>>>;
+pub(crate) const KAFKA_BROKER_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+pub(crate) type BrokerConnPool =
+    Arc<Mutex<BTreeMap<(String, u16), Vec<(tokio::time::Instant, KafkaConn)>>>>;
 
 /// Pure-Rust Apache Kafka / Tencent Cloud CKafka connector (Source + Sink).
 #[derive(Clone)]
@@ -26,7 +28,7 @@ pub struct KafkaConnector {
     pub(crate) format: KafkaMessageFormat,
     timeout: Duration,
     pub(crate) rr_counter: Arc<AtomicUsize>,
-    broker_pool: BrokerConnPool,
+    pub(crate) broker_pool: BrokerConnPool,
     meta_cache: Arc<Mutex<BTreeMap<String, (tokio::time::Instant, ClusterMetadata)>>>,
 }
 
@@ -47,21 +49,34 @@ impl KafkaConnector {
 
     pub(crate) async fn take_or_connect_broker(&self, host: &str, port: u16) -> Result<KafkaConn> {
         let key = (host.to_string(), port);
-        let pooled = {
-            let mut guard = self.broker_pool.lock().await;
-            guard.get_mut(&key).and_then(|v| v.pop())
-        };
-        if let Some(conn) = pooled {
-            return Ok(conn);
+        loop {
+            let candidate = {
+                let mut guard = self.broker_pool.lock().await;
+                let popped = guard.get_mut(&key).and_then(|v| v.pop());
+                if guard.get(&key).is_some_and(|v| v.is_empty()) {
+                    guard.remove(&key);
+                }
+                popped
+            };
+            let Some((returned_at, conn)) = candidate else {
+                break;
+            };
+            if returned_at.elapsed() <= KAFKA_BROKER_POOL_IDLE_TTL && conn.is_healthy_for_reuse() {
+                return Ok(conn);
+            }
         }
         self.connect_broker(host, port).await
     }
 
     pub(crate) async fn return_broker(&self, host: String, port: u16, conn: KafkaConn) {
+        if !conn.is_healthy_for_reuse() {
+            return;
+        }
         let mut guard = self.broker_pool.lock().await;
         let list = guard.entry((host, port)).or_default();
+        list.retain(|(ts, _)| ts.elapsed() <= KAFKA_BROKER_POOL_IDLE_TTL);
         if list.len() < KAFKA_BROKER_POOL_MAX_PER_HOST {
-            list.push(conn);
+            list.push((tokio::time::Instant::now(), conn));
         }
     }
 

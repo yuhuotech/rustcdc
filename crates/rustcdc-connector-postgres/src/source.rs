@@ -8,7 +8,7 @@ use rustcdc_protocol::ResourceId;
 
 use crate::client::PostgresConnector;
 use crate::decode::pg_row_to_record;
-use crate::types::{build_pg_select_list, escape_pg_ident};
+use crate::types::{build_pg_select_list, escape_pg_ident, normalize_pg_timestamptz_offset};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PgSplitSpec {
@@ -42,6 +42,35 @@ fn quote_pg_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+pub(crate) fn build_pg_min_max_sql(
+    fq: &str,
+    pk: &str,
+    udt_name: &str,
+    base_where: Option<&str>,
+) -> String {
+    let pk_id = escape_pg_ident(pk);
+    let where_suffix = match base_where.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(w) => format!(" WHERE {}", w),
+        None => String::new(),
+    };
+    if udt_name.eq_ignore_ascii_case("uuid") {
+        format!(
+            "SELECT MIN({0}::text COLLATE \"C\"), MAX({0}::text COLLATE \"C\") FROM {1}{2}",
+            pk_id, fq, where_suffix
+        )
+    } else if is_pg_string_split_udt(udt_name) {
+        format!(
+            "SELECT MIN({0} COLLATE \"C\")::text, MAX({0} COLLATE \"C\")::text FROM {1}{2}",
+            pk_id, fq, where_suffix
+        )
+    } else {
+        format!(
+            "SELECT MIN({0})::text, MAX({0})::text FROM {1}{2}",
+            pk_id, fq, where_suffix
+        )
+    }
+}
+
 pub fn build_pg_string_or_temporal_splits(
     resource: &ResourceId,
     pk: &str,
@@ -73,11 +102,19 @@ pub fn build_pg_string_or_temporal_splits(
         })
     };
 
-    let Some((lo, hi)) = min_max else {
+    let Some((raw_lo, raw_hi)) = min_max else {
         if is_nullable {
             return Ok(vec![make_null_split(0)?]);
         }
         return Ok(Vec::new());
+    };
+    let (lo, hi) = if udt_name.eq_ignore_ascii_case("timestamptz") {
+        (
+            normalize_pg_timestamptz_offset(&raw_lo),
+            normalize_pg_timestamptz_offset(&raw_hi),
+        )
+    } else {
+        (raw_lo, raw_hi)
     };
     if lo == hi || parts <= 1 {
         return Ok(vec![SplitPlan {
@@ -109,28 +146,28 @@ pub fn build_pg_string_or_temporal_splits(
         }]);
     };
 
-    let cast_suffix = if udt_name.eq_ignore_ascii_case("uuid") {
-        "::text"
+    let lhs_expr = if udt_name.eq_ignore_ascii_case("uuid") {
+        format!("{}::text COLLATE \"C\"", pk_id)
+    } else if !is_temporal {
+        format!("{} COLLATE \"C\"", pk_id)
     } else {
-        ""
+        pk_id.clone()
     };
     let mut splits = Vec::with_capacity(ranges.len() + usize::from(is_nullable));
     for (sid, (r_lo, r_hi, is_last)) in ranges.into_iter().enumerate() {
         let range = if is_last {
             format!(
-                "({0}{3} >= {1} AND {0}{3} <= {2})",
-                pk_id,
+                "({0} >= {1} AND {0} <= {2})",
+                lhs_expr,
                 quote_pg_literal(&r_lo),
                 quote_pg_literal(&r_hi),
-                cast_suffix
             )
         } else {
             format!(
-                "({0}{3} >= {1} AND {0}{3} < {2})",
-                pk_id,
+                "({0} >= {1} AND {0} < {2})",
+                lhs_expr,
                 quote_pg_literal(&r_lo),
                 quote_pg_literal(&r_hi),
-                cast_suffix
             )
         };
         let combined = match &base_where_owned {
@@ -342,23 +379,7 @@ impl BatchSource for PostgresConnector {
         let pk_id = escape_pg_ident(pk);
 
         if is_pg_string_split_udt(&udt_name) || is_pg_temporal_split_udt(&udt_name) {
-            let mm_sql = if udt_name.eq_ignore_ascii_case("uuid") {
-                match &base_where {
-                    Some(w) => format!(
-                        "SELECT MIN({0}::text), MAX({0}::text) FROM {1} WHERE {2}",
-                        pk_id, fq, w
-                    ),
-                    None => format!("SELECT MIN({0}::text), MAX({0}::text) FROM {1}", pk_id, fq),
-                }
-            } else {
-                match &base_where {
-                    Some(w) => format!(
-                        "SELECT MIN({0})::text, MAX({0})::text FROM {1} WHERE {2}",
-                        pk_id, fq, w
-                    ),
-                    None => format!("SELECT MIN({0})::text, MAX({0})::text FROM {1}", pk_id, fq),
-                }
-            };
+            let mm_sql = build_pg_min_max_sql(&fq, pk, &udt_name, base_where.as_deref());
             let row = match client.query_one(&mm_sql, &[]).await {
                 Ok(r) => r,
                 Err(_) => {
@@ -441,8 +462,6 @@ impl BatchSource for PostgresConnector {
         batch_size: usize,
         on_batch: &mut BatchCallback<'_>,
     ) -> Result<u64> {
-        let client = self.connect().await?;
-        self.apply_statement_timeout(&client).await?;
         let spec: PgSplitSpec = serde_json::from_value(split.spec.clone())?;
         let sql = if let Some(ref csql) = spec.custom_sql {
             let trimmed = csql.trim().trim_end_matches(';');
@@ -461,22 +480,36 @@ impl BatchSource for PostgresConnector {
             }
         };
 
-        let stream = client.query_raw(&sql, std::iter::empty::<&str>()).await?;
-        futures::pin_mut!(stream);
-        let mut buf = Vec::with_capacity(batch_size.clamp(1, 10_000));
+        let mut client = self.connect().await?;
+        let tx = tokio::time::timeout(self.timeout, client.transaction())
+            .await
+            .map_err(|_| anyhow::anyhow!("PostgreSQL snapshot BEGIN timed out"))??;
+        tokio::time::timeout(
+            self.timeout,
+            tx.batch_execute("SET LOCAL statement_timeout = 0"),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("PostgreSQL SET LOCAL statement_timeout timed out"))??;
+
         let mut total = 0u64;
-        while let Some(row_res) = stream.next().await {
-            let row = row_res?;
-            buf.push(pg_row_to_record(&row)?);
-            total += 1;
-            if buf.len() >= batch_size.max(1) {
-                let b = std::mem::take(&mut buf);
-                on_batch(b).await?;
+        {
+            let stream = tx.query_raw(&sql, std::iter::empty::<&str>()).await?;
+            futures::pin_mut!(stream);
+            let mut buf = Vec::with_capacity(batch_size.clamp(1, 10_000));
+            while let Some(row_res) = stream.next().await {
+                let row = row_res?;
+                buf.push(pg_row_to_record(&row)?);
+                total += 1;
+                if buf.len() >= batch_size.max(1) {
+                    let b = std::mem::take(&mut buf);
+                    on_batch(b).await?;
+                }
+            }
+            if !buf.is_empty() {
+                on_batch(buf).await?;
             }
         }
-        if !buf.is_empty() {
-            on_batch(buf).await?;
-        }
+        let _ = tx.commit().await;
         Ok(total)
     }
 }

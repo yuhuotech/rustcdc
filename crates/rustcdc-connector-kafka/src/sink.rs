@@ -167,7 +167,12 @@ impl BatchSink for KafkaConnector {
                         }
                     };
                     let (lh, lp) = self.resolve_leader_addr(&meta, leader);
-                    let mut lconn = match self.take_or_connect_broker(&lh, lp).await {
+                    let conn_res = if attempt == 1 {
+                        self.take_or_connect_broker(&lh, lp).await
+                    } else {
+                        self.connect_broker(&lh, lp).await
+                    };
+                    let mut lconn = match conn_res {
                         Ok(c) => c,
                         Err(e) if attempt < 3 && is_retryable_produce_error(&e) => {
                             tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;

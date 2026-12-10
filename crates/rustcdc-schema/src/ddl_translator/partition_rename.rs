@@ -1,7 +1,8 @@
-use super::lexer::strip_leading_sql_comments;
+use super::lexer::{
+    read_sql_ident_at, read_word_at, skip_ws, split_top_level_commas, strip_leading_sql_comments,
+};
 use super::sql_ast::{
-    escape_ident, escape_ident_for_engine, format_postgres_rename_table_sql, split_dotted,
-    unquote_ident,
+    escape_ident, escape_ident_for_engine, format_postgres_rename_table_sql, unquote_ident,
 };
 use super::{DdlEventKind, TranslatedDdlOp};
 use crate::naming::{apply_case, is_ghost_or_osc_temp_table, resolve_target_names};
@@ -15,6 +16,7 @@ use rustcdc_protocol::{
 /// so source partition data drops are explicitly governed by `policy.truncate_table` instead of silently skipped.
 /// Partition name capture is strictly bounded to comma-separated SQL identifiers (or `ALL`) so
 /// subsequent `, ADD COLUMN ...` clauses can NEVER be swallowed (CORE-P0-10).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_translate_partition_ddl(
     sql: &str,
     default_source_db: &str,
@@ -28,7 +30,7 @@ pub(super) fn try_translate_partition_ddl(
     static RE_PART: OnceLock<Regex> = OnceLock::new();
     let re = RE_PART.get_or_init(|| {
         Regex::new(
-            r#"(?is)^ALTER\s+TABLE\s+(`[^`]+`|"[^"]+"|[A-Za-z0-9_$]+)(?:\s*\.\s*(`[^`]+`|"[^"]+"|[A-Za-z0-9_$]+))?\s+(DROP|TRUNCATE)\s+PARTITION\s+((?:`[^`]+`|"[^"]+"|[A-Za-z0-9_$]+)(?:\s*,\s*(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_$]+))*)\s*;?$"#,
+            r#"(?is)^ALTER\s+TABLE\s+(`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+)(?:\s*\.\s*(`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+))?\s+(DROP|TRUNCATE)\s+PARTITION\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+)(?:\s*,\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+))*)\s*;?$"#,
         )
         .expect("valid partition ddl regex")
     });
@@ -41,9 +43,9 @@ pub(super) fn try_translate_partition_ddl(
     };
     let op_word = caps.get(3)?.as_str().to_ascii_uppercase();
     let part_list_raw = caps.get(4)?.as_str().trim();
-    let parts: Vec<String> = part_list_raw
-        .split(',')
-        .map(unquote_ident)
+    let parts: Vec<String> = split_top_level_commas(part_list_raw)
+        .into_iter()
+        .map(|p| unquote_ident(&p))
         .filter(|s| !s.is_empty())
         .collect();
     if parts.is_empty() {
@@ -121,18 +123,7 @@ pub(super) fn try_translate_partition_ddl(
                 description: format!("{} partition {}", op_word, p),
             });
         }
-    } else if target_engine.is_postgres_protocol() || target_engine == EngineType::Sqlserver {
-        // PostgreSQL partition management uses DETACH/DROP TABLE rather than MySQL ALTER TABLE ... DROP PARTITION
-        out.push(TranslatedDdlOp {
-            kind,
-            source_db: sdb,
-            source_table: stbl,
-            new_source_table: None,
-            action: policy.truncate_table,
-            target_sql: None,
-            description: format!("{} partition(s) {}", op_word, parts.join(", ")),
-        });
-    } else {
+    } else if matches!(target_engine, EngineType::Mysql | EngineType::Oceanbase) {
         let escaped_parts = parts
             .iter()
             .map(|p| escape_ident(p))
@@ -155,46 +146,93 @@ pub(super) fn try_translate_partition_ddl(
             target_sql,
             description: format!("{} partition(s) {}", op_word, parts.join(", ")),
         });
+    } else {
+        // Non-MySQL/Doris engines (PG, SQL Server, ClickHouse, Snowflake, and non-relational targets)
+        // do not share MySQL ALTER TABLE ... DROP/TRUNCATE PARTITION syntax.
+        out.push(TranslatedDdlOp {
+            kind,
+            source_db: sdb,
+            source_table: stbl,
+            new_source_table: None,
+            action: policy.truncate_table,
+            target_sql: None,
+            description: format!("{} partition(s) {}", op_word, parts.join(", ")),
+        });
     }
     Some(out)
 }
 
 pub(super) fn strip_rename_table_prefix(sql: &str) -> Option<&str> {
     let cleaned = strip_leading_sql_comments(sql);
-    let mut iter = cleaned.char_indices().peekable();
-    let mut read_word = |expected: &str| -> Option<usize> {
-        while let Some(&(_, c)) = iter.peek() {
-            if c.is_whitespace() {
-                iter.next();
-            } else {
-                break;
-            }
-        }
-        let start = iter.peek()?.0;
-        let mut end = start;
-        while let Some(&(idx, c)) = iter.peek() {
-            if c.is_ascii_alphabetic() {
-                end = idx + c.len_utf8();
-                iter.next();
-            } else {
-                break;
-            }
-        }
-        if cleaned[start..end].eq_ignore_ascii_case(expected) {
-            Some(end)
-        } else {
-            None
-        }
-    };
-    let _ = read_word("RENAME")?;
-    let after_table = read_word("TABLE")?;
-    // Ensure whitespace separates TABLE from first identifier
-    if cleaned[after_table..].starts_with(char::is_whitespace) {
-        Some(cleaned[after_table..].trim())
-    } else {
+    let (w1, p1) = read_word_at(cleaned, 0)?;
+    if !w1.eq_ignore_ascii_case("RENAME") {
+        return None;
+    }
+    let (w2, p2) = read_word_at(cleaned, p1)?;
+    if !w2.eq_ignore_ascii_case("TABLE") {
+        return None;
+    }
+    let rest = cleaned[p2..].trim();
+    if rest.is_empty() {
         None
+    } else {
+        Some(rest)
     }
 }
+
+fn read_qualified_table_at(
+    s: &str,
+    pos: usize,
+    default_db: &str,
+) -> Option<((String, String), usize)> {
+    let (id1, p1) = read_sql_ident_at(s, pos)?;
+    let dot_pos = skip_ws(s, p1);
+    if dot_pos < s.len() && s.as_bytes()[dot_pos] == b'.' {
+        let (id2, p2) = read_sql_ident_at(s, dot_pos + 1)?;
+        Some(((unquote_ident(id1), unquote_ident(id2)), p2))
+    } else {
+        Some(((default_db.to_string(), unquote_ident(id1)), p1))
+    }
+}
+
+/// Parses `old1 TO new1, old2 TO new2, ...` using quote-aware lexer scanning so table/database
+/// identifiers containing commas, dots, spaces, doubled quotes, or the word `TO` parse accurately.
+fn parse_rename_table_pairs(
+    rename_body: &str,
+    default_source_db: &str,
+) -> Vec<((String, String), (String, String))> {
+    let body = rename_body.trim().trim_end_matches(';').trim();
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    let mut pairs = Vec::new();
+    while pos < bytes.len() {
+        let Some((src, p_after_src)) = read_qualified_table_at(body, pos, default_source_db) else {
+            break;
+        };
+        let Some((kw_to, p_after_to)) = read_word_at(body, p_after_src) else {
+            break;
+        };
+        if !kw_to.eq_ignore_ascii_case("TO") {
+            break;
+        }
+        let Some((dst, p_after_dst)) = read_qualified_table_at(body, p_after_to, default_source_db)
+        else {
+            break;
+        };
+        pairs.push((src, dst));
+        let next = skip_ws(body, p_after_dst);
+        if next >= bytes.len() {
+            break;
+        }
+        if bytes[next] == b',' {
+            pos = next + 1;
+        } else {
+            break;
+        }
+    }
+    pairs
+}
+
 pub(super) fn translate_rename_table(
     rename_body: &str,
     default_source_db: &str,
@@ -204,34 +242,20 @@ pub(super) fn translate_rename_table(
     policy: &DdlPolicyConfig,
     target_cfg: Option<&RealtimeTargetConfig>,
 ) -> Vec<TranslatedDdlOp> {
-    static RE_TO: OnceLock<Regex> = OnceLock::new();
-    let re_to = RE_TO.get_or_init(|| Regex::new(r"(?i)\s+TO\s+").expect("valid TO regex"));
-
-    let body = rename_body.trim().trim_end_matches(';');
-    let pairs: Vec<(&str, &str)> = body
-        .split(',')
-        .filter_map(|pair| {
-            let m = re_to.find(pair)?;
-            Some((pair[..m.start()].trim(), pair[m.end()..].trim()))
-        })
-        .collect();
+    let pairs = parse_rename_table_pairs(rename_body, default_source_db);
 
     // Detect gh-ost / pt-osc cutover: `RENAME TABLE tbl TO _tbl_del, _tbl_gho TO tbl`
-    let has_ghost = pairs.iter().any(|(src, dst)| {
-        let s_tbl = src.rsplit('.').next().map(unquote_ident).unwrap_or_default();
-        let d_tbl = dst.rsplit('.').next().map(unquote_ident).unwrap_or_default();
-        is_ghost_or_osc_temp_table(&s_tbl) || is_ghost_or_osc_temp_table(&d_tbl)
+    let has_ghost = pairs.iter().any(|((_, s_tbl), (_, d_tbl))| {
+        is_ghost_or_osc_temp_table(s_tbl) || is_ghost_or_osc_temp_table(d_tbl)
     });
     if has_ghost {
         // Find the real business table being swapped back in (`_tbl_gho TO tbl`)
-        for (src, dst) in &pairs {
-            let s_tbl = src.rsplit('.').next().map(unquote_ident).unwrap_or_default();
-            let (d_db, d_tbl) = split_dotted(dst, default_source_db);
-            if is_ghost_or_osc_temp_table(&s_tbl) && !is_ghost_or_osc_temp_table(&d_tbl) {
+        for ((_, s_tbl), (d_db, d_tbl)) in &pairs {
+            if is_ghost_or_osc_temp_table(s_tbl) && !is_ghost_or_osc_temp_table(d_tbl) {
                 return vec![TranslatedDdlOp {
                     kind: DdlEventKind::GhostCutOver,
-                    source_db: d_db,
-                    source_table: d_tbl,
+                    source_db: d_db.clone(),
+                    source_table: d_tbl.clone(),
                     new_source_table: None,
                     action: DdlAction::AutoApply,
                     target_sql: None, // Engine reloads schema & diffs columns cleanly
@@ -244,9 +268,7 @@ pub(super) fn translate_rename_table(
     }
 
     let mut out = Vec::new();
-    for (src, dst) in pairs {
-        let (sdb, stbl) = split_dotted(src, default_source_db);
-        let (ddb, dtbl) = split_dotted(dst, default_source_db);
+    for ((sdb, stbl), (ddb, dtbl)) in pairs {
         let (old_target_db, old_target_tbl) = if let Some(cfg) = target_cfg {
             resolve_target_names(&sdb, &stbl, cfg)
         } else {
@@ -279,7 +301,9 @@ pub(super) fn translate_rename_table(
             });
             continue;
         }
-        let target_sql = if policy.rename_table == DdlAction::AutoApply {
+        let target_sql = if policy.rename_table == DdlAction::AutoApply
+            && target_engine.is_relational_sql()
+        {
             match target_engine {
                 EngineType::Doris => Some(format!(
                     "ALTER TABLE {}.{} RENAME {}",

@@ -260,6 +260,8 @@ export const TabsProvider: React.FC<{ children: React.ReactNode }> = ({ children
     null,
   );
   const prevProjectIdRef = useRef<number | null>(currentProjectId);
+  const tabsRef = useRef<WorkspaceTab[]>(tabs);
+  tabsRef.current = tabs;
 
   // Sync URL route changes (including navigate() calls from inside any page) into Tabs
   useEffect(() => {
@@ -371,32 +373,35 @@ export const TabsProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const closeTab = useCallback(
     (key: string, fallbackPath?: string) => {
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.key === key);
-        if (idx < 0 || !prev[idx].closable) return prev;
-        const next = prev.filter((t) => t.key !== key);
-        if (activeKey === key) {
-          if (fallbackPath) {
-            const existingFallback = next.find((t) => t.key === fallbackPath);
-            if (existingFallback) {
-              setActiveKey(existingFallback.key);
-              navigate(existingFallback.path);
-              return next;
-            }
+      const prev = tabsRef.current;
+      const idx = prev.findIndex((t) => t.key === key);
+      if (idx < 0 || !prev[idx].closable) return;
+      const next = prev.filter((t) => t.key !== key);
+      let nextTabs = next;
+      let nextTarget: WorkspaceTab | null = null;
+      if (activeKey === key) {
+        if (fallbackPath) {
+          const existingFallback = next.find((t) => t.key === fallbackPath);
+          if (existingFallback) {
+            nextTarget = existingFallback;
+          } else {
             const resolvedFallback = resolveTabFromPath(fallbackPath);
             if (resolvedFallback) {
-              const withFallback = [...next, resolvedFallback];
-              setActiveKey(resolvedFallback.key);
-              navigate(resolvedFallback.path);
-              return withFallback;
+              nextTabs = [...next, resolvedFallback];
+              nextTarget = resolvedFallback;
             }
           }
-          const neighbor = next[idx] || next[idx - 1] || HOME_TAB;
-          setActiveKey(neighbor.key);
-          navigate(neighbor.path);
         }
-        return next;
-      });
+        if (!nextTarget) {
+          nextTarget = next[idx] || next[idx - 1] || HOME_TAB;
+        }
+      }
+      tabsRef.current = nextTabs;
+      setTabs(nextTabs);
+      if (nextTarget) {
+        setActiveKey(nextTarget.key);
+        navigate(nextTarget.path);
+      }
     },
     [activeKey, navigate],
   );
@@ -409,46 +414,49 @@ export const TabsProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const closeOtherTabs = useCallback(
     (key: string) => {
-      setTabs((prev) => prev.filter((t) => !t.closable || t.key === key));
-      const target = tabs.find((t) => t.key === key) || HOME_TAB;
+      const prev = tabsRef.current;
+      const nextTabs = prev.filter((t) => !t.closable || t.key === key);
+      const target = nextTabs.find((t) => t.key === key) || HOME_TAB;
+      tabsRef.current = nextTabs;
+      setTabs(nextTabs);
       setActiveKey(target.key);
       if (location.pathname !== target.path) {
         navigate(target.path);
       }
     },
-    [location.pathname, navigate, tabs],
+    [location.pathname, navigate],
   );
 
   const closeLeftTabs = useCallback(
     (key: string) => {
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.key === key);
-        if (idx <= 0) return prev;
-        const kept = prev.filter((t, i) => !t.closable || i >= idx);
-        if (!kept.some((t) => t.key === activeKey)) {
-          const target = kept.find((t) => t.key === key) || HOME_TAB;
-          setActiveKey(target.key);
-          navigate(target.path);
-        }
-        return kept;
-      });
+      const prev = tabsRef.current;
+      const idx = prev.findIndex((t) => t.key === key);
+      if (idx <= 0) return;
+      const kept = prev.filter((t, i) => !t.closable || i >= idx);
+      tabsRef.current = kept;
+      setTabs(kept);
+      if (!kept.some((t) => t.key === activeKey)) {
+        const target = kept.find((t) => t.key === key) || HOME_TAB;
+        setActiveKey(target.key);
+        navigate(target.path);
+      }
     },
     [activeKey, navigate],
   );
 
   const closeRightTabs = useCallback(
     (key: string) => {
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.key === key);
-        if (idx < 0) return prev;
-        const kept = prev.filter((t, i) => !t.closable || i <= idx);
-        if (!kept.some((t) => t.key === activeKey)) {
-          const target = kept.find((t) => t.key === key) || HOME_TAB;
-          setActiveKey(target.key);
-          navigate(target.path);
-        }
-        return kept;
-      });
+      const prev = tabsRef.current;
+      const idx = prev.findIndex((t) => t.key === key);
+      if (idx < 0) return;
+      const kept = prev.filter((t, i) => !t.closable || i <= idx);
+      tabsRef.current = kept;
+      setTabs(kept);
+      if (!kept.some((t) => t.key === activeKey)) {
+        const target = kept.find((t) => t.key === key) || HOME_TAB;
+        setActiveKey(target.key);
+        navigate(target.path);
+      }
     },
     [activeKey, navigate],
   );

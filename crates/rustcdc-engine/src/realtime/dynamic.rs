@@ -8,11 +8,13 @@ pub(super) async fn catchup_single_table_binlog(
     run_id: i64,
     fencing_token: i64,
     source_ds: &DataSourceSpec,
+    src_mysql: &MysqlClient,
     target_ds: &DataSourceSpec,
     sink: &RealtimeSinkClient,
     meta: &TableRuntimeMeta,
     config: &RealtimeTaskConfig,
     adv: &EffectiveAdvancedParams,
+    source_row_image: &str,
     metrics: &Arc<SharedMetrics>,
     control_plane: Option<&ControlPlaneClient>,
     start_pos: BinlogPosition,
@@ -72,6 +74,9 @@ pub(super) async fn catchup_single_table_binlog(
     let ddl_meta_schema = live_meta_schema.clone();
     let live_target_meta = Arc::new(Mutex::new(meta.clone()));
     let src_mysql_m_ds_id = source_ds.id;
+    let src_engine_c = source_ds.engine_type;
+    let src_mysql_c = src_mysql.clone();
+    let row_img_c = source_row_image.to_string();
     let tgt_ds_c = target_ds.clone();
     let cfg_c = config.clone();
     let adv_c = adv.clone();
@@ -94,6 +99,8 @@ pub(super) async fn catchup_single_table_binlog(
             move |msg| {
                 let meta_arc = live_target_meta_c.clone();
                 let ddl_schema_m = ddl_meta_schema.clone();
+                let src_mysql_m = src_mysql_c.clone();
+                let row_img_m = row_img_c.clone();
                 let tgt_ds_m = tgt_ds_c.clone();
                 let cfg_m = cfg_c.clone();
                 let adv_m = adv_c.clone();
@@ -126,32 +133,49 @@ pub(super) async fn catchup_single_table_binlog(
                                     continue;
                                 }
                                 let key = CheckpointState::table_key(&ev.source_db, &ev.source_table);
-                                let (eff_op, filtered_row) = if let Some(ref rf) = meta_m.row_filter
+                                let normalized_row = remap_synthetic_row(ev.row, &meta_m.source_schema);
+                                let normalized_before = ev
+                                    .before_row
+                                    .map(|b| remap_synthetic_row(b, &meta_m.source_schema));
+                                let (filtered_op, filtered_row) = if let Some(ref rf) = meta_m.row_filter
                                 {
                                     match apply_realtime_row_filter(
                                         rf,
                                         ev.op,
-                                        ev.row,
-                                        ev.before_row,
+                                        normalized_row,
+                                        normalized_before,
                                         &key,
                                     )? {
                                         Some(p) => p,
                                         None => continue,
                                     }
                                 } else {
-                                    (ev.op, ev.row)
+                                    (ev.op, normalized_row)
+                                };
+                                let Some((eff_op, hydrated_row)) = hydrate_realtime_dql_row(
+                                    &src_mysql_m,
+                                    src_engine_c,
+                                    &meta_m,
+                                    filtered_op,
+                                    filtered_row,
+                                )
+                                .await?
+                                else {
+                                    continue;
                                 };
                                 let mapped_base = if !meta_m.effective_field_mappings.is_empty() {
                                     let biz_dt = current_biz_date_in_tz(&cfg_m.source.timezone);
                                     apply_field_mappings_with_options(
-                                        &filtered_row,
+                                        &hydrated_row,
                                         &meta_m.effective_field_mappings,
                                         &biz_dt,
                                         &BTreeMap::new(),
-                                        eff_op == DmlOp::Update || eff_op == DmlOp::Delete,
+                                        eff_op == DmlOp::Update
+                                            || eff_op == DmlOp::Delete
+                                            || row_img_m.eq_ignore_ascii_case("MINIMAL"),
                                     )?
                                 } else {
-                                    filtered_row
+                                    hydrated_row
                                 };
                                 let excl = meta_m
                                     .override_cfg
@@ -235,6 +259,7 @@ pub(super) async fn catchup_single_table_binlog(
                                         && op.source_table.eq_ignore_ascii_case(&meta_snap.source_table)
                                 })
                                 .collect();
+                            let mut skip_source_evolve = false;
                             if !matching_ops.is_empty() {
                                 // Flush pre-DDL catch-up rows before applying target DDL
                                 let pre_ddl_rows = std::mem::take(&mut *buf_m.lock().await);
@@ -272,6 +297,49 @@ pub(super) async fn catchup_single_table_binlog(
                                             ));
                                         }
                                         DdlAction::AutoApply => {
+                                            if op.kind == DdlEventKind::GhostCutOver {
+                                                skip_source_evolve = true;
+                                                let prev_src =
+                                                    ddl_schema_m.read().ok().map(|s| s.clone());
+                                                match apply_ghost_cutover_diff(
+                                                    &src_mysql_m,
+                                                    &tgt_ds_m,
+                                                    &sink_m,
+                                                    &op.source_db,
+                                                    &op.source_table,
+                                                    &meta_snap.target_db,
+                                                    &meta_snap.target_table,
+                                                    prev_src.as_ref(),
+                                                    &cfg_m,
+                                                    &adv_m,
+                                                    &row_img_m,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(new_meta) => {
+                                                        if let Ok(mut s) = ddl_schema_m.write() {
+                                                            *s = new_meta.source_schema.clone();
+                                                        }
+                                                        *meta_arc.lock().await = new_meta;
+                                                    }
+                                                    Err(e) => {
+                                                        if evaluate_ddl_error(
+                                                            cfg_m.runtime.ddl_policy.error_policy,
+                                                            &e.to_string(),
+                                                        ) != DdlErrorDecision::Ignore
+                                                        {
+                                                            return Err(anyhow!(
+                                                                "{} 单表追平 GhostCutOver 失败 ({}.{}): {}",
+                                                                FATAL_POLICY_PREFIX,
+                                                                op.source_db,
+                                                                op.source_table,
+                                                                e
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                continue;
+                                            }
                                             if let Some(target_sql) = op.target_sql.as_deref() {
                                                 match execute_ddl_on_sink(
                                                     &sink_m,
@@ -304,45 +372,90 @@ pub(super) async fn catchup_single_table_binlog(
                                                     }
                                                 }
                                             }
+                                            if op.kind == DdlEventKind::RenameTable {
+                                                skip_source_evolve = true;
+                                                if let Some((new_db, new_tbl)) =
+                                                    op.new_source_table.as_ref()
+                                                {
+                                                    if let Ok(new_meta) = prepare_table_meta(
+                                                        &src_mysql_m,
+                                                        &tgt_ds_m,
+                                                        &sink_m,
+                                                        new_db,
+                                                        new_tbl,
+                                                        &cfg_m,
+                                                        &adv_m,
+                                                        None,
+                                                        &row_img_m,
+                                                    )
+                                                    .await
+                                                    {
+                                                        if let Ok(mut s) = ddl_schema_m.write() {
+                                                            *s = new_meta.source_schema.clone();
+                                                        }
+                                                        *meta_arc.lock().await = new_meta;
+                                                    }
+                                                }
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
-                                // Refresh target schema cache after applying catch-up DDL
-                                let refreshed_tgt = match &sink_m {
-                                    RealtimeSinkClient::Doris { sql: dc, .. } => {
-                                        dc.introspect_table_schema(
-                                            &meta_snap.target_db,
-                                            &meta_snap.target_table,
-                                        )
-                                        .await
-                                        .ok()
+                                if !skip_source_evolve {
+                                    // Refresh target schema cache after applying catch-up DDL
+                                    let refreshed_tgt = match &sink_m {
+                                        RealtimeSinkClient::Doris { sql: dc, .. } => {
+                                            dc.introspect_table_schema(
+                                                &meta_snap.target_db,
+                                                &meta_snap.target_table,
+                                            )
+                                            .await
+                                            .ok()
+                                        }
+                                        RealtimeSinkClient::Mysql(mc) => {
+                                            mc.introspect_table_schema(
+                                                &meta_snap.target_db,
+                                                &meta_snap.target_table,
+                                            )
+                                            .await
+                                            .ok()
+                                        }
+                                        RealtimeSinkClient::Generic { catalog, .. } => catalog
+                                            .introspect_schema(&rustcdc_protocol::ResourceId::new(
+                                                &meta_snap.target_db,
+                                                &meta_snap.target_table,
+                                            ))
+                                            .await
+                                            .ok(),
+                                    };
+                                    if let Some(ts) = refreshed_tgt {
+                                        let is_uniq = ts.is_doris_unique();
+                                        let mut guard = meta_arc.lock().await;
+                                        guard.target_schema = ts;
+                                        guard.target_is_unique = is_uniq;
                                     }
-                                    RealtimeSinkClient::Mysql(mc) => {
-                                        mc.introspect_table_schema(
-                                            &meta_snap.target_db,
-                                            &meta_snap.target_table,
-                                        )
-                                        .await
-                                        .ok()
-                                    }
-                                    RealtimeSinkClient::Generic { catalog, .. } => catalog
-                                        .introspect_schema(&rustcdc_protocol::ResourceId::new(
-                                            &meta_snap.target_db,
-                                            &meta_snap.target_table,
-                                        ))
-                                        .await
-                                        .ok(),
-                                };
-                                if let Some(ts) = refreshed_tgt {
-                                    let is_uniq = ts.is_doris_unique();
-                                    let mut guard = meta_arc.lock().await;
-                                    guard.target_schema = ts;
-                                    guard.target_is_unique = is_uniq;
                                 }
                             }
-                            // Keep catch-up source schema in sync with any DDL executed while table was isolated
-                            if let Ok(mut s) = ddl_schema_m.write() {
-                                let _ = evolve_source_schema_from_mysql_ddl(&mut s, &sql, &schema);
+                            // Keep catch-up source schema & effective_field_mappings in sync with any
+                            // ADD/DROP/RENAME column DDL executed while table was isolated (ENG-23).
+                            if !skip_source_evolve {
+                                let evolved_opt = if let Ok(mut s) = ddl_schema_m.write() {
+                                    let prev_cols = s.columns.clone();
+                                    if evolve_source_schema_from_mysql_ddl(&mut s, &sql, &schema) {
+                                        Some((prev_cols, s.clone()))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((prev_cols, new_src_schema)) = evolved_opt {
+                                    let mut guard = meta_arc.lock().await;
+                                    guard.source_schema = new_src_schema;
+                                    sync_effective_field_mappings_after_ddl(
+                                        &mut guard, &prev_cols, &sql, &schema, &cfg_m,
+                                    );
+                                }
                             }
                             if position.has_reached(&end_m) {
                                 let _ = ltx_m.send(true);
@@ -409,6 +522,7 @@ async fn finish_dynamic_snapshot_with_catchup(
     meta: &TableRuntimeMeta,
     config: &RealtimeTaskConfig,
     adv: &EffectiveAdvancedParams,
+    source_row_image: &str,
     schemas: &SharedSchemas,
     buffers: &SharedBuffers,
     row_skip: &SharedRowSkip,
@@ -447,6 +561,7 @@ async fn finish_dynamic_snapshot_with_catchup(
                         t.stage = TableStage::Streaming;
                         t.completed_chunks.clear();
                         t.completed_chunks.shrink_to_fit();
+                        t.total_chunks = 0;
                         t.snapshot_plan = None;
                         if t.snapshot_done_rows > t.snapshot_total_rows {
                             t.snapshot_total_rows = t.snapshot_done_rows;
@@ -493,11 +608,13 @@ async fn finish_dynamic_snapshot_with_catchup(
         run_id,
         fencing_token,
         source_ds,
+        src_mysql,
         target_ds,
         sink,
         meta,
         config,
         adv,
+        source_row_image,
         metrics,
         control_plane,
         snap_low_wm.clone(),
@@ -510,43 +627,54 @@ async fn finish_dynamic_snapshot_with_catchup(
         return Err(anyhow!("STOP_SIGNAL: 动态快照单表追平被停机中断"));
     }
 
-    // Brief handover lock: publish evolved schema, start tiny deferred buffer ONLY for the
-    // short tail window after `handover_end`, and un-skip the table from `catching_up_tables`.
+    // Brief handover lock (ENG-03 / ENG-04):
+    // 1. Publish evolved Pass-1 schema, insert `deferred_snapshotting[key]`, and clear
+    //    `catching_up_tables` FIRST so no subsequent RowsEvent is skipped.
+    // 2. Capture `h_end` from `src_mysql.read_master_status()` (falling back to live stream pos)
+    //    so `h_end` is guaranteed >= every binlog event already read while `catching_up_tables` was true.
+    // 3. Publish `deferred_cutoff_watermarks[lkey] = h_end` and run Pass 2 `(catchup_end_1, h_end]`.
     let handover_end = {
         let _fl = flush_lock.lock().await;
         let (scols, spks) = table_schema_to_saved_cols(&evolved_meta.source_schema);
         if let Ok(mut g) = schemas.write() {
             g.insert(lkey.to_string(), evolved_meta.clone());
         }
+        {
+            let mut bstate = buffers.lock().await;
+            bstate.deferred_snapshotting.entry(key.to_string()).or_default();
+            bstate
+                .active_low_watermarks
+                .insert(key.to_string(), catchup_end_1.clone());
+            {
+                let mut cp = checkpoint.lock().await;
+                if let Some(t) = cp.tables.get_mut(key) {
+                    t.stage = TableStage::Recovering;
+                    t.completed_chunks.clear();
+                    t.completed_chunks.shrink_to_fit();
+                    t.total_chunks = 0;
+                    t.snapshot_plan = None;
+                    t.snapshot_low_watermark = None;
+                    t.paused_at_pos = Some(catchup_end_1.clone());
+                    t.inc_rows = t.inc_rows.saturating_add(replayed_p1);
+                    t.source_columns = scols;
+                    t.source_primary_keys = spks;
+                    t.schema_version = t.schema_version.saturating_add(1);
+                }
+                sync_row_skip_from_checkpoint(row_skip, &cp);
+            }
+            set_table_catching_up(row_skip, lkey, false);
+        }
+        let master_pos = src_mysql.read_master_status().await.ok();
         let mut bstate = buffers.lock().await;
-        let h_end = advance_committed_pos_with_watermark(
-            metrics
-                .latest_stream_position()
-                .or_else(|| bstate.latest_pos.clone()),
-            catchup_end_1.clone(),
-        );
-        bstate.deferred_snapshotting.entry(key.to_string()).or_default();
-        bstate
-            .active_low_watermarks
-            .insert(key.to_string(), catchup_end_1.clone());
+        let stream_pos = metrics
+            .latest_stream_position()
+            .or_else(|| bstate.latest_pos.clone());
+        let base_end = advance_committed_pos_with_watermark(stream_pos, catchup_end_1.clone());
+        let h_end = advance_committed_pos_with_watermark(master_pos, base_end);
         bstate
             .deferred_cutoff_watermarks
             .insert(lkey.to_string(), h_end.clone());
-        {
-            let mut cp = checkpoint.lock().await;
-            if let Some(t) = cp.tables.get_mut(key) {
-                t.stage = TableStage::Recovering;
-                t.snapshot_low_watermark = None;
-                t.paused_at_pos = Some(catchup_end_1.clone());
-                t.inc_rows = t.inc_rows.saturating_add(replayed_p1);
-                t.source_columns = scols;
-                t.source_primary_keys = spks;
-                t.schema_version = t.schema_version.saturating_add(1);
-            }
-            sync_row_skip_from_checkpoint(row_skip, &cp);
-        }
         sync_row_skip_from_buffers(row_skip, &bstate);
-        set_table_catching_up(row_skip, lkey, false);
         h_end
     };
     // Persist Pass-1 progress (`Recovering` + `paused_at_pos = catchup_end_1`) outside `flush_lock`
@@ -561,11 +689,13 @@ async fn finish_dynamic_snapshot_with_catchup(
             run_id,
             fencing_token,
             source_ds,
+            src_mysql,
             target_ds,
             sink,
             &evolved_meta,
             config,
             adv,
+            source_row_image,
             metrics,
             control_plane,
             catchup_end_1.clone(),
@@ -583,9 +713,17 @@ async fn finish_dynamic_snapshot_with_catchup(
 
     // Final atomic drain of the tiny deferred tail accumulated during Pass 2 and promote to Streaming
     let _fl = flush_lock.lock().await;
+    // ENG-06: never clobber a newer live-DDL-evolved schema when promoting Pass 2 -> Streaming.
+    let schema_already_newer = schemas
+        .read()
+        .ok()
+        .and_then(|g| g.get(lkey).and_then(|m| m.last_ddl_pos.clone()))
+        .is_some_and(|live_pos| !live_pos.is_already_covered_by(&handover_end));
     let (final_scols, final_spks) = table_schema_to_saved_cols(&evolved_meta.source_schema);
-    if let Ok(mut g) = schemas.write() {
-        g.insert(lkey.to_string(), evolved_meta.clone());
+    if !schema_already_newer {
+        if let Ok(mut g) = schemas.write() {
+            g.insert(lkey.to_string(), evolved_meta.clone());
+        }
     }
     let latest_pos = loop {
         if *stop_rx.borrow() {
@@ -633,6 +771,7 @@ async fn finish_dynamic_snapshot_with_catchup(
             t.stage = TableStage::Streaming;
             t.completed_chunks.clear();
             t.completed_chunks.shrink_to_fit();
+            t.total_chunks = 0;
             t.snapshot_plan = None;
             if t.snapshot_done_rows > t.snapshot_total_rows {
                 t.snapshot_total_rows = t.snapshot_done_rows;
@@ -645,8 +784,10 @@ async fn finish_dynamic_snapshot_with_catchup(
             t.last_error = None;
             t.inc_rows = t.inc_rows.saturating_add(replayed_tail_total);
             t.committed_pos = Some(committed);
-            t.source_columns = final_scols;
-            t.source_primary_keys = final_spks;
+            if !schema_already_newer {
+                t.source_columns = final_scols;
+                t.source_primary_keys = final_spks;
+            }
         }
         sync_row_skip_from_checkpoint(row_skip, &cp);
     }
@@ -668,6 +809,7 @@ pub(super) async fn resume_background_table_snapshot(
     sink: &RealtimeSinkClient,
     config: &RealtimeTaskConfig,
     adv: &EffectiveAdvancedParams,
+    source_row_image: &str,
     schemas: &SharedSchemas,
     buffers: &SharedBuffers,
     row_skip: &SharedRowSkip,
@@ -744,6 +886,7 @@ pub(super) async fn resume_background_table_snapshot(
         }
     };
 
+    let mut snapshot_completed = false;
     let resume_res: Result<()> = async {
         snapshot_single_table(
             task_id,
@@ -768,6 +911,7 @@ pub(super) async fn resume_background_table_snapshot(
         if *stop_rx.borrow() {
             return Err(anyhow!("STOP_SIGNAL: 后台断点续传快照被停机中断"));
         }
+        snapshot_completed = true;
 
         let caught_up = finish_dynamic_snapshot_with_catchup(
             task_id,
@@ -780,6 +924,7 @@ pub(super) async fn resume_background_table_snapshot(
             &meta,
             config,
             adv,
+            source_row_image,
             schemas,
             buffers,
             row_skip,
@@ -840,7 +985,16 @@ pub(super) async fn resume_background_table_snapshot(
             let mut cp = checkpoint.lock().await;
             if let Some(t) = cp.tables.get_mut(key) {
                 t.stage = TableStage::PausedError;
-                t.paused_at_pos = Some(snap_low_wm);
+                if snapshot_completed {
+                    if t.paused_at_pos.is_none() {
+                        t.paused_at_pos = Some(snap_low_wm);
+                    }
+                    t.snapshot_low_watermark = None;
+                    t.completed_chunks.clear();
+                    t.total_chunks = 0;
+                } else {
+                    t.paused_at_pos = None;
+                }
                 t.last_error = Some(format!("重启续传快照/增量追平失败: {}", e));
             }
             sync_row_skip_from_checkpoint(row_skip, &cp);
@@ -965,6 +1119,7 @@ pub(super) async fn handle_dynamic_table_command(
                     pin
                 };
 
+                let mut snapshot_completed = false;
                 let dyn_res: Result<()> = async {
                     {
                         let mut cp = checkpoint.lock().await;
@@ -1018,6 +1173,7 @@ pub(super) async fn handle_dynamic_table_command(
                     if *stop_rx.borrow() {
                         return Err(anyhow!("STOP_SIGNAL: 动态加表全量快照被停机中断"));
                     }
+                    snapshot_completed = true;
 
                     let caught_up = finish_dynamic_snapshot_with_catchup(
                         task_id,
@@ -1030,6 +1186,7 @@ pub(super) async fn handle_dynamic_table_command(
                         &meta,
                         config,
                         adv,
+                        source_row_image,
                         schemas,
                         buffers,
                         row_skip,
@@ -1078,7 +1235,16 @@ pub(super) async fn handle_dynamic_table_command(
                         let mut cp = checkpoint.lock().await;
                         if let Some(t) = cp.tables.get_mut(&key) {
                             t.stage = TableStage::PausedError;
-                            t.paused_at_pos = Some(snap_low_wm);
+                            if snapshot_completed {
+                                if t.paused_at_pos.is_none() {
+                                    t.paused_at_pos = Some(snap_low_wm);
+                                }
+                                t.snapshot_low_watermark = None;
+                                t.completed_chunks.clear();
+                                t.total_chunks = 0;
+                            } else {
+                                t.paused_at_pos = None;
+                            }
                             t.last_error = Some(format!("动态加表快照/增量追平失败: {}", e));
                         }
                         sync_row_skip_from_checkpoint(row_skip, &cp);
@@ -1099,11 +1265,15 @@ pub(super) async fn handle_dynamic_table_command(
             source_db,
             source_table,
         } => {
-            // ENG-P1-4: Resolve incoming (source_db, source_table) case-insensitively to canonical keys
+            // ENG-P1-4 / ENG-05: Resolve incoming (source_db, source_table) case-insensitively and
+            // reject RecoverTable when the table's full snapshot has not completed.
             let (key, lkey, canon_db, canon_tbl, paused_pos) = {
                 let cp = checkpoint.lock().await;
                 let (k, lk, cdb, ctbl) =
                     resolve_canonical_table_key(&cp, schemas, &source_db, &source_table);
+                if let Some(t) = cp.tables.get(&k) {
+                    validate_table_recoverable(t, &cdb, &ctbl)?;
+                }
                 let ppos = cp.tables.get(&k).and_then(|t| t.paused_at_pos.clone());
                 (k, lk, cdb, ctbl, ppos)
             };
@@ -1148,19 +1318,25 @@ pub(super) async fn handle_dynamic_table_command(
                         ));
                     }
                 }
-                // ENG-P1-3: Keep table skipped in RowSkipSnapshot (`catching_up_tables`) during
-                // Pass 1 historical catchup so live events > catchup_end NEVER decode against stale
-                // pre-DDL global schema before evolved source/target schemas are written back!
+                // ENG-P1-3 / ENG-03: Keep table skipped in RowSkipSnapshot (`catching_up_tables`)
+                // during Pass 1 historical catchup and prefer `metrics.latest_stream_position()`
+                // over `bstate.latest_pos` (which is cleared after every flush).
                 let catchup_end_1 = {
                     let _fl = flush_lock.lock().await;
-                    let mut bstate = buffers.lock().await;
-                    let end_p = match bstate.latest_pos.clone() {
+                    let mem_pos = {
+                        let bstate = buffers.lock().await;
+                        metrics
+                            .latest_stream_position()
+                            .or_else(|| bstate.latest_pos.clone())
+                    };
+                    let end_p = match mem_pos {
                         Some(p) => p,
                         None => match checkpoint.lock().await.binlog.clone() {
                             Some(p) => p,
                             None => src_mysql.read_master_status().await?,
                         },
                     };
+                    let mut bstate = buffers.lock().await;
                     bstate.active_low_watermarks.insert(key.clone(), end_p.clone());
                     set_table_catching_up(row_skip, &lkey, true);
                     end_p
@@ -1172,11 +1348,13 @@ pub(super) async fn handle_dynamic_table_command(
                         run_id,
                         fencing_token,
                         source_ds,
+                        src_mysql,
                         target_ds,
                         sink,
                         &meta,
                         config,
                         adv,
+                        source_row_image,
                         metrics,
                         control_plane,
                         ppos.clone(),
@@ -1189,43 +1367,50 @@ pub(super) async fn handle_dynamic_table_command(
                         return Err(anyhow!("STOP_SIGNAL: 单表增量追平被停机中断"));
                     }
 
-                    // Write evolved Pass 1 schema back to global schemas & checkpoint under flush_lock
-                    // BEFORE un-skipping live events for this table, and capture handover_end for Pass 2 tail.
+                    // ENG-03 / ENG-04: Write evolved Pass-1 schema, insert `deferred_snapshotting`,
+                    // and clear `catching_up_tables` FIRST, then capture `h_end` from master status
+                    // so every in-flight RowsEvent skipped while `catching_up_tables` was true falls
+                    // inside Pass 2 `(catchup_end_1, h_end]`.
                     let handover_end = {
                         let _fl = flush_lock.lock().await;
                         let (scols, spks) = table_schema_to_saved_cols(&evolved_meta.source_schema);
                         if let Ok(mut g) = schemas.write() {
                             g.insert(lkey.clone(), evolved_meta.clone());
                         }
+                        {
+                            let mut bstate = buffers.lock().await;
+                            bstate.deferred_snapshotting.entry(key.clone()).or_default();
+                            bstate
+                                .active_low_watermarks
+                                .insert(key.clone(), catchup_end_1.clone());
+                            {
+                                let mut cp = checkpoint.lock().await;
+                                if let Some(t) = cp.tables.get_mut(&key) {
+                                    t.stage = TableStage::Recovering;
+                                    t.paused_at_pos = Some(catchup_end_1.clone());
+                                    t.inc_rows = t.inc_rows.saturating_add(replayed_p1);
+                                    t.source_columns = scols;
+                                    t.source_primary_keys = spks;
+                                    t.schema_version = t.schema_version.saturating_add(1);
+                                }
+                                sync_row_skip_from_checkpoint(row_skip, &cp);
+                            }
+                            set_table_catching_up(row_skip, &lkey, false);
+                        }
+                        let master_pos = src_mysql.read_master_status().await.ok();
                         let mut bstate = buffers.lock().await;
-                        let h_end = match bstate.latest_pos.clone() {
-                            Some(p) if p.has_reached(&catchup_end_1) => p,
-                            _ => catchup_end_1.clone(),
-                        };
-                        bstate.deferred_snapshotting.entry(key.clone()).or_default();
-                        bstate
-                            .active_low_watermarks
-                            .insert(key.clone(), catchup_end_1.clone());
+                        let stream_pos = metrics
+                            .latest_stream_position()
+                            .or_else(|| bstate.latest_pos.clone());
+                        let base_end = advance_committed_pos_with_watermark(
+                            stream_pos,
+                            catchup_end_1.clone(),
+                        );
+                        let h_end = advance_committed_pos_with_watermark(master_pos, base_end);
                         bstate
                             .deferred_cutoff_watermarks
                             .insert(lkey.clone(), h_end.clone());
-                        {
-                            let mut cp = checkpoint.lock().await;
-                            if let Some(t) = cp.tables.get_mut(&key) {
-                                // Use dedicated `Recovering` stage instead of `Snapshotting` so an
-                                // interrupted Pass 2 catchup NEVER leaves a non-snapshotting table
-                                // misclassified as an incomplete snapshot on restart.
-                                t.stage = TableStage::Recovering;
-                                t.paused_at_pos = Some(catchup_end_1.clone());
-                                t.inc_rows = t.inc_rows.saturating_add(replayed_p1);
-                                t.source_columns = scols;
-                                t.source_primary_keys = spks;
-                                t.schema_version = t.schema_version.saturating_add(1);
-                            }
-                            sync_row_skip_from_checkpoint(row_skip, &cp);
-                        }
                         sync_row_skip_from_buffers(row_skip, &bstate);
-                        set_table_catching_up(row_skip, &lkey, false);
                         h_end
                     };
                     persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
@@ -1239,11 +1424,13 @@ pub(super) async fn handle_dynamic_table_command(
                             run_id,
                             fencing_token,
                             source_ds,
+                            src_mysql,
                             target_ds,
                             sink,
                             &evolved_meta,
                             config,
                             adv,
+                            source_row_image,
                             metrics,
                             control_plane,
                             catchup_end_1.clone(),
@@ -1260,10 +1447,17 @@ pub(super) async fn handle_dynamic_table_command(
                     }
 
                     let _fl = flush_lock.lock().await;
+                    let schema_already_newer = schemas
+                        .read()
+                        .ok()
+                        .and_then(|g| g.get(&lkey).and_then(|m| m.last_ddl_pos.clone()))
+                        .is_some_and(|live_pos| !live_pos.is_already_covered_by(&handover_end));
                     let (final_scols, final_spks) =
                         table_schema_to_saved_cols(&evolved_meta.source_schema);
-                    if let Ok(mut g) = schemas.write() {
-                        g.insert(lkey.clone(), evolved_meta.clone());
+                    if !schema_already_newer {
+                        if let Ok(mut g) = schemas.write() {
+                            g.insert(lkey.clone(), evolved_meta.clone());
+                        }
                     }
                     let latest_pos = loop {
                         if *stop_rx.borrow() {
@@ -1310,12 +1504,18 @@ pub(super) async fn handle_dynamic_table_command(
                         let mut cp = checkpoint.lock().await;
                         if let Some(t) = cp.tables.get_mut(&key) {
                             t.stage = TableStage::Streaming;
+                            t.completed_chunks.clear();
+                            t.completed_chunks.shrink_to_fit();
+                            t.total_chunks = 0;
+                            t.snapshot_low_watermark = None;
                             t.paused_at_pos = None;
                             t.last_error = None;
                             t.inc_rows = t.inc_rows.saturating_add(replayed_tail_total);
                             t.committed_pos = Some(committed);
-                            t.source_columns = final_scols;
-                            t.source_primary_keys = final_spks;
+                            if !schema_already_newer {
+                                t.source_columns = final_scols;
+                                t.source_primary_keys = final_spks;
+                            }
                         }
                         sync_row_skip_from_checkpoint(row_skip, &cp);
                     }
@@ -1432,6 +1632,7 @@ pub(super) async fn handle_dynamic_table_command(
                 pin
             };
 
+            let mut snapshot_completed = false;
             let resnap_res: Result<()> = async {
                 let reset_snap = {
                     let mut cp = checkpoint.lock().await;
@@ -1479,6 +1680,7 @@ pub(super) async fn handle_dynamic_table_command(
                 if *stop_rx.borrow() {
                     return Err(anyhow!("STOP_SIGNAL: 单表重刷快照被停机中断"));
                 }
+                snapshot_completed = true;
 
                 let caught_up = finish_dynamic_snapshot_with_catchup(
                     task_id,
@@ -1491,6 +1693,7 @@ pub(super) async fn handle_dynamic_table_command(
                     &meta,
                     config,
                     adv,
+                    source_row_image,
                     schemas,
                     buffers,
                     row_skip,
@@ -1538,7 +1741,16 @@ pub(super) async fn handle_dynamic_table_command(
                     let mut cp = checkpoint.lock().await;
                     if let Some(t) = cp.tables.get_mut(&key) {
                         t.stage = TableStage::PausedError;
-                        t.paused_at_pos = Some(snap_low_wm);
+                        if snapshot_completed {
+                            if t.paused_at_pos.is_none() {
+                                t.paused_at_pos = Some(snap_low_wm);
+                            }
+                            t.snapshot_low_watermark = None;
+                            t.completed_chunks.clear();
+                            t.total_chunks = 0;
+                        } else {
+                            t.paused_at_pos = None;
+                        }
                         t.last_error = Some(format!("单表重刷快照/增量追平失败: {}", e));
                     }
                     sync_row_skip_from_checkpoint(row_skip, &cp);
@@ -1551,6 +1763,29 @@ pub(super) async fn handle_dynamic_table_command(
         DynamicTableCommand::Tracked { .. } => {
             unreachable!("Tracked command must be unwrapped before handle_dynamic_table_command")
         }
+    }
+    Ok(())
+}
+
+/// Validates that a table's full snapshot has actually completed before `RecoverTable` is allowed
+/// to replay incremental binlog and promote it to `Streaming` (ENG-05).
+pub(super) fn validate_table_recoverable(
+    t: &TableCheckpointState,
+    db: &str,
+    tbl: &str,
+) -> Result<()> {
+    if t.snapshot_low_watermark.is_some()
+        || (t.total_chunks > 0 && t.completed_chunks.len() < t.total_chunks as usize)
+    {
+        return Err(anyhow!(
+            "{} 表 {}.{} 全量快照尚未完成 (completed_chunks={}/{}, snapshot_low_watermark={})，禁止执行单表恢复以防历史数据缺失；请改用「单表重刷快照」(ResnapshotTable)",
+            FATAL_POLICY_PREFIX,
+            db,
+            tbl,
+            t.completed_chunks.len(),
+            t.total_chunks,
+            t.snapshot_low_watermark.is_some()
+        ));
     }
     Ok(())
 }

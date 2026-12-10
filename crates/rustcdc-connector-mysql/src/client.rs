@@ -278,10 +278,15 @@ impl MysqlClient {
             format!("SET SESSION time_zone = '{}'", tz_offset.replace('\'', "")),
         ];
         if let Some(mode) = sql_mode {
-            init_sqls.push(format!(
-                "SET SESSION sql_mode = '{}'",
-                mode.replace('\'', "''")
-            ));
+            let sanitized: String = mode
+                .chars()
+                .filter(|&c| !c.is_control() && c != ';')
+                .collect();
+            if sanitized.len() != mode.len() {
+                warn!("Stripped control characters or semicolons from MySQL sql_mode");
+            }
+            let escaped = sanitized.replace('\\', "\\\\").replace('\'', "''");
+            init_sqls.push(format!("SET SESSION sql_mode = '{}'", escaped));
         }
         if let Some(fk) = foreign_key_checks {
             init_sqls.push(format!(
@@ -626,6 +631,34 @@ impl MysqlClient {
             ))
             .await;
         Ok((conn, conn_id))
+    }
+
+    /// Best-effort server-side `KILL CONNECTION <conn_id>` (falling back to `KILL QUERY <conn_id>`)
+    /// used when a lease deadline expires mid-write on a dedicated connection so an in-flight
+    /// transaction is forcibly terminated on MySQL instead of committing late.
+    pub async fn kill_connection(&self, conn_id: u32) {
+        if conn_id == 0 {
+            return;
+        }
+        if let Ok(Ok(mut killer)) =
+            tokio::time::timeout(Duration::from_secs(3), self.pool.get_conn()).await
+        {
+            let conn_killed = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    killer.query_drop(format!("KILL CONNECTION {}", conn_id)),
+                )
+                .await,
+                Ok(Ok(()))
+            );
+            if !conn_killed {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    killer.query_drop(format!("KILL QUERY {}", conn_id)),
+                )
+                .await;
+            }
+        }
     }
 
     /// Best-effort server-side `KILL QUERY <conn_id>` used when a lease deadline expires mid-write
@@ -1333,16 +1366,24 @@ pub fn mysql_value_to_cell_with_opts(
             let eff_y = adjust_two_digit_year(*y, enable_time_adjuster);
             if is_date_only {
                 CellValue::String(format!("{:04}-{:02}-{:02}", eff_y, m, d))
-            } else if *us == 0 {
-                CellValue::String(format!(
+            } else {
+                let precision = col_schema.and_then(|c| c.datetime_precision).unwrap_or(0);
+                let clamped_us = (*us).min(999_999);
+                let base = format!(
                     "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
                     eff_y, m, d, hh, mm, ss
-                ))
-            } else {
-                CellValue::String(format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-                    eff_y, m, d, hh, mm, ss, us
-                ))
+                );
+                if clamped_us > 0 || precision > 0 {
+                    let full = format!("{:06}", clamped_us);
+                    if precision > 0 {
+                        let p = (precision as usize).clamp(1, 6);
+                        CellValue::String(format!("{}.{}", base, &full[..p]))
+                    } else {
+                        CellValue::String(format!("{}.{}", base, full))
+                    }
+                } else {
+                    CellValue::String(base)
+                }
             }
         }
         Some(Value::Time(neg, days, hh, mm, ss, us)) => {
@@ -1401,9 +1442,11 @@ pub(crate) fn filter_unique_keys_by_columns(
         .into_iter()
         .filter(|uk| {
             !uk.is_empty()
-                && uk
-                    .iter()
-                    .all(|k| columns.iter().any(|c| c.name.eq_ignore_ascii_case(k)))
+                && uk.iter().all(|k| {
+                    columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(k) && !c.is_virtual_generated)
+                })
         })
         .collect()
 }
@@ -1668,5 +1711,71 @@ mod tests {
             mysql_value_to_cell_with_opts(Some(&Value::Bytes(b"0002-05-01".to_vec())), Some(&date_col), false),
             CellValue::String("0002-05-01".into())
         );
+    }
+
+    #[test]
+    fn datetime_precision_sql_mode_escaping_and_virtual_generated_unique_keys() {
+        // M-10: Value::Date honors datetime_precision (1..=6) matching binlog TIMESTAMP formatting
+        let dt3 = ColumnSchema::from_raw_type("ts3", "datetime(3)");
+        let dt6 = ColumnSchema::from_raw_type("ts6", "datetime(6)");
+        let dt0 = ColumnSchema::from_raw_type("ts0", "datetime");
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Date(2026, 5, 1, 12, 34, 56, 123_000)), Some(&dt3), true),
+            CellValue::String("2026-05-01 12:34:56.123".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Date(2026, 5, 1, 12, 34, 56, 0)), Some(&dt3), true),
+            CellValue::String("2026-05-01 12:34:56.000".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Date(2026, 5, 1, 12, 34, 56, 123_456)), Some(&dt6), true),
+            CellValue::String("2026-05-01 12:34:56.123456".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Date(2026, 5, 1, 12, 34, 56, 0)), Some(&dt0), true),
+            CellValue::String("2026-05-01 12:34:56".into())
+        );
+        assert_eq!(
+            mysql_value_to_cell_with_opts(Some(&Value::Date(2026, 5, 1, 12, 34, 56, 123_456)), Some(&dt0), true),
+            CellValue::String("2026-05-01 12:34:56.123456".into())
+        );
+
+        // M-11: build_init_sqls escapes backslash before single quote and strips control chars & `;`
+        let init_sqls = MysqlClient::build_init_sqls(
+            "UTC",
+            Some("STRICT_TRANS_TABLES\\'; DROP TABLE x;\n\0"),
+            None,
+            &[],
+        );
+        let mode_sql = init_sqls
+            .iter()
+            .find(|s| s.starts_with("SET SESSION sql_mode = "))
+            .unwrap();
+        assert_eq!(
+            mode_sql,
+            "SET SESSION sql_mode = 'STRICT_TRANS_TABLES\\\\'' DROP TABLE x'"
+        );
+
+        // M-15: filter_unique_keys_by_columns excludes unique keys containing virtual generated cols
+        let mut vcol = ColumnSchema::from_raw_type("email_hash", "varchar(64)");
+        vcol.is_generated = true;
+        vcol.is_virtual_generated = true;
+        let mut scol = ColumnSchema::from_raw_type("code_stored", "varchar(64)");
+        scol.is_generated = true;
+        scol.is_virtual_generated = false;
+        let cols = vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            vcol,
+            scol,
+        ];
+        let filtered = filter_unique_keys_by_columns(
+            vec![
+                vec!["email_hash".into()],
+                vec!["id".into(), "email_hash".into()],
+                vec!["code_stored".into()],
+            ],
+            &cols,
+        );
+        assert_eq!(filtered, vec![vec!["code_stored".to_string()]]);
     }
 }

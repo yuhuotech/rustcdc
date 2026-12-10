@@ -5,6 +5,14 @@ use crate::mapper::{
 use crate::types::{parse_sql_type, ColumnSchema};
 use rustcdc_protocol::EngineType;
 
+fn sat_u32(v: &u64) -> u32 {
+    u32::try_from(*v).unwrap_or(u32::MAX)
+}
+
+fn sat_u8(v: &u64) -> u8 {
+    u8::try_from(*v).unwrap_or(u8::MAX)
+}
+
 /// Engine-neutral canonical logical data type (2N hub-and-spoke mapping).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanonicalLogicalType {
@@ -117,15 +125,25 @@ fn sql_to_canonical(
         }
         "largeint" => CanonicalLogicalType::Int128,
         "float" | "float4" => CanonicalLogicalType::Float32,
-        "double" | "real" | "float8" => CanonicalLogicalType::Float64,
+        "double" | "double precision" | "real" | "float8" => CanonicalLogicalType::Float64,
         "decimal" | "decimalv2" | "decimalv3" | "numeric" | "dec" | "fixed" => {
             let p = col
                 .numeric_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u32))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                })
                 .unwrap_or(18);
             let s = col
                 .numeric_scale
-                .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .get(1)
+                        .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                })
                 .unwrap_or(0);
             CanonicalLogicalType::Decimal {
                 precision: p,
@@ -139,28 +157,48 @@ fn sql_to_canonical(
                 .unwrap_or(1)
                 .max(1),
         },
-        "varchar" | "nvarchar" | "character varying" => CanonicalLogicalType::Varchar {
-            max_chars: col
-                .char_max_len
-                .or_else(|| parsed.args.first().copied())
-                .unwrap_or(255)
-                .max(1),
-        },
+        "varchar" | "nvarchar" | "character varying" | "char varying" => {
+            if crate::mapper::is_unbounded_star_varchar(&col.raw_column_type) {
+                CanonicalLogicalType::String
+            } else {
+                CanonicalLogicalType::Varchar {
+                    max_chars: col
+                        .char_max_len
+                        .or_else(|| parsed.args.first().copied())
+                        .unwrap_or(255)
+                        .max(1),
+                }
+            }
+        }
         "date" | "datev2" => CanonicalLogicalType::Date,
-        "time" => CanonicalLogicalType::Time {
+        "time" | "time with time zone" | "time without time zone" => CanonicalLogicalType::Time {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
+                })
                 .unwrap_or(0)
                 .min(6),
         },
-        "datetime" | "datetimev2" | "timestamp" => CanonicalLogicalType::Timestamp {
+        "datetime"
+        | "datetimev2"
+        | "timestamp"
+        | "timestamp with time zone"
+        | "timestamp without time zone" => CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
+                })
                 .unwrap_or(0)
                 .min(6),
-            with_tz: dt == "timestamp",
+            with_tz: matches!(dt, "timestamp" | "timestamp with time zone"),
         },
         "json" | "jsonb" | "variant" => CanonicalLogicalType::Json,
         "array" => CanonicalLogicalType::Array,
@@ -182,27 +220,68 @@ fn pg_to_canonical(
     if raw_lower.ends_with("[]") || dt == "array" || dt.starts_with('_') {
         return CanonicalLogicalType::Array;
     }
-    if raw_lower.contains("timestamp with time zone") || dt == "timestamptz" {
+    if raw_lower.contains("timestamp with time zone")
+        || dt == "timestamptz"
+        || dt == "timestamp with time zone"
+        || parsed.base_type == "timestamp with time zone"
+    {
         return CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
+                })
                 .unwrap_or(6)
                 .min(6),
             with_tz: true,
         };
     }
-    if raw_lower.contains("timestamp without time zone") || dt == "timestamp" {
+    if raw_lower.contains("timestamp without time zone")
+        || dt == "timestamp"
+        || dt == "timestamp without time zone"
+        || parsed.base_type == "timestamp without time zone"
+    {
         return CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
+                })
                 .unwrap_or(6)
                 .min(6),
             with_tz: false,
         };
     }
-    if raw_lower.contains("double precision") {
+    if raw_lower.contains("time with time zone")
+        || raw_lower.contains("time without time zone")
+        || matches!(
+            parsed.base_type.as_str(),
+            "time with time zone" | "time without time zone"
+        )
+    {
+        return CanonicalLogicalType::Time {
+            precision: col
+                .datetime_precision
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
+                })
+                .unwrap_or(0)
+                .min(6),
+        };
+    }
+    if raw_lower.contains("double precision")
+        || dt == "double precision"
+        || parsed.base_type == "double precision"
+    {
         return CanonicalLogicalType::Float64;
     }
     match dt {
@@ -220,12 +299,12 @@ fn pg_to_canonical(
         "numeric" | "decimal" | "number" => {
             let prec = col
                 .numeric_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u32));
+                .or_else(|| parsed.args.first().map(sat_u32));
             match prec {
                 Some(p) => {
                     let s = col
                         .numeric_scale
-                        .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+                        .or_else(|| parsed.args.get(1).map(sat_u32))
                         .unwrap_or(0);
                     CanonicalLogicalType::Decimal {
                         precision: p,
@@ -248,7 +327,7 @@ fn pg_to_canonical(
                 .unwrap_or(1)
                 .max(1),
         },
-        "varchar" | "varchar2" | "nvarchar" | "nvarchar2" | "character varying" => match col
+        "varchar" | "varchar2" | "nvarchar" | "nvarchar2" | "character varying" | "char varying" => match col
             .char_max_len
             .or_else(|| parsed.args.first().copied())
         {
@@ -262,9 +341,20 @@ fn pg_to_canonical(
             precision: col.datetime_precision.unwrap_or(6).min(6),
             with_tz: false,
         },
-        "time" | "timetz" => CanonicalLogicalType::Time {
-            precision: col.datetime_precision.unwrap_or(0).min(6),
-        },
+        "time" | "timetz" | "time with time zone" | "time without time zone" => {
+            CanonicalLogicalType::Time {
+                precision: col
+                    .datetime_precision
+                    .or_else(|| {
+                        parsed
+                            .args
+                            .first()
+                            .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
+                    })
+                    .unwrap_or(0)
+                    .min(6),
+            }
+        }
         "json" | "jsonb" => CanonicalLogicalType::Json,
         "bytea" | "blob" | "raw" | "bfile" => CanonicalLogicalType::Binary,
         _ => CanonicalLogicalType::String,
@@ -358,11 +448,13 @@ fn clickhouse_to_canonical(
         "int16" => CanonicalLogicalType::Int16,
         "int32" => CanonicalLogicalType::Int32,
         "int64" => CanonicalLogicalType::Int64,
-        "int128" | "int256" => CanonicalLogicalType::Int128,
+        "int128" => CanonicalLogicalType::Int128,
         "uint8" => CanonicalLogicalType::UInt8,
         "uint16" => CanonicalLogicalType::UInt16,
         "uint32" => CanonicalLogicalType::UInt32,
-        "uint64" | "uint128" | "uint256" => CanonicalLogicalType::UInt64,
+        "uint64" => CanonicalLogicalType::UInt64,
+        // Avoid silently narrowing ClickHouse 128-bit unsigned or 256-bit integers into UInt64/Int128.
+        "int256" | "uint128" | "uint256" => CanonicalLogicalType::String,
         "float32" => CanonicalLogicalType::Float32,
         "float64" => CanonicalLogicalType::Float64,
         "decimal" | "decimal32" | "decimal64" | "decimal128" | "decimal256" => {
@@ -370,16 +462,24 @@ fn clickhouse_to_canonical(
                 "decimal32" => (9, None, Some(0)),
                 "decimal64" => (18, None, Some(0)),
                 "decimal128" => (38, None, Some(0)),
-                "decimal256" => (38, None, Some(0)),
+                "decimal256" => (76, None, Some(0)),
                 _ => (18, Some(0), Some(1)),
             };
             let p = col
                 .numeric_precision
-                .or_else(|| p_idx.and_then(|i| parsed.args.get(i)).map(|v| *v as u32))
+                .or_else(|| {
+                    p_idx
+                        .and_then(|i| parsed.args.get(i))
+                        .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                })
                 .unwrap_or(default_p);
             let s = col
                 .numeric_scale
-                .or_else(|| s_idx.and_then(|i| parsed.args.get(i)).map(|v| *v as u32))
+                .or_else(|| {
+                    s_idx
+                        .and_then(|i| parsed.args.get(i))
+                        .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                })
                 .unwrap_or(0);
             CanonicalLogicalType::Decimal {
                 precision: p,
@@ -394,7 +494,7 @@ fn clickhouse_to_canonical(
         "datetime64" => CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| parsed.args.first().map(sat_u8))
                 .unwrap_or(3)
                 .min(6),
             with_tz: eff_lower.contains('\''),
@@ -426,7 +526,7 @@ fn snowflake_to_canonical(
         return CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| parsed.args.first().map(sat_u8))
                 .unwrap_or(6)
                 .min(6),
             with_tz: true,
@@ -436,7 +536,7 @@ fn snowflake_to_canonical(
         return CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| parsed.args.first().map(sat_u8))
                 .unwrap_or(6)
                 .min(6),
             with_tz: false,
@@ -453,11 +553,11 @@ fn snowflake_to_canonical(
         "number" | "decimal" | "numeric" | "fixed" => {
             let p = col
                 .numeric_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u32))
+                .or_else(|| parsed.args.first().map(sat_u32))
                 .unwrap_or(38);
             let s = col
                 .numeric_scale
-                .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+                .or_else(|| parsed.args.get(1).map(sat_u32))
                 .unwrap_or(0);
             if s == 0 && p <= 9 {
                 CanonicalLogicalType::Int32
@@ -525,11 +625,11 @@ fn sqlserver_to_canonical(
         "decimal" | "numeric" => {
             let p = col
                 .numeric_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u32))
+                .or_else(|| parsed.args.first().map(sat_u32))
                 .unwrap_or(18);
             let s = col
                 .numeric_scale
-                .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+                .or_else(|| parsed.args.get(1).map(sat_u32))
                 .unwrap_or(0);
             CanonicalLogicalType::Decimal {
                 precision: p,
@@ -558,7 +658,7 @@ fn sqlserver_to_canonical(
         "time" => CanonicalLogicalType::Time {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| parsed.args.first().map(sat_u8))
                 .unwrap_or(6)
                 .min(6),
         },
@@ -573,7 +673,7 @@ fn sqlserver_to_canonical(
         "datetime2" => CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| parsed.args.first().map(sat_u8))
                 .unwrap_or(6)
                 .min(6),
             with_tz: false,
@@ -581,7 +681,7 @@ fn sqlserver_to_canonical(
         "datetimeoffset" => CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| parsed.args.first().map(sat_u8))
                 .unwrap_or(6)
                 .min(6),
             with_tz: true,
@@ -611,11 +711,11 @@ fn generic_to_canonical(
         "decimal" | "numeric" => CanonicalLogicalType::Decimal {
             precision: col
                 .numeric_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u32))
+                .or_else(|| parsed.args.first().map(sat_u32))
                 .unwrap_or(18),
             scale: col
                 .numeric_scale
-                .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+                .or_else(|| parsed.args.get(1).map(sat_u32))
                 .unwrap_or(4),
         },
         "date" => CanonicalLogicalType::Date,
@@ -994,7 +1094,8 @@ fn canonical_to_sqlserver(
         CanonicalLogicalType::UInt16 | CanonicalLogicalType::Int32 => "INT".into(),
         CanonicalLogicalType::UInt32 | CanonicalLogicalType::Int64 => "BIGINT".into(),
         CanonicalLogicalType::UInt64 => "DECIMAL(20, 0)".into(),
-        CanonicalLogicalType::Int128 => "DECIMAL(38, 0)".into(),
+        // SQL Server caps DECIMAL at 38 digits, whereas signed i128 requires 39 digits.
+        CanonicalLogicalType::Int128 => "NVARCHAR(64)".into(),
         CanonicalLogicalType::Float32 => "REAL".into(),
         CanonicalLogicalType::Float64 => "FLOAT".into(),
         CanonicalLogicalType::Decimal { precision, scale } => {
@@ -1122,7 +1223,8 @@ fn canonical_to_snowflake(
         CanonicalLogicalType::Int16 | CanonicalLogicalType::UInt16 => "NUMBER(10, 0)".into(),
         CanonicalLogicalType::Int32 | CanonicalLogicalType::UInt32 => "NUMBER(18, 0)".into(),
         CanonicalLogicalType::Int64 | CanonicalLogicalType::UInt64 => "NUMBER(38, 0)".into(),
-        CanonicalLogicalType::Int128 => "NUMBER(38, 0)".into(),
+        // Snowflake caps NUMBER at 38 digits, whereas signed i128 requires 39 digits.
+        CanonicalLogicalType::Int128 => "VARCHAR(64)".into(),
         CanonicalLogicalType::Float32 | CanonicalLogicalType::Float64 => "DOUBLE".into(),
         CanonicalLogicalType::Decimal { precision, scale } => {
             if *precision == 0 || *precision > 38 || *scale > *precision {
@@ -1400,6 +1502,64 @@ mod tests {
             map_column_type(EngineType::Hdfs, EngineType::Clickhouse, &hdfs_ts, false, None)
                 .sql_type,
             "DateTime64(3)"
+        );
+    }
+
+    #[test]
+    fn handles_pg_time_with_without_tz_doris_varchar_star_clickhouse_wide_types_and_int128_targets() {
+        // 1. PG `time with/without time zone`
+        let pg_timetz = ColumnSchema::from_raw_type("t1", "time(4) with time zone");
+        assert_eq!(
+            to_canonical(EngineType::Postgres, &pg_timetz),
+            CanonicalLogicalType::Time { precision: 4 }
+        );
+        let pg_time_notz = ColumnSchema::from_raw_type("t2", "time without time zone");
+        assert_eq!(
+            to_canonical(EngineType::Postgres, &pg_time_notz),
+            CanonicalLogicalType::Time { precision: 0 }
+        );
+
+        // 2. Doris `varchar(*)` maps to CanonicalLogicalType::String
+        let d_star = ColumnSchema::from_raw_type("bio", "varchar(*)");
+        assert_eq!(
+            to_canonical(EngineType::Doris, &d_star),
+            CanonicalLogicalType::String
+        );
+
+        // 3. ClickHouse `uint128`/`uint256`/`int256` do not silently narrow; `decimal256` defaults to p=76
+        for raw in ["UInt128", "UInt256", "Int256", "Nullable(UInt256)"] {
+            let col = ColumnSchema::from_raw_type("big", raw);
+            assert_eq!(
+                to_canonical(EngineType::Clickhouse, &col),
+                CanonicalLogicalType::String,
+                "raw={}",
+                raw
+            );
+        }
+        let ch_i128 = ColumnSchema::from_raw_type("v", "Int128");
+        assert_eq!(
+            to_canonical(EngineType::Clickhouse, &ch_i128),
+            CanonicalLogicalType::Int128
+        );
+        let ch_d256 = ColumnSchema::from_raw_type("amt", "Decimal256(12)");
+        assert_eq!(
+            to_canonical(EngineType::Clickhouse, &ch_d256),
+            CanonicalLogicalType::Decimal {
+                precision: 76,
+                scale: 12,
+            }
+        );
+
+        // 4. Int128 -> NVARCHAR(64) on SQL Server and VARCHAR(64) on Snowflake (since DECIMAL/NUMBER cap at 38)
+        assert_eq!(
+            from_canonical(EngineType::Sqlserver, &CanonicalLogicalType::Int128, false, None)
+                .sql_type,
+            "NVARCHAR(64)"
+        );
+        assert_eq!(
+            from_canonical(EngineType::Snowflake, &CanonicalLogicalType::Int128, false, None)
+                .sql_type,
+            "VARCHAR(64)"
         );
     }
 }

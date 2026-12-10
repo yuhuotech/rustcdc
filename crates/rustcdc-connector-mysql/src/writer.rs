@@ -504,10 +504,11 @@ pub async fn write_mysql_batch_with_schema_and_deadline(
         target_schema,
         Some((clamped, conn_id_ref)),
     );
-    // CORE-P0-2: Keep `fut` alive until `kill_connection_query(cid)` finishes (and NEVER clear
+    // CORE-P0-2: Keep `fut` alive until `kill_connection(cid)` finishes (and NEVER clear
     // `active_conn_id` in a Drop guard!) so `cid` is still non-zero and owned by our dedicated
-    // connection when `KILL QUERY` executes.
-    tokio::pin!(fut);
+    // connection when `KILL CONNECTION` / `KILL QUERY` executes, then drop the owned boxed future
+    // to close the dedicated `Conn` before clearing `active_conn_id`.
+    let mut fut = Box::pin(fut);
     tokio::select! {
         res = &mut fut => {
             active_conn_id.store(0, Ordering::Release);
@@ -515,7 +516,7 @@ pub async fn write_mysql_batch_with_schema_and_deadline(
         }
         _ = tokio::time::sleep(std::time::Duration::from_secs(clamped)) => {
             let cid = active_conn_id.load(Ordering::Acquire);
-            client.kill_connection_query(cid).await;
+            client.kill_connection(cid).await;
             drop(fut);
             active_conn_id.store(0, Ordering::Release);
             Err(anyhow!(
@@ -742,6 +743,40 @@ async fn write_mysql_batch_inner(
     Ok(report)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PartialUpdatePlan<'a> {
+    TargetedUpdate(Vec<&'a String>),
+    NoOpPkOnly,
+}
+
+fn plan_partial_update<'a>(
+    database: &str,
+    table: &str,
+    primary_keys: &[String],
+    cols: &'a [String],
+) -> Result<PartialUpdatePlan<'a>> {
+    let has_all_pks = primary_keys
+        .iter()
+        .all(|pk| cols.iter().any(|c| c.eq_ignore_ascii_case(pk)));
+    if !has_all_pks {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: MySQL partial UPDATE on {}.{} missing primary key column(s) (expected {:?}, got {:?})",
+            database,
+            table,
+            primary_keys,
+            cols
+        ));
+    }
+    let non_pk_cols: Vec<&'a String> = cols
+        .iter()
+        .filter(|c| !primary_keys.iter().any(|pk| pk.eq_ignore_ascii_case(c)))
+        .collect();
+    if non_pk_cols.is_empty() {
+        return Ok(PartialUpdatePlan::NoOpPkOnly);
+    }
+    Ok(PartialUpdatePlan::TargetedUpdate(non_pk_cols))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn flush_grouped_mysql_in_tx(
     tx: &mut mysql_async::Transaction<'_>,
@@ -767,76 +802,76 @@ async fn flush_grouped_mysql_in_tx(
     );
 
     if is_partial_update {
-        let cols = &rows[0].columns;
-        let non_pk_cols: Vec<&String> = cols
-            .iter()
-            .filter(|c| !primary_keys.iter().any(|pk| pk.eq_ignore_ascii_case(c)))
-            .collect();
-        let has_all_pks = primary_keys
-            .iter()
-            .all(|pk| cols.iter().any(|c| c.eq_ignore_ascii_case(pk)));
-        if has_all_pks && !non_pk_cols.is_empty() {
-            let upd_sql = build_targeted_partial_update_sql(
-                database,
-                table,
+        let non_pk_cols = match plan_partial_update(database, table, primary_keys, &rows[0].columns)?
+        {
+            PartialUpdatePlan::NoOpPkOnly => {
+                // PK-only partial UPDATE (all non-PK columns unchanged or generated-stripped):
+                // skip cleanly without falling through to REPLACE INTO / upsert that would wipe
+                // untouched columns.
+                return Ok(());
+            }
+            PartialUpdatePlan::TargetedUpdate(cols) => cols,
+        };
+        let upd_sql = build_targeted_partial_update_sql(
+            database,
+            table,
+            &non_pk_cols,
+            primary_keys,
+            target_schema,
+        );
+        let mut fallback_upserts: Vec<&RowRecord> = Vec::new();
+        for r in rows {
+            let params = build_targeted_partial_update_params(
+                r,
                 &non_pk_cols,
                 primary_keys,
                 target_schema,
             );
-            let mut fallback_upserts: Vec<&RowRecord> = Vec::new();
-            for r in rows {
-                let params = build_targeted_partial_update_params(
-                    r,
-                    &non_pk_cols,
-                    primary_keys,
-                    target_schema,
-                );
-                if isolate_dirty_rows {
-                    tx.query_drop("SAVEPOINT xsync_row").await?;
-                }
-                match tx.exec_drop(&upd_sql, Params::Positional(params)).await {
-                    Ok(()) => {
-                        if isolate_dirty_rows {
-                            tx.query_drop("RELEASE SAVEPOINT xsync_row").await?;
-                        }
-                        if tx.affected_rows() > 0 {
-                            report.written_rows += 1;
-                        } else {
-                            fallback_upserts.push(*r);
-                        }
+            if isolate_dirty_rows {
+                tx.query_drop("SAVEPOINT xsync_row").await?;
+            }
+            match tx.exec_drop(&upd_sql, Params::Positional(params)).await {
+                Ok(()) => {
+                    if isolate_dirty_rows {
+                        tx.query_drop("RELEASE SAVEPOINT xsync_row").await?;
                     }
-                    Err(err) => {
-                        if isolate_dirty_rows && is_mysql_row_data_error(&err) {
-                            tx.query_drop("ROLLBACK TO SAVEPOINT xsync_row").await?;
-                            tx.query_drop("RELEASE SAVEPOINT xsync_row").await?;
-                            report.dirty_rows.push(MysqlDirtyRow {
-                                row: (*r).clone(),
-                                error: err.to_string(),
-                            });
-                        } else {
-                            return Err(err).with_context(|| {
-                                format!("MySQL UPDATE failed on {}.{}", database, table)
-                            });
-                        }
+                    if tx.affected_rows() > 0 {
+                        report.written_rows += 1;
+                    } else {
+                        fallback_upserts.push(*r);
+                    }
+                }
+                Err(err) => {
+                    if isolate_dirty_rows && is_mysql_row_data_error(&err) {
+                        tx.query_drop("ROLLBACK TO SAVEPOINT xsync_row").await?;
+                        tx.query_drop("RELEASE SAVEPOINT xsync_row").await?;
+                        report.dirty_rows.push(MysqlDirtyRow {
+                            row: (*r).clone(),
+                            error: err.to_string(),
+                        });
+                    } else {
+                        return Err(err).with_context(|| {
+                            format!("MySQL UPDATE failed on {}.{}", database, table)
+                        });
                     }
                 }
             }
-            if !fallback_upserts.is_empty() {
-                flush_upserts_in_tx(
-                    tx,
-                    database,
-                    table,
-                    primary_keys,
-                    &fallback_upserts,
-                    mode,
-                    isolate_dirty_rows,
-                    target_schema,
-                    report,
-                )
-                .await?;
-            }
-            return Ok(());
         }
+        if !fallback_upserts.is_empty() {
+            flush_upserts_in_tx(
+                tx,
+                database,
+                table,
+                primary_keys,
+                &fallback_upserts,
+                mode,
+                isolate_dirty_rows,
+                target_schema,
+                report,
+            )
+            .await?;
+        }
+        return Ok(());
     }
 
     flush_upserts_in_tx(
@@ -1643,5 +1678,91 @@ mod tests {
             WriteMode::Append
         )
         .is_ok());
+    }
+
+    #[test]
+    fn partial_update_plan_rejects_missing_pk_and_skips_pk_only_without_replace_fallthrough() {
+        let pks = vec!["tenant_id".to_string(), "id".to_string()];
+
+        // Missing PK column must error instead of falling through to upsert/replace
+        let missing_pk_cols = vec!["id".to_string(), "name".to_string()];
+        let err = plan_partial_update("db1", "orders", &pks, &missing_pk_cols).unwrap_err();
+        assert!(err.to_string().contains("FATAL_POLICY_ERROR"), "err={}", err);
+
+        // PK-only columns must no-op cleanly without falling through to REPLACE INTO
+        let pk_only_cols = vec!["tenant_id".to_string(), "id".to_string()];
+        assert_eq!(
+            plan_partial_update("db1", "orders", &pks, &pk_only_cols).unwrap(),
+            PartialUpdatePlan::NoOpPkOnly
+        );
+
+        // Normal partial update returns non-PK target columns
+        let partial_cols = vec!["tenant_id".to_string(), "id".to_string(), "status".to_string()];
+        assert_eq!(
+            plan_partial_update("db1", "orders", &pks, &partial_cols).unwrap(),
+            PartialUpdatePlan::TargetedUpdate(vec![&partial_cols[2]])
+        );
+    }
+
+    #[tokio::test]
+    async fn write_deadline_timeout_drops_boxed_future_and_closes_dedicated_socket() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 16];
+            // Wait until client drops the dedicated connection on deadline timeout
+            tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf)).await
+        });
+
+        let ds = rustcdc_protocol::DataSourceSpec {
+            id: 2,
+            name: "mysql-deadline-test".into(),
+            engine_type: rustcdc_protocol::EngineType::Mysql,
+            protocol: None,
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            http_port: None,
+            database: "db1".into(),
+            username: "root".into(),
+            password: "".into(),
+            verify_ssl: false,
+            extra_config: std::collections::BTreeMap::new(),
+        };
+        let client = MysqlClient::connect(
+            &ds,
+            &rustcdc_protocol::EffectiveAdvancedParams::default(),
+            "UTC",
+        )
+        .unwrap();
+        let events = vec![(
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int(1)],
+            },
+        )];
+        let err = write_mysql_batch_with_schema_and_deadline(
+            &client,
+            "db1",
+            "t1",
+            &["id".into()],
+            &events,
+            WriteMode::Upsert,
+            false,
+            None,
+            Some(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("FENCING_CONFLICT"), "err={}", err);
+        let read_res = server_task.await.unwrap();
+        assert!(
+            matches!(read_res, Ok(Ok(0))),
+            "expected EOF after boxed write future was dropped, got {:?}",
+            read_res
+        );
     }
 }

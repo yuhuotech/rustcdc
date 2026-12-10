@@ -3,16 +3,19 @@ use async_trait::async_trait;
 use chrono::Utc;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use futures::StreamExt;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::{debug, info};
+use url::Url;
 use rustcdc_connector_api::{
     BatchCallback, BatchSink, BatchSource, CatalogClient, ConnectorCapabilities, ConnectorFactory,
     SinkWriteOutcome, SplitPlan, StreamCallback, StreamMessage, StreamingSource,
@@ -27,7 +30,12 @@ const DEFAULT_CH_HTTP_PORT: u16 = 8123;
 const DEFAULT_DELETE_CHUNK: usize = 500;
 
 pub fn escape_ch_ident(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
+    format!(
+        "`{}`",
+        name.replace('\\', "\\\\")
+            .replace('`', "\\`")
+            .replace('\0', "")
+    )
 }
 
 pub fn escape_ch_string(val: &str) -> String {
@@ -35,6 +43,99 @@ pub fn escape_ch_string(val: &str) -> String {
         "'{}'",
         val.replace('\\', "\\\\").replace('\'', "\\'")
     )
+}
+
+fn is_valid_decimal_literal(raw: &str) -> bool {
+    let s = raw.trim();
+    let rest = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if rest.is_empty() {
+        return false;
+    }
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for b in rest.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits >= 1
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn unwrap_ch_type(mut raw: &str) -> &str {
+    loop {
+        let trimmed = raw.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("Nullable(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            raw = inner;
+            continue;
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix("LowCardinality(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            raw = inner;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn is_ch_signed_int64_or_smaller(raw: &str) -> bool {
+    matches!(
+        unwrap_ch_type(raw).to_ascii_lowercase().as_str(),
+        "int8" | "int16" | "int32" | "int64"
+    )
+}
+
+fn is_ch_unsigned_int64_or_smaller(raw: &str) -> bool {
+    matches!(
+        unwrap_ch_type(raw).to_ascii_lowercase().as_str(),
+        "uint8" | "uint16" | "uint32" | "uint64"
+    )
+}
+
+fn is_ch_numeric_type(raw: &str) -> bool {
+    let base = unwrap_ch_type(raw).to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "int128"
+            | "int256"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uint128"
+            | "uint256"
+            | "float32"
+            | "float64"
+            | "bfloat16"
+    ) || base.starts_with("decimal")
 }
 
 fn format_ch_literal(val: &CellValue) -> String {
@@ -52,18 +153,14 @@ fn format_ch_literal(val: &CellValue) -> String {
         }
         CellValue::Decimal(s) => {
             let trimmed = s.trim();
-            if !trimmed.is_empty()
-                && trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
-            {
+            if is_valid_decimal_literal(trimmed) {
                 trimmed.to_string()
             } else {
                 escape_ch_string(s)
             }
         }
         CellValue::String(s) => escape_ch_string(s),
-        CellValue::Bytes(b) => escape_ch_string(&String::from_utf8_lossy(b)),
+        CellValue::Bytes(b) => format!("unhex('{}')", encode_hex_lower(b)),
         CellValue::Json(v) => escape_ch_string(&v.to_string()),
         CellValue::Array(arr) => {
             let j = CellValue::Array(arr.clone()).to_json_value();
@@ -73,6 +170,22 @@ fn format_ch_literal(val: &CellValue) -> String {
             let j = CellValue::Map(m.clone()).to_json_value();
             escape_ch_string(&j.to_string())
         }
+    }
+}
+
+fn format_ch_watermark_literal(val: &str, is_numeric: bool) -> Result<String> {
+    if is_numeric {
+        let trimmed = val.trim();
+        if is_valid_decimal_literal(trimmed) {
+            Ok(trimmed.to_string())
+        } else {
+            Err(anyhow!(
+                "invalid numeric ClickHouse watermark/cursor value: {:?}",
+                val
+            ))
+        }
+    } else {
+        Ok(escape_ch_string(val))
     }
 }
 
@@ -89,6 +202,8 @@ pub fn build_ch_staging_table_name(table: &str, run_id: i64) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChSplitSpec {
     where_clause: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    column_types: BTreeMap<String, String>,
 }
 
 /// Pure-Rust ClickHouse connector over ClickHouse HTTP(S) interface (`JSONEachRow` + gzip).
@@ -96,7 +211,7 @@ struct ChSplitSpec {
 pub struct ClickhouseConnector {
     http: Client,
     ds: DataSourceSpec,
-    base_url: String,
+    base_url: Url,
     compress_insert: bool,
 }
 
@@ -104,6 +219,7 @@ impl ClickhouseConnector {
     pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
         let timeout = Duration::from_secs(adv.query_timeout_secs.clamp(10, 600));
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
             .timeout(timeout)
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
@@ -112,20 +228,23 @@ impl ClickhouseConnector {
             Some(p) if p.eq_ignore_ascii_case("https") => "https",
             _ => "http",
         };
-        let port = ds.http_port.unwrap_or_else(|| {
-            if ds.port > 0 {
-                ds.port
-            } else {
-                DEFAULT_CH_HTTP_PORT
-            }
+        let port = ds.http_port.unwrap_or(if ds.port > 0 {
+            ds.port
+        } else {
+            DEFAULT_CH_HTTP_PORT
         });
         let host = ds.host.trim();
-        let host_fmt = if host.contains(':') && !host.starts_with('[') {
+        if host.is_empty() {
+            return Err(anyhow!("ClickHouse host must not be empty"));
+        }
+        let host_fmt = if host.parse::<Ipv6Addr>().is_ok() {
             format!("[{}]", host)
         } else {
             host.to_string()
         };
-        let base_url = format!("{}://{}:{}", scheme, host_fmt, port);
+        let base_url_str = format!("{}://{}:{}", scheme, host_fmt, port);
+        let base_url = Url::parse(&base_url_str)
+            .with_context(|| format!("invalid ClickHouse base URL: {}", base_url_str))?;
         let compress_insert = ds
             .extra_config
             .get("compress")
@@ -169,7 +288,7 @@ impl ClickhouseConnector {
     }
 
     fn build_request(&self, extra_params: &[(&str, &str)]) -> reqwest::RequestBuilder {
-        let mut url = url::Url::parse(&self.base_url).expect("valid ClickHouse base URL");
+        let mut url = self.base_url.clone();
         {
             let mut pairs = url.query_pairs_mut();
             if !self.ds.database.trim().is_empty() {
@@ -189,18 +308,21 @@ impl ClickhouseConnector {
         req
     }
 
-    /// Executes a SQL statement (DDL, DML, or query) and returns raw response body text.
-    pub async fn execute_sql(&self, sql: &str) -> Result<String> {
+    async fn execute_sql_with_params(
+        &self,
+        sql: &str,
+        extra_params: &[(&str, &str)],
+    ) -> Result<String> {
         let resp = self
-            .build_request(&[])
+            .build_request(extra_params)
             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(sql.to_string())
             .send()
             .await
             .with_context(|| format!("ClickHouse HTTP request failed: {}", self.base_url))?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
             let preview: String = body.chars().take(400).collect();
             return Err(anyhow!(
                 "ClickHouse HTTP error (status={}): {}",
@@ -208,7 +330,16 @@ impl ClickhouseConnector {
                 preview
             ));
         }
+        let body = resp
+            .text()
+            .await
+            .context("failed to read ClickHouse HTTP response body")?;
         Ok(body)
+    }
+
+    /// Executes a SQL statement (DDL, DML, or query) and returns raw response body text.
+    pub async fn execute_sql(&self, sql: &str) -> Result<String> {
+        self.execute_sql_with_params(sql, &[]).await
     }
 
     /// Executes a `SELECT ... FORMAT JSONEachRow` query and parses every NDJSON line as a JSON object.
@@ -222,16 +353,12 @@ impl ClickhouseConnector {
         } else {
             format!("{} FORMAT JSONEachRow", trimmed)
         };
-        let body = self.execute_sql(&full_sql).await?;
+        let body = self
+            .execute_sql_with_params(&full_sql, &[("output_format_json_quote_64bit_integers", "0")])
+            .await?;
         let mut rows = Vec::new();
         for line in body.lines() {
-            let l = line.trim();
-            if l.is_empty() {
-                continue;
-            }
-            let val: JsonValue = serde_json::from_str(l)
-                .with_context(|| format!("failed to parse ClickHouse JSONEachRow line: {}", l))?;
-            if let JsonValue::Object(obj) = val {
+            if let Some(obj) = parse_ch_ndjson_line(line.as_bytes())? {
                 rows.push(obj);
             }
         }
@@ -267,10 +394,7 @@ impl ClickhouseConnector {
             for col in columns {
                 let val = row
                     .get(col)
-                    .map(|v| match v {
-                        CellValue::Bytes(b) => JsonValue::String(String::from_utf8_lossy(b).into_owned()),
-                        other => other.to_json_value(),
-                    })
+                    .map(CellValue::to_json_value)
                     .unwrap_or(JsonValue::Null);
                 obj.insert(col.clone(), val);
             }
@@ -321,14 +445,49 @@ impl ClickhouseConnector {
     }
 }
 
-fn json_row_to_record(obj: Map<String, JsonValue>, expected_cols: &[String]) -> RowRecord {
+fn parse_ch_ndjson_line(raw: &[u8]) -> Result<Option<Map<String, JsonValue>>> {
+    let line = std::str::from_utf8(raw)
+        .context("ClickHouse JSONEachRow line is not valid UTF-8")?
+        .trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let val: JsonValue = serde_json::from_str(line)
+        .with_context(|| format!("failed to parse ClickHouse JSONEachRow line: {}", line))?;
+    match val {
+        JsonValue::Object(obj) => Ok(Some(obj)),
+        _ => Ok(None),
+    }
+}
+
+fn coerce_ch_json_cell(val: JsonValue, raw_type: Option<&str>) -> CellValue {
+    if let (JsonValue::String(ref s), Some(rt)) = (&val, raw_type) {
+        if is_ch_signed_int64_or_smaller(rt) {
+            if let Ok(i) = s.trim().parse::<i64>() {
+                return CellValue::Int(i);
+            }
+        } else if is_ch_unsigned_int64_or_smaller(rt) {
+            if let Ok(u) = s.trim().parse::<u64>() {
+                return CellValue::UInt(u);
+            }
+        }
+    }
+    CellValue::from_json_value(val)
+}
+
+fn json_row_to_record_with_types(
+    obj: Map<String, JsonValue>,
+    expected_cols: &[String],
+    col_types: &BTreeMap<String, String>,
+) -> RowRecord {
     if !expected_cols.is_empty() {
         let mut vals = Vec::with_capacity(expected_cols.len());
         for c in expected_cols {
+            let raw_ty = col_types.get(c).map(String::as_str);
             let v = obj
                 .get(c)
                 .cloned()
-                .map(CellValue::from_json_value)
+                .map(|jv| coerce_ch_json_cell(jv, raw_ty))
                 .unwrap_or(CellValue::Null);
             vals.push(v);
         }
@@ -340,8 +499,9 @@ fn json_row_to_record(obj: Map<String, JsonValue>, expected_cols: &[String]) -> 
     let mut cols = Vec::with_capacity(obj.len());
     let mut vals = Vec::with_capacity(obj.len());
     for (k, v) in obj {
+        let raw_ty = col_types.get(&k).map(String::as_str);
+        vals.push(coerce_ch_json_cell(v, raw_ty));
         cols.push(k);
-        vals.push(CellValue::from_json_value(v));
     }
     RowRecord {
         columns: cols,
@@ -361,6 +521,25 @@ fn parse_ch_json_u64(v: &JsonValue) -> Option<u64> {
     match v {
         JsonValue::Number(n) => n.as_u64(),
         JsonValue::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_ch_json_i128(v: &JsonValue) -> Option<i128> {
+    match v {
+        JsonValue::Number(n) => n
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from)),
+        JsonValue::String(s) => s.trim().parse::<i128>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_ch_json_u128(v: &JsonValue) -> Option<u128> {
+    match v {
+        JsonValue::Number(n) => n.as_u64().map(u128::from),
+        JsonValue::String(s) => s.trim().parse::<u128>().ok(),
         _ => None,
     }
 }
@@ -462,7 +641,8 @@ impl CatalogClient for ClickhouseConnector {
                 .and_then(|v| v.as_str())
                 .unwrap_or("String")
                 .to_string();
-            let nullable = raw_type.starts_with("Nullable(");
+            let nullable = raw_type.starts_with("Nullable(")
+                || raw_type.starts_with("LowCardinality(Nullable(");
             let is_pk = r.get("is_in_primary_key").and_then(parse_ch_json_u64).unwrap_or(0) > 0;
             let is_sort = r.get("is_in_sorting_key").and_then(parse_ch_json_u64).unwrap_or(0) > 0;
             let default_expr = r
@@ -577,6 +757,15 @@ impl BatchSource for ClickhouseConnector {
     ) -> Result<Vec<SplitPlan>> {
         let base_filter = filter.map(str::trim).filter(|s| !s.is_empty());
         let schema = self.introspect_schema(resource).await.ok();
+        let col_types: BTreeMap<String, String> = schema
+            .as_ref()
+            .map(|s| {
+                s.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.raw_column_type.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let eff_split_key = split_key
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -601,13 +790,14 @@ impl BatchSource for ClickhouseConnector {
                 let col_raw_ty = schema
                     .as_ref()
                     .and_then(|s| s.column(key_col))
-                    .map(|c| c.raw_column_type.to_ascii_lowercase())
+                    .map(|c| c.raw_column_type.clone())
                     .unwrap_or_default();
                 let is_nullable = schema
                     .as_ref()
                     .and_then(|s| s.column(key_col))
                     .map(|c| c.nullable)
                     .unwrap_or(false);
+                let is_numeric_col = is_ch_numeric_type(&col_raw_ty);
                 let where_sql = base_filter
                     .map(|f| format!(" WHERE {}", f))
                     .unwrap_or_default();
@@ -619,23 +809,33 @@ impl BatchSource for ClickhouseConnector {
                 );
                 if let Ok(rows) = self.query_json_rows(&bounds_sql).await {
                     if let Some(r) = rows.first() {
-                        let min_v = r.get("min_v").and_then(parse_ch_json_i64);
-                        let max_v = r.get("max_v").and_then(parse_ch_json_i64);
+                        let min_i128 = r.get("min_v").and_then(parse_ch_json_i128);
+                        let max_i128 = r.get("max_v").and_then(parse_ch_json_i128);
+                        let min_u128 = r.get("min_v").and_then(parse_ch_json_u128);
+                        let max_u128 = r.get("max_v").and_then(parse_ch_json_u128);
                         let cnt = r.get("cnt").and_then(parse_ch_json_u64).unwrap_or(0);
-                        if let (Some(lo), Some(hi)) = (min_v, max_v) {
+                        if let (Some(lo), Some(hi)) = (min_i128, max_i128) {
                             if cnt > 0 && hi > lo {
-                                let parts = (concurrency as i128).min((hi as i128 - lo as i128) + 1);
-                                let span = (hi as i128 - lo as i128) + 1;
-                                let step = (span + parts - 1) / parts;
-                                let mut splits = Vec::with_capacity(parts as usize + usize::from(is_nullable));
-                                let mut cur = lo as i128;
+                                let diff = hi.abs_diff(lo);
+                                let parts = (concurrency as u128).min(diff.saturating_add(1));
+                                let step = if diff == u128::MAX {
+                                    diff / parts
+                                } else {
+                                    (diff + 1).div_ceil(parts)
+                                };
+                                let mut splits =
+                                    Vec::with_capacity(parts as usize + usize::from(is_nullable));
+                                let mut cur = lo;
                                 for idx in 0..parts {
                                     let end = if idx == parts - 1 {
-                                        hi as i128
+                                        hi
                                     } else {
-                                        (cur + step - 1).min(hi as i128)
+                                        cur.checked_add_unsigned(step.saturating_sub(1))
+                                            .unwrap_or(hi)
+                                            .min(hi)
                                     };
-                                    let range_pred = format!("{k} >= {cur} AND {k} <= {end}", k = k_ident);
+                                    let range_pred =
+                                        format!("{k} >= {cur} AND {k} <= {end}", k = k_ident);
                                     let combined = match base_filter {
                                         Some(f) => format!("({}) AND ({})", f, range_pred),
                                         None => range_pred,
@@ -648,13 +848,14 @@ impl BatchSource for ClickhouseConnector {
                                         ),
                                         spec: serde_json::to_value(ChSplitSpec {
                                             where_clause: Some(combined),
+                                            column_types: col_types.clone(),
                                         })?,
                                         estimated_rows: Some((cnt / parts as u64).max(1)),
                                     });
-                                    cur = end + 1;
-                                    if cur > hi as i128 {
+                                    if end >= hi {
                                         break;
                                     }
+                                    cur = end + 1;
                                 }
                                 if is_nullable {
                                     let np = format!("{} IS NULL", k_ident);
@@ -667,6 +868,7 @@ impl BatchSource for ClickhouseConnector {
                                         description: format!("ClickHouse {} IS NULL", key_col),
                                         spec: serde_json::to_value(ChSplitSpec {
                                             where_clause: Some(combined),
+                                            column_types: col_types.clone(),
                                         })?,
                                         estimated_rows: None,
                                     });
@@ -675,12 +877,73 @@ impl BatchSource for ClickhouseConnector {
                                     return Ok(splits);
                                 }
                             }
-                        } else if cnt > 0 {
+                        } else if let (Some(lo), Some(hi)) = (min_u128, max_u128) {
+                            if cnt > 0 && hi > lo {
+                                let diff = hi - lo;
+                                let parts = (concurrency as u128).min(diff.saturating_add(1));
+                                let step = if diff == u128::MAX {
+                                    diff / parts
+                                } else {
+                                    (diff + 1).div_ceil(parts)
+                                };
+                                let mut splits =
+                                    Vec::with_capacity(parts as usize + usize::from(is_nullable));
+                                let mut cur = lo;
+                                for idx in 0..parts {
+                                    let end = if idx == parts - 1 {
+                                        hi
+                                    } else {
+                                        cur.saturating_add(step.saturating_sub(1)).min(hi)
+                                    };
+                                    let range_pred =
+                                        format!("{k} >= {cur} AND {k} <= {end}", k = k_ident);
+                                    let combined = match base_filter {
+                                        Some(f) => format!("({}) AND ({})", f, range_pred),
+                                        None => range_pred,
+                                    };
+                                    splits.push(SplitPlan {
+                                        split_id: idx as u64,
+                                        description: format!(
+                                            "ClickHouse range {} [{}..={}]",
+                                            key_col, cur, end
+                                        ),
+                                        spec: serde_json::to_value(ChSplitSpec {
+                                            where_clause: Some(combined),
+                                            column_types: col_types.clone(),
+                                        })?,
+                                        estimated_rows: Some((cnt / parts as u64).max(1)),
+                                    });
+                                    if end >= hi {
+                                        break;
+                                    }
+                                    cur = end + 1;
+                                }
+                                if is_nullable {
+                                    let np = format!("{} IS NULL", k_ident);
+                                    let combined = match base_filter {
+                                        Some(f) => format!("({}) AND ({})", f, np),
+                                        None => np,
+                                    };
+                                    splits.push(SplitPlan {
+                                        split_id: splits.len() as u64,
+                                        description: format!("ClickHouse {} IS NULL", key_col),
+                                        spec: serde_json::to_value(ChSplitSpec {
+                                            where_clause: Some(combined),
+                                            column_types: col_types.clone(),
+                                        })?,
+                                        estimated_rows: None,
+                                    });
+                                }
+                                if !splits.is_empty() {
+                                    return Ok(splits);
+                                }
+                            }
+                        } else if cnt > 0 && !is_numeric_col {
                             // Support ClickHouse String/UUID and Date/DateTime non-integer split keys
                             let min_s = r.get("min_v").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
                             let max_s = r.get("max_v").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
                             if let (Some(lo_s), Some(hi_s)) = (min_s, max_s) {
-                                let is_temporal = col_raw_ty.contains("date");
+                                let is_temporal = col_raw_ty.to_ascii_lowercase().contains("date");
                                 let ranges_res = if is_temporal {
                                     rustcdc_connector_api::split_util::split_timestamp_range(
                                         lo_s,
@@ -701,11 +964,11 @@ impl BatchSource for ClickhouseConnector {
                                         for (idx, (r_lo, r_hi, is_last)) in ranges.into_iter().enumerate() {
                                             let op = if is_last { "<=" } else { "<" };
                                             let range_pred = format!(
-                                                "{k} >= '{lo}' AND {k} {op} '{hi}'",
+                                                "{k} >= {lo} AND {k} {op} {hi}",
                                                 k = k_ident,
-                                                lo = r_lo.replace('\'', "\\'"),
+                                                lo = escape_ch_string(&r_lo),
                                                 op = op,
-                                                hi = r_hi.replace('\'', "\\'"),
+                                                hi = escape_ch_string(&r_hi),
                                             );
                                             let combined = match base_filter {
                                                 Some(f) => format!("({}) AND ({})", f, range_pred),
@@ -719,6 +982,7 @@ impl BatchSource for ClickhouseConnector {
                                                 ),
                                                 spec: serde_json::to_value(ChSplitSpec {
                                                     where_clause: Some(combined),
+                                                    column_types: col_types.clone(),
                                                 })?,
                                                 estimated_rows: Some((cnt / n_parts).max(1)),
                                             });
@@ -734,6 +998,7 @@ impl BatchSource for ClickhouseConnector {
                                                 description: format!("ClickHouse {} IS NULL", key_col),
                                                 spec: serde_json::to_value(ChSplitSpec {
                                                     where_clause: Some(combined),
+                                                    column_types: col_types.clone(),
                                                 })?,
                                                 estimated_rows: None,
                                             });
@@ -759,6 +1024,7 @@ impl BatchSource for ClickhouseConnector {
             description: format!("ClickHouse full scan {}", self.fq_table(resource)),
             spec: serde_json::to_value(ChSplitSpec {
                 where_clause: base_filter.map(str::to_string),
+                column_types: col_types,
             })?,
             estimated_rows: est,
         }])
@@ -772,8 +1038,10 @@ impl BatchSource for ClickhouseConnector {
         batch_size: usize,
         on_batch: &mut BatchCallback<'_>,
     ) -> Result<u64> {
-        let spec: ChSplitSpec = serde_json::from_value(split.spec.clone())
-            .unwrap_or(ChSplitSpec { where_clause: None });
+        let spec: ChSplitSpec = serde_json::from_value(split.spec.clone()).unwrap_or(ChSplitSpec {
+            where_clause: None,
+            column_types: BTreeMap::new(),
+        });
         let cols_sql = if columns.is_empty() {
             "*".to_string()
         } else {
@@ -796,16 +1064,63 @@ impl BatchSource for ClickhouseConnector {
             self.fq_table(resource),
             where_sql
         );
-        let rows = self.query_json_rows(&sql).await?;
+        let resp = self
+            .build_request(&[("output_format_json_quote_64bit_integers", "0")])
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(sql)
+            .send()
+            .await
+            .with_context(|| format!("ClickHouse HTTP request failed: {}", self.base_url))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let preview: String = body.chars().take(400).collect();
+            return Err(anyhow!(
+                "ClickHouse HTTP error (status={}): {}",
+                status.as_u16(),
+                preview
+            ));
+        }
+
         let chunk_sz = batch_size.max(1);
         let mut total = 0u64;
         let mut buf = Vec::with_capacity(chunk_sz);
-        for obj in rows {
-            buf.push(json_row_to_record(obj, columns));
-            total += 1;
-            if buf.len() >= chunk_sz {
-                let batch = std::mem::replace(&mut buf, Vec::with_capacity(chunk_sz));
-                on_batch(batch).await?;
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk =
+                chunk_res.context("failed while streaming ClickHouse JSONEachRow response")?;
+            let mut slice = chunk.as_ref();
+            while let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                line_buf.extend_from_slice(&slice[..nl_pos]);
+                slice = &slice[nl_pos + 1..];
+                if let Some(obj) = parse_ch_ndjson_line(&line_buf)? {
+                    buf.push(json_row_to_record_with_types(
+                        obj,
+                        columns,
+                        &spec.column_types,
+                    ));
+                    total += 1;
+                    if buf.len() >= chunk_sz {
+                        let batch = std::mem::replace(&mut buf, Vec::with_capacity(chunk_sz));
+                        on_batch(batch).await?;
+                    }
+                }
+                line_buf.clear();
+            }
+            if !slice.is_empty() {
+                line_buf.extend_from_slice(slice);
+            }
+        }
+        if !line_buf.is_empty() {
+            if let Some(obj) = parse_ch_ndjson_line(&line_buf)? {
+                buf.push(json_row_to_record_with_types(
+                    obj,
+                    columns,
+                    &spec.column_types,
+                ));
+                total += 1;
             }
         }
         if !buf.is_empty() {
@@ -898,34 +1213,57 @@ impl BatchSink for ClickhouseConnector {
                         }
                         tombstones.push(cloned);
                     }
-                    let cols = tombstones[0].columns.clone();
-                    let refs: Vec<&RowRecord> = tombstones.iter().collect();
-                    bytes_written += self.insert_json_each_row(resource, &cols, &refs).await?;
-                    written += tombstones.len() as u64;
+                    let mut t_pos = 0usize;
+                    while t_pos < tombstones.len() {
+                        let run_cols = &tombstones[t_pos].columns;
+                        let t_start = t_pos;
+                        while t_pos < tombstones.len() && tombstones[t_pos].columns == *run_cols {
+                            t_pos += 1;
+                        }
+                        let refs: Vec<&RowRecord> = tombstones[t_start..t_pos].iter().collect();
+                        bytes_written += self.insert_json_each_row(resource, run_cols, &refs).await?;
+                        written += refs.len() as u64;
+                    }
                 } else if !pks.is_empty() {
+                    let on_cluster = self.on_cluster_clause();
                     for chunk in del_run.chunks(DEFAULT_DELETE_CHUNK) {
                         let pred = if pks.len() == 1 {
                             let pk = &pks[0];
-                            let vals: Vec<String> = chunk
-                                .iter()
-                                .filter_map(|(_, r)| r.get(pk).map(format_ch_literal))
-                                .collect();
-                            if vals.is_empty() {
-                                continue;
+                            let mut vals: Vec<String> = Vec::new();
+                            let mut has_null = false;
+                            for (_, r) in chunk {
+                                match r.get(pk) {
+                                    None | Some(CellValue::Null) => has_null = true,
+                                    Some(val) => vals.push(format_ch_literal(val)),
+                                }
                             }
-                            format!("{} IN ({})", escape_ch_ident(pk), vals.join(", "))
+                            match (vals.is_empty(), has_null) {
+                                (true, false) => continue,
+                                (true, true) => format!("{} IS NULL", escape_ch_ident(pk)),
+                                (false, false) => {
+                                    format!("{} IN ({})", escape_ch_ident(pk), vals.join(", "))
+                                }
+                                (false, true) => format!(
+                                    "({k} IN ({v}) OR {k} IS NULL)",
+                                    k = escape_ch_ident(pk),
+                                    v = vals.join(", ")
+                                ),
+                            }
                         } else {
                             let conds: Vec<String> = chunk
                                 .iter()
                                 .map(|(_, r)| {
                                     let parts: Vec<String> = pks
                                         .iter()
-                                        .map(|pk| {
-                                            let lit = r
-                                                .get(pk)
-                                                .map(format_ch_literal)
-                                                .unwrap_or_else(|| "NULL".into());
-                                            format!("{} = {}", escape_ch_ident(pk), lit)
+                                        .map(|pk| match r.get(pk) {
+                                            None | Some(CellValue::Null) => {
+                                                format!("{} IS NULL", escape_ch_ident(pk))
+                                            }
+                                            Some(val) => format!(
+                                                "{} = {}",
+                                                escape_ch_ident(pk),
+                                                format_ch_literal(val)
+                                            ),
                                         })
                                         .collect();
                                     format!("({})", parts.join(" AND "))
@@ -934,13 +1272,20 @@ impl BatchSink for ClickhouseConnector {
                             conds.join(" OR ")
                         };
                         let del_sql = format!(
-                            "ALTER TABLE {} DELETE WHERE {} SETTINGS mutations_sync = 1",
+                            "ALTER TABLE {}{} DELETE WHERE {} SETTINGS mutations_sync = 1",
                             self.fq_table(resource),
+                            on_cluster,
                             pred
                         );
                         self.execute_sql(&del_sql).await?;
                         written += chunk.len() as u64;
                     }
+                } else {
+                    return Err(anyhow!(
+                        "ClickHouse DELETE on {} requires primary key columns or `soft_delete_column` in {:?} mode",
+                        self.fq_table(resource),
+                        mode
+                    ));
                 }
                 continue;
             }
@@ -1050,6 +1395,52 @@ impl BatchSink for ClickhouseConnector {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ChStreamCursor {
+    Composite {
+        wm: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pk: Option<String>,
+    },
+    WatermarkOnly(String),
+}
+
+impl ChStreamCursor {
+    fn wm(&self) -> &str {
+        match self {
+            Self::Composite { wm, .. } => wm.as_str(),
+            Self::WatermarkOnly(wm) => wm.as_str(),
+        }
+    }
+
+    fn pk(&self) -> Option<&str> {
+        match self {
+            Self::Composite { pk, .. } => pk.as_deref(),
+            Self::WatermarkOnly(_) => None,
+        }
+    }
+}
+
+struct ChStreamTableMeta {
+    wm_is_numeric: bool,
+    tie_pk: Option<(String, bool)>,
+    column_types: BTreeMap<String, String>,
+}
+
+fn json_cell_to_cursor_str(v: &JsonValue) -> Option<String> {
+    let s = match v {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Null => return None,
+        other => other.to_string(),
+    };
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 #[async_trait]
 impl StreamingSource for ClickhouseConnector {
     async fn capture_initial_anchor(
@@ -1112,9 +1503,53 @@ impl StreamingSource for ClickhouseConnector {
             .and_then(|v| v.as_u64())
             .unwrap_or(5)
             .max(1);
-        let mut watermarks: BTreeMap<String, String> = initial_offset
+        let mut watermarks: BTreeMap<String, ChStreamCursor> = initial_offset
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
+
+        // Introspect watermark & tie-breaker PK types once at startup per resource
+        let mut table_metas: HashMap<String, ChStreamTableMeta> = HashMap::with_capacity(resources.len());
+        for res in resources {
+            let schema = self.introspect_schema(res).await.ok();
+            let wm_is_numeric = schema
+                .as_ref()
+                .and_then(|s| s.column(&wm_col))
+                .map(|c| is_ch_numeric_type(&c.raw_column_type))
+                .unwrap_or(false);
+            let tie_pk = schema.as_ref().and_then(|s| {
+                s.primary_keys
+                    .iter()
+                    .find(|pk| !pk.eq_ignore_ascii_case(&wm_col))
+                    .map(|pk| {
+                        let pk_num = s
+                            .column(pk)
+                            .map(|c| is_ch_numeric_type(&c.raw_column_type))
+                            .unwrap_or(false);
+                        (pk.clone(), pk_num)
+                    })
+            });
+            let column_types = schema
+                .as_ref()
+                .map(|s| {
+                    s.columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.raw_column_type.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            table_metas.insert(
+                res.canonical_key(),
+                ChStreamTableMeta {
+                    wm_is_numeric,
+                    tie_pk,
+                    column_types,
+                },
+            );
+        }
+
+        // Fallback boundary dedup & offset state for tables without a PK tie-breaker
+        let mut no_pk_seen: HashMap<String, (String, HashMap<String, usize>)> = HashMap::new();
+        let mut no_pk_same_wm_offset: HashMap<String, usize> = HashMap::new();
 
         const PAGE_LIMIT: usize = 5_000;
         while !*stop_rx.borrow() {
@@ -1124,36 +1559,126 @@ impl StreamingSource for ClickhouseConnector {
                     break;
                 }
                 let key = res.canonical_key();
+                let meta = table_metas.get(&key);
+                let wm_is_numeric = meta.is_some_and(|m| m.wm_is_numeric);
+                let tie_pk = meta.and_then(|m| m.tie_pk.as_ref());
+                let empty_types = BTreeMap::new();
+                let col_types = meta.map(|m| &m.column_types).unwrap_or(&empty_types);
+
                 let wm_id = escape_ch_ident(&wm_col);
-                let where_sql = match watermarks.get(&key) {
-                    Some(prev) => format!("WHERE {wm} > {}", escape_ch_string(prev), wm = wm_id),
-                    None => format!("WHERE {wm} IS NOT NULL", wm = wm_id),
+                let prev_cursor = watermarks.get(&key).cloned();
+
+                let (where_sql, order_sql, offset_sql) = match (&prev_cursor, tie_pk) {
+                    (Some(cur), Some((pk_col, pk_is_numeric))) => {
+                        let pk_id = escape_ch_ident(pk_col);
+                        let wm_lit = format_ch_watermark_literal(cur.wm(), wm_is_numeric)?;
+                        let where_clause = if let Some(prev_pk) = cur.pk() {
+                            let pk_lit = format_ch_watermark_literal(prev_pk, *pk_is_numeric)?;
+                            format!(
+                                "WHERE ({wm}, {pk}) > ({wm_lit}, {pk_lit})",
+                                wm = wm_id,
+                                pk = pk_id,
+                                wm_lit = wm_lit,
+                                pk_lit = pk_lit
+                            )
+                        } else {
+                            format!("WHERE {wm} > {wm_lit}", wm = wm_id, wm_lit = wm_lit)
+                        };
+                        (
+                            where_clause,
+                            format!("ORDER BY {} ASC, {} ASC", wm_id, pk_id),
+                            String::new(),
+                        )
+                    }
+                    (None, Some((pk_col, _))) => {
+                        let pk_id = escape_ch_ident(pk_col);
+                        (
+                            format!("WHERE {} IS NOT NULL", wm_id),
+                            format!("ORDER BY {} ASC, {} ASC", wm_id, pk_id),
+                            String::new(),
+                        )
+                    }
+                    (Some(cur), None) => {
+                        let wm_lit = format_ch_watermark_literal(cur.wm(), wm_is_numeric)?;
+                        let off = no_pk_same_wm_offset.get(&key).copied().unwrap_or(0);
+                        let off_sql = if off > 0 {
+                            format!(" OFFSET {}", off)
+                        } else {
+                            String::new()
+                        };
+                        (
+                            format!("WHERE {wm} >= {wm_lit}", wm = wm_id, wm_lit = wm_lit),
+                            format!("ORDER BY {} ASC", wm_id),
+                            off_sql,
+                        )
+                    }
+                    (None, None) => (
+                        format!("WHERE {} IS NOT NULL", wm_id),
+                        format!("ORDER BY {} ASC", wm_id),
+                        String::new(),
+                    ),
                 };
+
                 let sql = format!(
-                    "SELECT * FROM {} {} ORDER BY {} ASC LIMIT {}",
+                    "SELECT * FROM {} {} {} LIMIT {}{}",
                     self.fq_table(res),
                     where_sql,
-                    wm_id,
-                    PAGE_LIMIT
+                    order_sql,
+                    PAGE_LIMIT,
+                    offset_sql
                 );
                 let rows = self.query_json_rows(&sql).await?;
-                if rows.len() >= PAGE_LIMIT {
+                let fetched_len = rows.len();
+                if fetched_len >= PAGE_LIMIT {
                     hit_limit = true;
                 }
+
                 let mut latest_wm: Option<String> = None;
+                let mut latest_pk: Option<String> = None;
+                let mut emitted_any = false;
                 let now_ms = Utc::now().timestamp_millis();
+                let used_no_pk_offset =
+                    tie_pk.is_none() && no_pk_same_wm_offset.get(&key).copied().unwrap_or(0) > 0;
+                let mut page_boundary_counts: Option<(String, HashMap<String, usize>)> = None;
+
                 for obj in rows {
-                    if let Some(v) = obj.get(&wm_col) {
-                        let s = match v {
-                            JsonValue::String(s) => s.clone(),
-                            JsonValue::Null => String::new(),
-                            other => other.to_string(),
-                        };
-                        if !s.is_empty() {
-                            latest_wm = Some(s);
+                    let row_wm = obj.get(&wm_col).and_then(json_cell_to_cursor_str);
+                    if tie_pk.is_none() {
+                        if let Some(ref wm_val) = row_wm {
+                            let fp = serde_json::to_string(&obj).unwrap_or_default();
+                            let entry = match page_boundary_counts {
+                                Some((ref mut cur_wm, ref mut counts)) if cur_wm == wm_val => {
+                                    counts
+                                }
+                                _ => {
+                                    page_boundary_counts = Some((wm_val.clone(), HashMap::new()));
+                                    &mut page_boundary_counts.as_mut().unwrap().1
+                                }
+                            };
+                            let seen_in_page = entry.entry(fp.clone()).or_insert(0);
+                            *seen_in_page += 1;
+                            if !used_no_pk_offset {
+                                if let Some((prev_wm, prev_counts)) = no_pk_seen.get(&key) {
+                                    if prev_wm == wm_val
+                                        && *seen_in_page <= prev_counts.get(&fp).copied().unwrap_or(0)
+                                    {
+                                        latest_wm = Some(wm_val.clone());
+                                        continue;
+                                    }
+                                }
+                            }
                         }
                     }
-                    let rec = json_row_to_record(obj, &[]);
+
+                    if let Some(wm_val) = row_wm {
+                        latest_wm = Some(wm_val);
+                        if let Some((pk_col, _)) = tie_pk {
+                            latest_pk = obj.get(pk_col).and_then(json_cell_to_cursor_str);
+                        }
+                    }
+
+                    let rec = json_row_to_record_with_types(obj, &[], col_types);
+                    emitted_any = true;
                     on_message(StreamMessage::Change(ChangeEvent {
                         source_db: res.namespace.clone(),
                         source_table: res.name.clone(),
@@ -1165,9 +1690,52 @@ impl StreamingSource for ClickhouseConnector {
                     }))
                     .await?;
                 }
+
+                if tie_pk.is_none() {
+                    if let Some((b_wm, b_counts)) = page_boundary_counts {
+                        match no_pk_seen.get_mut(&key) {
+                            Some((prev_wm, prev_counts)) if *prev_wm == b_wm => {
+                                if used_no_pk_offset {
+                                    for (fp, cnt) in b_counts {
+                                        *prev_counts.entry(fp).or_insert(0) += cnt;
+                                    }
+                                } else {
+                                    for (fp, cnt) in b_counts {
+                                        let slot = prev_counts.entry(fp).or_insert(0);
+                                        if cnt > *slot {
+                                            *slot = cnt;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                no_pk_seen.insert(key.clone(), (b_wm, b_counts));
+                            }
+                        }
+                    }
+                    let prev_wm = prev_cursor.as_ref().map(ChStreamCursor::wm);
+                    if fetched_len >= PAGE_LIMIT && latest_wm.as_deref() == prev_wm {
+                        *no_pk_same_wm_offset.entry(key.clone()).or_insert(0) += fetched_len;
+                    } else if latest_wm.as_deref() != prev_wm {
+                        no_pk_same_wm_offset.remove(&key);
+                    }
+                }
+
                 if let Some(wm) = latest_wm {
-                    watermarks.insert(key, wm);
-                    on_message(StreamMessage::Offset(serde_json::to_value(&watermarks)?)).await?;
+                    let new_cursor = if let Some(pk) = latest_pk {
+                        ChStreamCursor::Composite { wm, pk: Some(pk) }
+                    } else {
+                        ChStreamCursor::WatermarkOnly(wm)
+                    };
+                    let changed = match watermarks.get(&key) {
+                        Some(old) => old.wm() != new_cursor.wm() || old.pk() != new_cursor.pk(),
+                        None => true,
+                    };
+                    if changed || emitted_any {
+                        watermarks.insert(key, new_cursor);
+                        on_message(StreamMessage::Offset(serde_json::to_value(&watermarks)?))
+                            .await?;
+                    }
                 }
             }
             on_message(StreamMessage::Heartbeat {
@@ -1434,7 +2002,11 @@ mod tests {
         assert_eq!(collected.lock().await.len(), 2);
 
         // 5. StreamingSource capture_initial_anchor + run_stream
-        let anchor = conn.capture_initial_anchor(&[res.clone()]).await.unwrap().unwrap();
+        let anchor = conn
+            .capture_initial_anchor(std::slice::from_ref(&res))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(anchor["dwd.orders"], "2026-12-07 10:00:00.000");
 
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1470,5 +2042,568 @@ mod tests {
             .any(|s| s.contains("ALTER TABLE `dwd`.`orders` DELETE WHERE `id` IN (10)")));
         assert_eq!(g.inserted_rows.len(), 1);
         assert_eq!(g.auth_seen[0], (Some("default".into()), Some("secret".into())));
+    }
+
+    #[test]
+    fn ch1_ch6_escaping_decimal_validation_bytes_and_url_checks() {
+        // CH-1: escape_ch_ident escapes backslashes, backticks, and strips NUL bytes
+        assert_eq!(escape_ch_ident("normal_col"), "`normal_col`");
+        assert_eq!(escape_ch_ident("a\\b`c\0d"), "`a\\\\b\\`cd`");
+
+        // CH-6: strict decimal literal validation
+        assert_eq!(format_ch_literal(&CellValue::Decimal("123.45".into())), "123.45");
+        assert_eq!(format_ch_literal(&CellValue::Decimal("-0.5".into())), "-0.5");
+        assert_eq!(format_ch_literal(&CellValue::Decimal("+42".into())), "+42");
+        assert_eq!(format_ch_literal(&CellValue::Decimal("--".into())), "'--'");
+        assert_eq!(format_ch_literal(&CellValue::Decimal(".".into())), "'.'");
+        assert_eq!(format_ch_literal(&CellValue::Decimal("-.".into())), "'-.'");
+        assert_eq!(format_ch_literal(&CellValue::Decimal("1..2".into())), "'1..2'");
+        assert_eq!(format_ch_literal(&CellValue::Decimal("1-2".into())), "'1-2'");
+        assert_eq!(
+            format_ch_literal(&CellValue::Decimal("1; DROP TABLE x".into())),
+            "'1; DROP TABLE x'"
+        );
+
+        // CH-6: lossless Bytes literal via unhex
+        assert_eq!(
+            format_ch_literal(&CellValue::Bytes(vec![0xff, 0x00, 0xab])),
+            "unhex('ff00ab')"
+        );
+
+        // CH-6: URL validation & strict IPv6 bracketing
+        let make_ds = |host: &str| DataSourceSpec {
+            id: 1,
+            name: "ch".into(),
+            engine_type: EngineType::Clickhouse,
+            host: host.into(),
+            port: 8123,
+            http_port: None,
+            username: String::new(),
+            password: String::new(),
+            database: "default".into(),
+            protocol: Some("http".into()),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        assert!(ClickhouseConnector::new(&make_ds(""), &EffectiveAdvancedParams::default()).is_err());
+        assert!(
+            ClickhouseConnector::new(&make_ds("bad host name"), &EffectiveAdvancedParams::default())
+                .is_err()
+        );
+        let v6 = ClickhouseConnector::new(&make_ds("::1"), &EffectiveAdvancedParams::default())
+            .unwrap();
+        assert_eq!(v6.base_url.as_str(), "http://[::1]:8123/");
+        // Non-IPv6 string containing ':' must NOT be bracketed as IPv6 (Url::parse rejects double port)
+        assert!(ClickhouseConnector::new(
+            &make_ds("example.com:9000"),
+            &EffectiveAdvancedParams::default()
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn ch2_propagates_2xx_body_error_and_streams_read_split_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Truncated 200 OK body must return Err instead of Ok("")
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = bad_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\ntruncated")
+                    .await;
+            }
+        });
+        let ds_bad = DataSourceSpec {
+            id: 201,
+            name: "ch_trunc".into(),
+            engine_type: EngineType::Clickhouse,
+            host: "127.0.0.1".into(),
+            port: bad_port,
+            http_port: Some(bad_port),
+            username: String::new(),
+            password: String::new(),
+            database: "default".into(),
+            protocol: Some("http".into()),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let conn_bad =
+            ClickhouseConnector::new(&ds_bad, &EffectiveAdvancedParams::default()).unwrap();
+        assert!(conn_bad.execute_sql("SELECT 1").await.is_err());
+
+        // 2. Streaming chunked response split mid-UTF8 & mid-line emits batches incrementally
+        let stream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream_port = stream_listener.local_addr().unwrap().port();
+        let seen_quote_param = Arc::new(Mutex::new(false));
+        let seen_qp_srv = seen_quote_param.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = stream_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("output_format_json_quote_64bit_integers=0") {
+                    *seen_qp_srv.lock().await = true;
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                // Split a multi-byte UTF-8 line across chunks plus quoted Int64 coercion
+                let payload = concat!(
+                    "{\"id\":\"9007199254740993\",\"name\":\"中文第一行\"}\n",
+                    "{\"id\":2,\"name\":\"第二行\"}\n",
+                    "{\"id\":3,\"name\":\"第三行\"}"
+                )
+                .as_bytes();
+                for part in payload.chunks(17) {
+                    let hdr = format!("{:x}\r\n", part.len());
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(part).await;
+                    let _ = sock.write_all(b"\r\n").await;
+                    let _ = sock.flush().await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let ds_stream = DataSourceSpec {
+            id: 202,
+            name: "ch_stream".into(),
+            engine_type: EngineType::Clickhouse,
+            host: "127.0.0.1".into(),
+            port: stream_port,
+            http_port: Some(stream_port),
+            username: String::new(),
+            password: String::new(),
+            database: "dwd".into(),
+            protocol: Some("http".into()),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let conn_stream =
+            ClickhouseConnector::new(&ds_stream, &EffectiveAdvancedParams::default()).unwrap();
+        let mut col_types = BTreeMap::new();
+        col_types.insert("id".into(), "Int64".into());
+        let split = SplitPlan {
+            split_id: 0,
+            description: "stream".into(),
+            spec: serde_json::to_value(ChSplitSpec {
+                where_clause: None,
+                column_types: col_types,
+            })
+            .unwrap(),
+            estimated_rows: None,
+        };
+        let batch_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let rows_out = Arc::new(Mutex::new(Vec::<RowRecord>::new()));
+        let bs_c = batch_sizes.clone();
+        let ro_c = rows_out.clone();
+        let mut cb: BatchCallback<'_> = Box::new(move |batch| {
+            let bs = bs_c.clone();
+            let ro = ro_c.clone();
+            Box::pin(async move {
+                bs.lock().await.push(batch.len());
+                ro.lock().await.extend(batch);
+                Ok(())
+            })
+        });
+        let n = conn_stream
+            .read_split(
+                &ResourceId::new("dwd", "t"),
+                &["id".into(), "name".into()],
+                &split,
+                2,
+                &mut cb,
+            )
+            .await
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(*batch_sizes.lock().await, vec![2, 1]);
+        assert!(*seen_quote_param.lock().await);
+        let rows = rows_out.lock().await;
+        assert_eq!(rows[0].get("id"), Some(&CellValue::Int(9_007_199_254_740_993)));
+        assert_eq!(rows[0].get("name"), Some(&CellValue::String("中文第一行".into())));
+        assert_eq!(rows[2].get("name"), Some(&CellValue::String("第三行".into())));
+    }
+
+    #[tokio::test]
+    async fn ch1_ch3_ch5_ch6_uint64_decimal_splits_lowcard_nullable_and_delete_fixes() {
+        #[derive(Default)]
+        struct St {
+            sqls: Vec<String>,
+            inserts: Vec<(String, Vec<JsonValue>)>,
+            quote_param_hits: usize,
+        }
+
+        async fn handler(
+            State(st): State<Arc<Mutex<St>>>,
+            Query(params): Query<HashMap<String, String>>,
+            body: Bytes,
+        ) -> (StatusCode, String) {
+            let body_str = String::from_utf8_lossy(&body).to_string();
+            let query = params.get("query").cloned().unwrap_or_else(|| body_str.clone());
+            let mut g = st.lock().await;
+            if params.get("output_format_json_quote_64bit_integers").map(String::as_str) == Some("0")
+            {
+                g.quote_param_hits += 1;
+            }
+            g.sqls.push(query.clone());
+            let upper = query.trim().to_ascii_uppercase();
+            if upper.contains("FROM SYSTEM.COLUMNS") && upper.contains("'T_UINT'") {
+                return (
+                    StatusCode::OK,
+                    concat!(
+                        "{\"name\":\"uid\",\"type\":\"UInt64\",\"default_expression\":\"\",\"comment\":\"\",\"is_in_primary_key\":1,\"is_in_sorting_key\":1}\n",
+                        "{\"name\":\"tag\",\"type\":\"LowCardinality(Nullable(String))\",\"default_expression\":\"\",\"comment\":\"\",\"is_in_primary_key\":0,\"is_in_sorting_key\":0}\n",
+                        "{\"name\":\"price\",\"type\":\"Decimal(18, 2)\",\"default_expression\":\"\",\"comment\":\"\",\"is_in_primary_key\":0,\"is_in_sorting_key\":0}\n",
+                        "{\"name\":\"code\",\"type\":\"String\",\"default_expression\":\"\",\"comment\":\"\",\"is_in_primary_key\":0,\"is_in_sorting_key\":0}\n"
+                    )
+                    .into(),
+                );
+            }
+            if upper.contains("MIN(`UID`)") {
+                let lo = u64::MAX - 99;
+                let hi = u64::MAX;
+                return (
+                    StatusCode::OK,
+                    format!("{{\"min_v\":{},\"max_v\":{},\"cnt\":100}}\n", lo, hi),
+                );
+            }
+            if upper.contains("MIN(`PRICE`)") {
+                return (
+                    StatusCode::OK,
+                    "{\"min_v\":\"10.50\",\"max_v\":\"99.50\",\"cnt\":10}\n".into(),
+                );
+            }
+            if upper.contains("MIN(`CODE`)") {
+                return (
+                    StatusCode::OK,
+                    "{\"min_v\":\"a\\\\'0\",\"max_v\":\"z\\\\'9\",\"cnt\":10}\n".into(),
+                );
+            }
+            if upper.contains("SELECT COUNT() AS CNT") {
+                return (StatusCode::OK, "{\"cnt\":10}\n".into());
+            }
+            if upper.starts_with("INSERT INTO ") {
+                let rows = body_str
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .filter_map(|l| serde_json::from_str::<JsonValue>(l).ok())
+                    .collect();
+                g.inserts.push((query, rows));
+                return (StatusCode::OK, String::new());
+            }
+            (StatusCode::OK, String::new())
+        }
+
+        let st = Arc::new(Mutex::new(St::default()));
+        let app = Router::new().route("/", post(handler)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("compress".into(), serde_json::json!(false));
+        extra.insert("cluster_name".into(), serde_json::json!("prod_cluster"));
+        let ds = DataSourceSpec {
+            id: 203,
+            name: "ch_fixes".into(),
+            engine_type: EngineType::Clickhouse,
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            http_port: Some(addr.port()),
+            username: String::new(),
+            password: String::new(),
+            database: "dwd".into(),
+            protocol: Some("http".into()),
+            verify_ssl: false,
+            extra_config: extra.clone(),
+        };
+        let conn = ClickhouseConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let res = ResourceId::new("dwd", "t_uint");
+
+        // CH-6: LowCardinality(Nullable(String)) detected as nullable
+        let schema = conn.introspect_schema(&res).await.unwrap();
+        assert!(schema.column("tag").unwrap().nullable);
+        assert!(!schema.column("uid").unwrap().nullable);
+
+        // CH-3: UInt64 > i64::MAX splits numerically without overflow
+        let u_splits = conn.plan_splits(&res, Some("uid"), None, 4).await.unwrap();
+        assert_eq!(u_splits.len(), 4);
+        assert!(u_splits[3]
+            .spec
+            .to_string()
+            .contains(&u64::MAX.to_string()));
+
+        // CH-3: Decimal numeric column NEVER enters split_ascii_string_range (falls back to 1 split)
+        let d_splits = conn.plan_splits(&res, Some("price"), None, 4).await.unwrap();
+        assert_eq!(d_splits.len(), 1);
+
+        // CH-1: String split escapes backslashes & quotes via escape_ch_string
+        let s_splits = conn.plan_splits(&res, Some("code"), None, 2).await.unwrap();
+        assert_eq!(s_splits.len(), 2);
+        let first_where = s_splits[0].spec["where_clause"].as_str().unwrap();
+        assert!(first_where.contains("a\\\\\\'0"), "got: {}", first_where);
+
+        // CH-5: ON CLUSTER + composite PK with NULL emits IS NULL
+        let mut comp_schema = schema.clone();
+        comp_schema.primary_keys = vec!["uid".into(), "tag".into()];
+        let del_events = vec![(
+            DmlOp::Delete,
+            RowRecord {
+                columns: vec!["uid".into(), "tag".into()],
+                values: vec![CellValue::UInt(42), CellValue::Null],
+            },
+        )];
+        conn.write_batch(&res, &del_events, WriteMode::Upsert, Some(&comp_schema), false)
+            .await
+            .unwrap();
+
+        // CH-5: Delete with neither soft_delete_column nor pks returns Err in non-Append mode
+        let mut no_pk_schema = schema.clone();
+        no_pk_schema.primary_keys.clear();
+        assert!(conn
+            .write_batch(&res, &del_events, WriteMode::Upsert, Some(&no_pk_schema), false)
+            .await
+            .is_err());
+
+        // CH-5 + CH-6: Soft-delete groups tombstones by identical column list; non-UTF8 Bytes encoded losslessly
+        let mut sd_extra = extra;
+        sd_extra.insert("soft_delete_column".into(), serde_json::json!("is_deleted"));
+        let mut ds_sd = ds.clone();
+        ds_sd.extra_config = sd_extra;
+        let conn_sd = ClickhouseConnector::new(&ds_sd, &EffectiveAdvancedParams::default()).unwrap();
+        let sd_events = vec![
+            (
+                DmlOp::Delete,
+                RowRecord {
+                    columns: vec!["uid".into(), "raw".into()],
+                    values: vec![CellValue::UInt(1), CellValue::Bytes(vec![0xff, 0xfe])],
+                },
+            ),
+            (
+                DmlOp::Delete,
+                RowRecord {
+                    columns: vec!["uid".into(), "tag".into()],
+                    values: vec![CellValue::UInt(2), CellValue::String("x".into())],
+                },
+            ),
+        ];
+        conn_sd
+            .write_batch(&res, &sd_events, WriteMode::Upsert, Some(&no_pk_schema), false)
+            .await
+            .unwrap();
+
+        let g = st.lock().await;
+        assert!(g.quote_param_hits > 0);
+        assert!(g.sqls.iter().any(|s| {
+            s.contains("ALTER TABLE `dwd`.`t_uint` ON CLUSTER `prod_cluster` DELETE WHERE (`uid` = 42 AND `tag` IS NULL)")
+        }));
+        assert_eq!(g.inserts.len(), 2);
+        assert!(g.inserts[0].0.contains("(`uid`, `raw`, `is_deleted`)"));
+        assert_eq!(g.inserts[0].1[0]["raw"], serde_json::json!("fffe"));
+        assert!(g.inserts[1].0.contains("(`uid`, `tag`, `is_deleted`)"));
+    }
+
+    #[tokio::test]
+    async fn ch4_stream_numeric_watermark_pk_tiebreaker_and_no_pk_boundary_dedup() {
+        #[derive(Default)]
+        struct StreamSt {
+            sqls: Vec<String>,
+            pk_poll: usize,
+            nopk_poll: usize,
+        }
+
+        async fn handler(
+            State(st): State<Arc<Mutex<StreamSt>>>,
+            body: Bytes,
+        ) -> (StatusCode, String) {
+            let sql = String::from_utf8_lossy(&body).to_string();
+            let mut g = st.lock().await;
+            g.sqls.push(sql.clone());
+            let upper = sql.to_ascii_uppercase();
+            if upper.contains("FROM SYSTEM.COLUMNS") && upper.contains("'PK_TBL'") {
+                return (
+                    StatusCode::OK,
+                    concat!(
+                        "{\"name\":\"id\",\"type\":\"UInt64\",\"default_expression\":\"\",\"comment\":\"\",\"is_in_primary_key\":1,\"is_in_sorting_key\":1}\n",
+                        "{\"name\":\"seq\",\"type\":\"Int64\",\"default_expression\":\"\",\"comment\":\"\",\"is_in_primary_key\":0,\"is_in_sorting_key\":0}\n"
+                    )
+                    .into(),
+                );
+            }
+            if upper.contains("FROM SYSTEM.COLUMNS") && upper.contains("'NOPK_TBL'") {
+                return (
+                    StatusCode::OK,
+                    concat!(
+                        "{\"name\":\"val\",\"type\":\"String\",\"default_expression\":\"\",\"comment\":\"\",\"is_in_primary_key\":0,\"is_in_sorting_key\":0}\n",
+                        "{\"name\":\"seq\",\"type\":\"Int64\",\"default_expression\":\"\",\"comment\":\"\",\"is_in_primary_key\":0,\"is_in_sorting_key\":0}\n"
+                    )
+                    .into(),
+                );
+            }
+            if upper.contains("FROM `DWD`.`PK_TBL`") {
+                g.pk_poll += 1;
+                if g.pk_poll == 1 {
+                    return (
+                        StatusCode::OK,
+                        "{\"id\":10,\"seq\":100}\n{\"id\":20,\"seq\":100}\n".into(),
+                    );
+                }
+                return (
+                    StatusCode::OK,
+                    "{\"id\":30,\"seq\":100}\n".into(),
+                );
+            }
+            if upper.contains("FROM `DWD`.`NOPK_TBL`") {
+                g.nopk_poll += 1;
+                if g.nopk_poll == 1 {
+                    return (
+                        StatusCode::OK,
+                        "{\"val\":\"a\",\"seq\":100}\n".into(),
+                    );
+                }
+                // Second poll returns overlapping row at boundary seq=100 PLUS a new tied row
+                return (
+                    StatusCode::OK,
+                    "{\"val\":\"a\",\"seq\":100}\n{\"val\":\"b\",\"seq\":100}\n".into(),
+                );
+            }
+            (StatusCode::OK, String::new())
+        }
+
+        let st = Arc::new(Mutex::new(StreamSt::default()));
+        let app = Router::new().route("/", post(handler)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("watermark_column".into(), serde_json::json!("seq"));
+        extra.insert("poll_interval_secs".into(), serde_json::json!(1));
+        let ds = DataSourceSpec {
+            id: 204,
+            name: "ch_stream_wm".into(),
+            engine_type: EngineType::Clickhouse,
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            http_port: Some(addr.port()),
+            username: String::new(),
+            password: String::new(),
+            database: "dwd".into(),
+            protocol: Some("http".into()),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ClickhouseConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+
+        // 1. PK table: numeric unquoted watermark + (seq, id) tuple tie-breaker on 2nd poll
+        let pk_res = ResourceId::new("dwd", "pk_tbl");
+        let init_offset = serde_json::json!({ "dwd.pk_tbl": "99" });
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let hb_count = Arc::new(Mutex::new(0usize));
+        let pk_ids = Arc::new(Mutex::new(Vec::<CellValue>::new()));
+        let hb_c = hb_count.clone();
+        let ids_c = pk_ids.clone();
+        let mut scb: StreamCallback<'_> = Box::new(move |msg| {
+            let hb = hb_c.clone();
+            let ids = ids_c.clone();
+            let stx = stop_tx.clone();
+            Box::pin(async move {
+                match msg {
+                    StreamMessage::Change(ev) => {
+                        if let Some(v) = ev.row.get("id") {
+                            ids.lock().await.push(v.clone());
+                        }
+                    }
+                    StreamMessage::Heartbeat { .. } => {
+                        let mut c = hb.lock().await;
+                        *c += 1;
+                        if *c >= 2 {
+                            let _ = stx.send(true);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+        });
+        conn.run_stream(
+            std::slice::from_ref(&pk_res),
+            Some(init_offset),
+            &mut scb,
+            stop_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *pk_ids.lock().await,
+            vec![CellValue::Int(10), CellValue::Int(20), CellValue::Int(30)]
+        );
+
+        // 2. No-PK table: uses >= with boundary dedup so "a" isn't duplicated and "b" isn't dropped
+        let nopk_res = ResourceId::new("dwd", "nopk_tbl");
+        let (stop_tx2, stop_rx2) = watch::channel(false);
+        let hb_count2 = Arc::new(Mutex::new(0usize));
+        let vals_seen = Arc::new(Mutex::new(Vec::<CellValue>::new()));
+        let hb_c2 = hb_count2.clone();
+        let vs_c = vals_seen.clone();
+        let mut scb2: StreamCallback<'_> = Box::new(move |msg| {
+            let hb = hb_c2.clone();
+            let vs = vs_c.clone();
+            let stx = stop_tx2.clone();
+            Box::pin(async move {
+                match msg {
+                    StreamMessage::Change(ev) => {
+                        if let Some(v) = ev.row.get("val") {
+                            vs.lock().await.push(v.clone());
+                        }
+                    }
+                    StreamMessage::Heartbeat { .. } => {
+                        let mut c = hb.lock().await;
+                        *c += 1;
+                        if *c >= 2 {
+                            let _ = stx.send(true);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+        });
+        conn.run_stream(std::slice::from_ref(&nopk_res), None, &mut scb2, stop_rx2)
+            .await
+            .unwrap();
+        assert_eq!(
+            *vals_seen.lock().await,
+            vec![
+                CellValue::String("a".into()),
+                CellValue::String("b".into())
+            ]
+        );
+
+        let g = st.lock().await;
+        // Numeric watermark unquoted on poll 1, and tuple comparison on poll 2
+        assert!(g
+            .sqls
+            .iter()
+            .any(|s| s.contains("WHERE `seq` > 99 ORDER BY `seq` ASC, `id` ASC")));
+        assert!(g
+            .sqls
+            .iter()
+            .any(|s| s.contains("WHERE (`seq`, `id`) > (100, 20) ORDER BY `seq` ASC, `id` ASC")));
+        // No-PK table uses >= unquoted numeric watermark on poll 2
+        assert!(g
+            .sqls
+            .iter()
+            .any(|s| s.contains("WHERE `seq` >= 100 ORDER BY `seq` ASC")));
     }
 }

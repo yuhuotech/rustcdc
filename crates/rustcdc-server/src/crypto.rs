@@ -155,11 +155,23 @@ impl CryptoService {
     }
 }
 
+/// Constant-time string comparison via equal-length SHA-256 digest XOR fold (no length leak).
+pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 pub const REDACTED_MASK: &str = "********";
 
 pub fn is_sensitive_key(key: &str) -> bool {
     let lk = key.to_ascii_lowercase();
     lk.contains("password")
+        || lk.contains("passphrase")
         || lk.contains("secret")
         || lk.contains("token")
         || lk.contains("api_key")
@@ -230,24 +242,32 @@ pub fn merge_masked_json_secrets(
     existing: &serde_json::Value,
 ) -> serde_json::Value {
     match (incoming, existing) {
+        (serde_json::Value::String(s), ext_v)
+            if s == REDACTED_MASK || (s.contains(REDACTED_MASK) && s.contains("://")) =>
+        {
+            ext_v.clone()
+        }
         (serde_json::Value::Object(inc_map), serde_json::Value::Object(ext_map)) => {
             let mut out = serde_json::Map::new();
             for (k, v) in inc_map {
                 if let Some(ext_v) = ext_map.get(k) {
-                    if let serde_json::Value::String(s) = v {
-                        if s == REDACTED_MASK
-                            || (s.contains(REDACTED_MASK) && s.contains("://"))
-                        {
-                            out.insert(k.clone(), ext_v.clone());
-                            continue;
-                        }
-                    }
                     out.insert(k.clone(), merge_masked_json_secrets(v, ext_v));
                 } else {
                     out.insert(k.clone(), v.clone());
                 }
             }
             serde_json::Value::Object(out)
+        }
+        (serde_json::Value::Array(inc_arr), serde_json::Value::Array(ext_arr)) => {
+            let out = inc_arr
+                .iter()
+                .enumerate()
+                .map(|(idx, v)| match ext_arr.get(idx) {
+                    Some(ext_v) => merge_masked_json_secrets(v, ext_v),
+                    None => v.clone(),
+                })
+                .collect();
+            serde_json::Value::Array(out)
         }
         _ => incoming.clone(),
     }
@@ -260,6 +280,7 @@ pub struct KeyRotationReport {
     pub agent_nodes_rotated: usize,
     pub alert_channels_rotated: usize,
     pub sso_providers_rotated: usize,
+    pub migration_profiles_rotated: usize,
 }
 
 fn reencrypt_field(old_c: &CryptoService, new_c: &CryptoService, raw: &str, label: &str) -> Result<Option<String>> {
@@ -336,10 +357,10 @@ pub async fn rotate_master_key_in_db(
 
     // Optional SSO providers table (if migration 0002 applied)
     let mut sso_updates: Vec<(i64, String)> = Vec::new();
-    if let Ok(sso_rows) = db
-        .fetch_all("SELECT id, client_secret_encrypted FROM sso_providers", vec![])
-        .await
-    {
+    if db.table_exists("sso_providers").await? {
+        let sso_rows = db
+            .fetch_all("SELECT id, client_secret_encrypted FROM sso_providers", vec![])
+            .await?;
         for r in sso_rows {
             let id = r.get_i64("id")?;
             let sec = r.get_str("client_secret_encrypted")?;
@@ -351,47 +372,71 @@ pub async fn rotate_master_key_in_db(
         }
     }
 
+    // Optional migration_profiles table (if migration 0004 applied)
+    let mut mig_updates: Vec<(i64, String)> = Vec::new();
+    if db.table_exists("migration_profiles").await? {
+        let mig_rows = db
+            .fetch_all("SELECT id, credentials_enc FROM migration_profiles", vec![])
+            .await?;
+        for r in mig_rows {
+            let id = r.get_i64("id")?;
+            let creds = r.get_str("credentials_enc")?;
+            if let Some(new_creds) =
+                reencrypt_field(&old_c, &new_c, &creds, &format!("migration_profiles#{}", id))?
+            {
+                mig_updates.push((id, new_creds));
+            }
+        }
+    }
+
     let report = KeyRotationReport {
         dry_run,
         data_sources_rotated: ds_updates.len(),
         agent_nodes_rotated: node_updates.len(),
         alert_channels_rotated: ch_updates.len(),
         sso_providers_rotated: sso_updates.len(),
+        migration_profiles_rotated: mig_updates.len(),
     };
     if dry_run {
         return Ok(report);
     }
 
-    // Phase 2: persist all updated ciphertexts
+    // Phase 2: persist all updated ciphertexts atomically inside a single DB transaction
     let now = crate::db::now_iso();
+    let mut tx_ops: Vec<(String, Vec<crate::db::DbParam>)> = Vec::with_capacity(
+        ds_updates.len() + node_updates.len() + ch_updates.len() + sso_updates.len() + mig_updates.len(),
+    );
     for (id, pw, ex) in ds_updates {
-        db.execute(
-            "UPDATE data_sources SET password_encrypted = ?, extra_config_encrypted = ?, updated_at = ? WHERE id = ?",
+        tx_ops.push((
+            "UPDATE data_sources SET password_encrypted = ?, extra_config_encrypted = ?, updated_at = ? WHERE id = ?".to_string(),
             vec![pw.into(), ex.into(), now.clone().into(), id.into()],
-        )
-        .await?;
+        ));
     }
     for (id, sec) in node_updates {
-        db.execute(
-            "UPDATE agent_nodes SET node_secret_encrypted = ?, updated_at = ? WHERE id = ?",
+        tx_ops.push((
+            "UPDATE agent_nodes SET node_secret_encrypted = ?, updated_at = ? WHERE id = ?".to_string(),
             vec![sec.into(), now.clone().into(), id.into()],
-        )
-        .await?;
+        ));
     }
     for (id, cfg) in ch_updates {
-        db.execute(
-            "UPDATE alert_channels SET config_encrypted = ?, updated_at = ? WHERE id = ?",
+        tx_ops.push((
+            "UPDATE alert_channels SET config_encrypted = ?, updated_at = ? WHERE id = ?".to_string(),
             vec![cfg.into(), now.clone().into(), id.into()],
-        )
-        .await?;
+        ));
     }
     for (id, sec) in sso_updates {
-        db.execute(
-            "UPDATE sso_providers SET client_secret_encrypted = ?, updated_at = ? WHERE id = ?",
+        tx_ops.push((
+            "UPDATE sso_providers SET client_secret_encrypted = ?, updated_at = ? WHERE id = ?".to_string(),
             vec![sec.into(), now.clone().into(), id.into()],
-        )
-        .await?;
+        ));
     }
+    for (id, creds) in mig_updates {
+        tx_ops.push((
+            "UPDATE migration_profiles SET credentials_enc = ?, updated_at = ? WHERE id = ?".to_string(),
+            vec![creds.into(), now.clone().into(), id.into()],
+        ));
+    }
+    db.execute_batch_in_tx(tx_ops).await?;
 
     crate::services::audit::record_audit(
         db,
@@ -436,19 +481,36 @@ mod tests {
     fn json_secret_mask_and_merge_preserves_original() {
         let orig = serde_json::json!({
             "sasl_password": "real_password",
+            "ssh_passphrase": "real_ssh_passphrase",
             "uri": "redis://:redis_secret@10.0.0.1:6379/0",
-            "brokers": ["10.0.0.2:9092"]
+            "brokers": ["10.0.0.2:9092"],
+            "endpoints": [
+                { "host": "a", "api_token": "tok_a" },
+                { "host": "b", "private_key_passphrase": "kp_b" }
+            ]
         });
         let masked = mask_json_secrets(&orig);
         assert_eq!(masked["sasl_password"], REDACTED_MASK);
+        assert_eq!(masked["ssh_passphrase"], REDACTED_MASK);
         assert_eq!(masked["uri"], "redis://:********@10.0.0.1:6379/0");
+        assert_eq!(masked["endpoints"][0]["api_token"], REDACTED_MASK);
+        assert_eq!(masked["endpoints"][1]["private_key_passphrase"], REDACTED_MASK);
 
         let mut updated = masked.clone();
         updated["brokers"] = serde_json::json!(["10.0.0.3:9092"]);
+        updated["endpoints"][0]["host"] = serde_json::json!("a_new");
         let merged = merge_masked_json_secrets(&updated, &orig);
         assert_eq!(merged["sasl_password"], "real_password");
+        assert_eq!(merged["ssh_passphrase"], "real_ssh_passphrase");
         assert_eq!(merged["uri"], "redis://:redis_secret@10.0.0.1:6379/0");
         assert_eq!(merged["brokers"][0], "10.0.0.3:9092");
+        assert_eq!(merged["endpoints"][0]["host"], "a_new");
+        assert_eq!(merged["endpoints"][0]["api_token"], "tok_a");
+        assert_eq!(merged["endpoints"][1]["private_key_passphrase"], "kp_b");
+
+        assert!(constant_time_str_eq("same_secret_123", "same_secret_123"));
+        assert!(!constant_time_str_eq("same_secret_123", "same_secret_124"));
+        assert!(!constant_time_str_eq("short", "longer_value"));
     }
 
     #[tokio::test]
@@ -460,6 +522,13 @@ mod tests {
         let old_c = CryptoService::from_master_key(old_key);
         let now = crate::db::now_iso();
 
+        let proj_id = db
+            .insert_returning_id(
+                "INSERT INTO projects (name, code, created_at, updated_at) VALUES ('p1', 'p1', ?, ?)",
+                vec![now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
         let rg_id = db
             .insert_returning_id(
                 "INSERT INTO resource_groups (name, group_type, max_concurrency, status, created_at, updated_at) VALUES ('rg1', 'mixed', 8, 'active', ?, ?)",
@@ -474,6 +543,13 @@ mod tests {
         )
         .await
         .unwrap();
+        let mig_enc = old_c.encrypt_secret("{\"access_key_secret\":\"cloud-sk\"}").unwrap();
+        db.execute(
+            "INSERT INTO migration_profiles (project_id, name, provider, region, credentials_enc, created_at, updated_at) VALUES (?, 'prof1', 'tencent_wedata', 'ap-shanghai', ?, ?, ?)",
+            vec![proj_id.into(), mig_enc.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
 
         // Wrong old key must fail cleanly before any mutation
         assert!(rotate_master_key_in_db(&db, "wrong-key", new_key, false).await.is_err());
@@ -481,13 +557,20 @@ mod tests {
         // Dry run validates without mutating
         let dry = rotate_master_key_in_db(&db, old_key, new_key, true).await.unwrap();
         assert_eq!(dry.agent_nodes_rotated, 1);
+        assert_eq!(dry.migration_profiles_rotated, 1);
 
-        // Apply rotation
+        // Apply rotation atomically in a transaction
         let applied = rotate_master_key_in_db(&db, old_key, new_key, false).await.unwrap();
         assert_eq!(applied.agent_nodes_rotated, 1);
+        assert_eq!(applied.migration_profiles_rotated, 1);
 
         let row = db
             .fetch_optional("SELECT node_secret_encrypted FROM agent_nodes WHERE node_key = 'nk1'", vec![])
+            .await
+            .unwrap()
+            .unwrap();
+        let mig_row = db
+            .fetch_optional("SELECT credentials_enc FROM migration_profiles WHERE name = 'prof1'", vec![])
             .await
             .unwrap()
             .unwrap();
@@ -496,6 +579,11 @@ mod tests {
             new_c.decrypt_secret(&row.get_str("node_secret_encrypted").unwrap()).unwrap(),
             "secret-node-token"
         );
+        assert_eq!(
+            new_c.decrypt_secret(&mig_row.get_str("credentials_enc").unwrap()).unwrap(),
+            "{\"access_key_secret\":\"cloud-sk\"}"
+        );
         assert!(old_c.decrypt_secret(&row.get_str("node_secret_encrypted").unwrap()).is_err());
+        assert!(old_c.decrypt_secret(&mig_row.get_str("credentials_enc").unwrap()).is_err());
     }
 }

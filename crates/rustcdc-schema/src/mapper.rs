@@ -47,6 +47,16 @@ impl MappedType {
     }
 }
 
+/// Returns `true` when `raw_column_type` uses Doris's unbounded `VARCHAR(*)` syntax.
+pub(crate) fn is_unbounded_star_varchar(raw_column_type: &str) -> bool {
+    if let Some(open) = raw_column_type.find('(') {
+        if let Some(close_rel) = raw_column_type[open + 1..].find(')') {
+            return raw_column_type[open + 1..open + 1 + close_rel].trim() == "*";
+        }
+    }
+    false
+}
+
 /// Maps a column type across all 4 directional pairs (MySQL/Doris -> MySQL/Doris),
 /// strictly matching production WeData/InLong conventions verified on 11,564 live columns.
 pub fn map_column_type(
@@ -66,8 +76,10 @@ pub fn map_column_type(
         (
             EngineType::Mysql | EngineType::Oceanbase,
             EngineType::Mysql | EngineType::Oceanbase,
-        ) => map_mysql_to_mysql(col),
-        (EngineType::Doris, EngineType::Doris) => map_doris_to_doris(col, is_key_col),
+        ) => map_mysql_to_mysql_with_opts(col, is_key_col, timestamp_precision_override),
+        (EngineType::Doris, EngineType::Doris) => {
+            map_doris_to_doris_with_opts(col, is_key_col, timestamp_precision_override)
+        }
         _ => {
             let canonical = crate::canonical::to_canonical(src_engine, col);
             crate::canonical::from_canonical(
@@ -86,11 +98,12 @@ fn map_mysql_to_doris(
     ts_prec_override: Option<u8>,
 ) -> MappedType {
     let parsed = parse_sql_type(&col.raw_column_type);
-    let dt = if col.data_type.is_empty() {
-        parsed.base_type.as_str()
+    let dt_owned = if col.data_type.trim().is_empty() {
+        parsed.base_type.clone()
     } else {
-        col.data_type.as_str()
+        col.data_type.trim().to_ascii_lowercase()
     };
+    let dt = dt_owned.as_str();
     let is_unsigned = col.is_unsigned || parsed.is_unsigned;
 
     match dt {
@@ -147,7 +160,7 @@ fn map_mysql_to_doris(
                 MappedType::non_key_with_default("FLOAT")
             }
         }
-        "double" | "real" => {
+        "double" | "double precision" | "real" => {
             if is_key_col {
                 MappedType::key_ok("VARCHAR(64)")
             } else {
@@ -157,16 +170,26 @@ fn map_mysql_to_doris(
         "decimal" | "numeric" | "dec" | "fixed" => {
             let mut p = col
                 .numeric_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u32))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                })
                 .unwrap_or(10);
             let s = col
                 .numeric_scale
-                .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .get(1)
+                        .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                })
                 .unwrap_or(0);
-            if is_unsigned && p < DORIS_DECIMAL_MAX_PRECISION {
+            if p > 0 && is_unsigned && p < DORIS_DECIMAL_MAX_PRECISION {
                 p += 1;
             }
-            if p > DORIS_DECIMAL_MAX_PRECISION {
+            if p == 0 || s > p || p > DORIS_DECIMAL_MAX_PRECISION {
                 if is_key_col {
                     MappedType::key_ok("VARCHAR(128)")
                 } else {
@@ -189,7 +212,7 @@ fn map_mysql_to_doris(
                 MappedType::key_ok(format!("VARCHAR({})", scaled.min(DORIS_VARCHAR_MAX_BYTES)))
             }
         }
-        "varchar" | "nvarchar" | "character varying" => {
+        "varchar" | "nvarchar" | "character varying" | "char varying" => {
             let n = col
                 .char_max_len
                 .or_else(|| parsed.args.first().copied())
@@ -209,7 +232,12 @@ fn map_mysql_to_doris(
         "datetime" | "timestamp" => {
             let fsp = ts_prec_override
                 .or(col.datetime_precision)
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
+                })
                 .unwrap_or(0)
                 .min(6);
             if fsp > 0 {
@@ -244,11 +272,12 @@ fn map_doris_to_mysql(
     ts_prec_override: Option<u8>,
 ) -> MappedType {
     let parsed = parse_sql_type(&col.raw_column_type);
-    let dt = if col.data_type.is_empty() {
-        parsed.base_type.as_str()
+    let dt_owned = if col.data_type.trim().is_empty() {
+        parsed.base_type.clone()
     } else {
-        col.data_type.as_str()
+        col.data_type.trim().to_ascii_lowercase()
     };
+    let dt = dt_owned.as_str();
 
     let sql = match dt {
         "boolean" | "bool" => "TINYINT(1)".to_string(),
@@ -258,25 +287,34 @@ fn map_doris_to_mysql(
         "bigint" => "BIGINT".to_string(),
         "largeint" => "DECIMAL(39, 0)".to_string(),
         "float" => "FLOAT".to_string(),
-        "double" => "DOUBLE".to_string(),
+        "double" | "double precision" => "DOUBLE".to_string(),
         "decimal" | "decimalv2" | "decimalv3" => {
             let p = col
                 .numeric_precision
-                .or_else(|| parsed.args.first().map(|v| *v as u32))
-                .unwrap_or(18)
-                .min(65);
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                })
+                .unwrap_or(18);
             let s = col
                 .numeric_scale
-                .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .get(1)
+                        .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                })
                 .unwrap_or(0);
-            if s > 30 {
-                // MySQL DECIMAL scale max is 30; preserve lossless digits via VARCHAR instead of truncating.
-                "VARCHAR(64)".to_string()
+            if p == 0 || s > p || p > 65 || s > 30 {
+                // MySQL DECIMAL requires 1 <= p <= 65 and 0 <= s <= min(p, 30); preserve lossless digits via VARCHAR.
+                "VARCHAR(128)".to_string()
             } else {
                 format!("DECIMAL({}, {})", p, s)
             }
         }
-        "char" => {
+        "char" | "character" => {
             let n = col
                 .char_max_len
                 .or_else(|| parsed.args.first().copied())
@@ -284,19 +322,27 @@ fn map_doris_to_mysql(
                 .clamp(1, 255);
             format!("CHAR({})", n)
         }
-        "varchar" => {
-            let n = col
-                .char_max_len
-                .or_else(|| parsed.args.first().copied())
-                .unwrap_or(255)
-                .max(1);
-            if is_key_col {
-                // InnoDB utf8mb4 index key prefix max is 3072 bytes (768 chars single-col; clamp safely).
-                format!("VARCHAR({})", n.min(512))
-            } else if n <= MYSQL_SAFE_VARCHAR_CHARS {
-                format!("VARCHAR({})", n)
+        "varchar" | "character varying" | "char varying" => {
+            if is_unbounded_star_varchar(&col.raw_column_type) {
+                if is_key_col {
+                    "VARCHAR(512)".to_string()
+                } else {
+                    "MEDIUMTEXT".to_string()
+                }
             } else {
-                "MEDIUMTEXT".to_string()
+                let n = col
+                    .char_max_len
+                    .or_else(|| parsed.args.first().copied())
+                    .unwrap_or(255)
+                    .max(1);
+                if is_key_col {
+                    // InnoDB utf8mb4 index key prefix max is 3072 bytes (768 chars single-col; clamp safely).
+                    format!("VARCHAR({})", n.min(512))
+                } else if n <= MYSQL_SAFE_VARCHAR_CHARS {
+                    format!("VARCHAR({})", n)
+                } else {
+                    "MEDIUMTEXT".to_string()
+                }
             }
         }
         "string" | "text" => {
@@ -310,7 +356,12 @@ fn map_doris_to_mysql(
         "datetime" | "datetimev2" => {
             let fsp = ts_prec_override
                 .or(col.datetime_precision)
-                .or_else(|| parsed.args.first().map(|v| *v as u8))
+                .or_else(|| {
+                    parsed
+                        .args
+                        .first()
+                        .map(|v| u8::try_from(*v).unwrap_or(u8::MAX))
+                })
                 .unwrap_or(0)
                 .min(6);
             if fsp > 0 {
@@ -319,7 +370,13 @@ fn map_doris_to_mysql(
                 "DATETIME".to_string()
             }
         }
-        "json" | "jsonb" => "JSON".to_string(),
+        "json" | "jsonb" => {
+            if is_key_col {
+                "VARCHAR(512)".to_string()
+            } else {
+                "JSON".to_string()
+            }
+        }
         _ => {
             if is_key_col {
                 "VARCHAR(512)".to_string()
@@ -332,21 +389,80 @@ fn map_doris_to_mysql(
     MappedType::key_ok(sql)
 }
 
-fn map_mysql_to_mysql(col: &ColumnSchema) -> MappedType {
+pub fn map_mysql_to_mysql(col: &ColumnSchema) -> MappedType {
+    map_mysql_to_mysql_with_opts(col, false, None)
+}
+
+pub fn map_mysql_to_mysql_with_opts(
+    col: &ColumnSchema,
+    is_key_col: bool,
+    ts_prec_override: Option<u8>,
+) -> MappedType {
+    let parsed = parse_sql_type(&col.raw_column_type);
+    let dt_owned = if col.data_type.trim().is_empty() {
+        parsed.base_type.clone()
+    } else {
+        col.data_type.trim().to_ascii_lowercase()
+    };
+    let dt = dt_owned.as_str();
+
+    if is_key_col
+        && matches!(
+            dt,
+            "tinytext"
+                | "text"
+                | "mediumtext"
+                | "longtext"
+                | "tinyblob"
+                | "blob"
+                | "mediumblob"
+                | "longblob"
+                | "json"
+        )
+    {
+        return MappedType::key_ok("VARCHAR(512)");
+    }
+
+    if let Some(fsp) = ts_prec_override {
+        if matches!(dt, "datetime" | "timestamp") {
+            let clamped = fsp.min(6);
+            let base_upper = if dt == "timestamp" {
+                "TIMESTAMP"
+            } else {
+                "DATETIME"
+            };
+            let sql = if clamped > 0 {
+                format!("{}({})", base_upper, clamped)
+            } else {
+                base_upper.to_string()
+            };
+            return MappedType::key_ok(sql);
+        }
+    }
+
     let raw = col.raw_column_type.trim();
     if !raw.is_empty() {
         return MappedType::key_ok(raw.to_string());
     }
-    MappedType::key_ok(col.data_type.to_ascii_uppercase())
+    MappedType::key_ok(dt.to_ascii_uppercase())
 }
 
-fn map_doris_to_doris(col: &ColumnSchema, is_key_col: bool) -> MappedType {
+pub fn map_doris_to_doris(col: &ColumnSchema, is_key_col: bool) -> MappedType {
+    map_doris_to_doris_with_opts(col, is_key_col, None)
+}
+
+pub fn map_doris_to_doris_with_opts(
+    col: &ColumnSchema,
+    is_key_col: bool,
+    ts_prec_override: Option<u8>,
+) -> MappedType {
     let parsed = parse_sql_type(&col.raw_column_type);
-    let dt = if !parsed.base_type.is_empty() {
-        parsed.base_type.as_str()
+    let dt_owned = if !parsed.base_type.is_empty() {
+        parsed.base_type.clone()
     } else {
-        col.data_type.as_str()
+        col.data_type.trim().to_ascii_lowercase()
     };
+    let dt = dt_owned.as_str();
     let is_non_key_complex = matches!(
         dt,
         "string"
@@ -362,7 +478,7 @@ fn map_doris_to_doris(col: &ColumnSchema, is_key_col: bool) -> MappedType {
             | "quantile_state"
             | "agg_state"
     );
-    let is_float = matches!(dt, "float" | "double");
+    let is_float = matches!(dt, "float" | "double" | "double precision");
 
     if is_key_col && is_non_key_complex {
         return MappedType::key_ok(format!("VARCHAR({})", DORIS_VARCHAR_MAX_BYTES));
@@ -370,8 +486,19 @@ fn map_doris_to_doris(col: &ColumnSchema, is_key_col: bool) -> MappedType {
     if is_key_col && is_float {
         return MappedType::key_ok("VARCHAR(64)");
     }
+    if let Some(fsp) = ts_prec_override {
+        if matches!(dt, "datetime" | "datetimev2") {
+            let clamped = fsp.min(6);
+            let sql = if clamped > 0 {
+                format!("DATETIME({})", clamped)
+            } else {
+                "DATETIME".to_string()
+            };
+            return MappedType::key_ok(sql);
+        }
+    }
     let raw = if col.raw_column_type.trim().is_empty() {
-        col.data_type.to_ascii_uppercase()
+        dt.to_ascii_uppercase()
     } else {
         col.raw_column_type.trim().to_string()
     };
@@ -459,5 +586,111 @@ mod tests {
         assert_eq!(d2m("decimalv3(18, 2)"), "DECIMAL(18, 2)");
         assert_eq!(d2m("datetime(6)"), "DATETIME(6)");
         assert_eq!(d2m("datev2"), "DATE");
+    }
+
+    #[test]
+    fn mapper_handles_uppercase_data_type_varchar_star_json_pk_invalid_decimal_and_with_opts() {
+        // 1. Uppercase `col.data_type` works across all 4 mappers
+        let mut upper_int = ColumnSchema::from_raw_type("id", "");
+        upper_int.data_type = "BIGINT".into();
+        upper_int.is_unsigned = true;
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Doris, &upper_int, false, None).sql_type,
+            "LARGEINT"
+        );
+        let mut upper_largeint = ColumnSchema::from_raw_type("id", "");
+        upper_largeint.data_type = "LARGEINT".into();
+        assert_eq!(
+            map_column_type(EngineType::Doris, EngineType::Mysql, &upper_largeint, false, None)
+                .sql_type,
+            "DECIMAL(39, 0)"
+        );
+        let mut upper_str = ColumnSchema::from_raw_type("s", "");
+        upper_str.data_type = "STRING".into();
+        assert_eq!(
+            map_column_type(EngineType::Doris, EngineType::Doris, &upper_str, true, None).sql_type,
+            "VARCHAR(65533)"
+        );
+
+        // 2. Doris `varchar(*)` maps as unbounded string (`MEDIUMTEXT` or `VARCHAR(512)` for PK)
+        let star_vc = ColumnSchema::from_raw_type("note", "VARCHAR(*)");
+        assert_eq!(
+            map_column_type(EngineType::Doris, EngineType::Mysql, &star_vc, false, None).sql_type,
+            "MEDIUMTEXT"
+        );
+        assert_eq!(
+            map_column_type(EngineType::Doris, EngineType::Mysql, &star_vc, true, None).sql_type,
+            "VARCHAR(512)"
+        );
+
+        // 3. Doris JSON/JSONB as MySQL PK downgrades to VARCHAR(512)
+        let d_json = ColumnSchema::from_raw_type("doc", "jsonb");
+        assert_eq!(
+            map_column_type(EngineType::Doris, EngineType::Mysql, &d_json, false, None).sql_type,
+            "JSON"
+        );
+        assert_eq!(
+            map_column_type(EngineType::Doris, EngineType::Mysql, &d_json, true, None).sql_type,
+            "VARCHAR(512)"
+        );
+
+        // 4. Guard `p == 0 || s > p` in decimal arms of MySQL->Doris and Doris->MySQL
+        let mut zero_p = ColumnSchema::from_raw_type("a", "decimal");
+        zero_p.numeric_precision = Some(0);
+        zero_p.numeric_scale = Some(0);
+        zero_p.is_unsigned = true;
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Doris, &zero_p, false, None).sql_type,
+            "STRING"
+        );
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Doris, &zero_p, true, None).sql_type,
+            "VARCHAR(128)"
+        );
+        assert_eq!(
+            map_column_type(EngineType::Doris, EngineType::Mysql, &zero_p, false, None).sql_type,
+            "VARCHAR(128)"
+        );
+
+        let bad_scale = ColumnSchema::from_raw_type("r", "decimal(3, 5)");
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Doris, &bad_scale, false, None).sql_type,
+            "STRING"
+        );
+        assert_eq!(
+            map_column_type(EngineType::Doris, EngineType::Mysql, &bad_scale, false, None).sql_type,
+            "VARCHAR(128)"
+        );
+
+        // 5. `map_mysql_to_mysql_with_opts` & `map_doris_to_doris_with_opts` support ts precision & PK downgrade
+        let m_ts = ColumnSchema::from_raw_type("ts", "datetime(6)");
+        assert_eq!(map_mysql_to_mysql(&m_ts).sql_type, "datetime(6)");
+        assert_eq!(
+            map_mysql_to_mysql_with_opts(&m_ts, false, Some(3)).sql_type,
+            "DATETIME(3)"
+        );
+        assert_eq!(
+            map_mysql_to_mysql_with_opts(&m_ts, false, Some(0)).sql_type,
+            "DATETIME"
+        );
+        for raw in ["text", "LONGTEXT", "blob", "MEDIUMBLOB", "JSON"] {
+            let col = ColumnSchema::from_raw_type("k", raw);
+            assert_eq!(
+                map_mysql_to_mysql_with_opts(&col, true, None).sql_type,
+                "VARCHAR(512)",
+                "raw={}",
+                raw
+            );
+        }
+        let d_ts = ColumnSchema::from_raw_type("dt", "DATETIMEV2(6)");
+        assert_eq!(map_doris_to_doris(&d_ts, false).sql_type, "DATETIMEV2(6)");
+        assert_eq!(
+            map_doris_to_doris_with_opts(&d_ts, false, Some(2)).sql_type,
+            "DATETIME(2)"
+        );
+        assert_eq!(
+            map_doris_to_doris_with_opts(&d_ts, false, Some(0)).sql_type,
+            "DATETIME"
+        );
     }
 }

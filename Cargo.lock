@@ -4295,6 +4295,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4341,6 +4342,7 @@ dependencies = [
  "axum",
  "chrono",
  "flate2",
+ "futures",
  "reqwest",
  "rustcdc-connector-api",
  "rustcdc-protocol",
@@ -4416,6 +4418,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "uuid",
  "webpki-roots 0.26.11",
 ]
 
@@ -4427,6 +4430,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures",
  "reqwest",
  "rustcdc-connector-api",
  "rustcdc-connector-objectstore",
@@ -4437,6 +4441,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4579,6 +4584,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "chrono",
+ "hex",
  "reqwest",
  "rustcdc-connector-api",
  "rustcdc-protocol",

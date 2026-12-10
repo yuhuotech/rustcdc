@@ -112,10 +112,15 @@ impl SharedMetrics {
     }
 
     pub(super) fn with_rate_limit(mut self, adv: &EffectiveAdvancedParams) -> Self {
-        if let Some(mb) = adv.rate_limit_mb_per_sec {
-            self.rate_limiter = Some(TokenBucketLimiter::new(mb, RateLimitUnit::MbPerSec));
-        } else if let Some(rps) = adv.rate_limit_rows_per_sec {
-            self.rate_limiter = Some(TokenBucketLimiter::new(rps, RateLimitUnit::RowsPerSec));
+        let has_rows = adv.rate_limit_rows_per_sec.is_some_and(|r| r > 0);
+        let has_mb = adv
+            .rate_limit_mb_per_sec
+            .is_some_and(|mb| mb.is_finite() && mb > 0.0);
+        if has_rows || has_mb {
+            self.rate_limiter = Some(TokenBucketLimiter::new_dual(
+                adv.rate_limit_rows_per_sec,
+                adv.rate_limit_mb_per_sec,
+            ));
         }
         self
     }

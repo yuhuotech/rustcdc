@@ -1,18 +1,67 @@
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use rustcdc_engine::{
     render_schedule_macros_at_tz, run_reconciliation_full_with_tz, ControlPlaneClient,
     ReconcileTablePair,
 };
 use rustcdc_protocol::{
     DataSourceSpec, EffectiveAdvancedParams, NodeCommand, ReconcileMode, ReconcileReportRequest,
-    TableScopeMode, TaskRuntimeSpec, WorkerBootstrapPayload,
+    ReconcileTableResult, TableScopeMode, TaskRuntimeSpec, WorkerBootstrapPayload,
 };
 use rustcdc_schema::{apply_case, resolve_target_names, CompiledScopeMatcher};
+
+pub(super) const RECONCILE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+pub(super) fn build_failed_reconcile_report(
+    task_id: i64,
+    job_id: Option<i64>,
+    mode: &str,
+    err_msg: &str,
+) -> ReconcileReportRequest {
+    ReconcileReportRequest {
+        reconcile_job_id: job_id,
+        task_id,
+        run_id: None,
+        trigger_type: "manual".to_string(),
+        mode: mode.to_string(),
+        status: "failed".to_string(),
+        total_tables: 0,
+        matched_tables: 0,
+        diff_tables: 0,
+        details: vec![ReconcileTableResult {
+            source_db: "*".to_string(),
+            source_table: "*".to_string(),
+            target_db: "*".to_string(),
+            target_table: "*".to_string(),
+            source_count: 0,
+            target_count: 0,
+            diff_count: 0,
+            matched: false,
+            checksum_source: None,
+            checksum_target: None,
+            sample_diff_keys: vec![],
+            extra_target_keys: vec![],
+            schema_diffs: vec![],
+            index_diffs: vec![],
+            compared_columns: vec![],
+            skipped_columns: vec![],
+            error: Some(err_msg.to_string()),
+        }],
+    }
+}
 
 pub(super) async fn execute_reconcile_command(
     cmd: NodeCommand,
     api: &ControlPlaneClient,
+) -> Result<serde_json::Value> {
+    execute_reconcile_command_with_timeout(cmd, api, RECONCILE_COMMAND_TIMEOUT).await
+}
+
+pub(super) async fn execute_reconcile_command_with_timeout(
+    cmd: NodeCommand,
+    api: &ControlPlaneClient,
+    timeout: Duration,
 ) -> Result<serde_json::Value> {
     let task_id = cmd
         .task_id
@@ -33,6 +82,62 @@ pub(super) async fn execute_reconcile_command(
         "index_diff" => ReconcileMode::IndexDiff,
         _ => ReconcileMode::RowCount,
     };
+    let mode_name = match mode {
+        ReconcileMode::RowCount => "row_count",
+        ReconcileMode::Checksum => "checksum",
+        ReconcileMode::SampleRowDiff => "sample_row_diff",
+        ReconcileMode::SchemaDiff => "schema_diff",
+        ReconcileMode::IndexDiff => "index_diff",
+    };
+
+    let run_res = match tokio::time::timeout(
+        timeout,
+        execute_reconcile_inner(task_id, job_id, mode, mode_name, api),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(anyhow!(
+            "reconcile task_id={} timed out after {}s",
+            task_id,
+            timeout.as_secs()
+        )),
+    };
+
+    match run_res {
+        Ok(combined) => {
+            api.report_reconcile(&combined)
+                .await
+                .map_err(|e| anyhow!("report reconcile result failed: {}", e))?;
+            Ok(serde_json::json!({
+                "status": combined.status,
+                "total_tables": combined.total_tables,
+                "matched_tables": combined.matched_tables,
+                "diff_tables": combined.diff_tables,
+            }))
+        }
+        Err(e) => {
+            if job_id.is_some() {
+                let failed = build_failed_reconcile_report(
+                    task_id,
+                    job_id,
+                    mode_name,
+                    &format!("{:#}", e),
+                );
+                let _ = api.report_reconcile(&failed).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn execute_reconcile_inner(
+    task_id: i64,
+    job_id: Option<i64>,
+    mode: ReconcileMode,
+    mode_name: &str,
+    api: &ControlPlaneClient,
+) -> Result<ReconcileReportRequest> {
     let boot = api.fetch_bootstrap(task_id, 0).await?;
     let (source_groups, adv, max_conc, lag_tol, timezone) =
         build_reconcile_groups_from_bootstrap(&boot).await?;
@@ -42,13 +147,7 @@ pub(super) async fn execute_reconcile_command(
         task_id,
         run_id: None,
         trigger_type: "manual".to_string(),
-        mode: match mode {
-            ReconcileMode::RowCount => "row_count".to_string(),
-            ReconcileMode::Checksum => "checksum".to_string(),
-            ReconcileMode::SampleRowDiff => "sample_row_diff".to_string(),
-            ReconcileMode::SchemaDiff => "schema_diff".to_string(),
-            ReconcileMode::IndexDiff => "index_diff".to_string(),
-        },
+        mode: mode_name.to_string(),
         status: "matched".to_string(),
         total_tables: 0,
         matched_tables: 0,
@@ -90,15 +189,7 @@ pub(super) async fn execute_reconcile_command(
     } else {
         "diff_found".to_string()
     };
-    api.report_reconcile(&combined)
-        .await
-        .map_err(|e| anyhow!("report reconcile result failed: {}", e))?;
-    Ok(serde_json::json!({
-        "status": combined.status,
-        "total_tables": combined.total_tables,
-        "matched_tables": combined.matched_tables,
-        "diff_tables": combined.diff_tables,
-    }))
+    Ok(combined)
 }
 
 async fn build_reconcile_groups_from_bootstrap(

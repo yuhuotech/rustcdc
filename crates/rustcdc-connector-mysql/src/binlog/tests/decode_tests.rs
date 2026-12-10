@@ -1,5 +1,7 @@
 use crate::binlog::jsonb_decode::{decode_raw_jsonb_bytes, jsonb_to_serde_value};
-use crate::binlog::raw_row::{decode_mysql_time2_raw, decode_mysql_time_v1_raw, read_lenenc_u64};
+use crate::binlog::raw_row::{
+    decode_mysql_time2_raw, decode_mysql_time_v1_raw, decode_raw_binlog_cell, read_lenenc_u64,
+};
 use crate::binlog::row_convert::{binlog_rows_to_record, binlog_rows_to_records_with_tz};
 use crate::binlog::value_decode::{
     binlog_value_to_cell, decode_mysql_binary_decimal, format_unix_timestamp_in_tz,
@@ -316,7 +318,7 @@ fn decodes_jsonb_opaque_types_and_time2_negative_fractional_and_over_256h() {
 
     // Negative TIME2 in JSONB Opaque: -300:15:20.500000
     let t_int = (300u64 << 12) | (15u64 << 6) | 20u64;
-    let t_packed = -((((t_int << 24) | 500_000u64) as i64));
+    let t_packed = -(((t_int << 24) | 500_000u64) as i64);
     let t_opaque = jsonb::Value::Opaque(jsonb::OpaqueValue::new(
         ColumnType::MYSQL_TYPE_TIME2,
         t_packed.to_le_bytes().to_vec(),
@@ -628,4 +630,178 @@ fn resolve_binlog_event_schema_handles_mysql_virtual_cols_and_mariadb_fallback()
 
     // 3. Genuine schema drift (4 cols in binlog vs 3 cached) still fails fast
     assert_eq!(resolve_binlog_event_schema(Some(schema), 4), Err(3));
+}
+
+#[test]
+fn jsonb_rejects_cyclic_backward_offsets_and_excessive_nesting_depth() {
+    // M-5: SmallArray (type 0x02) with 1 element pointing back to offset 0 (cyclic header)
+    let mut cyclic_arr = vec![0x02];
+    cyclic_arr.extend_from_slice(&1u16.to_le_bytes()); // elem_cnt = 1
+    cyclic_arr.extend_from_slice(&7u16.to_le_bytes()); // byte_sz = 7 (header_end = 4 + 3 = 7)
+    cyclic_arr.push(0x02); // v_type = SmallArray
+    cyclic_arr.extend_from_slice(&0u16.to_le_bytes()); // v_ofs = 0 (< header_end!)
+    assert!(decode_raw_jsonb_bytes(&cyclic_arr).is_err());
+
+    // M-5: SmallObject (type 0x00) with 1 key "a" and value offset pointing backward into header
+    let mut cyclic_obj = vec![0x00];
+    cyclic_obj.extend_from_slice(&1u16.to_le_bytes()); // elem_cnt = 1
+    cyclic_obj.extend_from_slice(&12u16.to_le_bytes()); // byte_sz = 12 (header_end = 4+4+3 = 11, key "a" at 11)
+    cyclic_obj.extend_from_slice(&11u16.to_le_bytes()); // k_ofs = 11
+    cyclic_obj.extend_from_slice(&1u16.to_le_bytes()); // k_len = 1
+    cyclic_obj.push(0x00); // v_type = SmallObject
+    cyclic_obj.extend_from_slice(&0u16.to_le_bytes()); // v_ofs = 0 (< header_end!)
+    cyclic_obj.push(b'a');
+    assert!(decode_raw_jsonb_bytes(&cyclic_obj).is_err());
+
+    // M-5: Deeply nested raw JSONB array exceeding MAX_JSONB_DEPTH (128)
+    let mut deep_payload = vec![0x04, 0x01]; // literal true (type + value)
+    // Wrap 140 nested SmallArray containers (type byte stored in parent's value entry)
+    let mut inner_type = 0x04u8;
+    let mut inner_body = vec![0x01u8]; // literal true body
+    for _ in 0..140 {
+        let mut arr_body = Vec::new();
+        let total_sz = (7 + inner_body.len()) as u16;
+        arr_body.extend_from_slice(&1u16.to_le_bytes());
+        arr_body.extend_from_slice(&total_sz.to_le_bytes());
+        if inner_type == 0x04 {
+            // Put non-inlined string first, then wrap with SmallArray (type 0x02 is never inlined)
+            arr_body.clear();
+            let s_body = vec![0x01, b'x']; // varlen=1, "x"
+            let sz = (7 + s_body.len()) as u16;
+            arr_body.extend_from_slice(&1u16.to_le_bytes());
+            arr_body.extend_from_slice(&sz.to_le_bytes());
+            arr_body.push(0x0C); // string
+            arr_body.extend_from_slice(&7u16.to_le_bytes());
+            arr_body.extend_from_slice(&s_body);
+        } else {
+            arr_body.push(inner_type);
+            arr_body.extend_from_slice(&7u16.to_le_bytes());
+            arr_body.extend_from_slice(&inner_body);
+        }
+        inner_type = 0x02;
+        inner_body = arr_body;
+    }
+    deep_payload.clear();
+    deep_payload.push(inner_type);
+    deep_payload.extend_from_slice(&inner_body);
+
+    let err = decode_raw_jsonb_bytes(&deep_payload).unwrap_err();
+    assert!(err.to_string().contains("depth"), "err={}", err);
+
+    // Verify jsonb_to_serde_value_depth enforces the same MAX_JSONB_DEPTH guard
+    let err2 = crate::binlog::jsonb_decode::jsonb_to_serde_value_depth(
+        &jsonb::Value::Null,
+        crate::binlog::jsonb_decode::MAX_JSONB_DEPTH + 1,
+    )
+    .unwrap_err();
+    assert!(err2.to_string().contains("depth"), "err={}", err2);
+}
+
+#[test]
+fn fixed_offset_supports_z_gmt_hhmm_and_clamps_micros_and_raw_row_signed_and_year_zero() {
+    // M-9: Z, GMT, ±HHMM fixed offset support & micros clamping
+    assert_eq!(parse_fixed_offset("Z"), FixedOffset::east_opt(0));
+    assert_eq!(parse_fixed_offset("z"), FixedOffset::east_opt(0));
+    assert_eq!(parse_fixed_offset("GMT"), FixedOffset::east_opt(0));
+    assert_eq!(parse_fixed_offset("+0800"), FixedOffset::east_opt(8 * 3600));
+    assert_eq!(
+        parse_fixed_offset("-0530"),
+        FixedOffset::east_opt(-(5 * 3600 + 30 * 60))
+    );
+    assert_eq!(parse_fixed_offset("+2500"), None);
+    assert_eq!(parse_fixed_offset("SYSTEM"), None);
+
+    assert_eq!(
+        format_unix_timestamp_in_tz(1_700_000_000, 1_234_567, 3, "Z"),
+        "2023-11-14 22:13:20.999"
+    );
+    assert_eq!(
+        format_unix_timestamp_in_tz(1_700_000_000, 123_000, 3, "+0800"),
+        "2023-11-15 06:13:20.123"
+    );
+    assert_eq!(
+        format_unix_timestamp_in_tz(1_700_000_000, 0, 0, "SYSTEM"),
+        "2023-11-15 06:13:20"
+    );
+
+    // M-14: raw_row YEAR 0 -> Value::Int(0), non-zero -> 1900+y; integers -> signed Value::Int
+    let (yr0, n_yr0) = decode_raw_binlog_cell(ColumnType::MYSQL_TYPE_YEAR, &[], false, &[0]).unwrap();
+    assert_eq!(n_yr0, 1);
+    assert_eq!(
+        binlog_value_to_cell(&yr0, None, "UTC").unwrap(),
+        CellValue::Int(0)
+    );
+    let (yr2026, _) =
+        decode_raw_binlog_cell(ColumnType::MYSQL_TYPE_YEAR, &[], false, &[126]).unwrap();
+    let yr_col = ColumnSchema::from_raw_type("y", "year");
+    assert_eq!(
+        binlog_value_to_cell(&yr2026, Some(&yr_col), "UTC").unwrap(),
+        CellValue::Int(2026)
+    );
+
+    let (tiny_neg, _) =
+        decode_raw_binlog_cell(ColumnType::MYSQL_TYPE_TINY, &[], false, &[0xFF]).unwrap();
+    assert_eq!(
+        binlog_value_to_cell(&tiny_neg, None, "UTC").unwrap(),
+        CellValue::Int(-1)
+    );
+    let tiny_u_col = ColumnSchema::from_raw_type("t", "tinyint unsigned");
+    assert_eq!(
+        binlog_value_to_cell(&tiny_neg, Some(&tiny_u_col), "UTC").unwrap(),
+        CellValue::UInt(255)
+    );
+
+    let (short_neg, _) = decode_raw_binlog_cell(
+        ColumnType::MYSQL_TYPE_SHORT,
+        &[],
+        false,
+        &(-1234i16).to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        binlog_value_to_cell(&short_neg, None, "UTC").unwrap(),
+        CellValue::Int(-1234)
+    );
+
+    let (int24_neg, _) =
+        decode_raw_binlog_cell(ColumnType::MYSQL_TYPE_INT24, &[], false, &[0xFF, 0xFF, 0xFF])
+            .unwrap();
+    assert_eq!(
+        binlog_value_to_cell(&int24_neg, None, "UTC").unwrap(),
+        CellValue::Int(-1)
+    );
+    let med_u_col = ColumnSchema::from_raw_type("m", "mediumint unsigned");
+    assert_eq!(
+        binlog_value_to_cell(&int24_neg, Some(&med_u_col), "UTC").unwrap(),
+        CellValue::UInt(16_777_215)
+    );
+
+    let (long_neg, _) = decode_raw_binlog_cell(
+        ColumnType::MYSQL_TYPE_LONG,
+        &[],
+        false,
+        &(-42_000i32).to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        binlog_value_to_cell(&long_neg, None, "UTC").unwrap(),
+        CellValue::Int(-42_000)
+    );
+
+    let (ll_neg, _) = decode_raw_binlog_cell(
+        ColumnType::MYSQL_TYPE_LONGLONG,
+        &[],
+        false,
+        &(-1i64).to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        binlog_value_to_cell(&ll_neg, None, "UTC").unwrap(),
+        CellValue::Int(-1)
+    );
+    let big_u_col = ColumnSchema::from_raw_type("b", "bigint unsigned");
+    assert_eq!(
+        binlog_value_to_cell(&ll_neg, Some(&big_u_col), "UTC").unwrap(),
+        CellValue::UInt(u64::MAX)
+    );
 }

@@ -1,6 +1,7 @@
 use crate::api::middleware::{extract_client_ip, require_project_perm, require_resource_perm};
-use crate::db::{iso_after_secs, now_iso, DbRow};
-use crate::domain::cron_sched::compute_next_run_at;
+use crate::crypto::{mask_json_secrets, merge_masked_json_secrets};
+use crate::db::{iso_after_secs, now_iso, DbDialect, DbRow};
+use crate::domain::cron_sched::{compute_next_run_at, shanghai_today_biz_date};
 use crate::domain::rbac::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::services::audit::record_audit;
@@ -79,8 +80,8 @@ pub fn serialize_task(r: &DbRow) -> Value {
         "lock_username": r.get_opt_str("lock_username").ok().flatten(),
         "lock_expires_at": r.get_opt_str("lock_expires_at").ok().flatten(),
         "owner_ids": r.get_json("owner_ids_json"),
-        "config": r.get_json("config_json"),
-        "schedule": r.get_json("schedule_json"),
+        "config": mask_json_secrets(&r.get_json("config_json")),
+        "schedule": mask_json_secrets(&r.get_json("schedule_json")),
         "alert_rule_ids": r.get_json("alert_rule_ids_json"),
         "fencing_token": r.get_i64("fencing_token").unwrap_or(0),
         "assigned_node_id": r.get_opt_i64("assigned_node_id").ok().flatten(),
@@ -231,20 +232,33 @@ async fn enrich_task_json(
     }
     obj["auto_restarting"] = json!(auto_restarting);
 
+    let cast_type = match db.dialect() {
+        DbDialect::MySql => "SIGNED",
+        DbDialect::Sqlite | DbDialect::Postgres => "BIGINT",
+    };
     let agg_row = if let Some(ref ra) = reset_at {
-        db.fetch_optional(
-            "SELECT COUNT(*) AS run_count, COALESCE(SUM(rows_read), 0) AS sum_read, COALESCE(SUM(rows_written), 0) AS sum_written, COALESCE(SUM(bytes_written), 0) AS sum_bytes, COALESCE(SUM(dirty_rows), 0) AS sum_dirty \
+        let sql = format!(
+            "SELECT COUNT(*) AS run_count, \
+             CAST(COALESCE(SUM(rows_read), 0) AS {t}) AS sum_read, \
+             CAST(COALESCE(SUM(rows_written), 0) AS {t}) AS sum_written, \
+             CAST(COALESCE(SUM(bytes_written), 0) AS {t}) AS sum_bytes, \
+             CAST(COALESCE(SUM(dirty_rows), 0) AS {t}) AS sum_dirty \
              FROM sync_runs WHERE task_id = ? AND created_at >= ?",
-            vec![tid.into(), ra.clone().into()],
-        )
-        .await?
+            t = cast_type
+        );
+        db.fetch_optional(&sql, vec![tid.into(), ra.clone().into()])
+            .await?
     } else {
-        db.fetch_optional(
-            "SELECT COUNT(*) AS run_count, COALESCE(SUM(rows_read), 0) AS sum_read, COALESCE(SUM(rows_written), 0) AS sum_written, COALESCE(SUM(bytes_written), 0) AS sum_bytes, COALESCE(SUM(dirty_rows), 0) AS sum_dirty \
+        let sql = format!(
+            "SELECT COUNT(*) AS run_count, \
+             CAST(COALESCE(SUM(rows_read), 0) AS {t}) AS sum_read, \
+             CAST(COALESCE(SUM(rows_written), 0) AS {t}) AS sum_written, \
+             CAST(COALESCE(SUM(bytes_written), 0) AS {t}) AS sum_bytes, \
+             CAST(COALESCE(SUM(dirty_rows), 0) AS {t}) AS sum_dirty \
              FROM sync_runs WHERE task_id = ?",
-            vec![tid.into()],
-        )
-        .await?
+            t = cast_type
+        );
+        db.fetch_optional(&sql, vec![tid.into()]).await?
     };
 
     let (run_count, sum_read, sum_written, sum_bytes, sum_dirty) = if let Some(a) = agg_row {
@@ -365,19 +379,101 @@ struct TaskCreateIn {
     owner_ids: Option<Vec<i64>>,
 }
 
+/// Inspects parsed JSON parameters to detect conflicting Doris 2PC (`exactly_once`) + active `group_commit`.
+pub(crate) fn has_doris_2pc_group_commit_conflict(config: &Value) -> bool {
+    let is_exactly_once = config
+        .get("source")
+        .and_then(|s| s.get("consistency"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("exactly_once"));
+    if !is_exactly_once {
+        return false;
+    }
+    let check_map = |m: &serde_json::Map<String, Value>| -> bool {
+        for (k, v) in m {
+            let kl = k.trim().to_ascii_lowercase();
+            let is_gc_key = kl == "group_commit" || kl.ends_with(".group_commit");
+            if is_gc_key {
+                let active = match v {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("off_mode")
+                            && !t.eq_ignore_ascii_case("false")
+                            && !t.eq_ignore_ascii_case("off")
+                    }
+                    Value::Bool(b) => *b,
+                    _ => false,
+                };
+                if active {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    for (sec, field) in [
+        ("target", "advanced_params"),
+        ("target", "stream_load_props"),
+        ("source", "advanced_params"),
+        ("runtime", "advanced_params"),
+    ] {
+        if let Some(map) = config
+            .get(sec)
+            .and_then(|s| s.get(field))
+            .and_then(|v| v.as_object())
+        {
+            if check_map(map) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn validate_task_config(sync_mode: &str, config: &Value) -> ApiResult<()> {
     if sync_mode != "realtime" && sync_mode != "offline" {
         return Err(ApiError::bad_request("sync_mode 必须是 realtime 或 offline"));
     }
     // Enforce Doris exactly_once + group_commit mutual exclusion
-    let cfg_str = serde_json::to_string(config).unwrap_or_default();
-    if sync_mode == "realtime"
-        && cfg_str.contains("\"exactly_once\"")
-        && cfg_str.contains("group_commit")
-    {
+    if sync_mode == "realtime" && has_doris_2pc_group_commit_conflict(config) {
         return Err(ApiError::unprocessable(
             "Doris 2PC (exactly_once) 与 group_commit 不可同时启用",
         ));
+    }
+    Ok(())
+}
+
+async fn validate_extra_source_data_sources(
+    db: &crate::db::MetaDb,
+    user: &AuthUser,
+    pid: i64,
+    config: &Value,
+) -> ApiResult<()> {
+    let Some(extra_arr) = config
+        .get("source")
+        .and_then(|s| s.get("extra_data_source_ids"))
+        .and_then(|v| v.as_array())
+    else {
+        return Ok(());
+    };
+    for item in extra_arr {
+        let extra_id = item
+            .as_i64()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| ApiError::bad_request("extra_data_source_ids 包含无效的数据源 ID"))?;
+        let ds_row = db
+            .fetch_optional(
+                "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+                vec![extra_id.into(), pid.into()],
+            )
+            .await?
+            .ok_or_else(|| {
+                ApiError::bad_request(format!("附加源数据源 #{} 不存在或不属于当前项目", extra_id))
+            })?;
+        enforce_ds_allowed_role(&ds_row, true)?;
+        require_resource_perm(db, user, pid, "datasource", extra_id, "read", "datasource:read")
+            .await?;
     }
     Ok(())
 }
@@ -433,6 +529,27 @@ async fn create_task(
         .ok_or_else(|| ApiError::bad_request("目标数据源不存在或不属于当前项目"))?;
     enforce_ds_allowed_role(&src, true)?;
     enforce_ds_allowed_role(&tgt, false)?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.source_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.target_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    validate_extra_source_data_sources(&state.db, &user, pid, &body.config).await?;
 
     let src_eng = src.get_str("engine_type")?;
     let tgt_eng = tgt.get_str("engine_type")?;
@@ -594,14 +711,40 @@ async fn update_task(
         .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
     enforce_ds_allowed_role(&src_row, true)?;
     enforce_ds_allowed_role(&tgt_row, false)?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        new_src_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        new_tgt_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let src_eng = src_row.get_str("engine_type")?;
     let tgt_eng = tgt_row.get_str("engine_type")?;
 
-    let new_cfg_val = body.config.unwrap_or_else(|| existing.get_json("config_json"));
+    let prev_cfg_val = existing.get_json("config_json");
+    let new_cfg_val = match body.config {
+        Some(inc) => merge_masked_json_secrets(&inc, &prev_cfg_val),
+        None => prev_cfg_val,
+    };
     validate_task_config(&sync_mode, &new_cfg_val)?;
+    validate_extra_source_data_sources(&state.db, &user, pid, &new_cfg_val).await?;
     let cfg_json = serde_json::to_string(&new_cfg_val)?;
+    let prev_sched_val = existing.get_json("schedule_json");
     let sched_json = match body.schedule {
-        Some(v) => Some(serde_json::to_string(&v)?),
+        Some(inc) => Some(serde_json::to_string(&merge_masked_json_secrets(&inc, &prev_sched_val))?),
         None => existing.get_opt_str("schedule_json")?,
     };
     let owners_json = match body.owner_ids {
@@ -613,13 +756,14 @@ async fn update_task(
         None => existing.get_str("alert_rule_ids_json")?,
     };
 
-    let next_ver = existing.get_i64("current_version")? + 1;
+    let cur_ver = existing.get_i64("current_version")?;
+    let next_ver = cur_ver + 1;
     let now = now_iso();
-    state
+    let updated = state
         .db
         .execute(
             "UPDATE sync_tasks SET name = ?, description = ?, task_type = ?, config_mode = ?, source_engine = ?, target_engine = ?, source_ds_id = ?, target_ds_id = ?, resource_group_id = ?, current_version = ?, owner_ids_json = ?, config_json = ?, schedule_json = ?, alert_rule_ids_json = ?, updated_at = ? \
-             WHERE id = ?",
+             WHERE id = ? AND current_version = ?",
             vec![
                 body.name.unwrap_or(existing.get_str("name")?).trim().into(),
                 body.description.or(existing.get_opt_str("description")?).into(),
@@ -637,9 +781,13 @@ async fn update_task(
                 alerts_json.into(),
                 now.clone().into(),
                 id.into(),
+                cur_ver.into(),
             ],
         )
         .await?;
+    if updated != 1 {
+        return Err(ApiError::conflict("任务版本已被并发修改，请刷新后重试"));
+    }
 
     state
         .db
@@ -692,13 +840,25 @@ async fn delete_task(
     let existing = state
         .db
         .fetch_optional(
-            "SELECT name, status FROM sync_tasks WHERE id = ? AND project_id = ?",
+            "SELECT * FROM sync_tasks WHERE id = ? AND project_id = ?",
             vec![id.into(), pid.into()],
         )
         .await?
         .ok_or_else(|| ApiError::not_found("任务不存在"))?;
-    if is_active_realtime_status(&existing.get_str("status")?) {
-        return Err(ApiError::conflict("任务正在运行中，请先停止后再删除"));
+    ensure_not_locked_by_other(&existing, user.id)?;
+    let status = existing.get_str("status")?;
+    if is_active_realtime_status(&status) || matches!(status.as_str(), "pausing" | "recovering") {
+        return Err(ApiError::conflict("任务正在运行、暂停或恢复中，请先彻底停止后再删除"));
+    }
+    let active_runs = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM sync_runs WHERE task_id = ? AND status IN ('pending', 'starting', 'running', 'running_snapshot', 'running_incremental', 'retry_waiting')",
+            vec![id.into()],
+        )
+        .await?;
+    if active_runs > 0 {
+        return Err(ApiError::conflict("任务仍有活跃的运行实例，请先停止后再删除"));
     }
     state
         .db
@@ -724,6 +884,7 @@ async fn copy_task(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     require_project_perm(&state.db, &user, pid, "task:write").await?;
     let src = state
         .db
@@ -736,6 +897,10 @@ async fn copy_task(
 
     let new_uid = format!("rcdc-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let new_name = format!("{}_copy", src.get_str("name")?);
+    let src_ds_id = src.get_i64("source_ds_id")?;
+    let tgt_ds_id = src.get_i64("target_ds_id")?;
+    let cfg_json = src.get_str("config_json")?;
+    let sched_json = src.get_opt_str("schedule_json")?;
     let now = now_iso();
     let new_id = state
         .db
@@ -753,16 +918,34 @@ async fn copy_task(
                 src.get_str("config_mode")?.into(),
                 src.get_str("source_engine")?.into(),
                 src.get_str("target_engine")?.into(),
-                src.get_i64("source_ds_id")?.into(),
-                src.get_i64("target_ds_id")?.into(),
+                src_ds_id.into(),
+                tgt_ds_id.into(),
                 src.get_opt_i64("resource_group_id")?.into(),
                 serde_json::to_string(&vec![user.id])?.into(),
-                src.get_str("config_json")?.into(),
-                src.get_opt_str("schedule_json")?.into(),
+                cfg_json.clone().into(),
+                sched_json.clone().into(),
                 src.get_str("alert_rule_ids_json")?.into(),
                 Some(user.id).into(),
                 Some(user.display_name.clone()).into(),
                 now.clone().into(),
+                now.clone().into(),
+            ],
+        )
+        .await?;
+    state
+        .db
+        .execute(
+            "INSERT INTO sync_task_versions (task_id, version, source_ds_id, target_ds_id, config_json, schedule_json, commit_message, is_submitted, created_by, created_by_name, created_at) \
+             VALUES (?, 1, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            vec![
+                new_id.into(),
+                Some(src_ds_id).into(),
+                Some(tgt_ds_id).into(),
+                cfg_json.into(),
+                sched_json.into(),
+                format!("复制自任务 #{}", id).into(),
+                Some(user.id).into(),
+                Some(user.display_name.clone()).into(),
                 now.into(),
             ],
         )
@@ -782,7 +965,7 @@ async fn submit_task(
     headers: HeaderMap,
     Json(body): Json<Option<SubmitIn>>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:write").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "write", "task:write").await?;
     let row = state
         .db
         .fetch_optional(
@@ -870,7 +1053,7 @@ async fn lock_task(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:write").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "write", "task:write").await?;
     let row = state
         .db
         .fetch_optional(
@@ -902,7 +1085,7 @@ async fn unlock_task(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:write").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "write", "task:write").await?;
     let row = state
         .db
         .fetch_optional(
@@ -929,7 +1112,15 @@ async fn list_versions(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
+    state
+        .db
+        .fetch_optional(
+            "SELECT id FROM sync_tasks WHERE id = ? AND project_id = ?",
+            vec![id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("任务不存在"))?;
     let rows = state
         .db
         .fetch_all(
@@ -945,8 +1136,8 @@ async fn list_versions(
                 "version": r.get_i64("version").unwrap_or(1),
                 "source_ds_id": r.get_opt_i64("source_ds_id").ok().flatten(),
                 "target_ds_id": r.get_opt_i64("target_ds_id").ok().flatten(),
-                "config": r.get_json("config_json"),
-                "schedule": r.get_json("schedule_json"),
+                "config": mask_json_secrets(&r.get_json("config_json")),
+                "schedule": mask_json_secrets(&r.get_json("schedule_json")),
                 "commit_message": r.get_opt_str("commit_message").ok().flatten(),
                 "is_submitted": r.get_bool("is_submitted").unwrap_or(false),
                 "created_by_name": r.get_opt_str("created_by_name").ok().flatten(),
@@ -996,7 +1187,15 @@ async fn diff_versions(
     Path((pid, id)): Path<(i64, i64)>,
     Query(q): Query<VersionDiffQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
+    state
+        .db
+        .fetch_optional(
+            "SELECT id FROM sync_tasks WHERE id = ? AND project_id = ?",
+            vec![id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("任务不存在"))?;
     let v_from = state
         .db
         .fetch_optional(
@@ -1013,8 +1212,14 @@ async fn diff_versions(
         )
         .await?
         .ok_or_else(|| ApiError::not_found(format!("版本 v{} 不存在", q.to)))?;
-    let left = json!({ "config": v_from.get_json("config_json"), "schedule": v_from.get_json("schedule_json") });
-    let right = json!({ "config": v_to.get_json("config_json"), "schedule": v_to.get_json("schedule_json") });
+    let left = json!({
+        "config": mask_json_secrets(&v_from.get_json("config_json")),
+        "schedule": mask_json_secrets(&v_from.get_json("schedule_json")),
+    });
+    let right = json!({
+        "config": mask_json_secrets(&v_to.get_json("config_json")),
+        "schedule": mask_json_secrets(&v_to.get_json("schedule_json")),
+    });
     let mut diffs = Vec::new();
     collect_json_diffs("", &left, &right, &mut diffs);
     Ok(Json(json!({
@@ -1033,7 +1238,7 @@ async fn rollback_version(
     Path((pid, id, ver)): Path<(i64, i64, i64)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:write").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "write", "task:write").await?;
     let task = state
         .db
         .fetch_optional(
@@ -1043,6 +1248,11 @@ async fn rollback_version(
         .await?
         .ok_or_else(|| ApiError::not_found("任务不存在"))?;
     ensure_not_locked_by_other(&task, user.id)?;
+    let sync_mode = task.get_str("sync_mode")?;
+    let status = task.get_str("status")?;
+    if sync_mode == "realtime" && (is_active_realtime_status(&status) || status == "pausing") {
+        return Err(ApiError::conflict("实时任务正在运行中，请先暂停或停止后再回滚版本"));
+    }
 
     let target_v = state
         .db
@@ -1053,24 +1263,83 @@ async fn rollback_version(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("版本 v{} 不存在", ver)))?;
 
-    let next_ver = task.get_i64("current_version")? + 1;
+    let restored_src_id = target_v
+        .get_opt_i64("source_ds_id")?
+        .unwrap_or(task.get_i64("source_ds_id")?);
+    let restored_tgt_id = target_v
+        .get_opt_i64("target_ds_id")?
+        .unwrap_or(task.get_i64("target_ds_id")?);
+    let src_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![restored_src_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("历史版本引用的源数据源已不存在"))?;
+    let tgt_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![restored_tgt_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("历史版本引用的目标数据源已不存在"))?;
+    enforce_ds_allowed_role(&src_row, true)?;
+    enforce_ds_allowed_role(&tgt_row, false)?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        restored_src_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        restored_tgt_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+
     let cfg_json = target_v.get_str("config_json")?;
+    let cfg_val: Value = serde_json::from_str(&cfg_json).unwrap_or(json!({}));
+    validate_task_config(&sync_mode, &cfg_val)?;
+    validate_extra_source_data_sources(&state.db, &user, pid, &cfg_val).await?;
     let sched_json = target_v.get_opt_str("schedule_json")?;
+    let src_eng = src_row.get_str("engine_type")?;
+    let tgt_eng = tgt_row.get_str("engine_type")?;
+    let cur_ver = task.get_i64("current_version")?;
+    let next_ver = cur_ver + 1;
     let now = now_iso();
 
-    state
+    let updated = state
         .db
         .execute(
-            "UPDATE sync_tasks SET current_version = ?, config_json = ?, schedule_json = ?, updated_at = ? WHERE id = ?",
+            "UPDATE sync_tasks SET source_ds_id = ?, target_ds_id = ?, source_engine = ?, target_engine = ?, current_version = ?, config_json = ?, schedule_json = ?, updated_at = ? WHERE id = ? AND current_version = ?",
             vec![
+                restored_src_id.into(),
+                restored_tgt_id.into(),
+                src_eng.into(),
+                tgt_eng.into(),
                 next_ver.into(),
                 cfg_json.clone().into(),
                 sched_json.clone().into(),
                 now.clone().into(),
                 id.into(),
+                cur_ver.into(),
             ],
         )
         .await?;
+    if updated != 1 {
+        return Err(ApiError::conflict("任务版本已被并发修改，请刷新后重试"));
+    }
     state
         .db
         .execute(
@@ -1079,8 +1348,8 @@ async fn rollback_version(
             vec![
                 id.into(),
                 next_ver.into(),
-                target_v.get_opt_i64("source_ds_id")?.into(),
-                target_v.get_opt_i64("target_ds_id")?.into(),
+                Some(restored_src_id).into(),
+                Some(restored_tgt_id).into(),
                 cfg_json.into(),
                 sched_json.into(),
                 format!("从 v{} 回滚生成 v{}", ver, next_ver).into(),
@@ -1155,6 +1424,26 @@ async fn batch_create_offline(
         .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
     enforce_ds_allowed_role(&src_row, true)?;
     enforce_ds_allowed_role(&tgt_row, false)?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.source_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        body.target_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let src_eng = src_row.get_str("engine_type")?;
     let tgt_eng = tgt_row.get_str("engine_type")?;
 
@@ -1189,6 +1478,7 @@ async fn batch_create_offline(
             "field_mappings": [],
             "channel": { "concurrency": 2, "dirty_threshold": 0, "rate_limit": -1 }
         });
+        let cfg_str = serde_json::to_string(&cfg)?;
         match state
             .db
             .insert_returning_id(
@@ -1205,7 +1495,7 @@ async fn batch_create_offline(
                     body.target_ds_id.into(),
                     body.resource_group_id.into(),
                     serde_json::to_string(&vec![user.id])?.into(),
-                    serde_json::to_string(&cfg)?.into(),
+                    cfg_str.clone().into(),
                     sched_str.clone().into(),
                     Some(user.id).into(),
                     Some(user.display_name.clone()).into(),
@@ -1216,6 +1506,23 @@ async fn batch_create_offline(
             .await
         {
             Ok(tid) => {
+                let _ = state
+                    .db
+                    .execute(
+                        "INSERT INTO sync_task_versions (task_id, version, source_ds_id, target_ds_id, config_json, schedule_json, commit_message, is_submitted, created_by, created_by_name, created_at) \
+                         VALUES (?, 1, ?, ?, ?, ?, '批量离线任务初始创建', 0, ?, ?, ?)",
+                        vec![
+                            tid.into(),
+                            Some(body.source_ds_id).into(),
+                            Some(body.target_ds_id).into(),
+                            cfg_str.into(),
+                            sched_str.clone().into(),
+                            Some(user.id).into(),
+                            Some(user.display_name.clone()).into(),
+                            now.clone().into(),
+                        ],
+                    )
+                    .await;
                 success_count += 1;
                 details.push(json!({
                     "task_id": tid,
@@ -1304,7 +1611,7 @@ async fn export_task(
     user: AuthUser,
     Path((pid, id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let row = state
         .db
         .fetch_optional(
@@ -1322,8 +1629,8 @@ async fn export_task(
         "task_type": row.get_str("task_type")?,
         "source_engine": row.get_str("source_engine")?,
         "target_engine": row.get_str("target_engine")?,
-        "config": row.get_json("config_json"),
-        "schedule": row.get_json("schedule_json"),
+        "config": mask_json_secrets(&row.get_json("config_json")),
+        "schedule": mask_json_secrets(&row.get_json("schedule_json")),
     })))
 }
 
@@ -1341,6 +1648,7 @@ async fn promote_offline_to_realtime(
     headers: HeaderMap,
     body: Option<Json<PromoteRealtimeIn>>,
 ) -> ApiResult<Json<Value>> {
+    require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     require_project_perm(&state.db, &user, pid, "task:write").await?;
     let existing = state
         .db
@@ -1575,7 +1883,7 @@ async fn preview_transform(
     let biz = body
         .biz_date
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+        .unwrap_or_else(shanghai_today_biz_date);
     let mapped = if body.field_mappings.is_empty() {
         input_row
     } else {
@@ -1613,7 +1921,7 @@ async fn preview_transform(
     }
 
     let mut out_obj = serde_json::Map::new();
-    for (c, v) in mapped.columns.into_iter().zip(mapped.values.into_iter()) {
+    for (c, v) in mapped.columns.into_iter().zip(mapped.values) {
         out_obj.insert(c, cell_to_json(v));
     }
 

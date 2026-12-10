@@ -714,3 +714,318 @@ async fn es_bulk_idempotent_delete_404_and_shared_pit_scroll_fallback_and_tie_so
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[1]["search_after"], serde_json::json!([1000, "a", 42]));
 }
+
+#[tokio::test]
+async fn es_e1_e2_e3_e6_e7_mock_server_regression_checks() {
+    use crate::client::{PitGuard, ScrollGuard};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root_calls = Arc::new(AtomicUsize::new(0));
+    let bulk_transport_attempt = Arc::new(AtomicUsize::new(0));
+    let bulk_update_attempt = Arc::new(AtomicUsize::new(0));
+    let closed_pits = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let closed_scrolls = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let mapping_calls = Arc::new(AtomicUsize::new(0));
+    let stream_queries = Arc::new(tokio::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let fail_root = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let root_c = root_calls.clone();
+    let bt_c = bulk_transport_attempt.clone();
+    let bu_c = bulk_update_attempt.clone();
+    let cp_c = closed_pits.clone();
+    let cs_c = closed_scrolls.clone();
+    let mc_c = mapping_calls.clone();
+    let sq_c = stream_queries.clone();
+    let fr_c = fail_root.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 65_536];
+            let n = match sock.read(&mut buf).await {
+                Ok(n) if n > 0 => n,
+                _ => continue,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or_default();
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+            // E-6 transport drop simulation on first call for "drop_me"
+            if method == "POST"
+                && path.starts_with("/_bulk")
+                && req_body.contains("drop_me")
+                && bt_c.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                drop(sock); // abrupt EOF before response
+                continue;
+            }
+
+            let (status, body) = if method == "GET" && path == "/" {
+                root_c.fetch_add(1, Ordering::Relaxed);
+                if fr_c.load(Ordering::Relaxed) {
+                    ("503 Service Unavailable", r#"{"error":"cluster_unavailable"}"#.to_string())
+                } else {
+                    ("200 OK", r#"{"version":{"number":"8.12.0"}}"#.to_string())
+                }
+            } else if method == "POST" && path == "/partial_idx/_count" {
+                (
+                    "200 OK",
+                    r#"{"count":5,"_shards":{"total":2,"successful":1,"skipped":0,"failed":1}}"#
+                        .to_string(),
+                )
+            } else if method == "POST" && path == "/_search" && req_body.contains("shared-pit-no-root") {
+                (
+                    "200 OK",
+                    r#"{"pit_id":"shared-pit-no-root","timed_out":false,"_shards":{"total":1,"successful":1,"failed":0},"hits":{"hits":[{"_id":"1","_source":{"v":1},"sort":[1]}]}}"#
+                        .to_string(),
+                )
+            } else if method == "POST" && path == "/_search" && req_body.contains("timed-out-pit") {
+                (
+                    "200 OK",
+                    r#"{"pit_id":"timed-out-pit","timed_out":true,"_shards":{"total":1,"successful":1,"failed":0},"hits":{"hits":[]}}"#
+                        .to_string(),
+                )
+            } else if method == "DELETE" && path == "/_pit" {
+                cp_c.lock().await.push(req_body.to_string());
+                ("200 OK", r#"{"succeeded":true}"#.to_string())
+            } else if method == "DELETE" && path == "/_search/scroll" {
+                cs_c.lock().await.push(req_body.to_string());
+                ("200 OK", r#"{"succeeded":true}"#.to_string())
+            } else if method == "POST" && path.starts_with("/_bulk") && req_body.contains("drop_me") {
+                (
+                    "200 OK",
+                    r#"{"errors":false,"items":[{"index":{"_id":"drop_me","status":201}}]}"#
+                        .to_string(),
+                )
+            } else if method == "POST" && path.starts_with("/_bulk") && req_body.contains("conflict_409") {
+                let n = bu_c.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    (
+                        "200 OK",
+                        r#"{"errors":true,"items":[{"update":{"_id":"conflict_409","status":409,"error":{"type":"version_conflict_engine_exception"}}}]}"#
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"errors":false,"items":[{"update":{"_id":"conflict_409","status":200}}]}"#
+                            .to_string(),
+                    )
+                }
+            } else if method == "POST" && path.starts_with("/_bulk") && req_body.contains("missing_status") {
+                (
+                    "200 OK",
+                    r#"{"errors":false,"items":[{"index":{"_id":"missing_status"}}]}"#.to_string(),
+                )
+            } else if method == "GET" && path == "/late_idx/_mapping" {
+                let m = mc_c.fetch_add(1, Ordering::Relaxed);
+                if m == 0 {
+                    // Startup: empty mapping (seq_id unmapped!)
+                    ("200 OK", r#"{"late_idx":{"mappings":{"properties":{}}}}"#.to_string())
+                } else {
+                    // Round 1 start: seq_id now mapped as long!
+                    (
+                        "200 OK",
+                        r#"{"late_idx":{"mappings":{"properties":{"seq_id":{"type":"long"}}}}}"#
+                            .to_string(),
+                    )
+                }
+            } else if method == "POST" && path.starts_with("/late_idx/_pit") {
+                ("200 OK", r#"{"id":"late-pit"}"#.to_string())
+            } else if method == "POST" && path == "/_search" && req_body.contains("late-pit") {
+                if let Ok(v) = serde_json::from_str::<JsonValue>(req_body) {
+                    sq_c.lock().await.push(v);
+                }
+                ("200 OK", r#"{"pit_id":"late-pit","hits":{"hits":[]}}"#.to_string())
+            } else {
+                ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut extra = BTreeMap::new();
+    extra.insert("bulk_max_retries".into(), serde_json::json!(2));
+    extra.insert("bulk_retry_base_ms".into(), serde_json::json!(1));
+    extra.insert("partial_update".into(), serde_json::json!(true));
+    extra.insert("watermark_field".into(), serde_json::json!("seq_id"));
+    extra.insert("refresh_delay_secs".into(), serde_json::json!(5));
+    extra.insert("poll_interval_secs".into(), serde_json::json!(1));
+    let ds = DataSourceSpec {
+        id: 14,
+        name: "es_regressions".into(),
+        engine_type: EngineType::Elasticsearch,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port,
+        http_port: Some(port),
+        username: String::new(),
+        password: String::new(),
+        database: String::new(),
+        verify_ssl: false,
+        extra_config: extra,
+    };
+    let conn = ElasticsearchConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+
+    // E-1: _count with _shards.failed > 0 returns Err
+    let partial_res = ResourceId::new("_default", "partial_idx");
+    assert!(conn.count_rows(&partial_res, None).await.is_err());
+
+    // E-1 + E-3: read_split with timed_out=true PIT fails; read_split with shared_pit_id skips GET /
+    let shared_split = rustcdc_connector_api::SplitPlan {
+        split_id: 0,
+        description: "shared".into(),
+        spec: serde_json::json!({
+            "slice_id": 0,
+            "slice_max": 2,
+            "filter": null,
+            "shared_pit_id": "shared-pit-no-root"
+        }),
+        estimated_rows: Some(1),
+    };
+    let mut noop: BatchCallback<'_> = Box::new(|_| Box::pin(async { Ok(()) }));
+    let n = conn
+        .read_split(&partial_res, &[], &shared_split, 10, &mut noop)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        root_calls.load(Ordering::Relaxed),
+        0,
+        "E-3: read_split with shared_pit_id must NOT re-call detect_version()"
+    );
+
+    let timed_out_split = rustcdc_connector_api::SplitPlan {
+        split_id: 1,
+        description: "timed_out".into(),
+        spec: serde_json::json!({
+            "slice_id": 0,
+            "slice_max": 1,
+            "filter": null,
+            "shared_pit_id": "timed-out-pit"
+        }),
+        estimated_rows: Some(1),
+    };
+    assert!(conn
+        .read_split(&partial_res, &[], &timed_out_split, 10, &mut noop)
+        .await
+        .is_err());
+
+    // E-3: when shared_pit_id is None, detect_version() error propagates (no silent 7.10 downgrade)
+    fail_root.store(true, Ordering::Relaxed);
+    let no_pit_split = rustcdc_connector_api::SplitPlan {
+        split_id: 2,
+        description: "no_pit".into(),
+        spec: serde_json::json!({
+            "slice_id": 0,
+            "slice_max": 1,
+            "filter": null,
+            "shared_pit_id": null
+        }),
+        estimated_rows: Some(1),
+    };
+    assert!(conn
+        .read_split(&partial_res, &[], &no_pit_split, 10, &mut noop)
+        .await
+        .is_err());
+    fail_root.store(false, Ordering::Relaxed);
+
+    // E-6: _bulk retries transient transport drop (with doc_id), retries 409 on update, and rejects missing status
+    let bulk_res = ResourceId::new("_default", "idx");
+    let drop_ev = vec![(
+        DmlOp::Insert,
+        RowRecord {
+            columns: vec!["_id".into(), "k".into()],
+            values: vec![CellValue::String("drop_me".into()), CellValue::Int(1)],
+        },
+    )];
+    let out_drop = conn
+        .write_batch(&bulk_res, &drop_ev, WriteMode::Upsert, None, false)
+        .await
+        .unwrap();
+    assert_eq!(out_drop.written_rows, 1);
+    assert_eq!(bulk_transport_attempt.load(Ordering::Relaxed), 2);
+
+    let upd_409 = vec![(
+        DmlOp::Update,
+        RowRecord {
+            columns: vec!["_id".into(), "k".into()],
+            values: vec![CellValue::String("conflict_409".into()), CellValue::Int(2)],
+        },
+    )];
+    let out_409 = conn
+        .write_batch(&bulk_res, &upd_409, WriteMode::Upsert, None, false)
+        .await
+        .unwrap();
+    assert_eq!(out_409.written_rows, 1);
+    assert_eq!(bulk_update_attempt.load(Ordering::Relaxed), 2);
+
+    let bad_status_ev = vec![(
+        DmlOp::Insert,
+        RowRecord {
+            columns: vec!["_id".into()],
+            values: vec![CellValue::String("missing_status".into())],
+        },
+    )];
+    assert!(conn
+        .write_batch(&bulk_res, &bad_status_ev, WriteMode::Upsert, None, false)
+        .await
+        .is_err());
+
+    // E-7: Dropping armed PitGuard / ScrollGuard spawns best-effort async cleanup
+    {
+        let _pg = PitGuard::new(conn.clone(), Some("drop-pit-77".into()));
+        let _sg = ScrollGuard::new(conn.clone(), Some("drop-scroll-88".into()));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(closed_pits.lock().await.iter().any(|b| b.contains("drop-pit-77")));
+    assert!(closed_scrolls.lock().await.iter().any(|b| b.contains("drop-scroll-88")));
+
+    // E-2: run_stream re-runs introspect_schema BEFORE building base_query when unconfirmed
+    let late_res = ResourceId::new("_default", "late_idx");
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let stx = stop_tx.clone();
+    let mut stream_cb: StreamCallback<'_> = Box::new(move |msg| {
+        let stx = stx.clone();
+        Box::pin(async move {
+            if matches!(msg, StreamMessage::Heartbeat { .. }) {
+                let _ = stx.send(true);
+            }
+            Ok(())
+        })
+    });
+    conn.run_stream(
+        &[late_res],
+        Some(serde_json::json!({ "late_idx": { "last_wm": 10, "last_sort": [10] } })),
+        &mut stream_cb,
+        stop_rx,
+    )
+    .await
+    .unwrap();
+    assert!(mapping_calls.load(Ordering::Relaxed) >= 2);
+    let sqs = stream_queries.lock().await;
+    assert_eq!(sqs.len(), 1);
+    let range_seq = &sqs[0]["query"]["bool"]["filter"][1]["range"]["seq_id"];
+    assert_eq!(range_seq["gte"], serde_json::json!(10));
+    assert!(
+        range_seq.get("format").is_none(),
+        "E-2: seq_id long field must NOT get format: epoch_millis"
+    );
+    assert!(
+        range_seq.get("lte").is_none(),
+        "E-2: seq_id long field must NOT get refresh_delay date lte"
+    );
+}

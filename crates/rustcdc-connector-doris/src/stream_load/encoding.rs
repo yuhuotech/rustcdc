@@ -408,6 +408,7 @@ fn is_json_null(val: &CellValue) -> bool {
 ///   into SQL `NULL` (diverging from source MySQL/WeData on both `STRING` and native `JSON` cols).
 /// - Bare `true`/`false` is coerced by Doris Stream Load into `'1'`/`'0'` (int).
 /// - Bare `"hello"` strips quotes on `STRING` cols and fails JSON parsing (`NULL`) on `JSON` cols.
+///
 /// `Object`, `Array`, and `Number` preserve identical semantics in compact raw JSON across Doris
 /// `STRING`, `JSON`, and `VARIANT` columns while avoiding double-escaping large documents.
 #[cfg(test)]
@@ -569,7 +570,27 @@ pub(crate) fn unescape_doris_delimiter(raw: &str) -> Vec<u8> {
     out
 }
 
-fn write_csv_sanitized_bytes<W: Write>(
+/// Formats a Doris CSV delimiter string safely for HTTP headers (`column_separator` / `line_delimiter`)
+/// without trimming whitespace delimiters (`"\t"`, `" "`, `"\n"`), hex-escaping raw control bytes
+/// (`\t` -> `\x09`, `\n` -> `\x0a`, `\r` -> `\x0d`, etc.) while keeping existing escape sequences intact.
+pub(crate) fn format_doris_delimiter_header(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7F {
+            out.push_str(&format!("\\x{:02x}", code));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Writes a non-NULL CSV field using Doris Stream Load `enclose = '"'` and `escape = '\\'` rules.
+/// Fields containing quotes, backslashes (including literal `\N`), CR/LF, or the active column/row
+/// delimiters are enclosed in `"..."` with `\` and `"` backslash-escaped, preserving data losslessly
+/// while keeping SQL NULLs (`CellValue::Null`) as unquoted `\N`.
+fn write_csv_field_bytes<W: Write>(
     writer: &mut W,
     data: &[u8],
     col_sep: &[u8],
@@ -578,28 +599,23 @@ fn write_csv_sanitized_bytes<W: Write>(
     if data.is_empty() {
         return Ok(());
     }
-    // Fast path when neither separator occurs in the payload
-    let has_col = !col_sep.is_empty()
-        && data.windows(col_sep.len()).any(|w| w == col_sep);
-    let has_row = !row_delim.is_empty()
-        && data.windows(row_delim.len()).any(|w| w == row_delim);
-    if !has_col && !has_row {
+    let needs_enclose = data
+        .iter()
+        .any(|&b| matches!(b, b'"' | b'\\' | b'\r' | b'\n'))
+        || (!col_sep.is_empty() && data.windows(col_sep.len()).any(|w| w == col_sep))
+        || (!row_delim.is_empty() && data.windows(row_delim.len()).any(|w| w == row_delim));
+    if !needs_enclose {
         writer.write_all(data)?;
         return Ok(());
     }
-    let mut i = 0;
-    while i < data.len() {
-        if !col_sep.is_empty() && data[i..].starts_with(col_sep) {
-            writer.write_all(b" ")?;
-            i += col_sep.len();
-        } else if !row_delim.is_empty() && data[i..].starts_with(row_delim) {
-            writer.write_all(b" ")?;
-            i += row_delim.len();
-        } else {
-            writer.write_all(&data[i..i + 1])?;
-            i += 1;
+    writer.write_all(b"\"")?;
+    for &b in data {
+        if b == b'"' || b == b'\\' {
+            writer.write_all(b"\\")?;
         }
+        writer.write_all(&[b])?;
     }
+    writer.write_all(b"\"")?;
     Ok(())
 }
 
@@ -630,41 +646,41 @@ fn write_cell_csv<W: Write>(
                     if f.is_finite() {
                         write!(writer, "{}", f)?;
                     } else {
-                        write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+                        write_csv_field_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
                     }
                 } else {
-                    write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+                    write_csv_field_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
                 }
             }
             DecimalHandlingMode::String => {
-                write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+                write_csv_field_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
             }
         },
         CellValue::String(s) => {
-            write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+            write_csv_field_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
         }
         CellValue::Bytes(bytes) => match binary_mode {
             BinaryHandlingMode::Hex => {
                 let hex_str = hex::encode(bytes);
-                writer.write_all(hex_str.as_bytes())?;
+                write_csv_field_bytes(writer, hex_str.as_bytes(), col_sep, row_delim)?;
             }
             BinaryHandlingMode::Base64 => {
                 let b64 = BASE64.encode(bytes);
-                writer.write_all(b64.as_bytes())?;
+                write_csv_field_bytes(writer, b64.as_bytes(), col_sep, row_delim)?;
             }
             BinaryHandlingMode::Bytes => {
                 let lossy = String::from_utf8_lossy(bytes);
-                write_csv_sanitized_bytes(writer, lossy.as_bytes(), col_sep, row_delim)?;
+                write_csv_field_bytes(writer, lossy.as_bytes(), col_sep, row_delim)?;
             }
         },
         CellValue::Json(v) => {
             let s = serde_json::to_string(v)?;
-            write_csv_sanitized_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
+            write_csv_field_bytes(writer, s.as_bytes(), col_sep, row_delim)?;
         }
         CellValue::Array(_) | CellValue::Map(_) => {
             let mut tmp = Vec::new();
             write_cell_json_inner(&mut tmp, val, false, binary_mode, decimal_mode)?;
-            write_csv_sanitized_bytes(writer, &tmp, col_sep, row_delim)?;
+            write_csv_field_bytes(writer, &tmp, col_sep, row_delim)?;
         }
     }
     Ok(())

@@ -140,6 +140,9 @@ pub struct AuthUser {
     pub email: Option<String>,
     pub is_super_admin: bool,
     pub system_permissions: HashSet<String>,
+    /// True when authenticated via Personal Access Token (`rcdc_pat_*`), false for JWT session.
+    #[serde(default)]
+    pub is_api_token: bool,
     /// Optional token-scoped restrictions (for API tokens / PATs)
     pub token_project_id: Option<i64>,
     pub token_scopes: Option<HashSet<String>>,
@@ -147,6 +150,9 @@ pub struct AuthUser {
 
 impl AuthUser {
     pub fn has_system_perm(&self, perm: &str) -> bool {
+        if self.token_project_id.is_some() {
+            return false;
+        }
         if let Some(scopes) = &self.token_scopes {
             if !scopes.contains(PERM_ALL) && !scopes.contains(perm) {
                 return false;
@@ -168,7 +174,10 @@ impl AuthUser {
                 return Ok(false);
             }
         }
-        if self.has_system_perm(perm) {
+        if self.is_super_admin
+            || self.system_permissions.contains(PERM_ALL)
+            || self.system_permissions.contains(perm)
+        {
             return Ok(true);
         }
         let row = db

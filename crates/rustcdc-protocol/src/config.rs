@@ -702,7 +702,7 @@ fn default_alloc_mode() -> ResourceAllocMode {
     ResourceAllocMode::ByPhase
 }
 fn default_checkpoint_secs() -> u64 {
-    10
+    60
 }
 fn default_write_error_policy() -> WriteErrorPolicy {
     WriteErrorPolicy::Restart
@@ -717,16 +717,16 @@ fn default_lag_alert_threshold_secs() -> u64 {
 impl Default for RealtimeRuntimeConfig {
     fn default() -> Self {
         Self {
-            resource_alloc_mode: ResourceAllocMode::ByPhase,
+            resource_alloc_mode: default_alloc_mode(),
             snapshot_resource: PhaseResourceSpec::default(),
             incremental_resource: PhaseResourceSpec::default(),
             ddl_policy: DdlPolicyConfig::default(),
-            checkpoint_interval_secs: 60,
-            write_error_policy: WriteErrorPolicy::Restart,
+            checkpoint_interval_secs: default_checkpoint_secs(),
+            write_error_policy: default_write_error_policy(),
             max_dirty_rows: 0,
-            column_not_match_policy: ColumnNotMatchPolicy::Stop,
-            max_restart_attempts: -1,
-            lag_alert_threshold_secs: 600,
+            column_not_match_policy: ColumnNotMatchPolicy::default(),
+            max_restart_attempts: default_max_restarts(),
+            lag_alert_threshold_secs: default_lag_alert_threshold_secs(),
             advanced_params: BTreeMap::new(),
         }
     }
@@ -942,15 +942,15 @@ fn default_retry_times() -> u32 {
 impl Default for OfflineScheduleConfig {
     fn default() -> Self {
         Self {
-            schedule_type: "periodic".to_string(),
+            schedule_type: default_schedule_type(),
             effective_start_date: None,
             effective_end_date: None,
-            cycle: "day".to_string(),
-            execution_time: Some("00:00".to_string()),
-            cron_expression: Some("0 0 0 * * ? *".to_string()),
-            self_dependency: SelfDependency::SerialOnSuccess,
-            retry_wait_minutes: 5,
-            max_retries: 5,
+            cycle: default_cycle(),
+            execution_time: None,
+            cron_expression: None,
+            self_dependency: default_self_dep(),
+            retry_wait_minutes: default_retry_wait_mins(),
+            max_retries: default_retry_times(),
         }
     }
 }
@@ -1053,7 +1053,7 @@ pub struct EffectiveAdvancedParams {
     pub fetch_size: usize,
     pub foreign_key_checks: Option<bool>,
     pub rate_limit_rows_per_sec: Option<i64>,
-    pub rate_limit_mb_per_sec: Option<i64>,
+    pub rate_limit_mb_per_sec: Option<f64>,
     pub atomic_swap: bool,
     pub allow_legacy_schema_fallback: bool,
     /// Optional oversplit factor for offline `plan_splits` (`scan.split-factor` / `split_factor`).
@@ -1138,7 +1138,7 @@ impl EffectiveAdvancedParams {
                     }
                     "split-key.even-distribution.factor.upper-bound"
                     | "chunk-key.even-distribution.factor.upper-bound" => {
-                        let cleaned = v.trim_end_matches(|c: char| c == 'd' || c == 'D' || c == 'f' || c == 'F');
+                        let cleaned = v.trim_end_matches(['d', 'D', 'f', 'F']);
                         if let Ok(f) = cleaned.parse::<f64>() {
                             if f.is_finite() && f >= 1.0 {
                                 eff.split_key_even_distribution_factor_upper_bound =
@@ -1442,8 +1442,8 @@ impl EffectiveAdvancedParams {
                         }
                     }
                     "sink.rate-limit.mb-per-sec" | "scan.rate-limit.mb-per-sec" => {
-                        if let Ok(n) = v.parse::<i64>() {
-                            if n > 0 {
+                        if let Ok(n) = v.parse::<f64>() {
+                            if n.is_finite() && n > 0.0 {
                                 eff.rate_limit_mb_per_sec = Some(n);
                             }
                         }
@@ -1709,5 +1709,74 @@ mod tests {
             eff.doris_stream_load_props.get("format").map(String::as_str),
             Some("csv")
         );
+    }
+
+    #[test]
+    fn default_and_serde_defaults_match_for_runtime_and_offline_schedule() {
+        let rt_from_empty: RealtimeRuntimeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(rt_from_empty, RealtimeRuntimeConfig::default());
+        assert_eq!(rt_from_empty.checkpoint_interval_secs, 60);
+
+        let rt_task_omitted: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+            "task_type": "whole_db",
+            "source": { "engine_type": "mysql", "data_source_id": 1 },
+            "target": { "engine_type": "doris", "data_source_id": 2 }
+        }))
+        .unwrap();
+        let rt_task_empty_obj: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+            "task_type": "whole_db",
+            "source": { "engine_type": "mysql", "data_source_id": 1 },
+            "target": { "engine_type": "doris", "data_source_id": 2 },
+            "runtime": {}
+        }))
+        .unwrap();
+        assert_eq!(rt_task_omitted.runtime, rt_task_empty_obj.runtime);
+
+        let sched_from_empty: OfflineScheduleConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(sched_from_empty, OfflineScheduleConfig::default());
+        assert_eq!(sched_from_empty.execution_time, None);
+        assert_eq!(sched_from_empty.cron_expression, None);
+
+        let sched_exec_only: OfflineScheduleConfig = serde_json::from_value(serde_json::json!({
+            "cycle": "day",
+            "execution_time": "02:30"
+        }))
+        .unwrap();
+        assert_eq!(sched_exec_only.execution_time.as_deref(), Some("02:30"));
+        assert_eq!(sched_exec_only.cron_expression, None);
+
+        let off_omitted: OfflineTaskConfig = serde_json::from_value(serde_json::json!({
+            "source": { "engine_type": "mysql", "data_source_id": 1, "database": "d", "table": "t" },
+            "target": { "engine_type": "doris", "data_source_id": 2, "database": "d", "table": "t" }
+        }))
+        .unwrap();
+        let off_empty_obj: OfflineTaskConfig = serde_json::from_value(serde_json::json!({
+            "source": { "engine_type": "mysql", "data_source_id": 1, "database": "d", "table": "t" },
+            "target": { "engine_type": "doris", "data_source_id": 2, "database": "d", "table": "t" },
+            "schedule": {}
+        }))
+        .unwrap();
+        assert_eq!(off_omitted.schedule, off_empty_obj.schedule);
+    }
+
+    #[test]
+    fn rate_limit_mb_per_sec_parses_positive_finite_f64_only() {
+        let map_frac = parse_kv_lines("sink.rate-limit.mb-per-sec=0.5");
+        let eff_frac = EffectiveAdvancedParams::from_maps(&[&map_frac]);
+        assert_eq!(eff_frac.rate_limit_mb_per_sec, Some(0.5));
+
+        let map_int = parse_kv_lines("scan.rate-limit.mb-per-sec=12");
+        let eff_int = EffectiveAdvancedParams::from_maps(&[&map_int]);
+        assert_eq!(eff_int.rate_limit_mb_per_sec, Some(12.0));
+
+        for invalid in ["0", "-2.5", "NaN", "inf", "-inf", "abc"] {
+            let map = parse_kv_lines(&format!("sink.rate-limit.mb-per-sec={}", invalid));
+            let eff = EffectiveAdvancedParams::from_maps(&[&map]);
+            assert_eq!(
+                eff.rate_limit_mb_per_sec, None,
+                "expected `{}` to be rejected",
+                invalid
+            );
+        }
     }
 }

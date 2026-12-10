@@ -38,6 +38,7 @@ pub(super) struct MissingTargetColumn {
 
 /// Validates explicit field mappings against `source_schema` and computes every expected target
 /// column (mapped business columns + enabled system metadata columns) missing from `target_schema`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_missing_target_columns(
     source_engine: EngineType,
     target_engine: EngineType,
@@ -681,7 +682,164 @@ pub(super) async fn apply_ghost_cutover_diff(
         override_cfg,
         effective_field_mappings,
         row_filter,
+        last_ddl_pos: None,
     })
+}
+
+/// Synchronizes `meta.effective_field_mappings` after `evolve_source_schema_from_mysql_ddl`:
+/// - `RENAME COLUMN` / `CHANGE COLUMN` (when `rename_column == AutoApply`): updates renamed
+///   `source_column` (and `target_column` if it previously tracked `apply_case(old)`).
+/// - `DROP COLUMN` (when `drop_column == AutoApply`): prunes mappings referencing dropped columns.
+/// - `ADD COLUMN` (when `add_column == AutoApply`): appends newly added non-excluded columns.
+pub(super) fn sync_effective_field_mappings_after_ddl(
+    meta: &mut TableRuntimeMeta,
+    prev_columns: &[rustcdc_schema::ColumnSchema],
+    sql: &str,
+    default_db: &str,
+    config: &RealtimeTaskConfig,
+) {
+    if meta.effective_field_mappings.is_empty() {
+        return;
+    }
+    let mut renamed_pairs: Vec<(String, String)> = Vec::new();
+    let mut dropped_cols: Vec<String> = Vec::new();
+    if let Ok(stmts) =
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, sql)
+    {
+        for stmt in stmts {
+            let sqlparser::ast::Statement::AlterTable {
+                name, operations, ..
+            } = stmt
+            else {
+                continue;
+            };
+            let parts: Vec<&str> = name.0.iter().map(|i| i.value.as_str()).collect();
+            let (sdb, stbl) = match parts.as_slice() {
+                [tbl] => (default_db, *tbl),
+                [.., db, tbl] => (*db, *tbl),
+                _ => continue,
+            };
+            if !sdb.eq_ignore_ascii_case(&meta.source_db)
+                || !stbl.eq_ignore_ascii_case(&meta.source_table)
+            {
+                continue;
+            }
+            for op in operations {
+                match op {
+                    sqlparser::ast::AlterTableOperation::RenameColumn {
+                        old_column_name,
+                        new_column_name,
+                    } => {
+                        if !old_column_name
+                            .value
+                            .eq_ignore_ascii_case(&new_column_name.value)
+                        {
+                            renamed_pairs.push((old_column_name.value, new_column_name.value));
+                        }
+                    }
+                    sqlparser::ast::AlterTableOperation::ChangeColumn {
+                        old_name, new_name, ..
+                    } => {
+                        if !old_name.value.eq_ignore_ascii_case(&new_name.value) {
+                            renamed_pairs.push((old_name.value, new_name.value));
+                        }
+                    }
+                    sqlparser::ast::AlterTableOperation::DropColumn { column_name, .. } => {
+                        dropped_cols.push(column_name.value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if config.runtime.ddl_policy.rename_column == DdlAction::AutoApply && !renamed_pairs.is_empty()
+    {
+        for (old_col, new_col) in &renamed_pairs {
+            let old_target_default = apply_case(old_col, config.target.case_strategy);
+            let new_target_default = apply_case(new_col, config.target.case_strategy);
+            for m in &mut meta.effective_field_mappings {
+                if m.source_column
+                    .as_deref()
+                    .is_some_and(|sc| sc.eq_ignore_ascii_case(old_col))
+                {
+                    if m.target_column.eq_ignore_ascii_case(&old_target_default) {
+                        m.target_column = new_target_default.clone();
+                    }
+                    m.source_column = Some(new_col.clone());
+                }
+            }
+        }
+    }
+
+    if config.runtime.ddl_policy.drop_column == DdlAction::AutoApply {
+        let cur_names: HashSet<String> = meta
+            .source_schema
+            .columns
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        let prev_names: HashSet<String> = prev_columns
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        meta.effective_field_mappings.retain(|m| {
+            let Some(sc) = m
+                .source_column
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return true;
+            };
+            let sc_low = sc.to_ascii_lowercase();
+            let explicitly_dropped = dropped_cols.iter().any(|d| d.eq_ignore_ascii_case(sc));
+            let vanished_without_rename = prev_names.contains(&sc_low)
+                && !cur_names.contains(&sc_low)
+                && !renamed_pairs
+                    .iter()
+                    .any(|(o, _)| o.eq_ignore_ascii_case(sc));
+            !(explicitly_dropped || vanished_without_rename)
+        });
+    }
+
+    if config.runtime.ddl_policy.add_column == DdlAction::AutoApply {
+        let prev_names: HashSet<String> = prev_columns
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        let excluded: &[String] = meta
+            .override_cfg
+            .as_ref()
+            .map(|o| o.excluded_columns.as_slice())
+            .unwrap_or(&[]);
+        for col in &meta.source_schema.columns {
+            let low = col.name.to_ascii_lowercase();
+            if prev_names.contains(&low)
+                || renamed_pairs
+                    .iter()
+                    .any(|(_, n)| n.eq_ignore_ascii_case(&col.name))
+                || excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&col.name))
+            {
+                continue;
+            }
+            let already_mapped = meta.effective_field_mappings.iter().any(|m| {
+                m.source_column
+                    .as_deref()
+                    .is_some_and(|sc| sc.eq_ignore_ascii_case(&col.name))
+            });
+            if !already_mapped {
+                meta.effective_field_mappings.push(FieldMappingItem {
+                    source_column: Some(col.name.clone()),
+                    source_type: Some(col.raw_column_type.clone()),
+                    constant_expr: None,
+                    target_column: apply_case(&col.name, config.target.case_strategy),
+                    target_type: None,
+                    transform: None,
+                });
+            }
+        }
+    }
 }
 
 /// Parses a binlog `QueryEvent` DDL statement in-memory and returns ONLY the operations affecting
@@ -818,7 +976,6 @@ pub(super) async fn handle_live_ddl(
 
     let mut evolved_tables: Vec<String> = Vec::new();
     for op in ops {
-        let key = CheckpointState::table_key(&op.source_db, &op.source_table);
         let lkey = table_lookup_key(&op.source_db, &op.source_table);
         let dynamically_registered = schemas
             .read()
@@ -837,31 +994,41 @@ pub(super) async fn handle_live_ddl(
         }
         // Skip historical DDLs for tables already ahead of this binlog position (e.g. dynamically
         // added / resnapshotted tables with fresher schema or committed_pos >= ddl_pos) and skip
-        // PausedError tables so their paused source_schema is not mutated before RecoverTable (CORE-P0-7 / CDC-P1-4).
-        let skip_for_cutoff = buffers
-            .lock()
-            .await
-            .deferred_cutoff_watermarks
-            .get(&lkey)
-            .is_some_and(|wm| wm.has_reached(ddl_pos));
-        let skip_for_table_state = skip_for_cutoff || {
-            let cp = checkpoint.lock().await;
-            cp.tables
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&lkey))
-                .map(|(_, t)| t)
-                .is_some_and(|t| {
-                    t.stage == TableStage::PausedError
-                        || t.stage == TableStage::PendingSnapshot
-                        || t.stage == TableStage::Snapshotting
-                        || t.committed_pos
-                            .as_ref()
-                            .is_some_and(|cpos| is_tx_already_committed(ddl_tx_gtid, ddl_pos, cpos))
-                })
+        // PausedError / Snapshotting / Recovering / deferred tables so their schemas are never
+        // mutated out of causal order (CORE-P0-7 / CDC-P1-4 / ENG-06 / ENG-10).
+        let (skip_for_cutoff, in_deferred) = {
+            let bstate = buffers.lock().await;
+            let cutoff_hit = bstate
+                .deferred_cutoff_watermarks
+                .get(&lkey)
+                .is_some_and(|wm| is_tx_already_committed(ddl_tx_gtid, ddl_pos, wm));
+            let deferred_present = bstate
+                .deferred_snapshotting
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(&lkey));
+            (cutoff_hit, deferred_present)
         };
+        let skip_for_table_state = skip_for_cutoff
+            || in_deferred
+            || {
+                let cp = checkpoint.lock().await;
+                cp.tables
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&lkey))
+                    .map(|(_, t)| t)
+                    .is_some_and(|t| {
+                        t.stage == TableStage::PausedError
+                            || t.stage == TableStage::PendingSnapshot
+                            || t.stage == TableStage::Snapshotting
+                            || t.stage == TableStage::Recovering
+                            || t.committed_pos
+                                .as_ref()
+                                .is_some_and(|cpos| is_tx_already_committed(ddl_tx_gtid, ddl_pos, cpos))
+                    })
+            };
         if skip_for_table_state {
             info!(
-                "Skipping historical/paused DDL {:?} on {}.{} (table already committed/snapshotting past {:?} or PausedError)",
+                "Skipping historical/paused/recovering DDL {:?} on {}.{} (table already committed/snapshotting/recovering past {:?} or PausedError)",
                 op.kind, op.source_db, op.source_table, ddl_pos
             );
             continue;
@@ -897,7 +1064,7 @@ pub(super) async fn handle_live_ddl(
                     )
                     .await
                     {
-                        Ok(meta) => {
+                        Ok(mut meta) => {
                             let same_phys = match sink {
                                 RealtimeSinkClient::Mysql(tgt_mc) => src_mysql
                                     .server_identity()
@@ -918,13 +1085,20 @@ pub(super) async fn handle_live_ddl(
                                 &meta.target_table,
                                 scope_matcher,
                             )?;
+                            meta.last_ddl_pos = Some(ddl_pos.clone());
                             if let Ok(mut g) = schemas.write() {
                                 g.insert(lkey.clone(), meta.clone());
                             }
                             let (scols, spks) = table_schema_to_saved_cols(&meta.source_schema);
                             {
                                 let mut cp = checkpoint.lock().await;
-                                let entry = cp.tables.entry(key.clone()).or_insert_with(|| {
+                                let (canon_key, _, _, _) = resolve_canonical_table_key(
+                                    &cp,
+                                    schemas,
+                                    &op.source_db,
+                                    &op.source_table,
+                                );
+                                let entry = cp.tables.entry(canon_key).or_insert_with(|| {
                                     TableCheckpointState {
                                         source_db: meta.source_db.clone(),
                                         source_table: meta.source_table.clone(),
@@ -981,12 +1155,20 @@ pub(super) async fn handle_live_ddl(
                     )
                     .await
                     {
-                        Ok(meta) => {
+                        Ok(mut meta) => {
+                            meta.last_ddl_pos = Some(ddl_pos.clone());
                             let (scols, spks) = table_schema_to_saved_cols(&meta.source_schema);
                             if let Ok(mut g) = schemas.write() {
                                 g.insert(lkey.clone(), meta);
                             }
-                            if let Some(t) = checkpoint.lock().await.tables.get_mut(&key) {
+                            let mut cp = checkpoint.lock().await;
+                            let (canon_key, _, _, _) = resolve_canonical_table_key(
+                                &cp,
+                                schemas,
+                                &op.source_db,
+                                &op.source_table,
+                            );
+                            if let Some(t) = cp.tables.get_mut(&canon_key) {
                                 t.source_columns = scols;
                                 t.source_primary_keys = spks;
                                 t.schema_version = t.schema_version.saturating_add(1);
@@ -1021,18 +1203,33 @@ pub(super) async fn handle_live_ddl(
                         Ok(true) => {
                             if op.kind == DdlEventKind::DropTable {
                                 skip_source_evolve = true;
+                                let mut cp = checkpoint.lock().await;
+                                let (canon_key, _, _, _) = resolve_canonical_table_key(
+                                    &cp,
+                                    schemas,
+                                    &op.source_db,
+                                    &op.source_table,
+                                );
                                 if let Ok(mut g) = schemas.write() {
                                     g.remove(&lkey);
                                 }
-                                let mut cp = checkpoint.lock().await;
-                                cp.tables.remove(&key);
+                                cp.tables.remove(&canon_key);
                                 sync_row_skip_from_checkpoint(row_skip, &cp);
                             } else if op.kind == DdlEventKind::RenameTable {
                                 skip_source_evolve = true;
-                                if let Ok(mut g) = schemas.write() {
-                                    g.remove(&lkey);
-                                }
-                                let old_cp = checkpoint.lock().await.tables.remove(&key);
+                                let old_cp = {
+                                    let mut cp = checkpoint.lock().await;
+                                    let (canon_key, _, _, _) = resolve_canonical_table_key(
+                                        &cp,
+                                        schemas,
+                                        &op.source_db,
+                                        &op.source_table,
+                                    );
+                                    if let Ok(mut g) = schemas.write() {
+                                        g.remove(&lkey);
+                                    }
+                                    cp.tables.remove(&canon_key)
+                                };
                                 if let Some((new_db, new_tbl)) = op.new_source_table.as_ref() {
                                     if scope_matcher.matches(new_db, new_tbl) {
                                         match prepare_table_meta(
@@ -1048,9 +1245,8 @@ pub(super) async fn handle_live_ddl(
                                         )
                                         .await
                                         {
-                                            Ok(new_meta) => {
-                                                let new_key =
-                                                    CheckpointState::table_key(new_db, new_tbl);
+                                            Ok(mut new_meta) => {
+                                                new_meta.last_ddl_pos = Some(ddl_pos.clone());
                                                 let new_lkey = table_lookup_key(new_db, new_tbl);
                                                 let (scols, spks) = table_schema_to_saved_cols(
                                                     &new_meta.source_schema,
@@ -1078,7 +1274,11 @@ pub(super) async fn handle_live_ddl(
                                                 next_cp.schema_version =
                                                     next_cp.schema_version.saturating_add(1);
                                                 let mut cp = checkpoint.lock().await;
-                                                cp.tables.insert(new_key, next_cp);
+                                                let (canon_new_key, _, _, _) =
+                                                    resolve_canonical_table_key(
+                                                        &cp, schemas, new_db, new_tbl,
+                                                    );
+                                                cp.tables.insert(canon_new_key, next_cp);
                                                 sync_row_skip_from_checkpoint(row_skip, &cp);
                                             }
                                             Err(e) => {
@@ -1167,11 +1367,17 @@ pub(super) async fn handle_live_ddl(
                                     );
                                     if op.kind == DdlEventKind::DropTable {
                                         skip_source_evolve = true;
+                                        let mut cp = checkpoint.lock().await;
+                                        let (canon_key, _, _, _) = resolve_canonical_table_key(
+                                            &cp,
+                                            schemas,
+                                            &op.source_db,
+                                            &op.source_table,
+                                        );
                                         if let Ok(mut g) = schemas.write() {
                                             g.remove(&lkey);
                                         }
-                                        let mut cp = checkpoint.lock().await;
-                                        cp.tables.remove(&key);
+                                        cp.tables.remove(&canon_key);
                                         sync_row_skip_from_checkpoint(row_skip, &cp);
                                     } else if let Some(ts) = refreshed_tgt {
                                         let is_uniq = ts.is_doris_unique();
@@ -1265,57 +1471,19 @@ pub(super) async fn handle_live_ddl(
     // AutoApply and Ignore actions so subsequent binlog rows decode exact column ordinals)
     // AND persist the evolved column definitions into checkpoint for crash-safe restarts (P0-3).
     if !evolved_tables.is_empty() {
-        let mut updated_schemas: Vec<(String, TableSchema)> = Vec::new();
+        let mut updated_schemas: Vec<(String, String, TableSchema)> = Vec::new();
         if let Ok(mut g) = schemas.write() {
             for lkey in evolved_tables {
                 if let Some(meta) = g.get_mut(&lkey) {
-                    let prev_col_names: HashSet<String> = meta
-                        .source_schema
-                        .columns
-                        .iter()
-                        .map(|c| c.name.to_ascii_lowercase())
-                        .collect();
+                    let prev_cols = meta.source_schema.columns.clone();
                     if evolve_source_schema_from_mysql_ddl(&mut meta.source_schema, sql, default_db) {
-                        // When explicit per-table/single-table field_mappings are active and
-                        // `add_column=auto_apply`, auto-append newly added source columns so
-                        // runtime DDL new columns flow into target automatically.
-                        if config.runtime.ddl_policy.add_column == DdlAction::AutoApply
-                            && !meta.effective_field_mappings.is_empty()
-                        {
-                            let excluded: &[String] = meta
-                                .override_cfg
-                                .as_ref()
-                                .map(|o| o.excluded_columns.as_slice())
-                                .unwrap_or(&[]);
-                            for col in &meta.source_schema.columns {
-                                let low = col.name.to_ascii_lowercase();
-                                if prev_col_names.contains(&low)
-                                    || excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&col.name))
-                                {
-                                    continue;
-                                }
-                                let already_mapped = meta.effective_field_mappings.iter().any(|m| {
-                                    m.source_column
-                                        .as_deref()
-                                        .is_some_and(|sc| sc.eq_ignore_ascii_case(&col.name))
-                                });
-                                if !already_mapped {
-                                    meta.effective_field_mappings.push(FieldMappingItem {
-                                        source_column: Some(col.name.clone()),
-                                        source_type: Some(col.raw_column_type.clone()),
-                                        constant_expr: None,
-                                        target_column: apply_case(
-                                            &col.name,
-                                            config.target.case_strategy,
-                                        ),
-                                        target_type: None,
-                                        transform: None,
-                                    });
-                                }
-                            }
-                        }
+                        meta.last_ddl_pos = Some(ddl_pos.clone());
+                        sync_effective_field_mappings_after_ddl(
+                            meta, &prev_cols, sql, default_db, config,
+                        );
                         updated_schemas.push((
-                            CheckpointState::table_key(&meta.source_db, &meta.source_table),
+                            meta.source_db.clone(),
+                            meta.source_table.clone(),
                             meta.source_schema.clone(),
                         ));
                     }
@@ -1324,8 +1492,9 @@ pub(super) async fn handle_live_ddl(
         }
         if !updated_schemas.is_empty() {
             let mut cp = checkpoint.lock().await;
-            for (tkey, evolved) in updated_schemas {
-                if let Some(t) = cp.tables.get_mut(&tkey) {
+            for (sdb, stbl, evolved) in updated_schemas {
+                let (canon_key, _, _, _) = resolve_canonical_table_key(&cp, schemas, &sdb, &stbl);
+                if let Some(t) = cp.tables.get_mut(&canon_key) {
                     let (scols, spks) = table_schema_to_saved_cols(&evolved);
                     t.source_columns = scols;
                     t.source_primary_keys = spks;

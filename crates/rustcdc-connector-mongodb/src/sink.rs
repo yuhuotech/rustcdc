@@ -14,9 +14,23 @@ use rustcdc_protocol::{DmlOp, ResourceId, RowRecord, WriteMode};
 use rustcdc_schema::TableSchema;
 
 use crate::bson_conv::{
-    bson_doc_byte_len, build_mongo_doc_id, prepare_mongo_write_doc, resolve_mongo_parse_object_id,
+    bson_doc_byte_len, build_mongo_doc_id_with_schema, prepare_mongo_write_doc_with_schema,
+    resolve_mongo_parse_object_id, resolve_mongo_uuid_subtype,
 };
 use crate::client::MongoDbConnector;
+
+pub(crate) fn is_mongo_bulk_write_isolatable(
+    bw_err: &mongodb::error::BulkWriteError,
+    has_source_error: bool,
+) -> bool {
+    !has_source_error
+        && bw_err.write_concern_errors.is_empty()
+        && !bw_err.write_errors.is_empty()
+        && bw_err
+            .write_errors
+            .values()
+            .all(|we| is_mongo_dirty_error_code(we.code))
+}
 
 pub fn is_mongo_dirty_error_code(code: i32) -> bool {
     // Deterministic data/key/schema errors:
@@ -249,6 +263,7 @@ impl BatchSink for MongoDbConnector {
             .unwrap_or_else(|| vec!["_id".to_string()]);
         let parse_oid =
             resolve_mongo_parse_object_id(&self.ds.extra_config, target_schema, &primary_keys);
+        let uuid_subtype = resolve_mongo_uuid_subtype(&self.ds.extra_config);
 
         let mut written = 0u64;
         let mut bytes_written = 0u64;
@@ -262,7 +277,13 @@ impl BatchSink for MongoDbConnector {
                 if *op == DmlOp::Delete {
                     continue;
                 }
-                match prepare_mongo_write_doc(r, &primary_keys, parse_oid) {
+                match prepare_mongo_write_doc_with_schema(
+                    r,
+                    &primary_keys,
+                    parse_oid,
+                    target_schema,
+                    uuid_subtype,
+                ) {
                     Ok((d, _)) => {
                         let b = bson_doc_byte_len(&d);
                         prepared.push((idx, d, b));
@@ -361,7 +382,13 @@ impl BatchSink for MongoDbConnector {
         let mut ops: Vec<MongoPreparedOp> = Vec::with_capacity(events.len());
         for (orig_idx, (op, row)) in events.iter().enumerate() {
             if *op == DmlOp::Delete {
-                let key_val = match build_mongo_doc_id(row, &primary_keys, parse_oid) {
+                let key_val = match build_mongo_doc_id_with_schema(
+                    row,
+                    &primary_keys,
+                    parse_oid,
+                    target_schema,
+                    uuid_subtype,
+                ) {
                     Ok(v) => v,
                     Err(e) if !isolate_dirty => return Err(e),
                     Err(e) => {
@@ -388,8 +415,13 @@ impl BatchSink for MongoDbConnector {
                 });
                 continue;
             }
-            let (target_doc, key_val) = match prepare_mongo_write_doc(row, &primary_keys, parse_oid)
-            {
+            let (target_doc, key_val) = match prepare_mongo_write_doc_with_schema(
+                row,
+                &primary_keys,
+                parse_oid,
+                target_schema,
+                uuid_subtype,
+            ) {
                 Ok(pair) => pair,
                 Err(e) if !isolate_dirty => return Err(e),
                 Err(e) => {
@@ -461,15 +493,9 @@ impl BatchSink for MongoDbConnector {
                         // Fall through to legacy batched command execution below
                     }
                     Ok(Err(e)) => {
-                        if isolate_dirty {
+                        if isolate_dirty && std::error::Error::source(&e).is_none() {
                             if let ErrorKind::BulkWrite(ref bw_err) = *e.kind {
-                                if bw_err.write_concern_errors.is_empty()
-                                    && !bw_err.write_errors.is_empty()
-                                    && bw_err
-                                        .write_errors
-                                        .values()
-                                        .all(|we| is_mongo_dirty_error_code(we.code))
-                                {
+                                if is_mongo_bulk_write_isolatable(bw_err, false) {
                                     for (&local_idx, we) in &bw_err.write_errors {
                                         if let Some(op) = sub_batch.get(local_idx) {
                                             dirty_rows.push((

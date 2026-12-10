@@ -56,10 +56,10 @@ impl BinlogPosition {
         Some(file_ord.then_with(|| self.pos.cmp(&other.pos)))
     }
 
-    /// Returns true if `self` is guaranteed to be strictly earlier than (or already covered by)
-    /// `committed`. When both positions carry GTID sets, checks GTID subset containment instead of
-    /// raw binlog filename ordering so MySQL master failovers (where the new master starts at a
-    /// smaller binlog sequence number) NEVER silently drop events.
+    /// Returns true if `self` is earlier than or equal to (already covered by) `committed`.
+    /// When both positions carry GTID sets, checks GTID subset containment instead of raw binlog
+    /// filename ordering so MySQL master failovers (where the new master starts at a smaller binlog
+    /// sequence number) NEVER silently drop events.
     pub fn is_already_covered_by(&self, committed: &Self) -> bool {
         if let (Some(cur_gtid), Some(comm_gtid)) = (
             self.gtid_set.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -67,7 +67,10 @@ impl BinlogPosition {
         ) {
             return gtid_set_is_subset(cur_gtid, comm_gtid);
         }
-        matches!(self.cmp_file_pos(committed), Some(std::cmp::Ordering::Less))
+        matches!(
+            self.cmp_file_pos(committed),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        )
     }
 
     /// Returns true if `self` has reached or passed `target` (GTID-aware when both carry GTID sets).
@@ -85,26 +88,50 @@ impl BinlogPosition {
     }
 }
 
-/// Parses a MySQL GTID set string (e.g. `uuid1:1-100:105,uuid2:1-5`) into normalized intervals.
+fn parse_gtid_interval(seg: &str) -> Option<(u64, u64)> {
+    if let Some((a, b)) = seg.split_once('-') {
+        let lo = a.parse::<u64>().ok()?;
+        let hi = b.parse::<u64>().ok()?;
+        Some((lo.min(hi), lo.max(hi)))
+    } else {
+        let v = seg.parse::<u64>().ok()?;
+        Some((v, v))
+    }
+}
+
+/// Parses a MySQL GTID set string (e.g. `uuid1:1-100:105,uuid2:tag1:1-5`) into normalized intervals.
 pub fn parse_gtid_intervals(raw: &str) -> BTreeMap<String, Vec<(u64, u64)>> {
     let mut map: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
-    for part in raw.replace(['\n', '\r', ' '], "").split(',') {
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    for part in cleaned.split(',') {
         if part.is_empty() {
             continue;
         }
         let mut segs = part.split(':');
-        if let Some(uuid) = segs.next() {
-            let uuid_key = uuid.to_ascii_lowercase();
-            let entry = map.entry(uuid_key).or_default();
-            for seg in segs {
-                if let Some((a, b)) = seg.split_once('-') {
-                    if let (Ok(lo), Ok(hi)) = (a.parse::<u64>(), b.parse::<u64>()) {
-                        entry.push((lo.min(hi), lo.max(hi)));
-                    }
-                } else if let Ok(v) = seg.parse::<u64>() {
-                    entry.push((v, v));
-                }
+        let Some(uuid) = segs.next().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let uuid_key = uuid.to_ascii_lowercase();
+        let mut current_key = uuid_key.clone();
+        let mut local_ivs: Vec<(u64, u64)> = Vec::new();
+        for seg in segs {
+            if seg.is_empty() {
+                continue;
             }
+            if let Some(iv) = parse_gtid_interval(seg) {
+                local_ivs.push(iv);
+            } else {
+                // Non-interval segment denotes a MySQL 8.0+ GTID tag (e.g. `uuid:tag:1-10` or
+                // `uuid:1-5:tag1:1-10:tag2:1-3`). Flush prior intervals and scope subsequent ones
+                // under `uuid:tag` so tagged and untagged GTIDs are never conflated.
+                if !local_ivs.is_empty() {
+                    map.entry(current_key).or_default().append(&mut local_ivs);
+                }
+                current_key = format!("{}:{}", uuid_key, seg.to_ascii_lowercase());
+            }
+        }
+        if !local_ivs.is_empty() {
+            map.entry(current_key).or_default().extend(local_ivs);
         }
     }
     for ivs in map.values_mut() {
@@ -412,7 +439,8 @@ impl LocalCheckpointStore {
     }
 
     pub fn save(&self, state: &CheckpointState) -> Result<(), WalError> {
-        if let Some(parent) = self.path.parent() {
+        let parent_dir = self.path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent_dir {
             fs::create_dir_all(parent)?;
         }
         let payload_json = serde_json::to_string(state)?;
@@ -436,21 +464,27 @@ impl LocalCheckpointStore {
             pid,
             nonce
         );
-        let tmp_path = match self.path.parent() {
+        let tmp_path = match parent_dir {
             Some(parent) => parent.join(tmp_name),
             None => PathBuf::from(tmp_name),
         };
-        {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&env_bytes)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp_path, &self.path)?;
-        // fsync parent directory so the atomic rename entry is durable across power loss.
-        if let Some(parent) = self.path.parent() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
+        let write_and_rename = || -> std::io::Result<()> {
+            {
+                let mut file = File::create(&tmp_path)?;
+                file.write_all(&env_bytes)?;
+                file.sync_all()?;
             }
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        };
+        if let Err(err) = write_and_rename() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        // fsync parent directory so the atomic rename entry is durable across power loss.
+        let sync_dir = parent_dir.unwrap_or_else(|| Path::new("."));
+        if let Ok(dir) = File::open(sync_dir) {
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -760,5 +794,103 @@ mod tests {
         expected.source_primary_keys.clear();
         expected.schema_omitted = true;
         assert_eq!(compact, expected);
+    }
+
+    #[test]
+    fn local_wal_save_handles_bare_relative_path_and_cleans_up_tmp_on_failure() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        // Bare filename with empty parent() must not fail with ENOENT from create_dir_all("")
+        let bare_name = format!(
+            ".rustcdc_bare_wal_test_{}_{}.wal.json",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let bare_path = PathBuf::from(&bare_name);
+        assert_eq!(bare_path.parent(), Some(Path::new("")));
+        let _cleanup = RemoveOnDrop(bare_path.clone());
+
+        let store = LocalCheckpointStore::new(&bare_path);
+        let cp = CheckpointState::new(77, 1);
+        store.save(&cp).expect("bare relative WAL path must save cleanly");
+        let loaded = store.load().unwrap().expect("bare relative WAL must load");
+        assert_eq!(loaded.task_id, 77);
+
+        // If rename fails (target path is an existing directory), no .wal.tmp file may leak
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("occupied_dir");
+        fs::create_dir(&target_dir).unwrap();
+        let failing_store = LocalCheckpointStore::new(&target_dir);
+        assert!(failing_store.save(&cp).is_err());
+
+        let leaked_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".wal.tmp"))
+            .collect();
+        assert!(
+            leaked_tmps.is_empty(),
+            "temp WAL file leaked after failed rename: {:?}",
+            leaked_tmps
+        );
+    }
+
+    #[test]
+    fn parse_gtid_intervals_strips_tabs_rejects_corrupt_and_supports_tagged_gtids() {
+        // ASCII whitespace including tabs
+        let tabbed = parse_gtid_intervals("UUID-A:\t1-5\t:\t6-10,\tUUID-B:\n1-3\r");
+        assert_eq!(tabbed.get("uuid-a"), Some(&vec![(1, 10)]));
+        assert_eq!(tabbed.get("uuid-b"), Some(&vec![(1, 3)]));
+
+        // Corrupt / empty interval must not insert an empty entry that makes subset return true
+        assert!(parse_gtid_intervals("uuid-a:corrupt").is_empty());
+        assert!(!gtid_set_is_subset("uuid-a:corrupt", "uuid-a:1-10"));
+        assert!(!gtid_set_is_subset("uuid-a:corrupt", "uuid-a:corrupt:1-10"));
+
+        // MySQL 8.0+ tagged GTIDs must never be conflated with untagged GTIDs
+        let tagged = parse_gtid_intervals("UUID-A:Tag1:1-10");
+        assert_eq!(tagged.get("uuid-a:tag1"), Some(&vec![(1, 10)]));
+        assert!(!tagged.contains_key("uuid-a"));
+
+        assert!(!gtid_set_is_subset("uuid-a:tag1:1-5", "uuid-a:1-10"));
+        assert!(!gtid_set_is_subset("uuid-a:1-5", "uuid-a:tag1:1-10"));
+        assert!(gtid_set_is_subset("UUID-A:TAG1:1-5", "uuid-a:tag1:1-10"));
+        assert!(!gtid_set_contains_tx("uuid-a:tag1:1-10", "uuid-a", 5));
+
+        // Combined untagged + multiple tagged groups under one UUID
+        let multi = parse_gtid_intervals("uuid-a:1-5:tag1:1-10:tag2:1-3");
+        assert_eq!(multi.get("uuid-a"), Some(&vec![(1, 5)]));
+        assert_eq!(multi.get("uuid-a:tag1"), Some(&vec![(1, 10)]));
+        assert_eq!(multi.get("uuid-a:tag2"), Some(&vec![(1, 3)]));
+    }
+
+    #[test]
+    fn is_already_covered_by_treats_equal_file_pos_consistently_with_gtid() {
+        let p1 = BinlogPosition {
+            file: "mysql-bin.000010".to_string(),
+            pos: 500,
+            gtid_set: None,
+        };
+        let p_same = p1.clone();
+        let p_later = BinlogPosition {
+            file: "mysql-bin.000010".to_string(),
+            pos: 600,
+            gtid_set: None,
+        };
+        assert!(p1.is_already_covered_by(&p_same));
+        assert!(p1.is_already_covered_by(&p_later));
+        assert!(!p_later.is_already_covered_by(&p1));
+
+        let g1 = BinlogPosition {
+            file: "mysql-bin.000010".to_string(),
+            pos: 500,
+            gtid_set: Some("uuid-1:1-10".to_string()),
+        };
+        assert!(g1.is_already_covered_by(&g1));
     }
 }
