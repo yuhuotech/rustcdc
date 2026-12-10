@@ -963,6 +963,11 @@ async fn remove_project_member(
 }
 
 async fn list_api_tokens(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
+    if user.is_api_token {
+        return Err(ApiError::forbidden(
+            "API Token 不允许查看 API Token 列表，请使用登录会话操作",
+        ));
+    }
     let rows = state
         .db
         .fetch_all(
@@ -1008,10 +1013,26 @@ async fn create_api_token(
             "API Token 不允许创建新的 API Token，请使用登录会话操作",
         ));
     }
+    let scopes: Vec<String> = match body.scopes {
+        Some(raw) => {
+            let cleaned: Vec<String> = raw
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if cleaned.is_empty() {
+                return Err(ApiError::bad_request(
+                    "API Token scopes 不能为空，至少需要指定一个权限范围（或 '*'）",
+                ));
+            }
+            cleaned
+        }
+        None => vec!["*".into()],
+    };
     let raw = CryptoService::generate_random_token("rcdc_pat_", 24);
     let prefix = raw[..raw.len().min(16)].to_string();
     let hash = CryptoService::sha256_hex(&raw);
-    let scopes_json = serde_json::to_string(&body.scopes.unwrap_or_else(|| vec!["*".into()]))?;
+    let scopes_json = serde_json::to_string(&scopes)?;
     let expires_at = body
         .expires_days
         .map(|d| crate::db::iso_after_secs(d.clamp(1, 3650) * 86400));

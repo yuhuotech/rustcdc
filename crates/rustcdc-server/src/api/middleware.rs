@@ -135,11 +135,15 @@ async fn authenticate_api_token(db: &MetaDb, raw_token: &str) -> ApiResult<AuthU
     let project_id = row.get_opt_i64("project_id")?;
     let scopes: Vec<String> =
         serde_json::from_str(&row.get_str("scopes_json")?).unwrap_or_default();
-    let scopes_set: Option<HashSet<String>> = if scopes.is_empty() {
-        None
-    } else {
-        Some(scopes.into_iter().collect())
-    };
+    // Always fail-closed: an empty or malformed scopes_json produces Some(empty set)
+    // granting zero permissions rather than None (unrestricted session).
+    let scopes_set: Option<HashSet<String>> = Some(
+        scopes
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
     let _ = db
         .execute(
             "UPDATE api_tokens SET last_used_at = ? WHERE id = ?",

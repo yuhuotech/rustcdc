@@ -3704,3 +3704,103 @@ async fn high_sec1a_iam_manage_cannot_escalate_privileges_and_custom_project_man
     let (st, users_resp) = send_json(&app, Method::GET, "/api/v1/users", Some(&pm_tok), None).await;
     assert_eq!(st, StatusCode::OK, "custom project:manage role must be allowed to list users: {:?}", users_resp);
 }
+
+#[tokio::test]
+async fn high_sec1b_empty_pat_scopes_fail_closed_and_pat_me_tokens_scoped() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid1 = me["projects"][0]["id"].as_i64().unwrap();
+
+    // Create a second project
+    let (st, p2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(&admin_tok),
+        Some(json!({ "code": "sec-proj-2", "name": "Secret Project 2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pid2 = p2["id"].as_i64().unwrap();
+
+    // 1. Creating a PAT with empty scopes: [] MUST return 400 Bad Request
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(&admin_tok),
+        Some(json!({ "name": "empty-scope-pat", "project_id": pid1, "scopes": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Even if an existing DB row has scopes_json = "[]", authentication MUST fail-closed (no permissions)
+    let (st, pat_ok) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(&admin_tok),
+        Some(json!({ "name": "scoped-pat", "project_id": pid1, "scopes": ["task:read"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pat_id = pat_ok["id"].as_i64().unwrap();
+    let pat_raw = pat_ok["token"].as_str().unwrap().to_string();
+
+    // 3. Scoped PAT calling /auth/me MUST only see pid1 and must NOT see pid2 or is_super_admin=true
+    let (st, pat_me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&pat_raw), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pat_me["is_super_admin"].as_bool(), Some(false));
+    let proj_ids: Vec<i64> = pat_me["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_i64())
+        .collect();
+    assert_eq!(proj_ids, vec![pid1]);
+    assert!(!proj_ids.contains(&pid2));
+
+    // 4. PAT MUST NOT list other API tokens or change account password
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/api-tokens", Some(&pat_raw), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/auth/password",
+        Some(&pat_raw),
+        Some(json!({ "old_password": "AdminPassword123!", "new_password": "NewPassword456!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Simulate legacy/corrupt DB row with scopes_json = "[]" -> MUST fail closed (403 on task list)
+    state
+        .db
+        .execute(
+            "UPDATE api_tokens SET scopes_json = '[]' WHERE id = ?",
+            vec![pat_id.into()],
+        )
+        .await
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks", pid1),
+        Some(&pat_raw),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

@@ -369,7 +369,20 @@ async fn logout(
 }
 
 async fn get_me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
-    let projects = if user.is_super_admin || user.system_permissions.contains("*") {
+    let filter_perms = |perms: Vec<String>| -> Vec<String> {
+        let Some(ref scopes) = user.token_scopes else {
+            return perms;
+        };
+        if scopes.contains("*") {
+            return perms;
+        }
+        if perms.iter().any(|p| p == "*") {
+            return scopes.iter().cloned().collect();
+        }
+        perms.into_iter().filter(|p| scopes.contains(p)).collect()
+    };
+
+    let raw_projects = if user.is_super_admin || user.system_permissions.contains("*") {
         state
             .db
             .fetch_all(
@@ -379,14 +392,19 @@ async fn get_me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json
             .await?
             .into_iter()
             .map(|r| {
-                json!({
-                    "id": r.get_i64("id").unwrap_or(0),
-                    "code": r.get_str("code").unwrap_or_default(),
-                    "name": r.get_str("name").unwrap_or_default(),
-                    "description": r.get_opt_str("description").ok().flatten(),
-                    "role_code": "super_admin",
-                    "permissions": ["*"],
-                })
+                let id = r.get_i64("id").unwrap_or(0);
+                let perms = filter_perms(vec!["*".into()]);
+                (
+                    id,
+                    json!({
+                        "id": id,
+                        "code": r.get_str("code").unwrap_or_default(),
+                        "name": r.get_str("name").unwrap_or_default(),
+                        "description": r.get_opt_str("description").ok().flatten(),
+                        "role_code": "super_admin",
+                        "permissions": perms,
+                    }),
+                )
             })
             .collect::<Vec<_>>()
     } else {
@@ -403,16 +421,42 @@ async fn get_me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json
             .await?
             .into_iter()
             .map(|r| {
-                json!({
-                    "id": r.get_i64("id").unwrap_or(0),
-                    "code": r.get_str("code").unwrap_or_default(),
-                    "name": r.get_str("name").unwrap_or_default(),
-                    "description": r.get_opt_str("description").ok().flatten(),
-                    "role_code": r.get_str("role_code").unwrap_or_default(),
-                    "permissions": r.get_json("permissions_json"),
-                })
+                let id = r.get_i64("id").unwrap_or(0);
+                let base_perms: Vec<String> = r
+                    .get_str("permissions_json")
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let perms = filter_perms(base_perms);
+                (
+                    id,
+                    json!({
+                        "id": id,
+                        "code": r.get_str("code").unwrap_or_default(),
+                        "name": r.get_str("name").unwrap_or_default(),
+                        "description": r.get_opt_str("description").ok().flatten(),
+                        "role_code": r.get_str("role_code").unwrap_or_default(),
+                        "permissions": perms,
+                    }),
+                )
             })
             .collect::<Vec<_>>()
+    };
+
+    let projects: Vec<Value> = raw_projects
+        .into_iter()
+        .filter(|(pid, _)| user.token_project_id.is_none_or(|tpid| tpid == *pid))
+        .map(|(_, v)| v)
+        .collect();
+
+    let effective_is_super_admin = user.is_super_admin
+        && user.token_project_id.is_none()
+        && user.token_scopes.as_ref().is_none_or(|s| s.contains("*"));
+
+    let effective_system_permissions: Vec<String> = if user.token_project_id.is_some() {
+        Vec::new()
+    } else {
+        filter_perms(user.system_permissions.into_iter().collect())
     };
 
     Ok(Json(json!({
@@ -420,8 +464,8 @@ async fn get_me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json
         "username": user.username,
         "display_name": user.display_name,
         "email": user.email,
-        "is_super_admin": user.is_super_admin,
-        "system_permissions": user.system_permissions.into_iter().collect::<Vec<_>>(),
+        "is_super_admin": effective_is_super_admin,
+        "system_permissions": effective_system_permissions,
         "projects": projects,
     })))
 }
@@ -438,6 +482,11 @@ async fn change_password(
     headers: HeaderMap,
     Json(body): Json<ChangePasswordIn>,
 ) -> ApiResult<Json<Value>> {
+    if user.is_api_token {
+        return Err(ApiError::forbidden(
+            "API Token 不允许修改账号密码，请使用登录会话操作",
+        ));
+    }
     if body.new_password.len() < 6 {
         return Err(ApiError::bad_request("新密码长度至少为 6 位"));
     }
