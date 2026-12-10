@@ -733,7 +733,7 @@ pub async fn run_orchestrator_loop(
     }
 }
 
-async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64) -> anyhow::Result<()> {
+pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64) -> anyhow::Result<()> {
     let now = now_iso();
 
     // 1. Mark stale online/draining/expired-restarting nodes offline and failover their realtime tasks
@@ -837,6 +837,63 @@ async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64)
                     )
                     .await;
                 }
+            }
+        }
+    }
+
+    // 1b. Recover active realtime tasks whose worker lease has expired even though the node stayed online
+    // (e.g. silent worker disappearance, fast process restart, or dropped final status report).
+    let lease_expired_tasks = db
+        .fetch_all(
+            "SELECT t.id, t.project_id, t.name, t.assigned_node_id \
+             FROM sync_tasks t \
+             LEFT JOIN agent_nodes n ON n.id = t.assigned_node_id \
+             WHERE t.sync_mode = 'realtime' \
+               AND t.status IN ('starting', 'running', 'running_snapshot', 'running_incremental') \
+               AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at < ? \
+               AND (n.id IS NULL OR n.status != 'restarting' OR n.maintenance_until IS NULL OR n.maintenance_until < ?)",
+            vec![now.clone().into(), now.clone().into()],
+        )
+        .await?;
+    for t in lease_expired_tasks {
+        let tid = t.get_i64("id")?;
+        let pid = t.get_i64("project_id")?;
+        let tname = t.get_str("name")?;
+        let prev_nid = t.get_opt_i64("assigned_node_id")?;
+        let reason = "任务租约已过期且未收到 Worker 续约心跳，触发自动恢复";
+        let _ = close_open_realtime_runs(db, tid, "failed", reason).await;
+        match start_realtime_task(db, tid, "start", "failover_session", None, None).await {
+            Ok(_) => {
+                tracing::warn!(
+                    "Recovered lease-expired realtime task #{} ({}) (prev_node={:?})",
+                    tid,
+                    tname,
+                    prev_nid
+                );
+            }
+            Err(e) => {
+                db.execute(
+                    "UPDATE sync_tasks SET status = 'recovering', lease_expires_at = NULL, last_error = ?, updated_at = ? WHERE id = ?",
+                    vec![e.to_string().into(), now.clone().into(), tid.into()],
+                )
+                .await?;
+                let _ = emit_alert(
+                    db,
+                    crypto,
+                    AlertEmitInput {
+                        project_id: Some(pid),
+                        task_id: Some(tid),
+                        node_id: prev_nid,
+                        scope: "realtime".into(),
+                        event_type: "schedule_no_resource".into(),
+                        severity: "critical".into(),
+                        title: format!("实时任务租约过期等待可用节点恢复: {}", tname),
+                        message: e.to_string(),
+                        payload: json!({ "task_id": tid, "prev_node_id": prev_nid }),
+                        cooldown_secs: 300,
+                    },
+                )
+                .await;
             }
         }
     }

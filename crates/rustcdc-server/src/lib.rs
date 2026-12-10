@@ -205,6 +205,16 @@ pub fn build_bootstrap_router(
     shutdown_rx: watch::Receiver<bool>,
     on_installed: Option<OnInstalledHook>,
 ) -> Router {
+    let bg_handles = Arc::new(Mutex::new(Vec::new()));
+    build_bootstrap_router_with_handles(opts, shutdown_rx, on_installed, bg_handles)
+}
+
+fn build_bootstrap_router_with_handles(
+    opts: BootstrapOptions,
+    shutdown_rx: watch::Receiver<bool>,
+    on_installed: Option<OnInstalledHook>,
+    bg_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+) -> Router {
     let active_router: Arc<RwLock<Router>> = Arc::new(RwLock::new(Router::new()));
     let ctx = InstallContext {
         listen_addr: opts.listen_addr,
@@ -216,6 +226,7 @@ pub fn build_bootstrap_router(
         shutdown_rx,
         on_installed,
         install_lock: Arc::new(Mutex::new(false)),
+        bg_handles,
     };
     let setup_router = build_setup_router(ctx);
     *active_router
@@ -243,7 +254,9 @@ pub async fn run_server_with_bootstrap(
 ) -> Result<()> {
     let listen_addr = opts.listen_addr.clone();
     let config_display = opts.config_path.display().to_string();
-    let app = build_bootstrap_router(opts, shutdown_rx.clone(), on_installed);
+    let bg_handles = Arc::new(Mutex::new(Vec::new()));
+    let app =
+        build_bootstrap_router_with_handles(opts, shutdown_rx.clone(), on_installed, bg_handles.clone());
 
     let addr: SocketAddr = listen_addr.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -253,11 +266,26 @@ pub async fn run_server_with_bootstrap(
         config_display
     );
 
-    axum::serve(listener, app)
+    let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
             tracing::info!("RustCDC HTTP server shutting down gracefully...");
         })
-        .await?;
+        .await;
+
+    let handles: Vec<_> = {
+        let mut guard = bg_handles.lock().await;
+        std::mem::take(&mut *guard)
+    };
+    for handle in handles {
+        if tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Background task spawned after installation did not exit within 10s grace window");
+        }
+    }
+
+    serve_res?;
     Ok(())
 }

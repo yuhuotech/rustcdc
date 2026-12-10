@@ -3099,3 +3099,250 @@ async fn crit1_sftp_private_key_path_requires_super_admin_and_safe_path() {
     .await;
     assert_eq!(st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn crit3_fast_boot_restart_and_expired_lease_recover_tasks() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = setup["access_token"].as_str().unwrap().to_string();
+
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&token), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+    let (_, rgs) = send_json(&app, Method::GET, "/api/v1/resource-groups", Some(&token), None).await;
+    let rg_id = rgs["items"][0]["id"].as_i64().unwrap();
+
+    let (st, reg_node) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&token),
+        Some(json!({ "resource_group_id": rg_id, "name": "boot-node-1", "max_slots": 8 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_id = reg_node["id"].as_i64().unwrap();
+    let nk = reg_node["node_key"].as_str().unwrap().to_string();
+    let ns = reg_node["node_secret"].as_str().unwrap().to_string();
+
+    let send_hb = |boot_id: &str, workers: Value| {
+        let app = app.clone();
+        let nk = nk.clone();
+        let ns = ns.clone();
+        let body = serde_json::to_vec(&json!({
+            "hostname": "boot-host",
+            "host_ip": "10.9.0.10",
+            "version": "0.1.0",
+            "max_slots": 8,
+            "used_slots": workers.as_array().map(|a| a.len()).unwrap_or(0),
+            "cpu_usage": 5.0,
+            "mem_usage_mb": 128,
+            "mem_total_mb": 4096,
+            "boot_id": boot_id,
+            "workers": workers
+        }))
+        .unwrap();
+        async move {
+            send_signed_agent(&app, Method::POST, "/api/v1/agent/heartbeat", &nk, &ns, body, false)
+                .await
+        }
+    };
+
+    let (st, _) = send_hb("boot-1", json!([])).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, src_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&token),
+        Some(json!({ "name": "src", "engine_type": "mysql", "host": "127.0.0.1", "port": 3306, "database_name": "app", "username": "u", "password": "p" })),
+    )
+    .await;
+    let (_, tgt_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&token),
+        Some(json!({ "name": "tgt", "engine_type": "doris", "host": "127.0.0.1", "port": 9030, "http_port": 8030, "database_name": "dw", "username": "u", "password": "p" })),
+    )
+    .await;
+    let src_id = src_ds["id"].as_i64().unwrap();
+    let tgt_id = tgt_ds["id"].as_i64().unwrap();
+
+    // Create & start a realtime task and transition it into running_incremental
+    let (st, rt_task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&token),
+        Some(json!({
+            "name": "rt-zombie-test",
+            "sync_mode": "realtime",
+            "task_type": "whole_db",
+            "source_ds_id": src_id,
+            "target_ds_id": tgt_id,
+            "resource_group_id": rg_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": { "engine_type": "mysql", "data_source_id": src_id, "scope_mode": "all_databases" },
+                "target": { "engine_type": "doris", "data_source_id": tgt_id, "write_mode": "upsert" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rt_tid = rt_task["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/submit", pid, rt_tid),
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/{}/start", pid, rt_tid),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Deliver start command on boot-1 and simulate running_incremental
+    let (st, hb1) = send_hb("boot-1", json!([])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!hb1["commands"].as_array().unwrap().is_empty());
+
+    let tok1 = state
+        .db
+        .fetch_optional("SELECT fencing_token FROM sync_tasks WHERE id = ?", vec![rt_tid.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("fencing_token")
+        .unwrap();
+    state
+        .db
+        .execute(
+            "UPDATE sync_tasks SET status = 'running_incremental', assigned_node_id = ? WHERE id = ?",
+            vec![node_id.into(), rt_tid.into()],
+        )
+        .await
+        .unwrap();
+
+    // Also create an offline task with an active running sync_run on boot-1
+    let (st, off_task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&token),
+        Some(json!({
+            "name": "off-zombie-test",
+            "sync_mode": "offline",
+            "source_ds_id": src_id,
+            "target_ds_id": tgt_id,
+            "resource_group_id": rg_id,
+            "config": {
+                "source": { "engine_type": "mysql", "data_source_id": src_id, "database": "app", "table": "orders" },
+                "target": { "engine_type": "doris", "data_source_id": tgt_id, "database": "dw", "table": "orders" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let off_tid = off_task["id"].as_i64().unwrap();
+    let now_s = Utc::now().to_rfc3339();
+    let off_run_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, node_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) \
+             VALUES (?, ?, 'manual', 1, '{}', 1, 'running', ?, ?)",
+            vec![off_tid.into(), node_id.into(), now_s.clone().into(), now_s.into()],
+        )
+        .await
+        .unwrap();
+
+    // Scenario A: Agent fast-crashes & restarts in < 5s with a brand-new boot_id and workers: []
+    let (st, _) = send_hb("boot-2", json!([])).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let rt_status = state
+        .db
+        .fetch_optional("SELECT status FROM sync_tasks WHERE id = ?", vec![rt_tid.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(
+        rt_status, "recovering",
+        "fast agent restart with new boot_id must transition orphaned running task to recovering"
+    );
+
+    let off_run_status = state
+        .db
+        .fetch_optional("SELECT status FROM sync_runs WHERE id = ?", vec![off_run_id.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(
+        off_run_status, "failed",
+        "fast agent restart with new boot_id must fail orphaned offline run"
+    );
+
+    // Next orchestrator tick must re-dispatch the recovering task with a higher fencing_token
+    rustcdc_server::services::orchestrator::orchestrator_tick(&state.db, &state.crypto, 1)
+        .await
+        .unwrap();
+    let row2 = state
+        .db
+        .fetch_optional("SELECT status, fencing_token FROM sync_tasks WHERE id = ?", vec![rt_tid.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row2.get_str("status").unwrap(), "starting");
+    let tok2 = row2.get_i64("fencing_token").unwrap();
+    assert!(tok2 > tok1);
+
+    // Scenario B: Node stays online (same boot_id), worker silently dies and lease_expires_at expires
+    let past_lease = (Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+    state
+        .db
+        .execute(
+            "UPDATE sync_tasks SET status = 'running_incremental', lease_expires_at = ? WHERE id = ?",
+            vec![past_lease.into(), rt_tid.into()],
+        )
+        .await
+        .unwrap();
+
+    rustcdc_server::services::orchestrator::orchestrator_tick(&state.db, &state.crypto, 2)
+        .await
+        .unwrap();
+    let row3 = state
+        .db
+        .fetch_optional("SELECT status, fencing_token FROM sync_tasks WHERE id = ?", vec![rt_tid.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row3.get_str("status").unwrap(), "starting");
+    assert!(
+        row3.get_i64("fencing_token").unwrap() > tok2,
+        "expired lease_expires_at on online node must trigger failover/restart with bumped fencing_token"
+    );
+}

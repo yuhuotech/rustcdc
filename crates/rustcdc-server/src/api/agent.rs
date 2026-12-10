@@ -327,12 +327,12 @@ async fn agent_heartbeat(
     let prev_boot = cur_row.get_opt_str("boot_id")?;
     let maint_until = cur_row.get_opt_str("maintenance_until")?;
 
+    let boot_changed = payload.boot_id.is_some()
+        && prev_boot.is_some()
+        && payload.boot_id != prev_boot;
     let mut next_status = cur_status.clone();
     let mut next_maint = maint_until.clone();
     if cur_status == "restarting" {
-        let boot_changed = payload.boot_id.is_some()
-            && prev_boot.is_some()
-            && payload.boot_id != prev_boot;
         let expired = maint_until.as_deref().is_none_or(|m| m < now.as_str());
         if boot_changed || expired {
             next_status = "online".into();
@@ -469,6 +469,115 @@ async fn agent_heartbeat(
                     ],
                 )
                 .await;
+        }
+    }
+
+    // Reconcile orphaned tasks/runs immediately when a node restarts with a fresh boot_id
+    // (e.g. crash/SIGKILL + systemd RestartSec=5 or embedded-agent restart within < 90s).
+    if boot_changed {
+        let reported_task_ids: std::collections::HashSet<i64> =
+            payload.workers.iter().map(|w| w.task_id).collect();
+        let reported_run_ids: std::collections::HashSet<i64> = payload
+            .workers
+            .iter()
+            .filter(|w| w.run_id > 0)
+            .map(|w| w.run_id)
+            .collect();
+
+        // Any commands already dispatched/acked by the old process instance are gone
+        let _ = state
+            .db
+            .execute(
+                "UPDATE agent_commands SET status = 'failed', message = '执行节点已重启 (boot_id 变更)，旧实例指令作废', updated_at = ? \
+                 WHERE node_id = ? AND status IN ('dispatched', 'acked')",
+                vec![now.clone().into(), node.id.into()],
+            )
+            .await;
+
+        // Collect task_ids/run_ids that have a freshly queued pending launch command about to be delivered
+        let pending_launch_rows = state
+            .db
+            .fetch_all(
+                "SELECT task_id, run_id, command_type FROM agent_commands \
+                 WHERE node_id = ? AND status = 'pending' \
+                   AND command_type IN ('start', 'resume', 'restart', 'run_offline')",
+                vec![node.id.into()],
+            )
+            .await
+            .unwrap_or_default();
+        let mut pending_rt_tasks = std::collections::HashSet::new();
+        let mut pending_off_runs = std::collections::HashSet::new();
+        for pr in pending_launch_rows {
+            let ctype = pr.get_str("command_type").unwrap_or_default();
+            if ctype == "run_offline" {
+                if let Ok(Some(rid)) = pr.get_opt_i64("run_id") {
+                    pending_off_runs.insert(rid);
+                }
+            } else if let Ok(Some(tid)) = pr.get_opt_i64("task_id") {
+                pending_rt_tasks.insert(tid);
+            }
+        }
+
+        // Transition orphaned active realtime tasks on this node to 'recovering'
+        let orphan_rt = state
+            .db
+            .fetch_all(
+                "SELECT id FROM sync_tasks \
+                 WHERE sync_mode = 'realtime' AND assigned_node_id = ? \
+                   AND status IN ('starting', 'running', 'running_snapshot', 'running_incremental')",
+                vec![node.id.into()],
+            )
+            .await
+            .unwrap_or_default();
+        for r in orphan_rt {
+            if let Ok(tid) = r.get_i64("id") {
+                if reported_task_ids.contains(&tid) || pending_rt_tasks.contains(&tid) {
+                    continue;
+                }
+                let reason = "执行节点重启 (boot_id 变更)，原 Worker 进程已消失，触发自动恢复";
+                let _ = close_open_realtime_runs(&state.db, tid, "failed", reason).await;
+                let _ = state
+                    .db
+                    .execute(
+                        "UPDATE sync_tasks SET status = 'recovering', lease_expires_at = NULL, last_error = ?, updated_at = ? \
+                         WHERE id = ? AND assigned_node_id = ? \
+                           AND status IN ('starting', 'running', 'running_snapshot', 'running_incremental')",
+                        vec![
+                            reason.into(),
+                            now.clone().into(),
+                            tid.into(),
+                            node.id.into(),
+                        ],
+                    )
+                    .await;
+            }
+        }
+
+        // Fail orphaned active offline runs on this node so serial/serial_on_success queues never deadlock
+        let orphan_off = state
+            .db
+            .fetch_all(
+                "SELECT r.id FROM sync_runs r \
+                 JOIN sync_tasks t ON t.id = r.task_id \
+                 WHERE t.sync_mode = 'offline' AND r.node_id = ? AND r.status IN ('starting', 'running')",
+                vec![node.id.into()],
+            )
+            .await
+            .unwrap_or_default();
+        for r in orphan_off {
+            if let Ok(rid) = r.get_i64("id") {
+                if reported_run_ids.contains(&rid) || pending_off_runs.contains(&rid) {
+                    continue;
+                }
+                let _ = state
+                    .db
+                    .execute(
+                        "UPDATE sync_runs SET status = 'failed', error_summary = COALESCE(error_summary, '执行节点重启 (boot_id 变更)，运行中断'), finished_at = ?, updated_at = ? \
+                         WHERE id = ? AND status IN ('starting', 'running')",
+                        vec![now.clone().into(), now.clone().into(), rid.into()],
+                    )
+                    .await;
+            }
         }
     }
 

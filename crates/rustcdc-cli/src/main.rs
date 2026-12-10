@@ -174,11 +174,33 @@ fn main() -> Result<()> {
                 let admin_user = non_empty(admin_user);
                 let admin_pass = non_empty(admin_pass);
 
+                let (agent_shutdown_tx, agent_shutdown_rx) = watch::channel(false);
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                tokio::spawn(async move {
-                    let _ = wait_shutdown().await;
-                    let _ = shutdown_tx.send(true);
-                });
+                let embedded_agent_handle: Arc<
+                    tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+                > = Arc::new(tokio::sync::Mutex::new(None));
+                {
+                    let handle_slot = embedded_agent_handle.clone();
+                    tokio::spawn(async move {
+                        let _ = wait_shutdown().await;
+                        // Stage 1: Stop embedded agent FIRST while local HTTP API is still alive
+                        // so running workers can flush checkpoints and report clean status/recovering.
+                        let _ = agent_shutdown_tx.send(true);
+                        let handle_opt = handle_slot.lock().await.take();
+                        if let Some(handle) = handle_opt {
+                            if tokio::time::timeout(std::time::Duration::from_secs(15), handle)
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    "Embedded agent did not finish draining workers within 15s shutdown grace window"
+                                );
+                            }
+                        }
+                        // Stage 2: Now shut down HTTP server and orchestrator cleanly.
+                        let _ = shutdown_tx.send(true);
+                    });
+                }
 
                 // Priority 1: explicit --db / RUSTCDC_DATABASE_URL
                 // Priority 2: existing persisted config file (--config / RUSTCDC_CONFIG_PATH) -> auto-migrates on upgrade
@@ -203,14 +225,15 @@ fn main() -> Result<()> {
                     };
                     let state = init_app_state_with_meta(&cfg, None, embedded_agent).await?;
                     if embedded_agent {
-                        spawn_embedded_agent(
+                        let handle = spawn_embedded_agent(
                             state.clone(),
                             listen.clone(),
                             resolved_public_url,
                             resolved_wal,
-                            shutdown_rx.clone(),
+                            agent_shutdown_rx.clone(),
                         )
                         .await?;
+                        *embedded_agent_handle.lock().await = Some(handle);
                     }
                     run_server_with_state(state, &listen, shutdown_rx).await?;
                     return Ok(0);
@@ -237,14 +260,15 @@ fn main() -> Result<()> {
                     let state =
                         init_app_state_with_meta(&cfg, Some(config), effective_embedded).await?;
                     if effective_embedded {
-                        spawn_embedded_agent(
+                        let handle = spawn_embedded_agent(
                             state.clone(),
                             listen.clone(),
                             resolved_public_url,
                             resolved_wal,
-                            shutdown_rx.clone(),
+                            agent_shutdown_rx.clone(),
                         )
                         .await?;
+                        *embedded_agent_handle.lock().await = Some(handle);
                     }
                     run_server_with_state(state, &listen, shutdown_rx).await?;
                     return Ok(0);
@@ -258,20 +282,32 @@ fn main() -> Result<()> {
                     .to_string_lossy()
                     .to_string();
                 let listen_for_hook = listen.clone();
-                let on_installed: OnInstalledHook = Arc::new(move |state, persisted, rx| {
+                let handle_slot_for_hook = embedded_agent_handle.clone();
+                let agent_rx_for_hook = agent_shutdown_rx.clone();
+                let on_installed: OnInstalledHook = Arc::new(move |state, persisted, _rx| {
                     let listen_addr = listen_for_hook.clone();
+                    let handle_slot = handle_slot_for_hook.clone();
+                    let agent_rx = agent_rx_for_hook.clone();
                     Box::pin(async move {
                         if persisted.embedded_agent {
-                            if let Err(e) = spawn_embedded_agent(
+                            match spawn_embedded_agent(
                                 state,
                                 listen_addr,
                                 persisted.public_url,
                                 PathBuf::from(persisted.wal_dir),
-                                rx,
+                                agent_rx,
                             )
                             .await
                             {
-                                tracing::error!("Failed to launch embedded agent after installation: {}", e);
+                                Ok(handle) => {
+                                    *handle_slot.lock().await = Some(handle);
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        "Failed to launch embedded agent after installation: {}",
+                                        e
+                                    );
+                                }
                             }
                         }
                     })
@@ -632,10 +668,10 @@ async fn spawn_embedded_agent(
     public_url: String,
     wal_dir: PathBuf,
     shutdown_rx: watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<tokio::task::JoinHandle<()>> {
     let (node_key, node_secret) = ensure_embedded_agent_credentials(&state).await?;
     let local_url = normalize_local_agent_url(&listen, &public_url);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         tracing::info!(
             "Starting embedded local agent (node_key={}, api={})",
@@ -658,7 +694,7 @@ async fn spawn_embedded_agent(
             tracing::error!("Embedded agent exited with error: {}", e);
         }
     });
-    Ok(())
+    Ok(handle)
 }
 
 fn normalize_local_agent_url(listen: &str, fallback: &str) -> String {

@@ -41,6 +41,7 @@ pub struct InstallContext {
     pub shutdown_rx: watch::Receiver<bool>,
     pub on_installed: Option<OnInstalledHook>,
     pub install_lock: Arc<Mutex<bool>>,
+    pub bg_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 /// Builds the Axum router served during first-boot visual installation mode.
@@ -418,16 +419,19 @@ async fn setup_complete(
 
     // 10. Start orchestrator background loop and optional embedded local agent
     let instance_id = format!("srv-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-    tokio::spawn(run_orchestrator_loop(
+    let orch_handle = tokio::spawn(run_orchestrator_loop(
         app_state.db.clone(),
         app_state.crypto.clone(),
         instance_id,
         ctx.shutdown_rx.clone(),
     ));
-
-    if let Some(ref hook) = ctx.on_installed {
-        let fut = hook(app_state.clone(), persisted.clone(), ctx.shutdown_rx.clone());
-        tokio::spawn(fut);
+    {
+        let mut handles = ctx.bg_handles.lock().await;
+        handles.push(orch_handle);
+        if let Some(ref hook) = ctx.on_installed {
+            let fut = hook(app_state.clone(), persisted.clone(), ctx.shutdown_rx.clone());
+            handles.push(tokio::spawn(fut));
+        }
     }
 
     // 11. Atomically hot-switch live HTTP router from Setup Mode to Normal Operational Mode!
