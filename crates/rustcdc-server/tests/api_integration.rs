@@ -39,6 +39,20 @@ async fn send_json(
     (status, json_val)
 }
 
+async fn make_test_state() -> rustcdc_server::AppState {
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        database_url: "sqlite::memory:".into(),
+        master_key: "integration-test-key-2026".into(),
+        public_api_url: "http://127.0.0.1:8080".into(),
+        wal_dir: "/tmp/rustcdc-test-wal".into(),
+        bootstrap_admin_user: None,
+        bootstrap_admin_pass: None,
+        metrics_token: None,
+    };
+    init_app_state(&cfg).await.unwrap()
+}
+
 async fn send_signed_agent(
     app: &axum::Router,
     method: Method,
@@ -2899,4 +2913,189 @@ async fn correctness_and_state_machine_regression_srv14_to_srv27() {
         .unwrap();
     assert_eq!(inc_row.get_str("status").unwrap(), "firing");
     assert!(inc_row.get_opt_str("silenced_until").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn crit1_sftp_private_key_path_requires_super_admin_and_safe_path() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_token = setup["access_token"].as_str().unwrap().to_string();
+
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_token), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+    let (_, rgs) = send_json(&app, Method::GET, "/api/v1/resource-groups", Some(&admin_token), None).await;
+    let rg_id = rgs["items"][0]["id"].as_i64().unwrap();
+
+    let (st, node) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_token),
+        Some(json!({ "resource_group_id": rg_id, "name": "sftp-test-node", "max_slots": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_id = node["id"].as_i64().unwrap();
+
+    // Create non-super-admin project operator with datasource:read & datasource:write
+    let (st, op_user) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "sftp_op",
+            "password": "OpPassword123!",
+            "display_name": "Operator",
+            "system_role_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let op_uid = op_user["id"].as_i64().unwrap();
+
+    let (_, roles) = send_json(&app, Method::GET, "/api/v1/roles", Some(&admin_token), None).await;
+    let proj_admin_role_id = roles["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"].as_str() == Some("project_admin"))
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/members", pid),
+        Some(&admin_token),
+        Some(json!({ "user_id": op_uid, "role_id": proj_admin_role_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, op_login) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "sftp_op", "password": "OpPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let op_token = op_login["access_token"].as_str().unwrap().to_string();
+
+    // 1. Non-super-admin MUST NOT create SFTP datasource using host private_key_path
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&op_token),
+        Some(json!({
+            "name": "sftp-keypath-op",
+            "engine_type": "file",
+            "protocol": "sftp",
+            "host": "127.0.0.1",
+            "port": 22,
+            "username": "root",
+            "extra_config": { "private_key_path": "/tmp/id_ed25519" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Super-admin MUST NOT configure sensitive system key path or path traversal
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "sftp-root-key",
+            "engine_type": "file",
+            "protocol": "sftp",
+            "host": "127.0.0.1",
+            "port": 22,
+            "username": "root",
+            "extra_config": { "private_key_path": "/root/.ssh/id_rsa" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "sftp-traversal-key",
+            "engine_type": "file",
+            "protocol": "sftp",
+            "host": "127.0.0.1",
+            "port": 22,
+            "username": "ops",
+            "extra_config": { "private_key_path": "/tmp/../etc/passwd" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. Super-admin creating SFTP with safe key path succeeds; non-super-admin cannot trigger node test on it
+    let (st, admin_sftp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_token),
+        Some(json!({
+            "name": "sftp-admin-key",
+            "engine_type": "file",
+            "protocol": "sftp",
+            "host": "10.0.0.5",
+            "port": 22,
+            "username": "ops",
+            "extra_config": { "private_key_path": "/tmp/rustcdc_test_sftp_key" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_sftp_id = admin_sftp["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/nodes/{}/test-datasource", node_id),
+        Some(&op_token),
+        Some(json!({ "data_source_id": admin_sftp_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Non-super-admin CAN still create SFTP datasource using inline PEM private_key
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&op_token),
+        Some(json!({
+            "name": "sftp-pem-op",
+            "engine_type": "file",
+            "protocol": "sftp",
+            "host": "10.0.0.5",
+            "port": 22,
+            "username": "ops",
+            "extra_config": { "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 }

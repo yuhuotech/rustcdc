@@ -458,6 +458,14 @@ async fn node_test_datasource(
         "datasource:read",
     )
     .await?;
+    let (spec, _) = crate::services::catalog::load_data_source_spec(
+        &state.db,
+        &state.crypto,
+        body.data_source_id,
+        Some(ds_pid),
+    )
+    .await?;
+    crate::api::datasources::validate_loaded_file_spec_access(&state, &user, &spec)?;
     let cmd_id = enqueue_command(
         &state.db,
         node_id,

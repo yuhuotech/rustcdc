@@ -386,6 +386,19 @@ fn validate_file_datasource_access(
     if engine != EngineType::File {
         return Ok(());
     }
+    if let Some(key_path) = extra_config
+        .get("private_key_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !user.is_super_admin {
+            return Err(ApiError::forbidden(
+                "SFTP 本地私钥文件路径 (private_key_path) 仅限超级管理员配置与访问，普通用户请改用内联 PEM 私钥 (private_key)",
+            ));
+        }
+        validate_local_file_path(state, key_path)?;
+    }
     if !is_local_file_protocol(protocol, port, extra_config) {
         return Ok(());
     }
@@ -411,7 +424,7 @@ fn validate_file_datasource_access(
     validate_local_file_path(state, base_path)
 }
 
-fn validate_loaded_file_spec_access(
+pub(crate) fn validate_loaded_file_spec_access(
     state: &AppState,
     user: &AuthUser,
     spec: &rustcdc_protocol::DataSourceSpec,

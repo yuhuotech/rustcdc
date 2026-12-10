@@ -190,8 +190,9 @@ impl SftpClient {
             .map_err(|_| anyhow!("SFTP public-key authentication timed out"))??
             .success();
         } else if let Some(ref path) = auth.private_key_path {
-            let key = load_secret_key(path, auth.passphrase.as_deref())
-                .with_context(|| format!("failed to load SFTP private_key_path '{}'", path))?;
+            let safe_path = validate_sftp_private_key_path(path)?;
+            let key = load_secret_key(&safe_path, auth.passphrase.as_deref())
+                .context("failed to load configured SFTP private_key_path")?;
             let hash_alg = tokio::time::timeout(timeout, session.best_supported_rsa_hash())
                 .await
                 .map_err(|_| anyhow!("SFTP RSA hash negotiation timed out"))??
@@ -414,6 +415,84 @@ impl SftpClient {
     }
 }
 
+pub fn validate_sftp_private_key_path(raw_path: &str) -> Result<PathBuf> {
+    if raw_path
+        .bytes()
+        .any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+    {
+        return Err(anyhow!(
+            "SFTP private_key_path contains illegal control characters"
+        ));
+    }
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("SFTP private_key_path must not be empty"));
+    }
+    let p = std::path::Path::new(trimmed);
+    for comp in p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(anyhow!(
+                "SFTP private_key_path must not contain '..' path traversal components"
+            ));
+        }
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(p)
+    };
+    let resolved = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+    if resolved == std::path::Path::new("/") {
+        return Err(anyhow!("SFTP private_key_path must not point to '/'"));
+    }
+    let blocked_prefixes = [
+        "/etc",
+        "/private/etc",
+        "/proc",
+        "/sys",
+        "/root",
+        "/private/var/root",
+        "/dev",
+        "/boot",
+        "/run",
+        "/var/run",
+        "/private/var/run",
+        "/System",
+        "/Library/Keychains",
+    ];
+    for blocked in blocked_prefixes {
+        let bp = std::path::Path::new(blocked);
+        if resolved == bp || resolved.starts_with(bp) || abs == bp || abs.starts_with(bp) {
+            return Err(anyhow!(
+                "SFTP private_key_path is blocked inside restricted system directory '{}'",
+                blocked
+            ));
+        }
+    }
+    if let Ok(roots_env) = std::env::var("RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let allowed_roots: Vec<PathBuf> = roots_env
+            .split(sep)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| {
+                let rp = std::path::Path::new(r);
+                std::fs::canonicalize(rp).unwrap_or_else(|_| rp.to_path_buf())
+            })
+            .collect();
+        if !allowed_roots.is_empty()
+            && !allowed_roots.iter().any(|root| resolved.starts_with(root))
+        {
+            return Err(anyhow!(
+                "SFTP private_key_path is outside RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS"
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +574,16 @@ mod tests {
             .check_server_key(&PublicKeyOrCertificate::from(key_b.clone()))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn sftp_private_key_path_validator_blocks_traversal_control_chars_and_system_dirs() {
+        assert!(validate_sftp_private_key_path("/tmp/../etc/passwd").is_err());
+        assert!(validate_sftp_private_key_path("/tmp/key\n").is_err());
+        assert!(validate_sftp_private_key_path("/tmp/key\0").is_err());
+        assert!(validate_sftp_private_key_path("/").is_err());
+        assert!(validate_sftp_private_key_path("/root/.ssh/id_rsa").is_err());
+        assert!(validate_sftp_private_key_path("/etc/ssh/ssh_host_rsa_key").is_err());
+        assert!(validate_sftp_private_key_path("/tmp/rustcdc_valid_sftp_key").is_ok());
     }
 }
