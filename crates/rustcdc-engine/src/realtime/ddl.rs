@@ -106,6 +106,21 @@ pub(super) fn compute_missing_target_columns(
                     .filter(|v| !v.is_empty())
             })
         });
+        let override_ty = match override_ty {
+            Some(raw_ty) => Some(rustcdc_schema::validate_sql_type_override(&raw_ty).map_err(
+                |e| {
+                    anyhow!(
+                        "{} 表 {}.{} 列 '{}' 的目标类型覆写非法: {}",
+                        FATAL_POLICY_PREFIX,
+                        source_schema.database,
+                        source_schema.table,
+                        target_col,
+                        e
+                    )
+                },
+            )?),
+            None => None,
+        };
         let sql_type = override_ty.unwrap_or_else(|| {
             map_column_type(
                 source_engine,

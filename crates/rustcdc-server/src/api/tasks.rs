@@ -437,10 +437,50 @@ pub(crate) fn has_doris_2pc_group_commit_conflict(config: &Value) -> bool {
     false
 }
 
+pub(crate) fn validate_config_sql_type_overrides(config: &Value) -> Result<(), String> {
+    let check_mappings = |arr: &[Value]| -> Result<(), String> {
+        for m in arr {
+            if let Some(ty) = m
+                .get("target_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                rustcdc_schema::validate_sql_type_override(ty)?;
+            }
+        }
+        Ok(())
+    };
+    if let Some(arr) = config.get("field_mappings").and_then(|v| v.as_array()) {
+        check_mappings(arr)?;
+    }
+    if let Some(target) = config.get("target") {
+        if let Some(arr) = target.get("field_mappings").and_then(|v| v.as_array()) {
+            check_mappings(arr)?;
+        }
+        if let Some(ovs) = target.get("table_overrides").and_then(|v| v.as_array()) {
+            for ov in ovs {
+                if let Some(map) = ov.get("column_type_overrides").and_then(|v| v.as_object()) {
+                    for (_, v) in map {
+                        if let Some(raw) = v.as_str() {
+                            rustcdc_schema::validate_sql_type_override(raw)?;
+                        }
+                    }
+                }
+                if let Some(arr) = ov.get("field_mappings").and_then(|v| v.as_array()) {
+                    check_mappings(arr)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_task_config(sync_mode: &str, config: &Value) -> ApiResult<()> {
     if sync_mode != "realtime" && sync_mode != "offline" {
         return Err(ApiError::bad_request("sync_mode 必须是 realtime 或 offline"));
     }
+    validate_config_sql_type_overrides(config).map_err(ApiError::bad_request)?;
     // Enforce Doris exactly_once + group_commit mutual exclusion
     if sync_mode == "realtime" && has_doris_2pc_group_commit_conflict(config) {
         return Err(ApiError::unprocessable(

@@ -550,18 +550,200 @@ fn coerce_doris_key_type(mapped: MappedType, is_key: bool) -> MappedType {
     }
 }
 
+const FORBIDDEN_TOP_LEVEL_TYPE_KEYWORDS: &[&str] = &[
+    "DROP",
+    "DELETE",
+    "INSERT",
+    "UPDATE",
+    "ALTER",
+    "CREATE",
+    "TRUNCATE",
+    "EXEC",
+    "EXECUTE",
+    "UNION",
+    "SELECT",
+    "GRANT",
+    "REVOKE",
+    "DEFAULT",
+    "PRIMARY",
+    "FOREIGN",
+    "REFERENCES",
+    "CHECK",
+    "GENERATED",
+    "COMMENT",
+    "ENGINE",
+    "CONSTRAINT",
+    "UNIQUE",
+    "INDEX",
+    "KEY",
+    "COLLATE",
+    "CHARACTER",
+    "CHARSET",
+    "AS",
+    "ON",
+    "WHERE",
+    "FROM",
+    "INTO",
+    "VALUES",
+];
+
+/// Validates a user-supplied SQL column type override (e.g. `VARCHAR(255)`, `DECIMAL(18, 4) UNSIGNED`,
+/// `TIMESTAMP(6) WITH TIME ZONE`, `Nullable(DateTime64(3, 'UTC'))`, `ARRAY<MAP<STRING, BIGINT>>`,
+/// `ENUM('init', 'paid')`, `INTEGER[]`).
+/// Rejects statement terminators, SQL comments, unbalanced delimiters, top-level commas,
+/// and DDL/DML injection keywords.
+pub fn validate_sql_type_override(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("SQL 列类型覆写不能为空".to_string());
+    }
+    if trimmed.len() > 256 {
+        return Err("SQL 列类型覆写长度超过 256 字节上限".to_string());
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("SQL 列类型覆写包含非法控制字符".to_string());
+    }
+    if !trimmed
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        return Err(format!("SQL 列类型 '{}' 必须以字母开头", trimmed));
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut paren_depth: i32 = 0;
+    let mut angle_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut in_single = false;
+    let mut top_level_tokens = String::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Disallow comments, statement terminators, double quotes, backticks, backslashes
+        if b == b';' || b == b'#' || b == b'"' || b == b'`' || b == b'\\' {
+            return Err(format!(
+                "SQL 列类型 '{}' 包含非法字符 '{}'",
+                trimmed, b as char
+            ));
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            return Err(format!("SQL 列类型 '{}' 禁止包含 SQL 注释 '--'", trimmed));
+        }
+        if b == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'*' || bytes[i + 1] == b'/') {
+            return Err(format!("SQL 列类型 '{}' 禁止包含 SQL 注释", trimmed));
+        }
+        if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return Err(format!("SQL 列类型 '{}' 禁止包含 SQL 注释 '*/'", trimmed));
+        }
+
+        let in_nested = paren_depth > 0 || angle_depth > 0;
+        match b {
+            b'\'' => {
+                if !in_nested {
+                    return Err(format!(
+                        "SQL 列类型 '{}' 顶层不允许出现字符串字面量",
+                        trimmed
+                    ));
+                }
+                in_single = true;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(format!("SQL 列类型 '{}' 括号不匹配", trimmed));
+                }
+            }
+            b'<' => angle_depth += 1,
+            b'>' => {
+                angle_depth -= 1;
+                if angle_depth < 0 {
+                    return Err(format!("SQL 列类型 '{}' 尖括号不匹配", trimmed));
+                }
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                bracket_depth -= 1;
+                if bracket_depth < 0 {
+                    return Err(format!("SQL 列类型 '{}' 方括号不匹配", trimmed));
+                }
+            }
+            b',' | b'*' | b':' | b'=' | b'-' | b'+' => {
+                if !in_nested {
+                    return Err(format!(
+                        "SQL 列类型 '{}' 顶层不允许出现字符 '{}'",
+                        trimmed, b as char
+                    ));
+                }
+            }
+            _ if b.is_ascii_alphanumeric() || b == b'_' || b == b' ' => {
+                if !in_nested && bracket_depth == 0 {
+                    top_level_tokens.push(b as char);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "SQL 列类型 '{}' 包含不受支持的字符 '{}'",
+                    trimmed, b as char
+                ));
+            }
+        }
+        if b == b'(' || b == b'<' || b == b'[' {
+            if paren_depth + angle_depth + bracket_depth == 1 {
+                top_level_tokens.push(' ');
+            }
+        }
+        i += 1;
+    }
+
+    if in_single || paren_depth != 0 || angle_depth != 0 || bracket_depth != 0 {
+        return Err(format!("SQL 列类型 '{}' 存在未闭合的引号或括号", trimmed));
+    }
+
+    for word in top_level_tokens.split_whitespace() {
+        let up = word.to_ascii_uppercase();
+        if FORBIDDEN_TOP_LEVEL_TYPE_KEYWORDS.contains(&up.as_str()) {
+            return Err(format!(
+                "SQL 列类型 '{}' 顶层不允许包含保留/注入关键字 '{}'",
+                trimmed, word
+            ));
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
+fn resolve_valid_type_override(opts: &CreateTableOptions, col_name: &str) -> Option<String> {
+    opts.column_type_overrides
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
+        .and_then(|(_, v)| validate_sql_type_override(v).ok())
+}
+
 fn resolve_doris_mapped_type(
     col: &ColumnSchema,
     is_key: bool,
     opts: &CreateTableOptions,
     exact_meta_type: Option<&str>,
 ) -> MappedType {
-    let mapped = if let Some(ov) = opts
-        .column_type_overrides
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
-        .map(|(_, v)| v.clone())
-    {
+    let mapped = if let Some(ov) = resolve_valid_type_override(opts, &col.name) {
         let ov_parsed = parse_sql_type(&ov);
         let non_default_type = matches!(
             ov_parsed.base_type.as_str(),
@@ -870,11 +1052,7 @@ fn build_mysql_create_table(
             let is_pk = effective_pks
                 .iter()
                 .any(|pk| pk.eq_ignore_ascii_case(&col.name));
-            let ov = opts
-                .column_type_overrides
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
-                .map(|(_, v)| v.clone());
+            let ov = resolve_valid_type_override(opts, &col.name);
             let has_override = ov.is_some();
             let sql_type = ov.unwrap_or_else(|| {
                 map_column_type(
@@ -1072,12 +1250,7 @@ fn build_postgres_create_table(
         let is_pk = effective_pks
             .iter()
             .any(|pk| pk.eq_ignore_ascii_case(&col.name));
-        let sql_type = opts
-            .column_type_overrides
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| {
+        let sql_type = resolve_valid_type_override(opts, &col.name).unwrap_or_else(|| {
                 map_column_type(
                     opts.source_engine,
                     EngineType::Postgres,
@@ -1247,12 +1420,7 @@ fn build_clickhouse_create_table(
         let is_pk = effective_pks
             .iter()
             .any(|pk| pk.eq_ignore_ascii_case(&col.name));
-        let base_type = opts
-            .column_type_overrides
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| {
+        let base_type = resolve_valid_type_override(opts, &col.name).unwrap_or_else(|| {
                 map_column_type(
                     opts.source_engine,
                     EngineType::Clickhouse,
@@ -1376,12 +1544,7 @@ fn build_snowflake_create_table(
         let is_pk = effective_pks
             .iter()
             .any(|pk| pk.eq_ignore_ascii_case(&col.name));
-        let sql_type = opts
-            .column_type_overrides
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| {
+        let sql_type = resolve_valid_type_override(opts, &col.name).unwrap_or_else(|| {
                 map_column_type(
                     opts.source_engine,
                     EngineType::Snowflake,
@@ -1508,12 +1671,7 @@ fn build_sqlserver_create_table(
         let is_pk = effective_pks
             .iter()
             .any(|pk| pk.eq_ignore_ascii_case(&col.name));
-        let sql_type = opts
-            .column_type_overrides
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| {
+        let sql_type = resolve_valid_type_override(opts, &col.name).unwrap_or_else(|| {
                 map_column_type(
                     opts.source_engine,
                     EngineType::Sqlserver,
@@ -2626,6 +2784,104 @@ mod tests {
                 "engine={:?} should not emit invalid empty CREATE TABLE: {}",
                 target_engine,
                 built.ddl
+            );
+        }
+    }
+
+    #[test]
+    fn high_sec1f_column_type_overrides_blocks_sql_injection_across_all_builders() {
+        let schema = TableSchema {
+            database: "d".into(),
+            table: "t".into(),
+            columns: vec![ColumnSchema::from_raw_type("id", "bigint")],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let mut ov = BTreeMap::new();
+        ov.insert("id".into(), "INT); DROP DATABASE prod; --".into());
+
+        for target_engine in [
+            EngineType::Doris,
+            EngineType::Mysql,
+            EngineType::Postgres,
+            EngineType::Clickhouse,
+            EngineType::Snowflake,
+            EngineType::Sqlserver,
+        ] {
+            let built = build_create_table_ddl(
+                &schema,
+                &CreateTableOptions {
+                    source_engine: EngineType::Mysql,
+                    target_engine,
+                    target_db: "tgt".into(),
+                    target_table: "t".into(),
+                    case_strategy: CaseStrategy::KeepSource,
+                    system_metadata: SystemMetadataConfig::default(),
+                    doris_buckets: "10".into(),
+                    doris_replication_num: None,
+                    sync_default_value: false,
+                    timestamp_precision_override: None,
+                    custom_primary_keys: vec![],
+                    column_type_overrides: ov.clone(),
+                    excluded_columns: vec![],
+                },
+            );
+            assert!(
+                !built.ddl.contains("DROP DATABASE"),
+                "engine={:?} spliced malicious column_type_override into DDL: {}",
+                target_engine,
+                built.ddl
+            );
+        }
+
+        // Valid SQL types across all supported dialects MUST be accepted
+        for valid in [
+            "BIGINT UNSIGNED",
+            "VARCHAR(255)",
+            "DECIMAL(18, 4)",
+            "DECIMALV3(20, 6)",
+            "DATETIMEV2(6)",
+            "DOUBLE PRECISION",
+            "TIMESTAMP(6) WITH TIME ZONE",
+            "TIMESTAMP WITHOUT TIME ZONE",
+            "TIMESTAMP_NTZ(6)",
+            "NVARCHAR(MAX)",
+            "VARCHAR(*)",
+            "INTEGER[]",
+            "ARRAY<MAP<STRING, VARCHAR(64)>>",
+            "STRUCT<a:INT, b:STRING>",
+            "Nullable(DateTime64(3, 'UTC'))",
+            "LowCardinality(Nullable(String))",
+            "Enum8('a' = -1, 'b' = 2)",
+            "ENUM('init', 'paid')",
+        ] {
+            assert!(
+                validate_sql_type_override(valid).is_ok(),
+                "expected valid SQL type '{}' to pass validation",
+                valid
+            );
+        }
+
+        // Injection payloads MUST be rejected
+        for malicious in [
+            "",
+            "INT); DROP DATABASE prod; --",
+            "INT, evil INT",
+            "INT DEFAULT (SELECT 1)",
+            "INT /* comment */",
+            "INT; SELECT 1",
+            "INT # comment",
+            "VARCHAR(10))",
+            "VARCHAR(10",
+            "ARRAY<STRING>>",
+            "INT\nDROP TABLE x",
+        ] {
+            assert!(
+                validate_sql_type_override(malicious).is_err(),
+                "expected malicious SQL type '{}' to be rejected",
+                malicious
             );
         }
     }
