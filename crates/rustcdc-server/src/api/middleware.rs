@@ -336,6 +336,94 @@ pub async fn require_resource_perm(
     require_project_perm(db, user, project_id, fallback_perm).await
 }
 
+/// Ensures `rg_id` exists and belongs either globally (`project_id IS NULL`) or to `project_id`.
+pub async fn verify_resource_group_accessible(
+    db: &MetaDb,
+    project_id: i64,
+    rg_id: i64,
+) -> ApiResult<()> {
+    let row = db
+        .fetch_optional(
+            "SELECT project_id FROM resource_groups WHERE id = ?",
+            vec![rg_id.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request(format!("指定的资源组 #{} 不存在", rg_id)))?;
+    if let Some(owner_pid) = row.get_opt_i64("project_id")? {
+        if owner_pid != project_id {
+            return Err(ApiError::forbidden(format!(
+                "无权在项目 #{} 中使用其他项目的专属资源组 #{}",
+                project_id, rg_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Returns `Ok(None)` when caller has unrestricted system-wide `cluster:read` visibility,
+/// or `Ok(Some(ids))` containing global + caller-accessible project resource group IDs.
+pub async fn accessible_resource_group_ids(
+    db: &MetaDb,
+    user: &AuthUser,
+) -> ApiResult<Option<HashSet<i64>>> {
+    if user.has_system_perm("cluster:read") {
+        return Ok(None);
+    }
+    let rows = if let Some(tpid) = user.token_project_id {
+        db.fetch_all(
+            "SELECT id FROM resource_groups WHERE project_id IS NULL OR project_id = ?",
+            vec![tpid.into()],
+        )
+        .await?
+    } else {
+        db.fetch_all(
+            "SELECT id FROM resource_groups \
+             WHERE project_id IS NULL \
+                OR project_id IN (SELECT project_id FROM project_members WHERE user_id = ?)",
+            vec![user.id.into()],
+        )
+        .await?
+    };
+    let mut ids = HashSet::with_capacity(rows.len());
+    for r in rows {
+        if let Ok(id) = r.get_i64("id") {
+            ids.insert(id);
+        }
+    }
+    Ok(Some(ids))
+}
+
+/// Loads all resource IDs explicitly denied for `(project_id, resource_type, user, action)`
+/// via `resource_acls` so list/export/overview/lineage endpoints never leak denied items.
+pub async fn load_denied_resource_ids(
+    db: &MetaDb,
+    user: &AuthUser,
+    project_id: i64,
+    resource_type: &str,
+    action: &str,
+) -> ApiResult<HashSet<i64>> {
+    if user.is_super_admin {
+        return Ok(HashSet::new());
+    }
+    let rows = db
+        .fetch_all(
+            "SELECT resource_id, actions_json FROM resource_acls \
+             WHERE project_id = ? AND resource_type = ? AND user_id = ? AND effect = 'deny'",
+            vec![project_id.into(), resource_type.into(), user.id.into()],
+        )
+        .await?;
+    let mut denied = HashSet::new();
+    for row in rows {
+        let rid = row.get_i64("resource_id")?;
+        let actions: Vec<String> =
+            serde_json::from_str(&row.get_str("actions_json")?).unwrap_or_default();
+        if actions.iter().any(|a| a == "*" || a == action) {
+            denied.insert(rid);
+        }
+    }
+    Ok(denied)
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthenticatedAgentNode {
     pub id: i64,

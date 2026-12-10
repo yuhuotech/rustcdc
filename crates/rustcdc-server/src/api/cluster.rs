@@ -210,11 +210,22 @@ fn serialize_node(r: &DbRow) -> Value {
 
 async fn list_nodes(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
     require_cluster_read_perm(&state.db, &user).await?;
+    let allowed_rgs = crate::api::middleware::accessible_resource_group_ids(&state.db, &user).await?;
     let rows = state
         .db
         .fetch_all("SELECT * FROM agent_nodes ORDER BY id ASC", vec![])
         .await?;
-    let items: Vec<Value> = rows.iter().map(serialize_node).collect();
+    let items: Vec<Value> = rows
+        .iter()
+        .filter(|r| match &allowed_rgs {
+            None => true,
+            Some(ids) => r
+                .get_i64("resource_group_id")
+                .map(|rg| ids.contains(&rg))
+                .unwrap_or(false),
+        })
+        .map(serialize_node)
+        .collect();
     Ok(Json(json!({ "items": items })))
 }
 
@@ -434,11 +445,15 @@ async fn node_test_datasource(
     Path(node_id): Path<i64>,
     Json(body): Json<NodeTestDsIn>,
 ) -> ApiResult<Json<Value>> {
-    state
+    let node_row = state
         .db
-        .fetch_optional("SELECT id FROM agent_nodes WHERE id = ?", vec![node_id.into()])
+        .fetch_optional(
+            "SELECT id, resource_group_id FROM agent_nodes WHERE id = ?",
+            vec![node_id.into()],
+        )
         .await?
         .ok_or_else(|| ApiError::not_found("节点不存在"))?;
+    let node_rg_id = node_row.get_i64("resource_group_id")?;
     let ds_row = state
         .db
         .fetch_optional(
@@ -448,6 +463,7 @@ async fn node_test_datasource(
         .await?
         .ok_or_else(|| ApiError::not_found("数据源不存在"))?;
     let ds_pid = ds_row.get_i64("project_id")?;
+    crate::api::middleware::verify_resource_group_accessible(&state.db, ds_pid, node_rg_id).await?;
     require_resource_perm(
         &state.db,
         &user,

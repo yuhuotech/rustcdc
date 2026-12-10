@@ -102,6 +102,17 @@ async fn get_project_lineage(
     Query(q): Query<LineageQuery>,
 ) -> ApiResult<Json<LineageGraphResponse>> {
     require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let denied_tasks =
+        crate::api::middleware::load_denied_resource_ids(&state.db, &user, pid, "task", "read")
+            .await?;
+    let denied_ds = crate::api::middleware::load_denied_resource_ids(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        "read",
+    )
+    .await?;
     let granularity = match q.granularity.as_deref().map(str::trim) {
         Some("database") => "database",
         _ => "table",
@@ -117,6 +128,9 @@ async fn get_project_lineage(
     let mut ds_map: HashMap<i64, (String, String)> = HashMap::new();
     for r in ds_rows {
         let id = r.get_i64("id").unwrap_or(0);
+        if denied_ds.contains(&id) {
+            continue;
+        }
         let name = r.get_str("name").unwrap_or_else(|_| format!("ds#{}", id));
         let eng = r.get_str("engine_type").unwrap_or_default();
         ds_map.insert(id, (name, eng));
@@ -136,6 +150,14 @@ async fn get_project_lineage(
 
     for t in task_rows {
         let task_id = t.get_i64("id").unwrap_or(0);
+        let src_ds_id = t.get_i64("source_ds_id").unwrap_or(0);
+        let tgt_ds_id = t.get_i64("target_ds_id").unwrap_or(0);
+        if denied_tasks.contains(&task_id)
+            || denied_ds.contains(&src_ds_id)
+            || denied_ds.contains(&tgt_ds_id)
+        {
+            continue;
+        }
         let task_name = t.get_str("name").unwrap_or_default();
         let sync_mode = t.get_str("sync_mode").unwrap_or_default();
         let task_status = t.get_str("status").unwrap_or_else(|_| "draft".into());

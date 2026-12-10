@@ -3804,3 +3804,264 @@ async fn high_sec1b_empty_pat_scopes_fail_closed_and_pat_me_tokens_scoped() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn high_sec1d_cross_project_rg_node_and_acl_deny_isolation() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid_a = me["projects"][0]["id"].as_i64().unwrap();
+
+    // Create Project B + private resource group belonging to Project B + private node inside it
+    let (st, proj_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(&admin_tok),
+        Some(json!({ "code": "proj-b", "name": "Project B" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pid_b = proj_b["id"].as_i64().unwrap();
+
+    let (st, rg_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/resource-groups",
+        Some(&admin_tok),
+        Some(json!({ "name": "proj-b-vpc", "project_id": pid_b })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rg_b_id = rg_b["id"].as_i64().unwrap();
+
+    let (st, node_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_tok),
+        Some(json!({ "resource_group_id": rg_b_id, "name": "proj-b-private-node", "max_slots": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_b_id = node_b["id"].as_i64().unwrap();
+
+    // Create Project A member (project_admin)
+    let (st, user_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_tok),
+        Some(json!({ "username": "user_a", "password": "Password123!", "display_name": "User A", "system_role_ids": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let uid_a = user_a["id"].as_i64().unwrap();
+    let (_, roles) = send_json(&app, Method::GET, "/api/v1/roles", Some(&admin_tok), None).await;
+    let pa_role_id = roles["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"].as_str() == Some("project_admin"))
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/members", pid_a),
+        Some(&admin_tok),
+        Some(json!({ "user_id": uid_a, "role_id": pa_role_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, login_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "user_a", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok_a = login_a["access_token"].as_str().unwrap().to_string();
+
+    // Create 2 datasources in Project A + 1 task
+    let (_, ds1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid_a),
+        Some(&admin_tok),
+        Some(json!({ "name": "ds-allowed", "engine_type": "mysql", "host": "10.0.0.1", "port": 3306, "database_name": "app", "username": "u", "password": "p" })),
+    )
+    .await;
+    let (_, ds2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid_a),
+        Some(&admin_tok),
+        Some(json!({ "name": "ds-denied", "engine_type": "doris", "host": "10.0.0.2", "port": 9030, "http_port": 8030, "database_name": "dw", "username": "u", "password": "p" })),
+    )
+    .await;
+    let ds1_id = ds1["id"].as_i64().unwrap();
+    let ds2_id = ds2["id"].as_i64().unwrap();
+
+    // 1. User A MUST NOT bind Project B's resource group on create_task
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid_a),
+        Some(&tok_a),
+        Some(json!({
+            "name": "cross-rg-task",
+            "sync_mode": "offline",
+            "source_ds_id": ds1_id,
+            "target_ds_id": ds2_id,
+            "resource_group_id": rg_b_id,
+            "config": {
+                "source": { "engine_type": "mysql", "data_source_id": ds1_id, "database": "app", "table": "t" },
+                "target": { "engine_type": "doris", "data_source_id": ds2_id, "database": "dw", "table": "t" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. User A MUST NOT trigger test-datasource on Project B's private node, nor see node_b in /nodes or /metrics
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/nodes/{}/test-datasource", node_b_id),
+        Some(&tok_a),
+        Some(json!({ "data_source_id": ds1_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, nodes_a) = send_json(&app, Method::GET, "/api/v1/nodes", Some(&tok_a), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let node_ids_a: Vec<i64> = nodes_a["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["id"].as_i64())
+        .collect();
+    assert!(!node_ids_a.contains(&node_b_id), "User A must not see Project B private node");
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/nodes/{}/metrics", node_b_id),
+        Some(&tok_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Add explicit resource_acls DENY on ds2 for user_a, plus a task denied for user_a
+    let (st, secret_task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid_a),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "denied-task",
+            "sync_mode": "offline",
+            "source_ds_id": ds1_id,
+            "target_ds_id": ds2_id,
+            "config": {
+                "source": { "engine_type": "mysql", "data_source_id": ds1_id, "database": "app", "table": "secret" },
+                "target": { "engine_type": "doris", "data_source_id": ds2_id, "database": "dw", "table": "secret" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let denied_tid = secret_task["id"].as_i64().unwrap();
+
+    for (rtype, rid) in [("datasource", ds2_id), ("task", denied_tid)] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/projects/{}/acls", pid_a),
+            Some(&admin_tok),
+            Some(json!({
+                "resource_type": rtype,
+                "resource_id": rid,
+                "user_id": uid_a,
+                "effect": "deny",
+                "actions": ["read"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 4. Denied ds2 MUST NOT be bindable via /migration/import, nor visible in /data-sources or /export
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/migration/import", pid_a),
+        Some(&tok_a),
+        Some(json!({
+            "skip_errors": false,
+            "tasks": [{
+                "name": "mig-acl-bypass",
+                "sync_mode": "offline",
+                "source_ds_id": ds1_id,
+                "target_ds_id": ds2_id,
+                "config": {
+                    "source": { "engine_type": "mysql", "data_source_id": ds1_id, "database": "app", "table": "t" },
+                    "target": { "engine_type": "doris", "data_source_id": ds2_id, "database": "dw", "table": "t" }
+                }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, ds_list) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/data-sources", pid_a),
+        Some(&tok_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ds_ids: Vec<i64> = ds_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_i64())
+        .collect();
+    assert!(!ds_ids.contains(&ds2_id), "denied datasource must be filtered from list_data_sources");
+
+    let (st, task_list) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/tasks", pid_a),
+        Some(&tok_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let task_ids: Vec<i64> = task_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_i64())
+        .collect();
+    assert!(!task_ids.contains(&denied_tid), "denied task must be filtered from list_tasks");
+}

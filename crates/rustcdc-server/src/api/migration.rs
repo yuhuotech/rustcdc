@@ -905,7 +905,19 @@ async fn discover_inventory_api(
     let can_read_cluster = user.has_project_perm(&state.db, pid, "cluster:read").await?;
 
     let locals = if can_read_ds {
-        load_project_local_datasources(&state, pid).await?
+        let denied_ds = crate::api::middleware::load_denied_resource_ids(
+            &state.db,
+            &user,
+            pid,
+            "datasource",
+            "read",
+        )
+        .await?;
+        load_project_local_datasources(&state, pid)
+            .await?
+            .into_iter()
+            .filter(|d| !denied_ds.contains(&d.id))
+            .collect()
     } else {
         Vec::new()
     };
@@ -937,8 +949,8 @@ async fn discover_inventory_api(
         let rg_rows = state
             .db
             .fetch_all(
-                "SELECT id, name, description FROM resource_groups ORDER BY id ASC",
-                vec![],
+                "SELECT id, name, description FROM resource_groups WHERE project_id IS NULL OR project_id = ? ORDER BY id ASC",
+                vec![pid.into()],
             )
             .await?;
         rg_rows
@@ -1027,9 +1039,24 @@ async fn preview_migration_api(
         ));
     }
 
+    if let Some(rg_id) = body.resource_group_id {
+        crate::api::middleware::verify_resource_group_accessible(&state.db, pid, rg_id).await?;
+    }
     let conn = resolve_connection(&state, pid, &body.conn).await?;
     let locals = if can_read_ds {
-        load_project_local_datasources(&state, pid).await?
+        let denied_ds = crate::api::middleware::load_denied_resource_ids(
+            &state.db,
+            &user,
+            pid,
+            "datasource",
+            "read",
+        )
+        .await?;
+        load_project_local_datasources(&state, pid)
+            .await?
+            .into_iter()
+            .filter(|d| !denied_ds.contains(&d.id))
+            .collect()
     } else {
         Vec::new()
     };
@@ -1369,9 +1396,55 @@ async fn import_migration_api(
     let local_by_id: HashMap<i64, LocalDataSourceInfo> =
         locals.into_iter().map(|d| (d.id, d)).collect();
 
+    // Enforce per-datasource RBAC, PAT scope, and resource_acls (matching api/tasks.rs::create_task)
+    // for every source_ds_id, target_ds_id, and extra_data_source_ids referenced in the import batch.
+    let mut checked_ds_ids: HashSet<i64> = HashSet::new();
+    for item in &body.tasks {
+        for ds_id in [item.source_ds_id, item.target_ds_id] {
+            if ds_id > 0 && checked_ds_ids.insert(ds_id) {
+                crate::api::middleware::require_resource_perm(
+                    &state.db,
+                    &user,
+                    pid,
+                    "datasource",
+                    ds_id,
+                    "read",
+                    "datasource:read",
+                )
+                .await?;
+            }
+        }
+        if let Some(extras) = item
+            .config
+            .get("source")
+            .and_then(|s| s.get("extra_data_source_ids"))
+            .and_then(|v| v.as_array())
+        {
+            for ev in extras {
+                if let Some(ds_id) = ev.as_i64().filter(|&id| id > 0) {
+                    if checked_ds_ids.insert(ds_id) {
+                        crate::api::middleware::require_resource_perm(
+                            &state.db,
+                            &user,
+                            pid,
+                            "datasource",
+                            ds_id,
+                            "read",
+                            "datasource:read",
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+    }
+
     let rg_rows = state
         .db
-        .fetch_all("SELECT id, name FROM resource_groups", vec![])
+        .fetch_all(
+            "SELECT id, name FROM resource_groups WHERE project_id IS NULL OR project_id = ?",
+            vec![pid.into()],
+        )
         .await?;
     let mut valid_rg_ids: HashSet<i64> = HashSet::new();
     let mut default_rg_id: Option<i64> = None;

@@ -137,6 +137,14 @@ async fn list_data_sources(
     Query(q): Query<ListDsQuery>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    let denied_ds = crate::api::middleware::load_denied_resource_ids(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        "read",
+    )
+    .await?;
     let rows = state
         .db
         .fetch_all(
@@ -153,6 +161,9 @@ async fn list_data_sources(
     let items: Vec<Value> = rows
         .iter()
         .filter(|r| {
+            if denied_ds.contains(&r.get_i64("id").unwrap_or(0)) {
+                return false;
+            }
             if let Some(ref e) = eng {
                 if !e.is_empty() && r.get_str("engine_type").unwrap_or_default().to_ascii_lowercase() != *e {
                     return false;
@@ -1130,6 +1141,14 @@ async fn export_data_sources(
     Path(pid): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "datasource:read").await?;
+    let denied_ds = crate::api::middleware::load_denied_resource_ids(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        "read",
+    )
+    .await?;
     let rows = state
         .db
         .fetch_all(
@@ -1139,6 +1158,7 @@ async fn export_data_sources(
         .await?;
     let items: Vec<Value> = rows
         .iter()
+        .filter(|r| !denied_ds.contains(&r.get_i64("id").unwrap_or(0)))
         .map(|r| {
             let mut obj = serialize_data_source(&state, r);
             if let Some(map) = obj.as_object_mut() {

@@ -235,9 +235,16 @@ async fn list_runs(
     }
     sql.push_str(" ORDER BY r.id DESC LIMIT ?");
     params.push(lim.into());
+    let denied_tasks = if q.task_id.is_some() {
+        std::collections::HashSet::new()
+    } else {
+        crate::api::middleware::load_denied_resource_ids(&state.db, &user, pid, "task", "read")
+            .await?
+    };
     let rows = state.db.fetch_all(&sql, params).await?;
     let items: Vec<Value> = rows
         .into_iter()
+        .filter(|r| !denied_tasks.contains(&r.get_i64("task_id").unwrap_or(0)))
         .map(|r| {
             json!({
                 "id": r.get_i64("id").unwrap_or(0),
@@ -474,6 +481,22 @@ async fn get_node_metrics(
     Path(node_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     require_cluster_read_perm(&state.db, &user).await?;
+    if let Some(allowed_rgs) =
+        crate::api::middleware::accessible_resource_group_ids(&state.db, &user).await?
+    {
+        let nrow = state
+            .db
+            .fetch_optional(
+                "SELECT resource_group_id FROM agent_nodes WHERE id = ?",
+                vec![node_id.into()],
+            )
+            .await?
+            .ok_or_else(|| ApiError::not_found("节点不存在"))?;
+        let rg_id = nrow.get_i64("resource_group_id")?;
+        if !allowed_rgs.contains(&rg_id) {
+            return Err(ApiError::forbidden("无权查看其他项目专属节点的监控指标"));
+        }
+    }
     let rows = state
         .db
         .fetch_all(
@@ -501,6 +524,9 @@ async fn list_project_reconcile_jobs(
     Path(pid): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let denied_tasks =
+        crate::api::middleware::load_denied_resource_ids(&state.db, &user, pid, "task", "read")
+            .await?;
     let rows = state
         .db
         .fetch_all(
@@ -512,6 +538,7 @@ async fn list_project_reconcile_jobs(
         .await?;
     let items: Vec<Value> = rows
         .into_iter()
+        .filter(|r| !denied_tasks.contains(&r.get_i64("task_id").unwrap_or(0)))
         .map(|r| {
             json!({
                 "id": r.get_i64("id").unwrap_or(0),

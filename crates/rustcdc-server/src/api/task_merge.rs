@@ -1970,16 +1970,7 @@ async fn load_merge_inputs(
     .await?;
 
     if let Some(rg_id) = resource_group_id {
-        let exists = state
-            .db
-            .fetch_optional(
-                "SELECT id FROM resource_groups WHERE id = ?",
-                vec![rg_id.into()],
-            )
-            .await?;
-        if exists.is_none() {
-            return Err(ApiError::not_found("指定的集成资源组不存在"));
-        }
+        crate::api::middleware::verify_resource_group_accessible(&state.db, pid, rg_id).await?;
     }
 
     let src_ds = MergeDataSourceInfo {

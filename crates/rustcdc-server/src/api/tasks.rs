@@ -300,6 +300,9 @@ async fn list_tasks(
     Query(q): Query<ListTaskQuery>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let denied_tasks =
+        crate::api::middleware::load_denied_resource_ids(&state.db, &user, pid, "task", "read")
+            .await?;
     let rows = state
         .db
         .fetch_all(
@@ -310,6 +313,9 @@ async fn list_tasks(
 
     let mut items = Vec::new();
     for r in rows {
+        if denied_tasks.contains(&r.get_i64("id").unwrap_or(0)) {
+            continue;
+        }
         if let Some(ref m) = q.sync_mode {
             if !m.is_empty() && r.get_str("sync_mode").unwrap_or_default() != *m {
                 continue;
@@ -554,7 +560,10 @@ async fn create_task(
     let src_eng = src.get_str("engine_type")?;
     let tgt_eng = tgt.get_str("engine_type")?;
     let rg_id = match body.resource_group_id {
-        Some(id) => Some(id),
+        Some(id) => {
+            crate::api::middleware::verify_resource_group_accessible(&state.db, pid, id).await?;
+            Some(id)
+        }
         None => state
             .db
             .fetch_optional("SELECT id FROM resource_groups WHERE name = 'default'", vec![])
@@ -711,6 +720,9 @@ async fn update_task(
         .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
     enforce_ds_allowed_role(&src_row, true)?;
     enforce_ds_allowed_role(&tgt_row, false)?;
+    if let Some(rg_id) = body.resource_group_id {
+        crate::api::middleware::verify_resource_group_accessible(&state.db, pid, rg_id).await?;
+    }
     require_resource_perm(
         &state.db,
         &user,
@@ -756,6 +768,13 @@ async fn update_task(
         None => existing.get_str("alert_rule_ids_json")?,
     };
 
+    let next_rg_id = match body.resource_group_id {
+        Some(rg) => {
+            crate::api::middleware::verify_resource_group_accessible(&state.db, pid, rg).await?;
+            Some(rg)
+        }
+        None => existing.get_opt_i64("resource_group_id")?,
+    };
     let cur_ver = existing.get_i64("current_version")?;
     let next_ver = cur_ver + 1;
     let now = now_iso();
@@ -773,7 +792,7 @@ async fn update_task(
                 tgt_eng.into(),
                 new_src_id.into(),
                 new_tgt_id.into(),
-                body.resource_group_id.or(existing.get_opt_i64("resource_group_id")?).into(),
+                next_rg_id.into(),
                 next_ver.into(),
                 owners_json.into(),
                 cfg_json.clone().into(),
@@ -1425,6 +1444,9 @@ async fn batch_create_offline(
         .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
     enforce_ds_allowed_role(&src_row, true)?;
     enforce_ds_allowed_role(&tgt_row, false)?;
+    if let Some(rg_id) = body.resource_group_id {
+        crate::api::middleware::verify_resource_group_accessible(&state.db, pid, rg_id).await?;
+    }
     require_resource_perm(
         &state.db,
         &user,
