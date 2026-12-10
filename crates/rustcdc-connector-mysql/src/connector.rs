@@ -45,9 +45,15 @@ const MAX_CUSTOM_SQL_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 fn build_custom_sql_query(custom_sql: &str, custom_where: Option<&str>) -> String {
     let trimmed = custom_sql.trim().trim_end_matches(';');
+    let last_line = trimmed.rsplit('\n').next().unwrap_or(trimmed);
+    let inner = if last_line.contains("--") || last_line.contains('#') {
+        format!("{trimmed}\n")
+    } else {
+        trimmed.to_string()
+    };
     match custom_where.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(w) => format!("SELECT * FROM ({trimmed}) _rcdc_q WHERE ({w})"),
-        None => format!("SELECT * FROM ({trimmed}) _rcdc_q"),
+        Some(w) => format!("SELECT * FROM ({inner}) _rcdc_q WHERE ({w})"),
+        None => format!("SELECT * FROM ({inner}) _rcdc_q"),
     }
 }
 

@@ -465,9 +465,15 @@ impl BatchSource for PostgresConnector {
         let spec: PgSplitSpec = serde_json::from_value(split.spec.clone())?;
         let sql = if let Some(ref csql) = spec.custom_sql {
             let trimmed = csql.trim().trim_end_matches(';');
+            let last_line = trimmed.rsplit('\n').next().unwrap_or(trimmed);
+            let inner = if last_line.contains("--") || last_line.contains('#') {
+                format!("{trimmed}\n")
+            } else {
+                trimmed.to_string()
+            };
             match spec.where_clause.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(w) => format!("SELECT * FROM ({trimmed}) _rcdc_q WHERE ({w})"),
-                None => format!("SELECT * FROM ({trimmed}) _rcdc_q"),
+                Some(w) => format!("SELECT * FROM ({inner}) _rcdc_q WHERE ({w})"),
+                None => format!("SELECT * FROM ({inner}) _rcdc_q"),
             }
         } else {
             let schema = self.resolve_schema(resource);

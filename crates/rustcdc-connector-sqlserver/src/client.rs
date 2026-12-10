@@ -1275,7 +1275,13 @@ impl BatchSource for SqlServerConnector {
         // Custom SQL subquery mode: stream directly from wrapped subquery
         if let Some(ref csql) = spec.custom_sql {
             let trimmed = csql.trim().trim_end_matches(';');
-            let mut sql = format!("SELECT * FROM ({trimmed}) _rcdc_q");
+            let last_line = trimmed.rsplit('\n').next().unwrap_or(trimmed);
+            let inner = if last_line.contains("--") || last_line.contains('#') {
+                format!("{trimmed}\n")
+            } else {
+                trimmed.to_string()
+            };
+            let mut sql = format!("SELECT * FROM ({inner}) _rcdc_q");
             if let Some(ref w) = spec.custom_where {
                 sql.push_str(&format!(" WHERE ({w})"));
             }

@@ -364,11 +364,25 @@ fn validate_reconcile_where_clause(
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if s.contains(';') || s.contains("--") || s.contains("/*") || s.contains("*/") {
-        return Err(anyhow!(
-            "非法的{}对账过滤条件：禁止包含分号或 SQL 注释",
-            side
-        ));
+    // Lexical check (quote-aware via sqlparser Tokenizer): reject any semicolon or SQL comment
+    // (`--`, `/* */`, and MySQL/Doris `#`) outside quoted literals while allowing e.g. `tag = '#vip'`.
+    let lex_tokens = sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::MySqlDialect {}, s)
+        .tokenize()
+        .map_err(|e| anyhow!("非法的{}对账过滤条件词法错误: {}", side, e))?;
+    for tok in &lex_tokens {
+        match tok {
+            sqlparser::tokenizer::Token::SemiColon
+            | sqlparser::tokenizer::Token::Whitespace(
+                sqlparser::tokenizer::Whitespace::SingleLineComment { .. }
+                | sqlparser::tokenizer::Whitespace::MultiLineComment(_),
+            ) => {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：禁止包含分号或 SQL 注释",
+                    side
+                ));
+            }
+            _ => {}
+        }
     }
     let upper = s.to_ascii_uppercase();
     for forbidden in [" INTO OUTFILE", " LOAD_FILE"] {
@@ -380,8 +394,9 @@ fn validate_reconcile_where_clause(
             ));
         }
     }
-    // ENG-14: Harden WHERE predicate via sqlparser AST (`SELECT 1 FROM _t WHERE ({s})`),
-    // asserting a single plain `SetExpr::Select` with no UNION, INTO, locks, or nested writes.
+    // ENG-14 / HIGH-SEC-1g: Harden WHERE predicate via sqlparser AST (`SELECT 1 FROM _t WHERE ({s})`),
+    // asserting a single plain `SetExpr::Select` whose selection remains a single parenthesized
+    // `Expr::Nested` with no UNION, INTO, GROUP BY, HAVING, QUALIFY, ORDER BY, LIMIT/OFFSET, or locks.
     let probe = format!("SELECT 1 FROM _t WHERE ({})", s);
     let stmts = match dialect {
         ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse => {
@@ -409,9 +424,15 @@ fn validate_reconcile_where_clause(
     let sqlparser::ast::Statement::Query(q) = &stmts[0] else {
         return Err(anyhow!("非法的{}对账过滤条件：非只读查询结构", side));
     };
-    if !q.locks.is_empty() || q.with.is_some() {
+    if !q.locks.is_empty()
+        || q.with.is_some()
+        || q.order_by.is_some()
+        || q.limit.is_some()
+        || q.offset.is_some()
+        || q.fetch.is_some()
+    {
         return Err(anyhow!(
-            "非法的{}对账过滤条件：禁止包含 CTE 或锁子句 (FOR UPDATE)",
+            "非法的{}对账过滤条件：禁止包含 CTE、排序、分页或锁子句",
             side
         ));
     }
@@ -421,15 +442,27 @@ fn validate_reconcile_where_clause(
             side
         ));
     };
-    if sel.into.is_some() {
+    let has_group_by = match &sel.group_by {
+        sqlparser::ast::GroupByExpr::All(_) => true,
+        sqlparser::ast::GroupByExpr::Expressions(v, _) => !v.is_empty(),
+    };
+    if sel.into.is_some() || has_group_by || sel.having.is_some() || sel.qualify.is_some() {
         return Err(anyhow!(
-            "非法的{}对账过滤条件：禁止包含 INTO 子句",
+            "非法的{}对账过滤条件：禁止包含 INTO/GROUP BY/HAVING/QUALIFY 子句",
             side
         ));
     }
-    if let Some(ref expr) = sel.selection {
-        crate::custom_sql::validate_readonly_expr(expr)
-            .map_err(|e| anyhow!("非法的{}对账过滤条件：{}", side, e))?;
+    match &sel.selection {
+        Some(sqlparser::ast::Expr::Nested(inner)) => {
+            crate::custom_sql::validate_readonly_expr(inner)
+                .map_err(|e| anyhow!("非法的{}对账过滤条件：{}", side, e))?;
+        }
+        _ => {
+            return Err(anyhow!(
+                "非法的{}对账过滤条件：存在括号逃逸或非法谓词结构",
+                side
+            ));
+        }
     }
     Ok(Some(s.to_string()))
 }
@@ -2252,5 +2285,28 @@ mod tests {
             ReconcileDialect::Mysql
         )
         .is_err());
+
+        // HIGH-SEC-1g: block nested Function/HAVING/ORDER BY/LIMIT/#-comment and paren-escape bypasses
+        for bypass in [
+            "1=1) AND COALESCE((SELECT 1 FROM t FOR UPDATE), 1) = (1",
+            "1=1) HAVING EXISTS(SELECT 1 FROM t FOR UPDATE) #",
+            "1=1) GROUP BY 1 HAVING (1=1",
+            "1=1) ORDER BY 1 #",
+            "1=1) LIMIT 1 #",
+        ] {
+            assert!(
+                validate_reconcile_where_clause(Some(bypass), "源端", ReconcileDialect::Mysql)
+                    .is_err(),
+                "reconcile WHERE guard failed to block bypass: {}",
+                bypass
+            );
+        }
+        // Legitimate '#' inside single-quoted string literal MUST still be accepted
+        assert!(validate_reconcile_where_clause(
+            Some("tag = '#vip' AND status = 'ok'"),
+            "源端",
+            ReconcileDialect::Mysql
+        )
+        .is_ok());
     }
 }
