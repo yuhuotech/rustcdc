@@ -7,6 +7,7 @@ pub mod iam;
 pub mod install;
 pub mod lineage;
 pub mod middleware;
+pub mod migration;
 pub mod runs_and_obs;
 pub mod sso;
 pub mod task_merge;
@@ -45,6 +46,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(lineage::router())
         .merge(tasks::router())
         .merge(task_merge::router())
+        .merge(migration::router())
         .merge(task_ops::router())
         .merge(runs_and_obs::router())
         .merge(cluster::router())
@@ -101,6 +103,13 @@ async fn openapi_spec() -> impl IntoResponse {
         ("/api/v1/projects/{pid}/tasks", json!({ "get": { "summary": "List realtime/offline sync tasks" }, "post": { "summary": "Create sync task" } })),
         ("/api/v1/projects/{pid}/tasks/merge-preview", json!({ "post": { "summary": "Preview lossless merge plan and conflicts for 2+ same-source/same-target realtime tasks" } })),
         ("/api/v1/projects/{pid}/tasks/merge", json!({ "post": { "summary": "Synthesize a new unsubmitted draft realtime task merged from 2+ compatible tasks" } })),
+        ("/api/v1/projects/{pid}/migration/profiles", json!({ "get": { "summary": "List saved encrypted cloud migration profiles" }, "post": { "summary": "Create encrypted Tencent/Aliyun migration profile" } })),
+        ("/api/v1/projects/{pid}/migration/profiles/{id}", json!({ "put": { "summary": "Update saved migration profile" }, "delete": { "summary": "Delete saved migration profile" } })),
+        ("/api/v1/projects/{pid}/migration/profiles/{id}/test", json!({ "post": { "summary": "Test saved cloud migration profile connectivity" } })),
+        ("/api/v1/projects/{pid}/migration/test", json!({ "post": { "summary": "Test Tencent WeData / Aliyun DataWorks / Aliyun DTS credentials" } })),
+        ("/api/v1/projects/{pid}/migration/discover", json!({ "post": { "summary": "Read-only discovery of remote cloud tasks and data sources" } })),
+        ("/api/v1/projects/{pid}/migration/preview", json!({ "post": { "summary": "Convert selected cloud tasks to RustCDC draft previews" } })),
+        ("/api/v1/projects/{pid}/migration/import", json!({ "post": { "summary": "Import previewed cloud tasks as unsubmitted RustCDC drafts" } })),
         ("/api/v1/projects/{pid}/transform/preview", json!({ "post": { "summary": "Dry-run field mapping, transform pipelines, and row filters" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/submit", json!({ "post": { "summary": "Publish task version" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/start", json!({ "post": { "summary": "Start realtime CDC task" } })),

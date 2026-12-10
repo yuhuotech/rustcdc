@@ -1043,7 +1043,7 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
     assert_eq!(st, StatusCode::OK, "test-db failed: {:?}", test_res);
     assert_eq!(test_res["ok"], true);
     assert_eq!(test_res["probe"]["is_existing_rustcdc_db"], false);
-    assert_eq!(test_res["probe"]["pending_migrations"].as_array().unwrap().len(), 3);
+    assert_eq!(test_res["probe"]["pending_migrations"].as_array().unwrap().len(), 4);
     assert!(!db_path.exists(), "read-only probe should not create sqlite db file yet");
 
     // 3. Complete visual installation: migrates DB, seeds admin, writes config (0600), hot-switches live router!
@@ -1076,7 +1076,12 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
     assert_eq!(complete_res["attached_existing_db"], false);
     assert_eq!(
         complete_res["migration_report"]["newly_applied"],
-        json!(["0001_init", "0002_sso_and_acl", "0003_enhancements"])
+        json!([
+            "0001_init",
+            "0002_sso_and_acl",
+            "0003_enhancements",
+            "0004_migration_profiles"
+        ])
     );
     let access_token = complete_res["access_token"].as_str().unwrap().to_string();
     assert!(!access_token.is_empty());
@@ -1088,7 +1093,7 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_status["installed"], true);
     assert_eq!(after_status["setup_required"], false);
-    assert_eq!(after_status["schema_version"], "0003_enhancements");
+    assert_eq!(after_status["schema_version"], "0004_migration_profiles");
 
     let (st, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&access_token), None).await;
     assert_eq!(st, StatusCode::OK, "/auth/me after hot-switch failed: {:?}", me);
@@ -1104,7 +1109,7 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
     .await;
     assert_eq!(st, StatusCode::OK, "/system/migrations failed: {:?}", migs);
     assert_eq!(migs["migrations"]["up_to_date"], true);
-    assert_eq!(migs["migrations"]["applied_count"], 3);
+    assert_eq!(migs["migrations"]["applied_count"], 4);
 
     // 5. Security lockout: re-running /install/complete or /install/test-db must be rejected with 409 Conflict
     let (st, _) = send_json(&app, Method::POST, "/api/v1/install/complete", None, Some(json!({}))).await;
@@ -1126,7 +1131,10 @@ async fn first_boot_visual_installer_hot_switch_and_auto_migration_e2e() {
         second_mig.newly_applied.is_empty(),
         "already-applied migrations must be skipped on restart"
     );
-    assert_eq!(second_mig.current_version.as_deref(), Some("0003_enhancements"));
+    assert_eq!(
+        second_mig.current_version.as_deref(),
+        Some("0004_migration_profiles")
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -1335,4 +1343,249 @@ async fn failed_realtime_task_pause_stop_and_fatal_privilege_bootstrap_rejection
     let bp3 = format!("/api/v1/agent/tasks/{}/bootstrap?run_id={}", tid3, rid3);
     let (st, _) = send_signed_agent(&app, Method::GET, &bp3, &nk, &ns, Vec::new(), false).await;
     assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn migration_profiles_encrypted_crud_and_safe_draft_import() {
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        database_url: "sqlite::memory:".into(),
+        master_key: "migration-assistant-test-key-2026".into(),
+        public_api_url: "http://127.0.0.1:8080".into(),
+        wal_dir: "/tmp/rustcdc-mig-test-wal".into(),
+        bootstrap_admin_user: None,
+        bootstrap_admin_pass: None,
+        metrics_token: None,
+    };
+    let state = init_app_state(&cfg).await.unwrap();
+    let app = build_router(state.clone());
+
+    let (st, reg) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "username": "mig_admin",
+            "password": "StrongPassword!123",
+            "display_name": "迁移管理员"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "register failed: {:?}", reg);
+    let token = reg["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&token), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    // 1. Create encrypted profiles for Tencent WeData and Aliyun DataWorks
+    let (st, wd_prof) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/migration/profiles", pid),
+        Some(&token),
+        Some(json!({
+            "name": "生产腾讯云 WeData",
+            "provider": "tencent_wedata",
+            "region": "ap-shanghai",
+            "project_ref": "3014359436791181300",
+            "access_key_id": "AKIDSuperSecretId67yd",
+            "access_key_secret": "SuperSecretWeDataKey99999"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create wedata profile failed: {:?}", wd_prof);
+    let wd_id = wd_prof["id"].as_i64().unwrap();
+    assert_eq!(wd_prof["access_key_id_hint"], "AKID****67yd");
+    assert_eq!(wd_prof["has_secret"], true);
+    let wd_str = wd_prof.to_string();
+    assert!(!wd_str.contains("SuperSecretWeDataKey99999"), "API response must never leak secret");
+    assert!(!wd_str.contains("AKIDSuperSecretId67yd"), "API response must only expose masked key hint");
+
+    // Verify DB ciphertext is AES-256-GCM encrypted (`v1:...`)
+    let db_row = state
+        .db
+        .fetch_optional(
+            "SELECT credentials_enc FROM migration_profiles WHERE id = ?",
+            vec![wd_id.into()],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let enc_val = db_row.get_str("credentials_enc").unwrap();
+    assert!(enc_val.starts_with("v1:"));
+    assert!(!enc_val.contains("SuperSecretWeDataKey99999"));
+
+    // Create Aliyun DataWorks profile
+    let (st, dw_prof) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/migration/profiles", pid),
+        Some(&token),
+        Some(json!({
+            "name": "生产阿里云 DataWorks",
+            "provider": "aliyun_dataworks",
+            "region": "cn-hangzhou",
+            "project_ref": "123456",
+            "access_key_id": "LTAI5tAliyunKey9x2a",
+            "access_key_secret": "AliyunSecretValue88888"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create dataworks profile failed: {:?}", dw_prof);
+    assert_eq!(dw_prof["access_key_id_hint"], "LTAI****9x2a");
+
+    // Duplicate name rejected with 409
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/migration/profiles", pid),
+        Some(&token),
+        Some(json!({
+            "name": "生产腾讯云 WeData",
+            "provider": "tencent_wedata",
+            "access_key_id": "AKID22222222",
+            "access_key_secret": "Secret22222222"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Update profile preserving secret when REDACTED_MASK is sent
+    let (st, upd) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/migration/profiles/{}", pid, wd_id),
+        Some(&token),
+        Some(json!({
+            "region": "ap-beijing",
+            "access_key_id": "********",
+            "access_key_secret": "********"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update profile failed: {:?}", upd);
+    assert_eq!(upd["region"], "ap-beijing");
+    assert_eq!(upd["access_key_id_hint"], "AKID****67yd");
+
+    // List profiles filtered by provider
+    let (st, list_res) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/migration/profiles?provider=aliyun_dataworks", pid),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_res["items"].as_array().unwrap().len(), 1);
+
+    // Delete WeData profile
+    let (st, del_res) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{}/migration/profiles/{}", pid, wd_id),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_res["deleted"], true);
+
+    // 2. Test safe draft import + allowed_role enforcement
+    let (st, src_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&token),
+        Some(json!({
+            "name": "mig_src_mysql",
+            "engine_type": "mysql",
+            "allowed_role": "source_only",
+            "host": "10.0.1.10",
+            "port": 3306,
+            "database_name": "orders",
+            "username": "cdc",
+            "password": "pwd"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let src_id = src_ds["id"].as_i64().unwrap();
+
+    let (st, tgt_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&token),
+        Some(json!({
+            "name": "mig_tgt_doris",
+            "engine_type": "doris",
+            "allowed_role": "target_only",
+            "host": "10.0.1.20",
+            "port": 9030,
+            "http_port": 8030,
+            "database_name": "ods_orders",
+            "username": "root",
+            "password": "pwd"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tgt_id = tgt_ds["id"].as_i64().unwrap();
+
+    let (st, imp_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/migration/import", pid),
+        Some(&token),
+        Some(json!({
+            "provider": "aliyun_dts",
+            "skip_errors": true,
+            "tasks": [
+                {
+                    "external_id": "dts-job-1",
+                    "provider": "aliyun_dts",
+                    "name": "DTS迁移-订单实时同步",
+                    "description": "[迁移自阿里云 DTS]",
+                    "sync_mode": "realtime",
+                    "task_type": "whole_db",
+                    "source_ds_id": src_id,
+                    "target_ds_id": tgt_id,
+                    "config": {
+                        "task_type": "whole_db",
+                        "source": {
+                            "engine_type": "mysql",
+                            "data_source_id": src_id,
+                            "scope_mode": "selected_databases",
+                            "database_rules": [{ "database": "orders", "table_regex": ".*" }]
+                        },
+                        "target": {
+                            "engine_type": "doris",
+                            "data_source_id": tgt_id,
+                            "db_match_strategy": "custom",
+                            "custom_db_name": "ods_orders"
+                        }
+                    }
+                },
+                {
+                    "external_id": "dts-job-bad-role",
+                    "provider": "aliyun_dts",
+                    "name": "反向违规任务",
+                    "sync_mode": "realtime",
+                    "source_ds_id": tgt_id,
+                    "target_ds_id": src_id,
+                    "config": {}
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "migration import failed: {:?}", imp_res);
+    assert_eq!(imp_res["imported_count"], 1);
+    assert_eq!(imp_res["skipped_count"], 1);
+    let created = &imp_res["imported"][0];
+    assert_eq!(created["status"], "draft");
+    assert_eq!(created["is_submitted"], false);
+    assert_eq!(created["current_version"], 1);
+    assert_eq!(created["name"], "DTS迁移-订单实时同步");
 }

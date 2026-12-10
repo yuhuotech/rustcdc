@@ -14,6 +14,7 @@ import {
   SafetyCertificateOutlined,
   SearchOutlined,
   StopOutlined,
+  SwapOutlined,
   UnlockOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
@@ -37,6 +38,7 @@ import {
 import { api } from "../api/client";
 import { normalizeTimestampToSecondMs } from "../components/DateTimeSecondPicker";
 import { type FieldMappingRow } from "../components/FieldMapperEditor";
+import { MigrationAssistantModal } from "../components/MigrationAssistantModal";
 import { RealtimeMergeModal } from "../components/RealtimeMergeModal";
 import { RealtimeOpsDrawer } from "../components/RealtimeOpsDrawer";
 import { RealtimeTaskWizard } from "../components/RealtimeTaskWizard";
@@ -213,6 +215,7 @@ export const RealtimePage: React.FC = () => {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [batchCreating, setBatchCreating] = useState(false);
   const [ddlModalText, setDdlModalText] = useState<string | null>(null);
+  const [migrationOpen, setMigrationOpen] = useState(false);
 
   // Step 6 advanced params
   const [advParams, setAdvParams] = useState<AdvParamRow[]>([]);
@@ -1093,6 +1096,9 @@ export const RealtimePage: React.FC = () => {
             <Button size="small" icon={<ReloadOutlined />} onClick={loadAll} loading={loading}>
               {t("common.refresh")}
             </Button>
+            <Button size="small" icon={<SwapOutlined />} onClick={() => setMigrationOpen(true)}>
+              迁移助手
+            </Button>
             <Button size="small" icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>
               {t("realtime.importJson")}
             </Button>
@@ -1972,6 +1978,16 @@ export const RealtimePage: React.FC = () => {
           if (createdTask?.id) {
             openEditWizard(createdTask, 5);
           }
+        }}
+      />
+
+      <MigrationAssistantModal
+        open={migrationOpen}
+        projectId={currentProjectId}
+        defaultSyncMode="realtime"
+        onClose={() => setMigrationOpen(false)}
+        onImported={() => {
+          loadAll();
         }}
       />
     </div>

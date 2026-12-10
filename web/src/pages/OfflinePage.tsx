@@ -34,12 +34,14 @@ import {
   SafetyCertificateOutlined,
   SearchOutlined,
   SendOutlined,
+  SwapOutlined,
   TableOutlined,
   ThunderboltOutlined,
   UnorderedListOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/client";
 import { FieldMapperEditor, type FieldMappingRow } from "../components/FieldMapperEditor";
+import { MigrationAssistantModal } from "../components/MigrationAssistantModal";
 import { SourceTablePicker, type TableRefItem } from "../components/SourceTablePicker";
 import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
 import { useAuth } from "../context/AuthContext";
@@ -173,6 +175,7 @@ export const OfflinePage: React.FC = () => {
   // Version History Drawer & Diff Modal
   const [verOpen, setVerOpen] = useState(false);
   const [verTask, setVerTask] = useState<any | null>(null);
+  const [migrationOpen, setMigrationOpen] = useState(false);
   const [versions, setVersions] = useState<any[]>([]);
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffData, setDiffData] = useState<any | null>(null);
@@ -782,6 +785,9 @@ export const OfflinePage: React.FC = () => {
           <div className="rt-filter-right">
             <Button size="small" icon={<ReloadOutlined />} onClick={loadAll} loading={loading}>
               {t("common.refresh")}
+            </Button>
+            <Button size="small" icon={<SwapOutlined />} onClick={() => setMigrationOpen(true)}>
+              迁移助手
             </Button>
             <Button size="small" icon={<UnorderedListOutlined />} onClick={openBatchJobs}>
               {t("offline.batchHistory")}
@@ -2205,6 +2211,16 @@ export const OfflinePage: React.FC = () => {
               }
             : undefined
         }
+      />
+
+      <MigrationAssistantModal
+        open={migrationOpen}
+        projectId={currentProjectId}
+        defaultSyncMode="offline"
+        onClose={() => setMigrationOpen(false)}
+        onImported={() => {
+          loadAll();
+        }}
       />
     </div>
   );
