@@ -771,190 +771,19 @@ async fn sso_callback(
         ApiError::unauthorized("未能通过已验签的 OIDC id_token 或有效的 UserInfo 获取身份信息")
     })?;
 
-    let subject = profile
-        .get("sub")
-        .or_else(|| profile.get("id"))
-        .and_then(|v| match v {
-            Value::String(s) => Some(s.trim().to_string()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        })
-        .filter(|s| !s.is_empty());
-    let email = profile
-        .get("email")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let email_verified = profile
-        .get("email_verified")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let exact_username_claim = profile
-        .get("preferred_username")
-        .or_else(|| profile.get("login"))
-        .or_else(|| profile.get("username"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('@'))
-        .map(String::from);
-
-    let identity_seed = subject
-        .as_deref()
-        .or(exact_username_claim.as_deref())
-        .or(email.as_deref())
-        .ok_or_else(|| ApiError::unauthorized("SSO 身份信息中缺少有效用户标识"))?;
-
-    let scoped_hash = &CryptoService::sha256_hex(&format!("sso:{}:{}", id, identity_seed))[..10];
-    let base_candidate = exact_username_claim
-        .as_deref()
-        .map(sanitize_sso_username_base)
-        .filter(|s| s.len() >= 3)
-        .or_else(|| {
-            email
-                .as_deref()
-                .and_then(|e| e.split('@').next())
-                .map(sanitize_sso_username_base)
-                .filter(|s| s.len() >= 3)
-        })
-        .unwrap_or_else(|| format!("sso_{}", id));
-    let provider_scoped_username = format!("{}_{}", base_candidate, scoped_hash);
-
-    // Safe user lookup: NEVER auto-link to `is_super_admin = 1`, NEVER match by `split('@')` or unverified email!
-    // 1. Check dedicated provider+subject scoped username first (non-super-admin)
-    let mut existing = state
-        .db
-        .fetch_optional(
-            "SELECT * FROM users WHERE username = ? AND is_super_admin = 0 LIMIT 1",
-            vec![provider_scoped_username.clone().into()],
-        )
-        .await?;
-    // 2. If email is cryptographically/provider-verified (`email_verified == true`), match non-super-admin by exact email
-    if existing.is_none() && email_verified {
-        if let Some(ref em) = email {
-            existing = state
-                .db
-                .fetch_optional(
-                    "SELECT * FROM users WHERE email = ? AND is_super_admin = 0 LIMIT 1",
-                    vec![em.clone().into()],
-                )
-                .await?;
-        }
-    }
-    // 3. Otherwise match exact non-email username claim ONLY for non-super-admin accounts
-    if existing.is_none() {
-        if let Some(ref uname_exact) = exact_username_claim {
-            existing = state
-                .db
-                .fetch_optional(
-                    "SELECT * FROM users WHERE username = ? AND is_super_admin = 0 LIMIT 1",
-                    vec![uname_exact.clone().into()],
-                )
-                .await?;
-        }
-    }
-
-    let (uid, uname, is_super) = match existing {
-        Some(row) => {
-            if row.get_str("status")? != "active" {
-                return Err(ApiError::forbidden("账号已被禁用"));
-            }
-            (
-                row.get_i64("id")?,
-                row.get_str("username")?,
-                false,
-            )
-        }
-        None => {
-            if !prov.get_bool("auto_create_user").unwrap_or(true) {
-                return Err(ApiError::forbidden("该 SSO 账号未在 RustCDC 预先开户，请联系管理员"));
-            }
-            // Pick unique non-colliding username (never empty, never colliding with super_admin/other users)
-            let mut candidate = exact_username_claim
-                .as_deref()
-                .map(sanitize_sso_username_base)
-                .filter(|s| s.len() >= 3)
-                .unwrap_or_else(|| provider_scoped_username.clone());
-            let taken = state
-                .db
-                .fetch_optional(
-                    "SELECT id FROM users WHERE username = ? LIMIT 1",
-                    vec![candidate.clone().into()],
-                )
-                .await?
-                .is_some();
-            if taken {
-                candidate = provider_scoped_username.clone();
-                let taken2 = state
-                    .db
-                    .fetch_optional(
-                        "SELECT id FROM users WHERE username = ? LIMIT 1",
-                        vec![candidate.clone().into()],
-                    )
-                    .await?
-                    .is_some();
-                if taken2 {
-                    candidate = CryptoService::generate_random_token(&format!("sso{}_", id), 6);
-                }
-            }
-            let display_name = profile
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&candidate)
-                .to_string();
-
-            let rand_pw = CryptoService::generate_random_token("sso_pw_", 24);
-            let pw_hash = state.crypto.hash_password(&rand_pw)?;
-            let new_uid = state
-                .db
-                .insert_returning_id(
-                    "INSERT INTO users (username, email, display_name, password_hash, status, is_super_admin, created_at, updated_at) \
-                     VALUES (?, ?, ?, ?, 'active', 0, ?, ?)",
-                    vec![
-                        candidate.clone().into(),
-                        email.into(),
-                        display_name.into(),
-                        pw_hash.into(),
-                        now.clone().into(),
-                        now.clone().into(),
-                    ],
-                )
-                .await?;
-            // Auto-assign to default project & project-scoped role
-            let proj_id = match prov.get_opt_i64("default_project_id")? {
-                Some(pid) => Some(pid),
-                None => state
-                    .db
-                    .fetch_optional("SELECT id FROM projects WHERE code = 'default' LIMIT 1", vec![])
-                    .await?
-                    .and_then(|r| r.get_i64("id").ok()),
-            };
-            if let Some(pid) = proj_id {
-                let role_code = prov
-                    .get_str("default_role_code")
-                    .unwrap_or_else(|_| "viewer".into());
-                if let Some(rrow) = state
-                    .db
-                    .fetch_optional(
-                        "SELECT id FROM roles WHERE code = ? AND scope = 'project'",
-                        vec![role_code.into()],
-                    )
-                    .await?
-                {
-                    let rid = rrow.get_i64("id")?;
-                    let _ = state
-                        .db
-                        .execute(
-                            "INSERT INTO project_members (project_id, user_id, role_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                            vec![pid.into(), new_uid.into(), rid.into(), now.clone().into(), now.clone().into()],
-                        )
-                        .await;
-                }
-            }
-            (new_uid, candidate, false)
-        }
-    };
+    let (uid, uname, is_super) = resolve_or_provision_sso_user(
+        &state.db,
+        &state.crypto,
+        id,
+        &profile,
+        prov.get_bool("auto_create_user").unwrap_or(true),
+        prov.get_opt_i64("default_project_id")?,
+        &prov
+            .get_str("default_role_code")
+            .unwrap_or_else(|_| "viewer".into()),
+        &now,
+    )
+    .await?;
 
     let access_token = state.crypto.issue_access_token(uid, &uname, is_super)?;
     let refresh_raw = CryptoService::generate_random_token("rcdc_rt_", 32);
@@ -1007,4 +836,318 @@ async fn sso_callback(
         resp.headers_mut().append(header::SET_COOKIE, clear_cookie);
     }
     Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_or_provision_sso_user(
+    db: &crate::db::MetaDb,
+    crypto: &CryptoService,
+    provider_id: i64,
+    profile: &Value,
+    auto_create_user: bool,
+    default_project_id: Option<i64>,
+    default_role_code: &str,
+    now: &str,
+) -> ApiResult<(i64, String, bool)> {
+    let subject = profile
+        .get("sub")
+        .or_else(|| profile.get("id"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
+    let email = profile
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let email_verified = profile
+        .get("email_verified")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let exact_username_claim = profile
+        .get("preferred_username")
+        .or_else(|| profile.get("login"))
+        .or_else(|| profile.get("username"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('@'))
+        .map(String::from);
+
+    let identity_seed = subject
+        .as_deref()
+        .or(exact_username_claim.as_deref())
+        .or(email.as_deref())
+        .ok_or_else(|| ApiError::unauthorized("SSO 身份信息中缺少有效用户标识"))?;
+
+    let scoped_hash =
+        &CryptoService::sha256_hex(&format!("sso:{}:{}", provider_id, identity_seed))[..10];
+    let base_candidate = exact_username_claim
+        .as_deref()
+        .map(sanitize_sso_username_base)
+        .filter(|s| s.len() >= 3)
+        .or_else(|| {
+            email
+                .as_deref()
+                .and_then(|e| e.split('@').next())
+                .map(sanitize_sso_username_base)
+                .filter(|s| s.len() >= 3)
+        })
+        .unwrap_or_else(|| format!("sso_{}", provider_id));
+    let provider_scoped_username = format!("{}_{}", base_candidate, scoped_hash);
+
+    // Safe user lookup:
+    // 1. Deterministic provider+subject scoped username (never collides across providers or local accounts).
+    let mut existing = db
+        .fetch_optional(
+            "SELECT * FROM users WHERE username = ? AND is_super_admin = 0 LIMIT 1",
+            vec![provider_scoped_username.clone().into()],
+        )
+        .await?;
+    // 2. If email is provider-verified (`email_verified == true`), allow linking ONLY to non-privileged
+    // accounts (`is_super_admin = 0` and holding no system roles) to prevent SSO takeover of admin/ops users.
+    if existing.is_none() && email_verified {
+        if let Some(ref em) = email {
+            existing = db
+                .fetch_optional(
+                    "SELECT * FROM users WHERE email = ? AND is_super_admin = 0 \
+                     AND NOT EXISTS (SELECT 1 FROM user_system_roles WHERE user_id = users.id) \
+                     LIMIT 1",
+                    vec![em.clone().into()],
+                )
+                .await?;
+        }
+    }
+
+    match existing {
+        Some(row) => {
+            if row.get_str("status")? != "active" {
+                return Err(ApiError::forbidden("账号已被禁用"));
+            }
+            Ok((row.get_i64("id")?, row.get_str("username")?, false))
+        }
+        None => {
+            if !auto_create_user {
+                return Err(ApiError::forbidden(
+                    "该 SSO 账号未在 RustCDC 预先开户，请联系管理员",
+                ));
+            }
+            // Always bind newly provisioned SSO users to provider_scoped_username so future logins
+            // deterministically resolve Step 1 regardless of punctuation or cross-provider handles.
+            let mut candidate = provider_scoped_username.clone();
+            let taken = db
+                .fetch_optional(
+                    "SELECT id FROM users WHERE username = ? LIMIT 1",
+                    vec![candidate.clone().into()],
+                )
+                .await?
+                .is_some();
+            if taken {
+                candidate =
+                    CryptoService::generate_random_token(&format!("sso{}_", provider_id), 6);
+            }
+            let display_name = profile
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&candidate)
+                .to_string();
+
+            let rand_pw = CryptoService::generate_random_token("sso_pw_", 24);
+            let pw_hash = crypto.hash_password(&rand_pw)?;
+            let new_uid = db
+                .insert_returning_id(
+                    "INSERT INTO users (username, email, display_name, password_hash, status, is_super_admin, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, 'active', 0, ?, ?)",
+                    vec![
+                        candidate.clone().into(),
+                        email.into(),
+                        display_name.into(),
+                        pw_hash.into(),
+                        now.to_string().into(),
+                        now.to_string().into(),
+                    ],
+                )
+                .await?;
+            let proj_id = match default_project_id {
+                Some(pid) => Some(pid),
+                None => db
+                    .fetch_optional(
+                        "SELECT id FROM projects WHERE code = 'default' LIMIT 1",
+                        vec![],
+                    )
+                    .await?
+                    .and_then(|r| r.get_i64("id").ok()),
+            };
+            if let Some(pid) = proj_id {
+                if let Some(rrow) = db
+                    .fetch_optional(
+                        "SELECT id FROM roles WHERE code = ? AND scope = 'project'",
+                        vec![default_role_code.to_string().into()],
+                    )
+                    .await?
+                {
+                    let rid = rrow.get_i64("id")?;
+                    let _ = db
+                        .execute(
+                            "INSERT INTO project_members (project_id, user_id, role_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            vec![
+                                pid.into(),
+                                new_uid.into(),
+                                rid.into(),
+                                now.to_string().into(),
+                                now.to_string().into(),
+                            ],
+                        )
+                        .await;
+                }
+            }
+            Ok((new_uid, candidate, false))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::MetaDb;
+    use crate::domain::rbac::seed_defaults;
+
+    #[tokio::test]
+    async fn high_sec1c_sso_prevents_username_takeover_and_duplicate_accounts() {
+        let db = MetaDb::connect("sqlite::memory:").await.unwrap();
+        db.run_migrations().await.unwrap();
+        let crypto = CryptoService::from_master_key("sso-test-master-key-2026");
+        seed_defaults(&db, &crypto, None, None).await.unwrap();
+        let now = now_iso();
+
+        // Pre-existing local ops_admin user (is_super_admin = 0, holds ops_admin system role)
+        let pw = crypto.hash_password("LocalSecret123!").unwrap();
+        let local_uid = db
+            .insert_returning_id(
+                "INSERT INTO users (username, email, display_name, password_hash, status, is_super_admin, created_at, updated_at) \
+                 VALUES ('ops_boss', 'ops@corp.local', 'Ops Boss', ?, 'active', 0, ?, ?)",
+                vec![pw.into(), now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
+        let ops_role_id = db
+            .fetch_optional("SELECT id FROM roles WHERE code = 'ops_admin'", vec![])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("id")
+            .unwrap();
+        db.execute(
+            "INSERT INTO user_system_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+            vec![local_uid.into(), ops_role_id.into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+
+        // 1. External SSO user presenting colliding preferred_username="ops_boss" MUST NOT take over local_uid
+        let attacker_profile = json!({
+            "sub": "ext-attacker-999",
+            "preferred_username": "ops_boss",
+            "email": "attacker@evil.example",
+            "email_verified": true
+        });
+        let (uid1, uname1, _) = resolve_or_provision_sso_user(
+            &db,
+            &crypto,
+            1,
+            &attacker_profile,
+            true,
+            None,
+            "viewer",
+            &now,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            uid1, local_uid,
+            "SSO colliding preferred_username must NOT hijack pre-existing local account"
+        );
+        assert_ne!(uname1, "ops_boss");
+
+        // 2. External SSO user presenting verified email of a system-role account MUST NOT take over local_uid
+        let email_attacker = json!({
+            "sub": "ext-email-attacker",
+            "preferred_username": "someone",
+            "email": "ops@corp.local",
+            "email_verified": true
+        });
+        let (uid_email, _, _) = resolve_or_provision_sso_user(
+            &db,
+            &crypto,
+            2,
+            &email_attacker,
+            true,
+            None,
+            "viewer",
+            &now,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            uid_email, local_uid,
+            "SSO must NOT auto-link onto a user holding privileged system roles"
+        );
+
+        // 3. Unsanitized claim ("alice!") logging in twice MUST map to the exact same user (no duplicates!)
+        let punct_profile = json!({
+            "sub": "idp-user-alice",
+            "preferred_username": "alice!",
+            "name": "Alice"
+        });
+        let (a_uid1, a_uname1, _) = resolve_or_provision_sso_user(
+            &db,
+            &crypto,
+            1,
+            &punct_profile,
+            true,
+            None,
+            "viewer",
+            &now,
+        )
+        .await
+        .unwrap();
+        let (a_uid2, a_uname2, _) = resolve_or_provision_sso_user(
+            &db,
+            &crypto,
+            1,
+            &punct_profile,
+            true,
+            None,
+            "viewer",
+            &now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(a_uid1, a_uid2, "repeated SSO login with punctuation in username must not create duplicate users");
+        assert_eq!(a_uname1, a_uname2);
+
+        // 4. Same preferred_username on provider #2 MUST NOT log into provider #1's user
+        let other_provider_profile = json!({
+            "sub": "idp2-other-alice",
+            "preferred_username": "alice!",
+            "name": "Other Alice"
+        });
+        let (b_uid, _, _) = resolve_or_provision_sso_user(
+            &db,
+            &crypto,
+            2,
+            &other_provider_profile,
+            true,
+            None,
+            "viewer",
+            &now,
+        )
+        .await
+        .unwrap();
+        assert_ne!(b_uid, a_uid1, "different SSO provider must not collide with provider #1 user");
+    }
 }
