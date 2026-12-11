@@ -582,7 +582,6 @@ const FORBIDDEN_TOP_LEVEL_TYPE_KEYWORDS: &[&str] = &[
     "INDEX",
     "KEY",
     "COLLATE",
-    "CHARACTER",
     "CHARSET",
     "AS",
     "ON",
@@ -629,6 +628,12 @@ pub fn validate_sql_type_override(raw: &str) -> Result<String, String> {
 
     while i < bytes.len() {
         let b = bytes[i];
+        // Reject backslashes unconditionally (including inside single-quoted literals) so
+        // dialects treating `\'` as an escape (MySQL/Doris/ClickHouse/Snowflake) cannot desync
+        // quote boundaries via payloads like `ENUM('a\''); DROP DATABASE prod; -- ')`.
+        if b == b'\\' {
+            return Err(format!("SQL 列类型 '{}' 包含非法字符 '\\'", trimmed));
+        }
         if in_single {
             if b == b'\'' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
@@ -641,8 +646,8 @@ pub fn validate_sql_type_override(raw: &str) -> Result<String, String> {
             continue;
         }
 
-        // Disallow comments, statement terminators, double quotes, backticks, backslashes
-        if b == b';' || b == b'#' || b == b'"' || b == b'`' || b == b'\\' {
+        // Disallow comments, statement terminators, double quotes, backticks
+        if b == b';' || b == b'#' || b == b'"' || b == b'`' {
             return Err(format!(
                 "SQL 列类型 '{}' 包含非法字符 '{}'",
                 trimmed, b as char
@@ -720,14 +725,18 @@ pub fn validate_sql_type_override(raw: &str) -> Result<String, String> {
         return Err(format!("SQL 列类型 '{}' 存在未闭合的引号或括号", trimmed));
     }
 
+    let mut prev_up: Option<String> = None;
     for word in top_level_tokens.split_whitespace() {
         let up = word.to_ascii_uppercase();
-        if FORBIDDEN_TOP_LEVEL_TYPE_KEYWORDS.contains(&up.as_str()) {
+        if FORBIDDEN_TOP_LEVEL_TYPE_KEYWORDS.contains(&up.as_str())
+            || (prev_up.as_deref() == Some("CHARACTER") && up == "SET")
+        {
             return Err(format!(
                 "SQL 列类型 '{}' 顶层不允许包含保留/注入关键字 '{}'",
                 trimmed, word
             ));
         }
+        prev_up = Some(up);
     }
 
     Ok(trimmed.to_string())
@@ -2955,5 +2964,16 @@ mod tests {
             "expected boolean bit literal rewrite for lowercase boolean override, got:\n{}",
             built.ddl
         );
+    }
+
+    #[test]
+    fn validate_sql_type_override_blocks_backslash_in_string_and_allows_character_varying() {
+        // Backslash inside single-quoted ENUM must be rejected (prevents MySQL/Doris/CH/SF quote desync)
+        assert!(validate_sql_type_override("ENUM('a\\''); DROP DATABASE prod; -- ')").is_err());
+        assert!(validate_sql_type_override("VARCHAR(64) CHARACTER SET latin1").is_err());
+        // Standard SQL CHARACTER / CHARACTER VARYING and MySQL SET(...) remain valid
+        assert!(validate_sql_type_override("CHARACTER VARYING(255)").is_ok());
+        assert!(validate_sql_type_override("CHARACTER(10)").is_ok());
+        assert!(validate_sql_type_override("SET('a', 'b')").is_ok());
     }
 }

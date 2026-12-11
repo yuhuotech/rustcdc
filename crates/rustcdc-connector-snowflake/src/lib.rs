@@ -1385,8 +1385,10 @@ impl BatchSink for SnowflakeConnector {
                             (is_var, is_bin)
                         })
                         .collect();
-                    let has_parse_json = col_flags.iter().any(|&(is_var, _)| is_var);
-                    let sql = if has_parse_json {
+                    let use_select_insert = col_flags
+                        .iter()
+                        .any(|&(is_var, is_bin)| is_var || is_bin);
+                    let sql = if use_select_insert {
                         let select_rows: Vec<String> = chunk
                             .iter()
                             .map(|(_, r)| {

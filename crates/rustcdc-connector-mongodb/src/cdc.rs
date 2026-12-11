@@ -454,6 +454,7 @@ impl StreamingSource for MongoDbConnector {
         let mut last_offset_emit = tokio::time::Instant::now();
         let mut events_since_offset: usize = 0;
         let mut last_persisted_tok: Option<serde_json::Value> = None;
+        let mut last_delivered_tok: Option<serde_json::Value> = None;
 
         // Sequential `next_if_any()` loop bounded by `max_await_time(5s)`:
         // `stream.resume_token()` and `stream.is_alive()` are ONLY called while `stream` is
@@ -470,14 +471,16 @@ impl StreamingSource for MongoDbConnector {
                 .map_err(|_| anyhow!("MongoDB Change Stream next_if_any() timed out"))?
                 .map_err(classify_mongo_stream_error)?;
             if *stop_rx.borrow() {
+                // Only flush the token of the last *delivered* event — `stream.resume_token()`
+                // may already have advanced to an undelivered `ev_opt` returned above.
                 if events_since_offset > 0 {
-                    if let Some(tok) = stream.resume_token() {
-                        if let Ok(v) = serde_json::to_value(&tok) {
-                            if last_persisted_tok.as_ref() != Some(&v) {
-                                let _ = on_message(StreamMessage::Offset(v)).await;
-                            }
+                    if let Some(v) = last_delivered_tok.take() {
+                        if last_persisted_tok.as_ref() != Some(&v) {
+                            last_persisted_tok = Some(v.clone());
+                            let _ = on_message(StreamMessage::Offset(v)).await;
                         }
                     }
+                    events_since_offset = 0;
                 }
                 break;
             }
@@ -523,28 +526,29 @@ impl StreamingSource for MongoDbConnector {
                     );
                 }
                 events_since_offset += 1;
+                if let Some(tok) = stream.resume_token() {
+                    if let Ok(v) = serde_json::to_value(&tok) {
+                        last_delivered_tok = Some(v);
+                    }
+                }
                 if events_since_offset >= OFFSET_EMIT_BATCH
                     || last_offset_emit.elapsed() >= offset_emit_period
                 {
-                    if let Some(tok) = stream.resume_token() {
-                        if let Ok(v) = serde_json::to_value(&tok) {
-                            if last_persisted_tok.as_ref() != Some(&v) {
-                                last_persisted_tok = Some(v.clone());
-                                on_message(StreamMessage::Offset(v)).await?;
-                            }
+                    if let Some(v) = last_delivered_tok.clone() {
+                        if last_persisted_tok.as_ref() != Some(&v) {
+                            last_persisted_tok = Some(v.clone());
+                            on_message(StreamMessage::Offset(v)).await?;
                         }
                     }
                     events_since_offset = 0;
                     last_offset_emit = tokio::time::Instant::now();
                 }
             } else if events_since_offset > 0 {
-                // Stream went idle after a burst: flush the latest resume token immediately.
-                if let Some(tok) = stream.resume_token() {
-                    if let Ok(v) = serde_json::to_value(&tok) {
-                        if last_persisted_tok.as_ref() != Some(&v) {
-                            last_persisted_tok = Some(v.clone());
-                            on_message(StreamMessage::Offset(v)).await?;
-                        }
+                // Stream went idle after a burst: flush the latest delivered resume token immediately.
+                if let Some(v) = last_delivered_tok.clone() {
+                    if last_persisted_tok.as_ref() != Some(&v) {
+                        last_persisted_tok = Some(v.clone());
+                        on_message(StreamMessage::Offset(v)).await?;
                     }
                 }
                 events_since_offset = 0;
@@ -567,6 +571,14 @@ impl StreamingSource for MongoDbConnector {
                 })
                 .await?;
                 last_hb = tokio::time::Instant::now();
+            }
+        }
+        // Flush any remaining delivered resume token if stop_rx turned true between iterations.
+        if events_since_offset > 0 {
+            if let Some(v) = last_delivered_tok {
+                if last_persisted_tok.as_ref() != Some(&v) {
+                    let _ = on_message(StreamMessage::Offset(v)).await;
+                }
             }
         }
         Ok(())

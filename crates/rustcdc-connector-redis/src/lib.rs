@@ -686,11 +686,11 @@ pub fn resolve_redis_set_member(
                 .ok_or_else(|| anyhow!("Redis SET 列 '{}' 为 NULL 或空字符串", preferred));
         }
     }
-    // Otherwise pick the first column not used as PK or key_template placeholder (trimming whitespace inside `${ col }`)
+    // Otherwise pick the first column not used as PK or key_template placeholder (both `${col}` and `{col}`)
     let mut tpl_cols: Vec<String> = Vec::new();
     let mut rest = key_template;
-    while let Some(open) = rest.find("${") {
-        let after_open = &rest[open + 2..];
+    while let Some((open, prefix_len)) = find_next_redis_placeholder(rest) {
+        let after_open = &rest[open + prefix_len..];
         let Some(close) = after_open.find('}') else {
             break;
         };
@@ -2197,5 +2197,15 @@ mod tests {
         ds_plain.protocol = Some("rediss".into());
         ds_plain.verify_ssl = false;
         assert!(resolve_redis_use_tls(&ds_plain));
+
+        // resolve_redis_set_member skips single-brace `{gid}` template columns too
+        let set_row = RowRecord {
+            columns: vec!["gid".into(), "tag".into()],
+            values: vec![CellValue::Int(10), CellValue::String("vip".into())],
+        };
+        assert_eq!(
+            resolve_redis_set_member(&set_row, None, &[], "grp:{gid}").unwrap(),
+            "vip"
+        );
     }
 }

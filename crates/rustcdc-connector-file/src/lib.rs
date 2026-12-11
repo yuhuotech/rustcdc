@@ -980,12 +980,27 @@ impl CatalogClient for FileConnector {
         match self.protocol {
             FileProtocol::Local => {
                 let p = Path::new(&dir);
-                if !tokio::fs::try_exists(p).await? {
-                    return Ok(Vec::new());
+                let lmeta = match tokio::fs::symlink_metadata(p).await {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("failed to stat local directory '{}'", dir))
+                    }
+                };
+                if lmeta.file_type().is_symlink() {
+                    return Err(anyhow!(
+                        "FATAL_POLICY_ERROR: 拒绝通过本地符号链接列举目录 '{}'",
+                        dir
+                    ));
                 }
+                let canon_dir = self.ensure_local_path_within_base(p).await?;
                 let mut out = Vec::new();
-                let mut rd = tokio::fs::read_dir(p).await?;
+                let mut rd = tokio::fs::read_dir(&canon_dir).await?;
                 while let Some(e) = rd.next_entry().await? {
+                    if e.file_type().await.is_ok_and(|ft| ft.is_symlink()) {
+                        continue;
+                    }
                     let name = e.file_name().to_string_lossy().into_owned();
                     if !is_marker_file(&name) {
                         out.push(name);
@@ -2277,6 +2292,13 @@ mod tests {
                 secret_file.exists(),
                 "outside file must NOT be deleted through symlink"
             );
+
+            // list_resources must reject symlinked namespace dir and skip symlink children
+            let list_err = local_conn.list_resources("escape_dir").await.unwrap_err();
+            assert!(list_err.to_string().contains("FATAL_POLICY_ERROR"));
+            let root_entries = local_conn.list_resources("_default").await.unwrap();
+            assert!(!root_entries.contains(&"escape.csv".to_string()));
+            assert!(!root_entries.contains(&"escape_dir".to_string()));
         }
     }
 }

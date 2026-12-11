@@ -32,6 +32,7 @@ impl ElasticsearchConnector {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(timeout_secs))
             .pool_max_idle_per_host(16)
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
             .context("failed to build Elasticsearch HTTP client")?;

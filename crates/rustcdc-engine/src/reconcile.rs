@@ -364,11 +364,22 @@ fn validate_reconcile_where_clause(
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    // Lexical check (quote-aware via sqlparser Tokenizer): reject any semicolon or SQL comment
-    // (`--`, `/* */`, and MySQL/Doris `#`) outside quoted literals while allowing e.g. `tag = '#vip'`.
-    let lex_tokens = sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::MySqlDialect {}, s)
-        .tokenize()
-        .map_err(|e| anyhow!("非法的{}对账过滤条件词法错误: {}", side, e))?;
+    // Lexical check (dialect-aware via sqlparser Tokenizer): reject any semicolon or SQL comment
+    // (`--`, `/* */`, and MySQL/Doris `#`) outside quoted literals while preserving dialect
+    // operators like PostgreSQL JSONB `#>>` / `#>` and PG/MSSQL backslash-terminated literals `'C:\'`.
+    let lex_tokens = match dialect {
+        ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse => {
+            sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::MySqlDialect {}, s).tokenize()
+        }
+        ReconcileDialect::Postgres => {
+            sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, s)
+                .tokenize()
+        }
+        ReconcileDialect::Sqlserver => {
+            sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::MsSqlDialect {}, s).tokenize()
+        }
+    }
+    .map_err(|e| anyhow!("非法的{}对账过滤条件词法错误: {}", side, e))?;
     for tok in &lex_tokens {
         match tok {
             sqlparser::tokenizer::Token::SemiColon
@@ -2558,5 +2569,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(out.columns, vec!["order_id"]);
+    }
+
+    #[test]
+    fn validate_reconcile_where_clause_uses_dialect_specific_tokenizer() {
+        // PostgreSQL JSONB #>> operator and backslash-terminated literal must succeed
+        assert!(validate_reconcile_where_clause(
+            Some("payload #>> '{status}' = 'paid'"),
+            "源端",
+            ReconcileDialect::Postgres
+        )
+        .is_ok());
+        assert!(validate_reconcile_where_clause(
+            Some(r"dir = 'C:\'"),
+            "源端",
+            ReconcileDialect::Postgres
+        )
+        .is_ok());
+        assert!(validate_reconcile_where_clause(
+            Some(r"dir = 'C:\'"),
+            "源端",
+            ReconcileDialect::Sqlserver
+        )
+        .is_ok());
+        // MySQL `#` comment must still be rejected
+        assert!(validate_reconcile_where_clause(
+            Some("id > 0 # trailing comment"),
+            "源端",
+            ReconcileDialect::Mysql
+        )
+        .is_err());
     }
 }
