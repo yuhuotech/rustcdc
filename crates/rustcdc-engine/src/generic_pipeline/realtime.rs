@@ -1029,7 +1029,15 @@ pub async fn run_generic_realtime_pipeline(
                                 };
                                 for row in batch {
                                     if let Some(ref f) = row_filter_c {
-                                        if !f.eval(&row).unwrap_or(false) {
+                                        let ok = f.eval(&row).ok_or_else(|| {
+                                            anyhow!(
+                                                "{} where_filter 引用列在 {}.{} 全量快照行中缺失，拒绝静默丢弃数据",
+                                                crate::realtime::FATAL_POLICY_PREFIX,
+                                                src_db,
+                                                src_tbl
+                                            )
+                                        })?;
+                                        if !ok {
                                             continue;
                                         }
                                     }
@@ -1372,14 +1380,16 @@ pub async fn run_generic_realtime_pipeline(
                     source_table: t.source_table.clone(),
                     target_db: t.target_db.clone(),
                     target_table: t.target_table.clone(),
-                    stage: "streaming".to_string(),
-                    snapshot_total_rows: 0,
-                    snapshot_done_rows: 0,
-                    snapshot_total_bytes: 0,
-                    snapshot_done_bytes: 0,
+                    stage: generic_table_stage_str(t.stage).to_string(),
+                    snapshot_total_rows: t.snapshot_total_rows,
+                    snapshot_done_rows: t.snapshot_done_rows,
+                    snapshot_total_bytes: t.snapshot_total_bytes,
+                    snapshot_done_bytes: t.snapshot_done_bytes,
                     snapshot_eta_secs: None,
                     inc_rows: t.inc_rows,
-                    last_event_at: None,
+                    last_event_at: t
+                        .last_event_ts_ms
+                        .and_then(chrono::DateTime::from_timestamp_millis),
                     last_error: t.last_error.clone(),
                 })
                 .collect()
@@ -1391,10 +1401,10 @@ pub async fn run_generic_realtime_pipeline(
                 fencing_token,
                 worker_pid: Some(std::process::id()),
                 status: "running_incremental".to_string(),
-                rows_read: 0,
-                rows_written: 0,
-                bytes_written: 0,
-                dirty_rows: 0,
+                rows_read: rows_read.load(Ordering::Relaxed),
+                rows_written: rows_written.load(Ordering::Relaxed),
+                bytes_written: bytes_written.load(Ordering::Relaxed),
+                dirty_rows: dirty_rows.load(Ordering::Relaxed),
                 business_lag_ms: 0,
                 transport_lag_ms: 0,
                 backpressure_pct: 0.0,
@@ -1872,11 +1882,11 @@ pub async fn run_generic_realtime_pipeline(
                         source_table: t.source_table.clone(),
                         target_db: t.target_db.clone(),
                         target_table: t.target_table.clone(),
-                        stage: "streaming".to_string(),
-                        snapshot_total_rows: 0,
-                        snapshot_done_rows: 0,
-                        snapshot_total_bytes: 0,
-                        snapshot_done_bytes: 0,
+                        stage: generic_table_stage_str(t.stage).to_string(),
+                        snapshot_total_rows: t.snapshot_total_rows,
+                        snapshot_done_rows: t.snapshot_done_rows,
+                        snapshot_total_bytes: t.snapshot_total_bytes,
+                        snapshot_done_bytes: t.snapshot_done_bytes,
                         snapshot_eta_secs: None,
                         inc_rows: t.inc_rows,
                         last_event_at: t

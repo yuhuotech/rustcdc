@@ -8,7 +8,7 @@ pub(super) fn normalize_generic_resource_key(ds: &DataSourceSpec, db: &str, tbl:
     let t = tbl.trim().to_ascii_lowercase();
     match ds.engine_type {
         EngineType::Elasticsearch | EngineType::Kafka | EngineType::Redis => (String::new(), t),
-        EngineType::Postgres => {
+        EngineType::Postgres | EngineType::Kingbase => {
             let schema_raw = db.trim();
             let eff_schema = if schema_raw.is_empty() || schema_raw == "_default" {
                 "public"

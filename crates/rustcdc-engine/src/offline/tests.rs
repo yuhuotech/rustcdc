@@ -744,3 +744,30 @@ fn offline_retry_label_attempt_local_counters_and_at_table_truncate_detection() 
         expand_table_placeholder_for_engine("TRUNCATE TABLE @table;", &qual, EngineType::Mysql);
     assert!(is_single_target_truncate_sql(&expanded, "dw", "orders"));
 }
+
+#[test]
+fn kingbase_default_schema_normalizes_to_public_in_self_truncate_guard() {
+    let mk_kb = |id: i64| DataSourceSpec {
+        id,
+        name: format!("kb_{}", id),
+        engine_type: EngineType::Kingbase,
+        protocol: Some("kingbase".into()),
+        host: "127.0.0.1".into(),
+        port: 54321,
+        http_port: None,
+        database: "bizdb".into(),
+        username: "system".into(),
+        password: "pw".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let cfg: OfflineTaskConfig = serde_json::from_value(serde_json::json!({
+        "source": { "engine_type": "kingbase", "data_source_id": 1, "database": "_default", "table": "Orders" },
+        "target": { "engine_type": "kingbase", "data_source_id": 2, "database": "public", "table": "orders", "truncate_before_write": true }
+    }))
+    .unwrap();
+    assert!(
+        validate_offline_safety(&mk_kb(1), &mk_kb(2), &cfg).is_err(),
+        "Kingbase _default vs public on same physical table must be blocked"
+    );
+}

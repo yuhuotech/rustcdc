@@ -271,3 +271,29 @@ fn eng_22_generic_dirty_limit_and_stage_string_helpers() {
     // Ignore with max_dirty_rows == 0 allows unlimited dirty rows
     assert!(check_generic_dirty_limit(WriteErrorPolicy::Ignore, 0, 9999, "test").is_ok());
 }
+
+#[test]
+fn kingbase_generic_resource_key_normalizes_default_schema_to_public() {
+    let kb = DataSourceSpec {
+        id: 1,
+        name: "kb".into(),
+        engine_type: EngineType::Kingbase,
+        protocol: Some("kingbase".into()),
+        host: "127.0.0.1".into(),
+        port: 54321,
+        http_port: None,
+        database: "bizdb".into(),
+        username: "system".into(),
+        password: "pw".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    assert_eq!(
+        normalize_generic_resource_key(&kb, "", "orders"),
+        normalize_generic_resource_key(&kb, "public", "Orders")
+    );
+    assert_eq!(
+        normalize_generic_resource_key(&kb, "_default", "orders"),
+        normalize_generic_resource_key(&kb, "public", "orders")
+    );
+}

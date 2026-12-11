@@ -198,7 +198,7 @@ pub(super) async fn prepare_doris_watermark_table_meta(
             let pre_existing = catalog.introspect_schema(&res).await.ok();
             let existed = pre_existing.as_ref().is_some_and(|s| !s.columns.is_empty());
             if allow_create && !existed {
-                let _ = catalog.ensure_resource(&res, &ddl_schema, &create_opts).await;
+                catalog.ensure_resource(&res, &ddl_schema, &create_opts).await?;
             }
             let sc = catalog
                 .introspect_schema(&res)
@@ -978,11 +978,28 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                     entry.snapshot_done_rows = count;
                     entry.snapshot_total_rows = count;
                 }
-                if next_wm.is_some() {
-                    if prev_wm != next_wm {
-                        last_wm_changed_at.insert(key.clone(), Instant::now());
+                if let Some(ref candidate) = next_wm {
+                    match advance_watermark_monotonic(
+                        entry.doris_watermark_value.as_deref(),
+                        Some(candidate.as_str()),
+                    ) {
+                        Some(advanced) => {
+                            if prev_wm.as_deref() != Some(advanced.as_str()) {
+                                last_wm_changed_at.insert(key.clone(), Instant::now());
+                            }
+                            entry.doris_watermark_value = Some(advanced);
+                        }
+                        None => {
+                            if let Some(prev) = entry.doris_watermark_value.as_deref() {
+                                if candidate.as_str() != prev {
+                                    warn!(
+                                        "Doris watermark on {}.{} regressed from '{}' to '{}' (e.g. TTL/delete); retaining previous watermark to prevent duplicate replay",
+                                        meta.source_db, meta.source_table, prev, candidate
+                                    );
+                                }
+                            }
+                        }
                     }
-                    entry.doris_watermark_value = next_wm;
                 }
                 entry.last_event_ts_ms = Some(Utc::now().timestamp_millis());
             }
@@ -1000,7 +1017,7 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
             .await?;
         }
 
-        if !initial_reconcile_done && config.reconcile.enabled {
+        if !initial_reconcile_done && config.reconcile.enabled && !*inner_stop_rx.borrow() {
             initial_reconcile_done = true;
             let pairs = build_realtime_reconcile_pairs(
                 source_ds.id,
@@ -1046,6 +1063,36 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
             _ = tokio::time::sleep(Duration::from_secs(poll_secs)) => {}
             _ = inner_stop_rx.changed() => {}
         }
+    }
+}
+
+/// Returns `Some(next)` only when `next` is strictly newer than `prev` (or `prev` is `None`),
+/// comparing numerically when both parse as integers/floats and lexicographically otherwise.
+pub(super) fn advance_watermark_monotonic(
+    prev: Option<&str>,
+    next: Option<&str>,
+) -> Option<String> {
+    let next_s = next?.trim();
+    if next_s.is_empty() {
+        return None;
+    }
+    let Some(prev_s) = prev.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(next_s.to_string());
+    };
+    if next_s == prev_s {
+        return None;
+    }
+    let is_advancing = if let (Ok(p), Ok(n)) = (prev_s.parse::<i128>(), next_s.parse::<i128>()) {
+        n > p
+    } else if let (Ok(p), Ok(n)) = (prev_s.parse::<f64>(), next_s.parse::<f64>()) {
+        p.is_finite() && n.is_finite() && n > p
+    } else {
+        next_s > prev_s
+    };
+    if is_advancing {
+        Some(next_s.to_string())
+    } else {
+        None
     }
 }
 

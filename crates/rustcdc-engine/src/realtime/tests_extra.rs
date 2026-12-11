@@ -1925,3 +1925,33 @@ fn doris_zero_dirty_tolerance_unique_mor_cols_and_pre_rename_exclusions() {
     .unwrap();
     assert_eq!(mapped.columns, vec!["user_id"]);
 }
+
+#[test]
+fn doris_watermark_advances_monotonically_without_regression() {
+    use super::doris_watermark::advance_watermark_monotonic;
+
+    assert_eq!(
+        advance_watermark_monotonic(None, Some("100")),
+        Some("100".to_string())
+    );
+    assert_eq!(advance_watermark_monotonic(Some("100"), Some("100")), None);
+    assert_eq!(advance_watermark_monotonic(Some("100"), Some("95")), None);
+    assert_eq!(
+        advance_watermark_monotonic(Some("9"), Some("10")),
+        Some("10".to_string()),
+        "numeric comparison must advance 9 -> 10 even though '10' < '9' lexicographically"
+    );
+    assert_eq!(advance_watermark_monotonic(Some("-5"), Some("-10")), None);
+    assert_eq!(
+        advance_watermark_monotonic(Some("-10"), Some("-5")),
+        Some("-5".to_string())
+    );
+    assert_eq!(
+        advance_watermark_monotonic(Some("2026-04-02 10:00:00"), Some("2026-04-01 23:59:59")),
+        None
+    );
+    assert_eq!(
+        advance_watermark_monotonic(Some("2026-04-02 10:00:00"), Some("2026-04-02 10:00:01")),
+        Some("2026-04-02 10:00:01".to_string())
+    );
+}
