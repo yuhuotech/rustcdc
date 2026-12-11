@@ -8,13 +8,12 @@ use crate::telemetry::{
     SnapshotSessionBaseline, TableSessionProgress, ThroughputSnapshot, ThroughputWindow,
 };
 use crate::transform::{
-    apply_field_mappings, apply_field_mappings_with_options, estimate_row_bytes,
-    prepare_realtime_target_row_with_ds, RowFilterExpr, TokenBucketLimiter,
+    estimate_row_bytes, prepare_realtime_target_row_with_ds, RowFilterExpr, TokenBucketLimiter,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use chrono_tz::Asia::Shanghai;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};

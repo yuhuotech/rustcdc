@@ -838,6 +838,62 @@ pub(super) fn plan_doris_stream_load_slices(
     slices
 }
 
+pub(super) fn compute_expected_unique_mor_cols(
+    meta: &TableRuntimeMeta,
+    column_not_match_policy: ColumnNotMatchPolicy,
+) -> usize {
+    let excl: &[String] = meta
+        .override_cfg
+        .as_ref()
+        .map(|o| o.excluded_columns.as_slice())
+        .unwrap_or(&[]);
+    let ignore_missing = column_not_match_policy == ColumnNotMatchPolicy::Ignore
+        && !meta.target_schema.columns.is_empty();
+    let target_has_col = |name: &str| {
+        meta.target_schema.column(name).is_some()
+            || meta
+                .target_schema
+                .columns
+                .iter()
+                .any(|tc| tc.name.eq_ignore_ascii_case(name))
+    };
+    if !meta.effective_field_mappings.is_empty() {
+        meta.effective_field_mappings
+            .iter()
+            .filter(|m| {
+                !m.source_column.as_deref().is_some_and(|sc| {
+                    excl.iter().any(|ex| ex.eq_ignore_ascii_case(sc))
+                })
+            })
+            .filter(|m| !ignore_missing || target_has_col(&m.target_column))
+            .count()
+    } else {
+        meta.source_schema
+            .columns
+            .iter()
+            .filter(|c| !c.is_virtual_generated)
+            .filter(|c| !excl.iter().any(|ex| ex.eq_ignore_ascii_case(&c.name)))
+            .filter(|c| !ignore_missing || target_has_col(&c.name))
+            .count()
+    }
+}
+
+pub(super) fn should_abort_doris_filtered_rows(
+    policy: WriteErrorPolicy,
+    max_dirty_rows: u64,
+    new_dirty: u64,
+) -> (bool, bool) {
+    if max_dirty_rows > 0 && new_dirty > max_dirty_rows {
+        return (true, true);
+    }
+    if max_dirty_rows == 0 && policy != WriteErrorPolicy::Ignore {
+        // Zero-tolerance: PartialStop isolates just this table (non-fatal), Restart fails fast fatally.
+        let is_fatal = policy != WriteErrorPolicy::PartialStop;
+        return (true, is_fatal);
+    }
+    (false, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_events_to_target(
     task_id: i64,
@@ -1037,16 +1093,8 @@ async fn write_events_to_target_inner(
                 return Ok(Vec::new());
             }
 
-            let excl_cnt = meta
-                .override_cfg
-                .as_ref()
-                .map(|o| o.excluded_columns.len())
-                .unwrap_or(0);
-            let expected_full_cols = if !meta.effective_field_mappings.is_empty() {
-                meta.effective_field_mappings.len()
-            } else {
-                meta.source_schema.columns.len().saturating_sub(excl_cnt)
-            };
+            let expected_full_cols =
+                compute_expected_unique_mor_cols(meta, config.runtime.column_not_match_policy);
             if meta.target_schema.table_model.as_deref() == Some("UNIQUE_MOR")
                 && effective_mode == WriteMode::Upsert
                 && doris_rows.iter().any(|r| {
@@ -1202,9 +1250,12 @@ async fn write_events_to_target_inner(
                             })
                             .await;
                     }
-                    if config.runtime.max_dirty_rows > 0
-                        && new_dirty > config.runtime.max_dirty_rows
-                    {
+                    let (should_abort, is_fatal_limit) = should_abort_doris_filtered_rows(
+                        config.runtime.write_error_policy,
+                        config.runtime.max_dirty_rows,
+                        new_dirty,
+                    );
+                    if should_abort {
                         // ENG-11: Abort current slice's precommitted 2PC txn AND all prior
                         // precommitted slices in `txn_ids` before returning Err so no dangling
                         // precommitted transactions leak in Doris.
@@ -1230,11 +1281,20 @@ async fn write_events_to_target_inner(
                                 .await;
                             }
                         }
+                        if is_fatal_limit {
+                            return Err(anyhow!(
+                                "{} 实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（Doris 过滤表 {}.{}：{}）；请在「运维监控 → 脏数据」排查异常行",
+                                FATAL_POLICY_PREFIX,
+                                new_dirty,
+                                config.runtime.max_dirty_rows,
+                                meta.source_db,
+                                meta.source_table,
+                                reason_text
+                            ));
+                        }
                         return Err(anyhow!(
-                            "{} 实时同步脏数据累计 {} 条，已超过容忍上限 {} 条（Doris 过滤表 {}.{}：{}）；请在「运维监控 → 脏数据」排查异常行",
-                            FATAL_POLICY_PREFIX,
+                            "Doris Stream Load 过滤脏数据（累计 {} 条，容忍上限 0 条，表 {}.{}）：{}",
                             new_dirty,
-                            config.runtime.max_dirty_rows,
                             meta.source_db,
                             meta.source_table,
                             reason_text

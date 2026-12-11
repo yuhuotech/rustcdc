@@ -1,5 +1,6 @@
 use super::*;
 use rustcdc_protocol::CellValue;
+use std::collections::BTreeMap;
 
 #[tokio::test]
 async fn dynamic_command_ack_never_loses_wakeup_when_completed_before_wait() {
@@ -1815,4 +1816,112 @@ async fn timestamp_filter_ms_is_cleared_only_after_cp_binlog_reaches_cutoff_pos(
     assert_eq!(cp_arc.lock().await.binlog.as_ref().unwrap().pos, 7500);
     assert_eq!(cp_arc.lock().await.timestamp_filter_ms, None);
     assert!(buffers.lock().await.timestamp_cutoff_reached_pos.is_none());
+}
+
+#[test]
+fn doris_zero_dirty_tolerance_unique_mor_cols_and_pre_rename_exclusions() {
+    use rustcdc_protocol::{FieldMappingItem, TableMappingOverride, WriteErrorPolicy};
+    use rustcdc_schema::ColumnSchema;
+
+    // 1. Doris filtered rows zero-tolerance when max_dirty_rows == 0
+    assert_eq!(
+        should_abort_doris_filtered_rows(WriteErrorPolicy::Restart, 0, 1),
+        (true, true)
+    );
+    assert_eq!(
+        should_abort_doris_filtered_rows(WriteErrorPolicy::PartialStop, 0, 1),
+        (true, false)
+    );
+    assert_eq!(
+        should_abort_doris_filtered_rows(WriteErrorPolicy::Ignore, 0, 100),
+        (false, false)
+    );
+    assert_eq!(
+        should_abort_doris_filtered_rows(WriteErrorPolicy::Ignore, 5, 6),
+        (true, true)
+    );
+
+    // 2. UNIQUE_MOR expected column count excludes virtual generated columns and ignored target-absent cols
+    let mut vcol = ColumnSchema::from_raw_type("full_name", "varchar(64)");
+    vcol.is_virtual_generated = true;
+    let src_schema = TableSchema {
+        database: "app".into(),
+        table: "users".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("name", "varchar(64)"),
+            vcol,
+            ColumnSchema::from_raw_type("secret", "varchar(64)"),
+            ColumnSchema::from_raw_type("extra_only_in_src", "varchar(64)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let tgt_schema = TableSchema {
+        database: "dw".into(),
+        table: "users".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("name", "varchar(64)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("UNIQUE_MOR".into()),
+    };
+    let ov: TableMappingOverride = serde_json::from_value(serde_json::json!({
+        "source_db": "app",
+        "source_table": "users",
+        "excluded_columns": ["secret", "nonexistent_col"]
+    }))
+    .unwrap();
+    let meta = TableRuntimeMeta {
+        source_db: "app".into(),
+        source_table: "users".into(),
+        target_db: "dw".into(),
+        target_table: "users".into(),
+        source_schema: src_schema,
+        target_schema: tgt_schema,
+        target_is_unique: true,
+        override_cfg: Some(ov),
+        effective_field_mappings: vec![],
+        row_filter: None,
+        last_ddl_pos: None,
+    };
+    // id + name + extra_only_in_src = 3 (virtual `full_name` & excluded `secret` dropped, nonexistent_col ignored)
+    assert_eq!(
+        compute_expected_unique_mor_cols(&meta, ColumnNotMatchPolicy::Stop),
+        3
+    );
+    // Under Ignore, extra_only_in_src is also excluded -> 2
+    assert_eq!(
+        compute_expected_unique_mor_cols(&meta, ColumnNotMatchPolicy::Ignore),
+        2
+    );
+
+    // 3. excluded_columns applied BEFORE field mapping rename
+    let row = RowRecord {
+        columns: vec!["id".into(), "secret".into()],
+        values: vec![
+            rustcdc_protocol::CellValue::Int(1),
+            rustcdc_protocol::CellValue::String("classified".into()),
+        ],
+    };
+    let mappings: Vec<FieldMappingItem> = serde_json::from_value(serde_json::json!([
+        { "source_column": "id", "target_column": "user_id" },
+        { "source_column": "secret", "target_column": "public_alias" }
+    ]))
+    .unwrap();
+    let mapped = apply_realtime_exclusions_and_mappings(
+        row,
+        &mappings,
+        &["secret".into()],
+        "2026-05-01",
+        false,
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(mapped.columns, vec!["user_id"]);
 }

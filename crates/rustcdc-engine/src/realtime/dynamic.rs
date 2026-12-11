@@ -163,25 +163,26 @@ pub(super) async fn catchup_single_table_binlog(
                                 else {
                                     continue;
                                 };
-                                let mapped_base = if !meta_m.effective_field_mappings.is_empty() {
-                                    let biz_dt = current_biz_date_in_tz(&cfg_m.source.timezone);
-                                    apply_field_mappings_with_options(
-                                        &hydrated_row,
-                                        &meta_m.effective_field_mappings,
-                                        &biz_dt,
-                                        &BTreeMap::new(),
-                                        eff_op == DmlOp::Update
-                                            || eff_op == DmlOp::Delete
-                                            || row_img_m.eq_ignore_ascii_case("MINIMAL"),
-                                    )?
-                                } else {
-                                    hydrated_row
-                                };
                                 let excl = meta_m
                                     .override_cfg
                                     .as_ref()
                                     .map(|o| o.excluded_columns.as_slice())
                                     .unwrap_or(&[]);
+                                let biz_dt = if !meta_m.effective_field_mappings.is_empty() {
+                                    current_biz_date_in_tz(&cfg_m.source.timezone)
+                                } else {
+                                    String::new()
+                                };
+                                let mapped_base = apply_realtime_exclusions_and_mappings(
+                                    hydrated_row,
+                                    &meta_m.effective_field_mappings,
+                                    excl,
+                                    &biz_dt,
+                                    eff_op == DmlOp::Update
+                                        || eff_op == DmlOp::Delete
+                                        || row_img_m.eq_ignore_ascii_case("MINIMAL"),
+                                    &cfg_m.source.timezone,
+                                )?;
                                 if let Some(target_row) = prepare_realtime_target_row_with_ds(
                                     &mapped_base,
                                     Some(src_mysql_m_ds_id),
@@ -190,7 +191,7 @@ pub(super) async fn catchup_single_table_binlog(
                                     eff_op,
                                     ev.event_ts_ms,
                                     cfg_m.target.case_strategy,
-                                    excl,
+                                    &[],
                                     Some(&meta_m.target_schema),
                                     adv_m.not_null_enforcer,
                                     &cfg_m.target.system_metadata,

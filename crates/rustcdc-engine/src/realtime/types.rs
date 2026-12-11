@@ -433,6 +433,70 @@ pub(super) fn table_lookup_key(source_db: &str, source_table: &str) -> String {
     )
 }
 
+/// Filters `excluded_columns` against SOURCE column names BEFORE applying field mappings
+/// (so renaming a column never bypasses `excluded_columns`), and propagates the configured
+/// `timezone` into `apply_field_mappings_with_options_at_tz`.
+pub(super) fn apply_realtime_exclusions_and_mappings(
+    row: RowRecord,
+    mappings: &[rustcdc_protocol::FieldMappingItem],
+    excluded_columns: &[String],
+    biz_dt: &str,
+    skip_absent_source_cols: bool,
+    timezone: &str,
+) -> Result<RowRecord> {
+    let pre_row = if excluded_columns.is_empty() {
+        row
+    } else {
+        let mut cols = Vec::with_capacity(row.columns.len());
+        let mut vals = Vec::with_capacity(row.values.len());
+        for (c, v) in row.columns.into_iter().zip(row.values) {
+            if !excluded_columns
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&c))
+            {
+                cols.push(c);
+                vals.push(v);
+            }
+        }
+        RowRecord {
+            columns: cols,
+            values: vals,
+        }
+    };
+    if mappings.is_empty() {
+        return Ok(pre_row);
+    }
+    let filtered_mappings: Vec<rustcdc_protocol::FieldMappingItem> = if excluded_columns.is_empty() {
+        mappings.to_vec()
+    } else {
+        mappings
+            .iter()
+            .filter(|m| {
+                !m.source_column.as_deref().is_some_and(|sc| {
+                    excluded_columns
+                        .iter()
+                        .any(|ex| ex.eq_ignore_ascii_case(sc))
+                })
+            })
+            .cloned()
+            .collect()
+    };
+    let eff_tz = if timezone.trim().is_empty() {
+        "Asia/Shanghai"
+    } else {
+        timezone.trim()
+    };
+    crate::transform::apply_field_mappings_with_options_at_tz(
+        &pre_row,
+        &filtered_mappings,
+        biz_dt,
+        None,
+        &std::collections::BTreeMap::new(),
+        skip_absent_source_cols,
+        eff_tz,
+    )
+}
+
 pub(super) fn current_biz_date_in_tz(tz_str: &str) -> String {
     let tz = tz_str.trim().parse::<chrono_tz::Tz>().unwrap_or(Shanghai);
     Utc::now().with_timezone(&tz).format("%Y%m%d").to_string()

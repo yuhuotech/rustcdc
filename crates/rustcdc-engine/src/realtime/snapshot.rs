@@ -627,18 +627,15 @@ pub(super) async fn snapshot_single_table(
                         } else {
                             String::new()
                         };
-                        let empty_params = BTreeMap::new();
                         for row in batch {
-                            let mapped_base = if apply_mappings {
-                                apply_field_mappings(
-                                    &row,
-                                    &meta_b.effective_field_mappings,
-                                    &biz_dt,
-                                    &empty_params,
-                                )?
-                            } else {
-                                row
-                            };
+                            let mapped_base = apply_realtime_exclusions_and_mappings(
+                                row,
+                                &meta_b.effective_field_mappings,
+                                &excl_b,
+                                &biz_dt,
+                                false,
+                                &cfg_b.source.timezone,
+                            )?;
                             if let Some(target_row) = prepare_realtime_target_row_with_ds(
                                 &mapped_base,
                                 Some(src_ds_id_ks),
@@ -647,7 +644,7 @@ pub(super) async fn snapshot_single_table(
                                 DmlOp::Insert,
                                 now_ms,
                                 cfg_b.target.case_strategy,
-                                &excl_b,
+                                &[],
                                 Some(&meta_b.target_schema),
                                 adv_b.not_null_enforcer,
                                 &cfg_b.target.system_metadata,
@@ -1000,18 +997,15 @@ pub(super) async fn snapshot_single_table(
                         } else {
                             String::new()
                         };
-                        let empty_params = BTreeMap::new();
                         for row in batch {
-                            let mapped_base = if apply_mappings {
-                                apply_field_mappings(
-                                    &row,
-                                    &meta_b.effective_field_mappings,
-                                    &biz_dt,
-                                    &empty_params,
-                                )?
-                            } else {
-                                row
-                            };
+                            let mapped_base = apply_realtime_exclusions_and_mappings(
+                                row,
+                                &meta_b.effective_field_mappings,
+                                &excl_b,
+                                &biz_dt,
+                                false,
+                                &cfg_b.source.timezone,
+                            )?;
                             if let Some(target_row) = prepare_realtime_target_row_with_ds(
                                 &mapped_base,
                                 Some(src_c_ds_id),
@@ -1020,7 +1014,7 @@ pub(super) async fn snapshot_single_table(
                                 DmlOp::Insert,
                                 now_ms,
                                 cfg_b.target.case_strategy,
-                                &excl_b,
+                                &[],
                                 Some(&meta_b.target_schema),
                                 adv_b.not_null_enforcer,
                                 &cfg_b.target.system_metadata,

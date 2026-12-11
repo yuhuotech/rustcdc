@@ -647,25 +647,26 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         continue;
                                     };
 
-                                    let mapped_base = if !meta.effective_field_mappings.is_empty() {
-                                        let biz_dt = current_biz_date_in_tz(&cfg_m.source.timezone);
-                                        apply_field_mappings_with_options(
-                                            &effective_row,
-                                            &meta.effective_field_mappings,
-                                            &biz_dt,
-                                            &BTreeMap::new(),
-                                            effective_op == DmlOp::Update
-                                                || effective_op == DmlOp::Delete
-                                                || row_img_m.eq_ignore_ascii_case("MINIMAL"),
-                                        )?
-                                    } else {
-                                        effective_row
-                                    };
                                     let excl = meta
                                         .override_cfg
                                         .as_ref()
                                         .map(|o| o.excluded_columns.as_slice())
                                         .unwrap_or(&[]);
+                                    let biz_dt = if !meta.effective_field_mappings.is_empty() {
+                                        current_biz_date_in_tz(&cfg_m.source.timezone)
+                                    } else {
+                                        String::new()
+                                    };
+                                    let mapped_base = apply_realtime_exclusions_and_mappings(
+                                        effective_row,
+                                        &meta.effective_field_mappings,
+                                        excl,
+                                        &biz_dt,
+                                        effective_op == DmlOp::Update
+                                            || effective_op == DmlOp::Delete
+                                            || row_img_m.eq_ignore_ascii_case("MINIMAL"),
+                                        &cfg_m.source.timezone,
+                                    )?;
                                     if let Some(target_row) = prepare_realtime_target_row_with_ds(
                                         &mapped_base,
                                         Some(source_ds_id_m),
@@ -674,7 +675,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         effective_op,
                                         ev.event_ts_ms,
                                         cfg_m.target.case_strategy,
-                                        excl,
+                                        &[],
                                         Some(&meta.target_schema),
                                         adv_m.not_null_enforcer,
                                         &cfg_m.target.system_metadata,
