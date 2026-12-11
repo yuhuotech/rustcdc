@@ -492,6 +492,48 @@ pub(super) async fn handle_node_command(
             CommandType::RunOffline => worker_key(SyncMode::Offline, task_id, run_id),
             _ => worker_key(SyncMode::Realtime, task_id, run_id),
         };
+        // Reject stale Start/Resume/Restart/RunOffline commands whose fencing_token is strictly
+        // older than an active, starting, stopping, or pending worker on the same key.
+        if cmd_fencing_token > 0 {
+            let max_existing_tok = {
+                let mut m = workers
+                    .get(&anticipated_key)
+                    .map(|w| w.fencing_token)
+                    .unwrap_or(0);
+                let smap = stopping_workers.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = smap.get(&anticipated_key) {
+                    m = m.max(e.fencing_token);
+                }
+                let stmap = starting_workers.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = stmap.get(&anticipated_key) {
+                    m = m.max(e.fencing_token);
+                }
+                let pq = pending_spawned.lock().unwrap_or_else(|e| e.into_inner());
+                for (k, w) in pq.iter() {
+                    if *k == anticipated_key {
+                        m = m.max(w.fencing_token);
+                    }
+                }
+                m
+            };
+            if max_existing_tok > cmd_fencing_token {
+                warn!(
+                    "Ignoring stale {:?} command {} for task={} run={} (cmd_token={} < active_token={})",
+                    cmd.command_type, command_id, task_id, run_id, cmd_fencing_token, max_existing_tok
+                );
+                let ack = CommandAckRequest {
+                    status: "failed".to_string(),
+                    message: Some(format!(
+                        "stale fencing_token {} rejected (active/starting token={})",
+                        cmd_fencing_token, max_existing_tok
+                    )),
+                    result: None,
+                };
+                guard.record_bg(ack.clone());
+                spawn_ack_command_bg(api, command_id, ack);
+                return;
+            }
+        }
         let is_replacing = workers.contains_key(&anticipated_key)
             || stopping_workers
                 .lock()

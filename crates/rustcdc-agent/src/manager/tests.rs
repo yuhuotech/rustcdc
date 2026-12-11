@@ -1004,6 +1004,37 @@ async fn handle_node_command_nonblocking_ack_pause_barriers_orphan_marker_and_re
         "stale Stop must not write task-wide stop marker that would kill newer worker"
     );
 
+    // Stale Start with older fencing_token MUST NOT detach/kill newer worker or register starting entry
+    handle_node_command(
+        NodeCommand {
+            command_id: 10041,
+            command_type: CommandType::Start,
+            task_id: Some(62),
+            run_id: Some(19),
+            payload: serde_json::json!({"fencing_token": 8}),
+            created_at: chrono::Utc::now(),
+        },
+        &api,
+        &cfg,
+        &mut workers,
+        &stopping,
+        &starting,
+        &pending,
+        &handled,
+        &reconcile_sem,
+        &test_conn_sem,
+        &spawn_pacer,
+    )
+    .await;
+    assert!(
+        workers.contains_key(&(62, 0)),
+        "stale Start (token=8) must leave newer worker (token=9) untouched"
+    );
+    assert!(
+        !starting.lock().unwrap().contains_key(&(62, 0)),
+        "stale Start must not register starting_workers entry"
+    );
+
     // AGT-10: Start with BOTH an existing worker AND a pre-existing stopping_workers barrier
     // MUST await the pre-existing stopping_workers barrier before completing its own old_stop_guard!
     let (pre_stop_tx, pre_stop_rx) = watch::channel(false);

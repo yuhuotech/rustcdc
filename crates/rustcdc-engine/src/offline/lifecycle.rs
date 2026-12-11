@@ -13,17 +13,13 @@ pub(crate) fn check_offline_lease_and_fencing(
     control_plane: Option<&ControlPlaneClient>,
     fencing_triggered: &AtomicBool,
 ) -> Result<()> {
+    if let Some(cp) = control_plane {
+        cp.ensure_lease_valid("控制面失联已超过本地安全租约窗口，拒绝继续写入或换表")?;
+    }
     if fencing_triggered.load(Ordering::Acquire) {
         return Err(anyhow!(
             "FENCING_CONFLICT: 控制面已拒绝当前离线实例租约 (409 Conflict)，中止后续写入与换表"
         ));
-    }
-    if let Some(cp) = control_plane {
-        if cp.is_lease_expired() {
-            return Err(anyhow!(
-                "FENCING_CONFLICT: 控制面失联已超过本地安全租约窗口，拒绝继续写入或换表"
-            ));
-        }
     }
     Ok(())
 }

@@ -423,8 +423,10 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                 if let Some(ref api) = api_hb {
                     if api.is_lease_expired() {
                         let err = anyhow!(
-                            "FENCING_CONFLICT: 控制面心跳租约超时 ({}s 未收到控制面响应)，Doris 水位同步主动中止以防双写",
-                            api.lease_ttl_secs()
+                            "{}",
+                            api.local_lease_expired_message(
+                                "控制面心跳租约超时，Doris 水位同步主动中止以防双写"
+                            )
                         );
                         let mut g = ferr_hb.lock().await;
                         if g.is_none() {

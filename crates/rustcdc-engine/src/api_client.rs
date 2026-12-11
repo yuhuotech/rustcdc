@@ -193,6 +193,24 @@ impl ControlPlaneClient {
         self.lease_ttl_secs.load(Ordering::Relaxed)
     }
 
+    /// Formats a standardized local lease expiration error message containing `[LOCAL_LEASE_EXPIRED]`
+    /// so the Agent worker supervisor treats transient control-plane disconnect differently from 409 fencing.
+    pub fn local_lease_expired_message(&self, detail: &str) -> String {
+        format!(
+            "FENCING_CONFLICT [LOCAL_LEASE_EXPIRED]: {} (lease_ttl={}s)",
+            detail,
+            self.lease_ttl_secs()
+        )
+    }
+
+    /// Returns `Err("FENCING_CONFLICT [LOCAL_LEASE_EXPIRED]: ...")` when the local monotonic lease has expired.
+    pub fn ensure_lease_valid(&self, context: &str) -> Result<()> {
+        if self.is_lease_expired() {
+            return Err(anyhow!("{}", self.local_lease_expired_message(context)));
+        }
+        Ok(())
+    }
+
     /// Remaining seconds before the worker's local self-fencing deadline (`lease_ttl - 5s`).
     /// Used to bound in-flight MySQL/Doris write timeouts so blocked writes abort before failover.
     pub fn lease_remaining_secs(&self) -> u64 {
@@ -1136,5 +1154,8 @@ mod tests {
             encodings,
             vec![Some("gzip".to_string()), Some("gzip".to_string()), None]
         );
+        let msg = client.local_lease_expired_message("test context");
+        assert!(msg.contains("FENCING_CONFLICT"));
+        assert!(msg.contains("[LOCAL_LEASE_EXPIRED]"));
     }
 }

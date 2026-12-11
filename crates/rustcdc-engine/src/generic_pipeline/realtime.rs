@@ -112,9 +112,8 @@ pub async fn run_generic_realtime_pipeline(
                                 "Generic realtime init local lease expired task={} run={}; aborting initialization",
                                 task_id, run_id
                             );
-                            *fencing_init.lock().await = Some(format!(
-                                "FENCING_CONFLICT: 通用实时初始化心跳失败且本地租约已过期: {}",
-                                e
+                            *fencing_init.lock().await = Some(api_init.local_lease_expired_message(
+                                &format!("通用实时初始化心跳失败且本地租约已过期: {}", e),
                             ));
                             let _ = stop_tx_init.send(true);
                             break;
@@ -251,10 +250,8 @@ pub async fn run_generic_realtime_pipeline(
         if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
             return Err(anyhow!("{}", fencing_msg));
         }
-        if control_plane.is_some_and(|api| api.is_lease_expired()) {
-            return Err(anyhow!(
-                "FENCING_CONFLICT: 初始化阶段本地租约已过期，拒绝继续建表"
-            ));
+        if let Some(api) = control_plane {
+            api.ensure_lease_valid("初始化阶段本地租约已过期，拒绝继续建表")?;
         }
         if *internal_stop_rx.borrow() {
             if let Some(api) = control_plane {
@@ -325,10 +322,8 @@ pub async fn run_generic_realtime_pipeline(
             if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
                 return Err(anyhow!("{}", fencing_msg));
             }
-            if control_plane.is_some_and(|api| api.is_lease_expired()) {
-                return Err(anyhow!(
-                    "FENCING_CONFLICT: 建表前本地租约已过期，拒绝执行 ensure_resource"
-                ));
+            if let Some(api) = control_plane {
+                api.ensure_lease_valid("建表前本地租约已过期，拒绝执行 ensure_resource")?;
             }
             let create_opts = CreateTableOptions {
                 source_engine: source_ds.engine_type,
@@ -525,9 +520,7 @@ pub async fn run_generic_realtime_pipeline(
             let cp_client = cp_client.clone();
             async move {
                 if let Some(ref api) = cp_client {
-                    if api.is_lease_expired() {
-                        return Err(anyhow!("FENCING_CONFLICT: 本地租约过期，停止写入"));
-                    }
+                    api.ensure_lease_valid("本地租约过期，停止写入")?;
                 }
                 let drained: HashMap<String, Vec<(DmlOp, RowRecord)>> = {
                     let mut g = buffer.lock().await;
@@ -658,8 +651,11 @@ pub async fn run_generic_realtime_pipeline(
                             warn!("Control-plane checkpoint sync failed (local WAL intact): {}", e);
                             if api.is_lease_expired() {
                                 return Err(anyhow!(
-                                    "FENCING_CONFLICT: 控制面断点上报失败且本地租约过期: {}",
-                                    e
+                                    "{}",
+                                    api.local_lease_expired_message(&format!(
+                                        "控制面断点上报失败且本地租约过期: {}",
+                                        e
+                                    ))
                                 ));
                             }
                         }
@@ -731,8 +727,11 @@ pub async fn run_generic_realtime_pipeline(
                             warn!("Generic realtime status report failed: {}", e);
                             if api.is_lease_expired() {
                                 return Err(anyhow!(
-                                    "FENCING_CONFLICT: 控制面状态上报失败且本地租约过期: {}",
-                                    e
+                                    "{}",
+                                    api.local_lease_expired_message(&format!(
+                                        "控制面状态上报失败且本地租约过期: {}",
+                                        e
+                                    ))
                                 ));
                             }
                         }
@@ -840,10 +839,11 @@ pub async fn run_generic_realtime_pipeline(
                                     "Generic realtime snapshot local lease expired task={} run={}; self-fencing",
                                     task_id, run_id
                                 );
-                                *fencing_snap.lock().await = Some(format!(
-                                    "FENCING_CONFLICT: 通用全量快照心跳失败且本地租约已过期: {}",
-                                    e
-                                ));
+                                *fencing_snap.lock().await =
+                                    Some(api_snap.local_lease_expired_message(&format!(
+                                        "通用全量快照心跳失败且本地租约已过期: {}",
+                                        e
+                                    )));
                                 let _ = stop_tx_snap.send(true);
                                 break;
                             }
@@ -910,10 +910,8 @@ pub async fn run_generic_realtime_pipeline(
                 if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
                     return Err(anyhow!("{}", fencing_msg));
                 }
-                if control_plane.is_some_and(|api| api.is_lease_expired()) {
-                    return Err(anyhow!(
-                        "FENCING_CONFLICT: 通用全量快照阶段本地租约已过期，停止继续扫描"
-                    ));
+                if let Some(api) = control_plane {
+                    api.ensure_lease_valid("通用全量快照阶段本地租约已过期，停止继续扫描")?;
                 }
                 if *internal_stop_rx.borrow() {
                     snapshot_stopped = true;
@@ -958,11 +956,13 @@ pub async fn run_generic_realtime_pipeline(
                         let _ = batch_src.finish_splits(&splits).await;
                         return Err(anyhow!("{}", fencing_msg));
                     }
-                    if control_plane.is_some_and(|api| api.is_lease_expired()) {
-                        let _ = batch_src.finish_splits(&splits).await;
-                        return Err(anyhow!(
-                            "FENCING_CONFLICT: 通用全量快照阶段本地租约已过期，停止继续扫描"
-                        ));
+                    if let Some(api) = control_plane {
+                        if let Err(err) = api
+                            .ensure_lease_valid("通用全量快照阶段本地租约已过期，停止继续扫描")
+                        {
+                            let _ = batch_src.finish_splits(&splits).await;
+                            return Err(err);
+                        }
                     }
                     if *internal_stop_rx.borrow() {
                         table_completed = false;
@@ -1013,10 +1013,8 @@ pub async fn run_generic_realtime_pipeline(
                                 if let Some(fencing_msg) = fencing_b.lock().await.clone() {
                                     return Err(anyhow!("{}", fencing_msg));
                                 }
-                                if cp_client_b.as_ref().is_some_and(|api| api.is_lease_expired()) {
-                                    return Err(anyhow!(
-                                        "FENCING_CONFLICT: 全量快照批写入前本地租约已过期，停止写入"
-                                    ));
+                                if let Some(ref api) = cp_client_b {
+                                    api.ensure_lease_valid("全量快照批写入前本地租约已过期，停止写入")?;
                                 }
                                 if *stop_rx_b.borrow() {
                                     return Err(anyhow!("GENERIC_SNAPSHOT_STOP_SIGNAL"));
@@ -1098,10 +1096,10 @@ pub async fn run_generic_realtime_pipeline(
                                     if let Some(fencing_msg) = fencing_b.lock().await.clone() {
                                         return Err(anyhow!("{}", fencing_msg));
                                     }
-                                    if cp_client_b.as_ref().is_some_and(|api| api.is_lease_expired()) {
-                                        return Err(anyhow!(
-                                            "FENCING_CONFLICT: 全量快照写入前本地租约已过期，停止写入"
-                                        ));
+                                    if let Some(ref api) = cp_client_b {
+                                        api.ensure_lease_valid(
+                                            "全量快照写入前本地租约已过期，停止写入",
+                                        )?;
                                     }
                                     if *stop_rx_b.borrow() {
                                         return Err(anyhow!("GENERIC_SNAPSHOT_STOP_SIGNAL"));
@@ -1415,8 +1413,11 @@ pub async fn run_generic_realtime_pipeline(
                 warn!("Initial generic realtime status report failed: {}", e);
                 if api.is_lease_expired() {
                     return Err(anyhow!(
-                        "FENCING_CONFLICT: 初始运行态上报失败且本地租约已过期: {}",
-                        e
+                        "{}",
+                        api.local_lease_expired_message(&format!(
+                            "初始运行态上报失败且本地租约已过期: {}",
+                            e
+                        ))
                     ));
                 }
             }
@@ -1506,10 +1507,11 @@ pub async fn run_generic_realtime_pipeline(
                                 "Generic realtime local lease expired task={} run={}; self-fencing stream",
                                 task_id, run_id
                             );
-                            *fencing_hb.lock().await = Some(format!(
-                                "FENCING_CONFLICT: 通用实时流心跳失败且本地租约已过期: {}",
-                                e
-                            ));
+                            *fencing_hb.lock().await =
+                                Some(api_hb.local_lease_expired_message(&format!(
+                                    "通用实时流心跳失败且本地租约已过期: {}",
+                                    e
+                                )));
                             let _ = stop_tx_hb.send(true);
                             break;
                         }
