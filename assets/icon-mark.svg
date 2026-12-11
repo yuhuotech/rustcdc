@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 384 384" fill="none">
+  <defs>
+    <linearGradient id="rustShell" x1="112" y1="270" x2="394" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DC4A0A"/>
+      <stop offset="42%" stop-color="#F97316"/>
+      <stop offset="82%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#FDBA74"/>
+    </linearGradient>
+    <linearGradient id="cyanShell" x1="118" y1="360" x2="400" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="48%" stop-color="#0EA5E9"/>
+      <stop offset="82%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="chevLeft" x1="184" y1="204" x2="260" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="chevRight" x1="248" y1="204" x2="330" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(-64 -64)">
+    <!-- Upper-Left Forged Rust Shell -->
+    <path
+      d="M112 246
+         V181
+         Q112 173 119 169
+         L249 94
+         Q256 90 263 94
+         L393 169
+         Q400 173 400 181
+         V224
+         Q400 231 393 227
+         L261 151
+         Q256 148 251 151
+         L167 199
+         Q162 202 162 208
+         V275
+         Q162 282 155 278
+         L119 257
+         Q112 253 112 246Z"
+      fill="url(#rustShell)"
+    />
+
+    <!-- Lower-Right Electric Cyan Shell -->
+    <path
+      d="M400 266
+         V331
+         Q400 339 393 343
+         L263 418
+         Q256 422 249 418
+         L119 343
+         Q112 339 112 331
+         V288
+         Q112 281 119 285
+         L251 361
+         Q256 364 261 361
+         L345 313
+         Q350 310 350 304
+         V237
+         Q350 230 357 234
+         L393 255
+         Q400 259 400 266Z"
+      fill="url(#cyanShell)"
+    />
+
+    <!-- Twin CDC Stream Chevrons -->
+    <path
+      d="M192 206
+         L222 206
+         Q228 206 232 211
+         L264 251
+         Q268 256 264 261
+         L232 301
+         Q228 306 222 306
+         H192
+         Q185 306 189 300
+         L224 256
+         L189 212
+         Q185 206 192 206Z"
+      fill="url(#chevLeft)"
+    />
+    <path
+      d="M254 206
+         L284 206
+         Q290 206 294 211
+         L326 251
+         Q330 256 326 261
+         L294 301
+         Q290 306 284 306
+         H254
+         Q247 306 251 300
+         L286 256
+         L251 212
+         Q247 206 254 206Z"
+      fill="url(#chevRight)"
+    />
+  </g>
+</svg>

@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  build-web:
+    name: Build Web Console
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build frontend bundle
+        working-directory: web
+        run: npm run build
+
+      - name: Verify embedded frontend bundle
+        run: test -f web/dist/index.html
+
+      - name: Upload web/dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: build-web
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive: tar.gz
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive: tar.gz
+            cross: true
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: tar.gz
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-15
+            archive: tar.gz
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            cross: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download built web/dist
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Verify web/dist is present
+        shell: bash
+        run: test -f web/dist/index.html
+
+      - name: Install Linux build dependencies
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              cmake pkg-config gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          else
+            sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          # Linux ARM64 cross-compilation toolchain (for cc / cmake / aws-lc-sys / libmimalloc-sys)
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          # macOS minimum deployment target for broader OS compatibility
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          # Windows x86_64 prebuilt NASM objects for aws-lc-sys (avoids external NASM dependency)
+          AWS_LC_SYS_PREBUILT_NASM: "1"
+        run: |
+          # Ensure rust-embed re-scans freshly downloaded web/dist even on warm Cargo cache hits
+          touch crates/rustcdc-server/src/api/mod.rs
+          cargo build --release --locked \
+            --target "${{ matrix.target }}" \
+            -p rustcdc-cli \
+            -p rustcdc-agent
+
+      - name: Smoke test native binary
+        if: "!matrix.cross"
+        shell: bash
+        run: |
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
+          "./target/${{ matrix.target }}/release/rustcdc${EXT}" --version
+          "./target/${{ matrix.target }}/release/rustcdc-agent${EXT}" --version
+
+      - name: Package release archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="dev-${GITHUB_SHA:0:7}"
+          fi
+          PKG_NAME="rustcdc-${VERSION}-${{ matrix.target }}"
+          STAGE_DIR="dist/${PKG_NAME}"
+          mkdir -p "${STAGE_DIR}"
+          cp "target/${{ matrix.target }}/release/rustcdc" "${STAGE_DIR}/"
+          cp "target/${{ matrix.target }}/release/rustcdc-agent" "${STAGE_DIR}/"
+          cp LICENSE README.md "${STAGE_DIR}/"
+          chmod +x "${STAGE_DIR}/rustcdc" "${STAGE_DIR}/rustcdc-agent"
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          rm -rf "${STAGE_DIR}"
+          ls -lh "dist/${PKG_NAME}.tar.gz"
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $version = $env:GITHUB_REF_NAME
+          } else {
+            $version = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          $pkgName = "rustcdc-$version-${{ matrix.target }}"
+          $stageDir = Join-Path "dist" $pkgName
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/rustcdc.exe" $stageDir
+          Copy-Item "target/${{ matrix.target }}/release/rustcdc-agent.exe" $stageDir
+          Copy-Item "LICENSE", "README.md" $stageDir
+          Compress-Archive -Path $stageDir -DestinationPath "dist/$pkgName.zip" -Force
+          Remove-Item -Recurse -Force $stageDir
+          Get-Item "dist/$pkgName.zip" | Format-Table Name, Length
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: RustCDC ${{ github.ref_name }}
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## RustCDC ${{ github.ref_name }}
+
+            每个平台压缩包均内置 `rustcdc`（含内嵌 Web 控制台、控制面与全功能 CLI）以及轻量独立执行节点 `rustcdc-agent`。
+
+            ### 产物清单
+
+            | 平台 | 架构 | 压缩包 |
+            | :--- | :--- | :--- |
+            | Linux | x86_64 (glibc) | `rustcdc-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz` |
+            | Linux | ARM64 (glibc) | `rustcdc-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz` |
+            | macOS | Apple Silicon (ARM64) | `rustcdc-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz` |
+            | macOS | Intel (x86_64) | `rustcdc-${{ github.ref_name }}-x86_64-apple-darwin.tar.gz` |
+            | Windows | x86_64 (MSVC) | `rustcdc-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip` |
+
+            ### 校验完整性
+
+            ```bash
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            ```
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

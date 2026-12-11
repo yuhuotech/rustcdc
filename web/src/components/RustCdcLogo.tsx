@@ -15,95 +15,120 @@ export const RustCdcLogo: React.FC<RustCdcLogoProps> = ({
 }) => {
   const uid = useId().replace(/:/g, "");
   const bgId = `rcdc-bg-${uid}`;
+  const glowOId = `rcdc-glow-o-${uid}`;
+  const glowCId = `rcdc-glow-c-${uid}`;
+  const rimId = `rcdc-rim-${uid}`;
   const rustId = `rcdc-rust-${uid}`;
   const cdcId = `rcdc-cdc-${uid}`;
+  const chevLId = `rcdc-chevl-${uid}`;
+  const chevRId = `rcdc-chevr-${uid}`;
 
   const mark = (
     <svg
       width={size}
       height={size}
-      viewBox="0 0 64 64"
+      viewBox="0 0 512 512"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       style={{ display: "block", flexShrink: 0 }}
       aria-label="RustCDC Logo"
     >
       <defs>
-        <linearGradient id={bgId} x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+        <linearGradient id={bgId} x1="32" y1="20" x2="480" y2="492" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#0F172A" />
-          <stop offset="100%" stopColor="#1E293B" />
+          <stop offset="52%" stopColor="#0B1120" />
+          <stop offset="100%" stopColor="#111E36" />
         </linearGradient>
-        <linearGradient id={rustId} x1="12" y1="16" x2="52" y2="34" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FDBA74" />
-          <stop offset="50%" stopColor="#F97316" />
-          <stop offset="100%" stopColor="#EA580C" />
+        <radialGradient
+          id={glowOId}
+          cx="0"
+          cy="0"
+          r="1"
+          gradientUnits="userSpaceOnUse"
+          gradientTransform="translate(136 132) rotate(45) scale(275)"
+        >
+          <stop offset="0%" stopColor="#F97316" stopOpacity="0.24" />
+          <stop offset="100%" stopColor="#F97316" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient
+          id={glowCId}
+          cx="0"
+          cy="0"
+          r="1"
+          gradientUnits="userSpaceOnUse"
+          gradientTransform="translate(382 382) rotate(-135) scale(275)"
+        >
+          <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.26" />
+          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id={rimId} x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FDBA74" stopOpacity="0.34" />
+          <stop offset="50%" stopColor="#475569" stopOpacity="0.32" />
+          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.46" />
         </linearGradient>
-        <linearGradient id={cdcId} x1="52" y1="48" x2="12" y2="30" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#38BDF8" />
-          <stop offset="55%" stopColor="#0EA5E9" />
-          <stop offset="100%" stopColor="#2563EB" />
+        <linearGradient id={rustId} x1="112" y1="270" x2="394" y2="152" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#DC4A0A" />
+          <stop offset="45%" stopColor="#F97316" />
+          <stop offset="100%" stopColor="#FDBA74" />
+        </linearGradient>
+        <linearGradient id={cdcId} x1="118" y1="360" x2="400" y2="242" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#0284C7" />
+          <stop offset="50%" stopColor="#0EA5E9" />
+          <stop offset="100%" stopColor="#7DD3FC" />
+        </linearGradient>
+        <linearGradient id={chevLId} x1="184" y1="204" x2="256" y2="308" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FED7AA" />
+          <stop offset="52%" stopColor="#FFF7ED" />
+          <stop offset="100%" stopColor="#FDBA74" />
+        </linearGradient>
+        <linearGradient id={chevRId} x1="252" y1="204" x2="330" y2="308" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFFFFF" />
+          <stop offset="50%" stopColor="#BAE6FD" />
+          <stop offset="100%" stopColor="#38BDF8" />
         </linearGradient>
       </defs>
 
-      <rect x="2" y="2" width="60" height="60" rx="15" fill={`url(#${bgId})`} />
+      <rect x="16" y="16" width="480" height="480" rx="112" fill={`url(#${bgId})`} />
+      <rect x="16" y="16" width="480" height="480" rx="112" fill={`url(#${glowOId})`} />
+      <rect x="16" y="16" width="480" height="480" rx="112" fill={`url(#${glowCId})`} />
       <rect
-        x="2.75"
-        y="2.75"
-        width="58.5"
-        height="58.5"
-        rx="14.25"
-        stroke="#475569"
-        strokeOpacity="0.6"
-        strokeWidth="1.5"
+        x="19"
+        y="19"
+        width="474"
+        height="474"
+        rx="109"
+        stroke={`url(#${rimId})`}
+        strokeWidth="6"
       />
       <path
-        d="M32 9.5L51 20.5V43.5L32 54.5L13 43.5V20.5L32 9.5Z"
-        stroke="#38BDF8"
-        strokeOpacity="0.18"
-        strokeWidth="1.2"
-      />
-
-      {/* Rust-orange upper stream */}
-      <path
-        d="M15 27.5C16.8 19.6 23.8 14.5 32.2 14.5C39.2 14.5 45.2 18.2 48.2 24"
-        stroke={`url(#${rustId})`}
-        strokeWidth="4.5"
-        strokeLinecap="round"
-      />
-      <path
-        d="M42.5 23.8L49.2 25.2L48.4 18.3"
-        stroke={`url(#${rustId})`}
-        strokeWidth="4.2"
-        strokeLinecap="round"
+        d="M256 62L424 159V353L256 450L88 353V159L256 62Z"
+        stroke="#94A3B8"
+        strokeOpacity="0.12"
+        strokeWidth="3"
         strokeLinejoin="round"
       />
 
-      {/* Cyan-blue lower CDC stream */}
+      {/* Forged Rust-orange upper hex capture shell */}
       <path
-        d="M49 36.5C47.2 44.4 40.2 49.5 31.8 49.5C24.8 49.5 18.8 45.8 15.8 40"
-        stroke={`url(#${cdcId})`}
-        strokeWidth="4.5"
-        strokeLinecap="round"
-      />
-      <path
-        d="M21.5 40.2L14.8 38.8L15.6 45.7"
-        stroke={`url(#${cdcId})`}
-        strokeWidth="4.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
+        d="M112 246V181Q112 173 119 169L249 94Q256 90 263 94L393 169Q400 173 400 181V224Q400 231 393 227L261 151Q256 148 251 151L167 199Q162 202 162 208V275Q162 282 155 278L119 257Q112 253 112 246Z"
+        fill={`url(#${rustId})`}
       />
 
-      {/* Central sync pipeline & nodes */}
+      {/* Electric cyan-blue lower hex CDC delivery shell */}
       <path
-        d="M23 32H41"
-        stroke="#E2E8F0"
-        strokeWidth="3.2"
-        strokeLinecap="round"
-        strokeOpacity="0.92"
+        d="M400 266V331Q400 339 393 343L263 418Q256 422 249 418L119 343Q112 339 112 331V288Q112 281 119 285L251 361Q256 364 261 361L345 313Q350 310 350 304V237Q350 230 357 234L393 255Q400 259 400 266Z"
+        fill={`url(#${cdcId})`}
       />
-      <circle cx="22.5" cy="32" r="4" fill="#F97316" stroke="#0F172A" strokeWidth="1.5" />
-      <circle cx="32" cy="32" r="3" fill="#F8FAFC" />
-      <circle cx="41.5" cy="32" r="4" fill="#38BDF8" stroke="#0F172A" strokeWidth="1.5" />
+
+      {/* Twin kinetic CDC stream chevrons */}
+      <path
+        d="M192 206L222 206Q228 206 232 211L264 251Q268 256 264 261L232 301Q228 306 222 306H192Q185 306 189 300L224 256L189 212Q185 206 192 206Z"
+        fill={`url(#${chevLId})`}
+      />
+      <path
+        d="M254 206L284 206Q290 206 294 211L326 251Q330 256 326 261L294 301Q290 306 284 306H254Q247 306 251 300L286 256L251 212Q247 206 254 206Z"
+        fill={`url(#${chevRId})`}
+      />
     </svg>
   );
 

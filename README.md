@@ -1,6 +1,12 @@
 <div align="center">
 
-# RustCDC
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/logo-light.svg" />
+  <img alt="RustCDC Logo" src="./assets/logo-light.svg" width="420" />
+</picture>
+
+<br />
 
 **基于 Rust 开发的异构数据集成与实时同步（CDC）平台，高性能、低内存占用、单文件即可运行**
 

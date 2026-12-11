@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="32" y1="20" x2="480" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="52%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111E36"/>
+    </linearGradient>
+    <radialGradient id="glowO" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(136 132) rotate(45) scale(275)">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.23"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowC" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(382 382) rotate(-135) scale(275)">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#475569" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.46"/>
+    </linearGradient>
+
+    <linearGradient id="rustShell" x1="112" y1="270" x2="394" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DC4A0A"/>
+      <stop offset="42%" stop-color="#F97316"/>
+      <stop offset="82%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#FDBA74"/>
+    </linearGradient>
+    <linearGradient id="rustSheen" x1="114" y1="172" x2="365" y2="148" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF7ED" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#FFEDD5" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FDBA74" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="cyanShell" x1="118" y1="360" x2="400" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="48%" stop-color="#0EA5E9"/>
+      <stop offset="82%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="cyanSheen" x1="398" y1="340" x2="148" y2="364" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="chevLeft" x1="180" y1="204" x2="256" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FED7AA"/>
+      <stop offset="52%" stop-color="#FFF7ED"/>
+      <stop offset="100%" stop-color="#FDBA74"/>
+    </linearGradient>
+    <linearGradient id="chevRight" x1="248" y1="204" x2="330" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#BAE6FD"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+
+    <filter id="drop" x="64" y="64" width="384" height="398" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#020617" flood-opacity="0.52"/>
+    </filter>
+  </defs>
+
+  <!-- App Icon Squircle Container -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glowO)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glowC)"/>
+  <rect x="19" y="19" width="474" height="474" rx="109" stroke="url(#rim)" stroke-width="5"/>
+
+  <!-- Subtle outer architectural hex guide -->
+  <path
+    d="M256 62L424 159V353L256 450L88 353V159L256 62Z"
+    stroke="#94A3B8"
+    stroke-opacity="0.11"
+    stroke-width="2.5"
+    stroke-linejoin="round"
+  />
+
+  <g filter="url(#drop)">
+    <!-- Upper-Left Forged Rust Shell -->
+    <path
+      d="M112 246
+         V181
+         Q112 173 119 169
+         L249 94
+         Q256 90 263 94
+         L393 169
+         Q400 173 400 181
+         V224
+         Q400 231 393 227
+         L261 151
+         Q256 148 251 151
+         L167 199
+         Q162 202 162 208
+         V275
+         Q162 282 155 278
+         L119 257
+         Q112 253 112 246Z"
+      fill="url(#rustShell)"
+    />
+    <path
+      d="M116 183
+         Q116 176 122 172.5
+         L249 99
+         Q256 95 263 99
+         L390 172.5
+         Q395 175.5 396 181
+         L396 190
+         Q395 184.5 390 181.5
+         L263 108
+         Q256 104 249 108
+         L122 181.5
+         Q116 185 116 192Z"
+      fill="url(#rustSheen)"
+    />
+
+    <!-- Lower-Right Electric Cyan Shell (180° rotational twin) -->
+    <path
+      d="M400 266
+         V331
+         Q400 339 393 343
+         L263 418
+         Q256 422 249 418
+         L119 343
+         Q112 339 112 331
+         V288
+         Q112 281 119 285
+         L251 361
+         Q256 364 261 361
+         L345 313
+         Q350 310 350 304
+         V237
+         Q350 230 357 234
+         L393 255
+         Q400 259 400 266Z"
+      fill="url(#cyanShell)"
+    />
+    <path
+      d="M396 329
+         Q396 336 390 339.5
+         L263 413
+         Q256 417 249 413
+         L122 339.5
+         Q117 336.5 116 331
+         L116 322
+         Q117 327.5 122 330.5
+         L249 404
+         Q256 408 263 404
+         L390 330.5
+         Q396 327 396 320Z"
+      fill="url(#cyanSheen)"
+    />
+
+    <!-- Optically centered Twin High-Velocity CDC Stream Chevrons (>>) -->
+    <path
+      d="M192 206
+         L222 206
+         Q228 206 232 211
+         L264 251
+         Q268 256 264 261
+         L232 301
+         Q228 306 222 306
+         H192
+         Q185 306 189 300
+         L224 256
+         L189 212
+         Q185 206 192 206Z"
+      fill="url(#chevLeft)"
+    />
+    <path
+      d="M254 206
+         L284 206
+         Q290 206 294 211
+         L326 251
+         Q330 256 326 261
+         L294 301
+         Q290 306 284 306
+         H254
+         Q247 306 251 300
+         L286 256
+         L251 212
+         Q247 206 254 206Z"
+      fill="url(#chevRight)"
+    />
+  </g>
+</svg>
