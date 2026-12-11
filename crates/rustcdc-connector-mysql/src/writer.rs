@@ -277,9 +277,9 @@ pub fn split_mysql_geometry_wkb_srid(raw: &[u8]) -> (&[u8], u32) {
         } else {
             u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]])
         };
-        // Standard WKB geometry types are 1..=7 (or ISO Z/M/ZM variants <= 3007)
+        // Standard WKB geometry types are 1..=7 and ISO Z/M/ZM variants 1001..=1007, 2001..=2007, 3001..=3007.
         let base_type = wkb_type % 1000;
-        if (1..=7).contains(&base_type) {
+        if wkb_type <= 3007 && (1..=7).contains(&base_type) {
             return (&raw[4..], srid);
         }
     }
@@ -1435,6 +1435,18 @@ mod tests {
         let (pure_wkb, pure_srid) = split_mysql_geometry_wkb_srid(&raw[4..]);
         assert_eq!(pure_srid, 0);
         assert_eq!(pure_wkb, &raw[4..]);
+
+        // Pure WKB whose bytes[4..9] accidentally have byte[4] == 1 and u32 % 1000 in 1..=7 (but > 3007)
+        // must NOT be misclassified as having an SRID prefix.
+        let mut tricky_pure_wkb = Vec::new();
+        tricky_pure_wkb.push(1u8); // LE
+        tricky_pure_wkb.extend_from_slice(&1u32.to_le_bytes()); // Point = 1 (bytes 1..5 -> byte[4] = 0!)
+        // Craft bytes 4..9 so byte[4]=0 and BE u32(bytes 5..9) = 100_001 (% 1000 == 1, > 3007)
+        tricky_pure_wkb.extend_from_slice(&100_001u32.to_be_bytes());
+        tricky_pure_wkb.extend_from_slice(&[0u8; 12]);
+        let (tricky_wkb, tricky_srid) = split_mysql_geometry_wkb_srid(&tricky_pure_wkb);
+        assert_eq!(tricky_srid, 0);
+        assert_eq!(tricky_wkb, tricky_pure_wkb.as_slice());
     }
 
     #[test]

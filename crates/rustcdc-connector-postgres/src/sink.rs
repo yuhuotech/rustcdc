@@ -72,6 +72,13 @@ pub fn filter_pg_writable_column_indices(
         .collect()
 }
 
+fn resolve_pg_col_name<'a>(col: &'a str, target_schema: Option<&'a TableSchema>) -> &'a str {
+    target_schema
+        .and_then(|ts| ts.column(col))
+        .map(|c| c.name.as_str())
+        .unwrap_or(col)
+}
+
 /// Schema-aware PostgreSQL UPSERT/INSERT SQL builder that casts text parameters explicitly to each
 /// target column's real PostgreSQL type (`$1::text::int4`, `$2::text::numeric`, `$3::text::uuid`, etc.)
 /// so `tokio-postgres` never rejects `Option<String>` against strict typed columns.
@@ -86,7 +93,10 @@ pub fn build_pg_upsert_sql_with_schema(
     target_schema: Option<&TableSchema>,
 ) -> String {
     let writable_indices = filter_pg_writable_column_indices(columns, target_schema);
-    let writable_cols: Vec<&String> = writable_indices.iter().map(|&i| &columns[i]).collect();
+    let writable_cols: Vec<&str> = writable_indices
+        .iter()
+        .map(|&i| resolve_pg_col_name(&columns[i], target_schema))
+        .collect();
 
     let fq = format!("{}.{}", escape_pg_ident(schema), escape_pg_ident(table));
     let cols_sql = writable_cols
@@ -132,14 +142,18 @@ pub fn build_pg_upsert_sql_with_schema(
     if mode == WriteMode::Append || primary_keys.is_empty() {
         return base;
     }
-    let pk_sql = primary_keys
+    let resolved_pks: Vec<&str> = primary_keys
+        .iter()
+        .map(|k| resolve_pg_col_name(k, target_schema))
+        .collect();
+    let pk_sql = resolved_pks
         .iter()
         .map(|k| escape_pg_ident(k))
         .collect::<Vec<_>>()
         .join(", ");
-    let non_pks: Vec<&String> = writable_cols
+    let non_pks: Vec<&str> = writable_cols
         .into_iter()
-        .filter(|c| !primary_keys.iter().any(|pk| pk.eq_ignore_ascii_case(c)))
+        .filter(|c| !resolved_pks.iter().any(|pk| pk.eq_ignore_ascii_case(c)))
         .collect();
     if non_pks.is_empty() {
         format!("{} ON CONFLICT ({}) DO NOTHING", base, pk_sql)
@@ -166,7 +180,11 @@ pub fn build_pg_delete_sql_with_schema(
     target_schema: Option<&TableSchema>,
 ) -> String {
     let fq = format!("{}.{}", escape_pg_ident(schema), escape_pg_ident(table));
-    let pk_casts: Vec<Option<Cow<'static, str>>> = primary_keys
+    let resolved_pks: Vec<&str> = primary_keys
+        .iter()
+        .map(|k| resolve_pg_col_name(k, target_schema))
+        .collect();
+    let pk_casts: Vec<Option<Cow<'static, str>>> = resolved_pks
         .iter()
         .map(|k| {
             target_schema
@@ -176,7 +194,7 @@ pub fn build_pg_delete_sql_with_schema(
         .collect();
 
     if row_count <= 1 {
-        let where_parts: Vec<String> = primary_keys
+        let where_parts: Vec<String> = resolved_pks
             .iter()
             .enumerate()
             .map(|(i, k)| {
@@ -191,7 +209,7 @@ pub fn build_pg_delete_sql_with_schema(
     }
 
     let mut idx = 1usize;
-    if primary_keys.len() == 1 {
+    if resolved_pks.len() == 1 {
         let mut phs = Vec::with_capacity(row_count);
         for _ in 0..row_count {
             phs.push(pg_param_placeholder(idx, pk_casts[0].as_deref()));
@@ -200,11 +218,11 @@ pub fn build_pg_delete_sql_with_schema(
         format!(
             "DELETE FROM {} WHERE {} IN ({})",
             fq,
-            escape_pg_ident(&primary_keys[0]),
+            escape_pg_ident(resolved_pks[0]),
             phs.join(", ")
         )
     } else {
-        let pk_tuple = primary_keys
+        let pk_tuple = resolved_pks
             .iter()
             .map(|k| escape_pg_ident(k))
             .collect::<Vec<_>>()

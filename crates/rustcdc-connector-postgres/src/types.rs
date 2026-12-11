@@ -486,7 +486,9 @@ pub fn cell_to_pg_param(val: &CellValue, cast: Option<&str>) -> Option<String> {
         }
     }
     match val {
-        CellValue::Bytes(b) => Some(bytes_to_hex(b)),
+        // Non-`bytea` casts (e.g. DOMAIN over bytea cast via `$n::text::"schema"."domain"`) rely on
+        // PostgreSQL's hex bytea text parser, which requires the leading `\x` prefix.
+        CellValue::Bytes(b) => Some(format!("\\x{}", bytes_to_hex(b))),
         _ => val.to_display_string(),
     }
 }

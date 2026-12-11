@@ -1081,13 +1081,15 @@ pub(crate) fn build_composite_keyset_le_predicate(pk_names: &[&str]) -> String {
         .iter()
         .map(|p| format!("`{}`", p.replace('`', "``")))
         .collect();
+    let last = escaped.len() - 1;
     let mut branches = Vec::with_capacity(escaped.len());
     for j in (1..escaped.len()).rev() {
         let mut parts = Vec::with_capacity(j + 1);
         for col in &escaped[..j] {
             parts.push(format!("{} = ?", col));
         }
-        parts.push(format!("{} <= ?", escaped[j]));
+        let op = if j == last { "<=" } else { "<" };
+        parts.push(format!("{} {} ?", escaped[j], op));
         branches.push(format!("({})", parts.join(" AND ")));
     }
     branches.push(format!("({} < ?)", escaped[0]));
@@ -2910,6 +2912,13 @@ mod tests {
         assert_eq!(
             cross_sql,
             "SELECT `ChildType`, `SaasId` FROM `zhaoqing`.`mta_call_child_id_mapping` WHERE ((`ChildType` = ? AND `SaasId` > ?) OR (`ChildType` > ?)) AND ((`ChildType` = ? AND `SaasId` <= ?) OR (`ChildType` < ?)) ORDER BY `ChildType` ASC, `SaasId` ASC LIMIT 10000"
+        );
+
+        // 3-column composite PK: upper <= predicate MUST use `<` on intermediate columns
+        // and `<=` ONLY on the final column so `(k1=1, k2=5, k3=999)` is not matched for upper `(1, 5, 10)`.
+        assert_eq!(
+            build_composite_keyset_le_predicate(&["k1", "k2", "k3"]),
+            "((`k1` = ? AND `k2` = ? AND `k3` <= ?) OR (`k1` = ? AND `k2` < ?) OR (`k1` < ?))"
         );
     }
 

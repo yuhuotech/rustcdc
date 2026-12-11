@@ -1242,3 +1242,64 @@ fn pg7_through_pg14_regression_tests() {
     let conn_max = PostgresConnector::new(&ds, &adv_max).unwrap();
     assert_eq!(conn_max.timeout.as_secs(), 3600);
 }
+
+#[test]
+fn pg_bytea_domain_uses_hex_prefix_and_sink_resolves_target_schema_column_casing() {
+    // 1. Non-`bytea` cast (e.g. domain over bytea) must emit `\x...` so PG bytea text input parses hex bytes
+    assert_eq!(
+        cell_to_pg_param(&CellValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]), Some("\"public\".\"raw_blob\"")),
+        Some("\\xdeadbeef".to_string())
+    );
+    // Plain `bytea` cast still emits raw hex without `\x` for `decode($n::text, 'hex')`
+    assert_eq!(
+        cell_to_pg_param(&CellValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]), Some("bytea")),
+        Some("deadbeef".to_string())
+    );
+
+    // 2. UPSERT and DELETE must quote target_schema's actual column casing (`id`, `user_name`)
+    // even when incoming columns/PKs arrive in uppercase (`ID`, `USER_NAME`).
+    let target_schema = TableSchema {
+        database: "public".into(),
+        table: "users".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "int8"),
+            ColumnSchema::from_raw_type("user_name", "text"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let upsert_sql = build_pg_upsert_sql_with_schema(
+        "public",
+        "users",
+        &["ID".into(), "USER_NAME".into()],
+        &["ID".into()],
+        1,
+        WriteMode::Upsert,
+        Some(&target_schema),
+    );
+    assert!(
+        upsert_sql.contains(r#"INSERT INTO "public"."users" ("id", "user_name")"#),
+        "sql={}",
+        upsert_sql
+    );
+    assert!(
+        upsert_sql.contains(r#"ON CONFLICT ("id") DO UPDATE SET "user_name" = EXCLUDED."user_name""#),
+        "sql={}",
+        upsert_sql
+    );
+
+    let del_sql = build_pg_delete_sql_with_schema(
+        "public",
+        "users",
+        &["ID".into()],
+        2,
+        Some(&target_schema),
+    );
+    assert!(
+        del_sql.contains(r#"DELETE FROM "public"."users" WHERE "id" IN"#),
+        "sql={}",
+        del_sql
+    );
+}

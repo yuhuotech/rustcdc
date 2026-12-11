@@ -221,6 +221,10 @@ impl PostgresConnector {
         };
         cfg.dbname(db);
         cfg.connect_timeout(Duration::from_secs(15));
+        cfg.keepalives(true);
+        cfg.keepalives_idle(Duration::from_secs(30));
+        cfg.keepalives_interval(Duration::from_secs(10));
+        cfg.keepalives_retries(3);
 
         let (use_tls, verify_cert) = resolve_pg_tls_mode(&self.ds);
         if use_tls {
