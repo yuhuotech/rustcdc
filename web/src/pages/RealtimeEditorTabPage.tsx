@@ -311,7 +311,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
   useEffect(() => {
     if (!taskId && initializedRef.current) {
       const trimmed = String(watchName || "").trim();
-      updateTabTitle(tabKey, trimmed ? `新建 · ${trimmed}` : "新建实时任务");
+      updateTabTitle(tabKey, trimmed ? `新建 · ${trimmed}` : "");
     }
   }, [tabKey, taskId, updateTabTitle, watchName]);
 

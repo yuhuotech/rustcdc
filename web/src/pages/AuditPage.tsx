@@ -14,7 +14,8 @@ function csvEscape(v: any): string {
 }
 
 export const AuditPage: React.FC = () => {
-  const { currentProjectId, user } = useAuth();
+  const { currentProjectId, hasSystemPerm } = useAuth();
+  const canReadSystemAudit = hasSystemPerm("audit:read");
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [items, setItems] = useState<any[]>([]);
@@ -26,7 +27,7 @@ export const AuditPage: React.FC = () => {
     setLoading(true);
     try {
       const qs = new URLSearchParams({ limit: "500" });
-      if (!user?.is_super_admin && currentProjectId) {
+      if (!canReadSystemAudit && currentProjectId) {
         qs.set("project_id", String(currentProjectId));
       }
       if (actionFilter) qs.set("action", actionFilter);
@@ -37,7 +38,7 @@ export const AuditPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [currentProjectId, user, actionFilter, message, t]);
+  }, [currentProjectId, canReadSystemAudit, actionFilter, message, t]);
 
   useEffect(() => {
     load();

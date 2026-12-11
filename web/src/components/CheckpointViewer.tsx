@@ -20,6 +20,7 @@ import {
   TableOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/client";
+import { formatLocalDateTime } from "../utils/time";
 
 interface CheckpointTableRow {
   rowKey: string;
@@ -354,7 +355,7 @@ export function CheckpointViewer({
             </span>
           </div>
           <div style={{ fontSize: 11, color: "var(--rcdc-text-muted)", marginTop: 2 }}>
-            更新：{checkpoint.updated_at?.slice(0, 19).replace("T", " ") || "-"}
+            更新：{formatLocalDateTime(checkpoint.updated_at)}
           </div>
         </div>
 

@@ -48,9 +48,13 @@ export const LoginPage: React.FC = () => {
       if (acc) {
         saveTokens(acc, ref);
         window.history.replaceState(null, "", window.location.pathname);
-        refreshAuth().then(() => {
-          message.success(t("login.ssoSuccess"));
-          navigate("/", { replace: true });
+        refreshAuth().then((ok) => {
+          if (ok) {
+            message.success(t("login.ssoSuccess"));
+            navigate("/", { replace: true });
+          } else {
+            message.error(t("login.authFailed"));
+          }
         });
       }
     }

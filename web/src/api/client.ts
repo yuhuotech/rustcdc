@@ -33,6 +33,10 @@ export function saveProjectId(pid: number) {
   localStorage.setItem(PROJECT_KEY, String(pid));
 }
 
+export function clearProjectId() {
+  localStorage.removeItem(PROJECT_KEY);
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;

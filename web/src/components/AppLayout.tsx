@@ -268,7 +268,12 @@ export const AppLayout: React.FC = () => {
   const activeTabObj = tabs.find((tItem) => tItem.key === activeKey) || tabs[0];
 
   const handleChangePwd = async () => {
-    const vals = await pwdForm.validateFields();
+    let vals: any;
+    try {
+      vals = await pwdForm.validateFields();
+    } catch {
+      return;
+    }
     setSavingPwd(true);
     try {
       await api.put("/api/v1/auth/password", {

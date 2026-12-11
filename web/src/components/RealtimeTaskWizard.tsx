@@ -39,6 +39,7 @@ import {
 import type { FormInstance } from "antd";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import { useI18n, type MessageKey } from "../i18n";
 import { AdvancedParamEditor } from "./AdvancedParamEditor";
 import { FieldMapperEditor, type FieldMappingRow } from "./FieldMapperEditor";
@@ -287,6 +288,8 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
 }) => {
   const navigate = useNavigate();
   const { t } = useI18n();
+  const { hasProjectPerm } = useAuth();
+  const canWriteTask = hasProjectPerm("task:write", currentProjectId);
   const { message } = AntdApp.useApp();
   const [mappingAllBizDbs, setMappingAllBizDbs] = useState(false);
 
@@ -840,7 +843,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                   {t("realtime.opsBtn")}
                 </Button>
               )}
-              <Button size="small" loading={saving} onClick={() => onSave(false)}>
+              <Button size="small" loading={saving} disabled={!canWriteTask} onClick={() => onSave(false)}>
                 {t("realtime.wizardSaveDraft")}
               </Button>
               <Button
@@ -848,6 +851,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                 type="primary"
                 icon={<SendOutlined />}
                 loading={saving}
+                disabled={!canWriteTask}
                 onClick={() => onSave(true)}
               >
                 {t("realtime.wizardPublish")}
@@ -897,10 +901,16 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
             {editingTask && onOpenOps && (
               <Button onClick={onOpenOps}>{t("realtime.wizardOpsBtn")}</Button>
             )}
-            <Button loading={saving} onClick={() => onSave(false)}>
+            <Button loading={saving} disabled={!canWriteTask} onClick={() => onSave(false)}>
               {t("realtime.wizardSaveDraft")}
             </Button>
-            <Button type="primary" icon={<SendOutlined />} loading={saving} onClick={() => onSave(true)}>
+            <Button
+              type="primary"
+              icon={<SendOutlined />}
+              loading={saving}
+              disabled={!canWriteTask}
+              onClick={() => onSave(true)}
+            >
               {t("realtime.wizardPublish")}
             </Button>
           </Space>
@@ -1832,6 +1842,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                       size="small"
                       icon={<ThunderboltOutlined />}
                       loading={batchCreating}
+                      disabled={!canWriteTask}
                       onClick={onBatchCreateTables}
                     >
                       一键批量建表
@@ -1921,6 +1932,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                                 type="primary"
                                 icon={<ThunderboltOutlined />}
                                 loading={batchCreating}
+                                disabled={!canWriteTask}
                                 onClick={onBatchCreateTables}
                               >
                                 一键批量建表
@@ -2667,6 +2679,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                 <Button
                   type="primary"
                   loading={saving}
+                  disabled={!canWriteTask}
                   onClick={() => onSave(submitImmediately)}
                 >
                   {submitImmediately ? t("realtime.wizardSaveAndPublish") : t("realtime.wizardSaveDraft")}

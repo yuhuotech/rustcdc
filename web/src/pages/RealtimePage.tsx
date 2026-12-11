@@ -47,6 +47,7 @@ import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
 import { useAuth } from "../context/AuthContext";
 import { useTabActive, useTabs } from "../context/TabsContext";
 import { useI18n, type MessageKey } from "../i18n";
+import { formatLocalDateTime } from "../utils/time";
 
 const ACTIVE_LIST_STATUSES = new Set([
   "starting",
@@ -156,8 +157,7 @@ function formatLagCompact(ms?: number | null): string {
 }
 
 function formatTimeCompact(ts?: string | null): string {
-  if (!ts) return "-";
-  return String(ts).slice(0, 19).replace("T", " ");
+  return formatLocalDateTime(ts);
 }
 
 interface TableOverrideRow {

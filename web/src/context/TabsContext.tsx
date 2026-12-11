@@ -38,6 +38,7 @@ export interface WorkspaceTab {
   meta?: {
     taskId?: number;
     taskName?: string;
+    customTitle?: string;
   };
 }
 
@@ -73,10 +74,13 @@ export function getTabDisplayTitle(
     return t(staticMatch.titleKey);
   }
   if (tab.path === "/realtime/new") {
-    return t("tabs.newRealtimeTask");
+    return tab.meta?.customTitle || t("tabs.newRealtimeTask");
   }
   const editMatch = tab.path.match(/^\/realtime\/edit\/(\d+)$/);
   if (editMatch) {
+    if (tab.meta?.customTitle) {
+      return tab.meta.customTitle;
+    }
     const taskId = tab.meta?.taskId ?? Number(editMatch[1]);
     return tab.meta?.taskName
       ? t("tabs.editTaskName", { name: tab.meta.taskName })
@@ -233,7 +237,7 @@ export function useTabs() {
 export const TabsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const location = useLocation();
   const navigate = useNavigate();
-  const { currentProjectId } = useAuth();
+  const { user, currentProjectId } = useAuth();
 
   const [tabs, setTabs] = useState<WorkspaceTab[]>(() => {
     const restored = loadSavedTabs();
@@ -294,8 +298,19 @@ export const TabsProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActiveKey(resolved.key);
   }, [location.pathname]);
 
-  // Persist open tabs in sessionStorage so accidental F5 keeps the workspace intact
+  // Persist open tabs in sessionStorage only while authenticated; clear in-memory tabs on logout
   useEffect(() => {
+    if (!user) {
+      tabsRef.current = [HOME_TAB];
+      setTabs([HOME_TAB]);
+      setActiveKey("/");
+      try {
+        sessionStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // ignore storage issues
+      }
+      return;
+    }
     try {
       const serializable = tabs.map((t) => ({
         path: t.path,
@@ -306,7 +321,7 @@ export const TabsProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       // ignore storage quota issues
     }
-  }, [tabs]);
+  }, [tabs, user]);
 
   // Close dynamic task editor tabs when switching workspace project so cross-project edits never collide
   useEffect(() => {
@@ -470,8 +485,17 @@ export const TabsProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [location.pathname, navigate]);
 
   const updateTabTitle = useCallback((key: string, title: string) => {
+    const nextCustom = title.trim() || undefined;
     setTabs((prev) =>
-      prev.map((t) => (t.key === key && t.title !== title ? { ...t, title } : t)),
+      prev.map((t) =>
+        t.key === key && (t.title !== title || t.meta?.customTitle !== nextCustom)
+          ? {
+              ...t,
+              title: title || t.title,
+              meta: { ...t.meta, customTitle: nextCustom },
+            }
+          : t,
+      ),
     );
   }, []);
 

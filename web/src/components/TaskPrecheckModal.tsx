@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircleOutlined,
   CloseCircleOutlined,
@@ -50,28 +50,42 @@ export const TaskPrecheckModal: React.FC<TaskPrecheckModalProps> = ({
   const [report, setReport] = useState<PrecheckResponse | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const reqSeqRef = useRef(0);
 
   const runCheck = useCallback(async () => {
     if (!projectId || !taskId) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setErrMsg(null);
     try {
       const res = await api.post<PrecheckResponse>(
         `/api/v1/projects/${projectId}/tasks/${taskId}/precheck`,
       );
+      if (seq !== reqSeqRef.current) return;
       setReport(res);
     } catch (e: any) {
+      if (seq !== reqSeqRef.current) return;
       setReport(null);
       setErrMsg(e?.message || "执行启动前兼容性预检失败");
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [projectId, taskId]);
 
   useEffect(() => {
     if (open && projectId && taskId) {
       void runCheck();
+    } else {
+      reqSeqRef.current += 1;
+      setLoading(false);
+      setReport(null);
+      setErrMsg(null);
     }
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [open, projectId, taskId, runCheck]);
 
   const handleProceed = async () => {

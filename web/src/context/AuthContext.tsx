@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
 import {
   api,
+  clearProjectId,
   clearTokens,
   getAccessToken,
   getRefreshToken,
@@ -8,6 +9,17 @@ import {
   saveProjectId,
   setOnUnauthorized,
 } from "../api/client";
+
+const WORKSPACE_TABS_STORAGE_KEY = "rustcdc_workspace_tabs_v1";
+
+function clearClientSessionState() {
+  clearProjectId();
+  try {
+    sessionStorage.removeItem(WORKSPACE_TABS_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface ProjectSummary {
   id: number;
@@ -38,7 +50,7 @@ interface AuthContextValue {
   user: CurrentUser | null;
   currentProjectId: number | null;
   setCurrentProjectId: (pid: number) => void;
-  refreshAuth: () => Promise<void>;
+  refreshAuth: () => Promise<boolean>;
   logout: () => Promise<void>;
   hasSystemPerm: (code: string) => boolean;
   hasProjectPerm: (code: string, projectId?: number | null) => boolean;
@@ -54,7 +66,7 @@ const AuthContext = createContext<AuthContextValue>({
   user: null,
   currentProjectId: null,
   setCurrentProjectId: () => {},
-  refreshAuth: async () => {},
+  refreshAuth: async () => false,
   logout: async () => {},
   hasSystemPerm: () => false,
   hasProjectPerm: () => false,
@@ -75,7 +87,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     saveProjectId(pid);
   }, []);
 
-  const refreshAuth = useCallback(async () => {
+  const clearAuthState = useCallback(() => {
+    setUser(null);
+    setCurrentProjectIdState(null);
+    clearClientSessionState();
+  }, []);
+
+  const refreshAuth = useCallback(async (): Promise<boolean> => {
     try {
       const status = await api.get<{
         setup_required?: boolean;
@@ -92,13 +110,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setVersion(status.version || "0.1.0");
 
       if (needSetup || !status.initialized) {
-        setUser(null);
-        return;
+        clearAuthState();
+        return false;
       }
 
       if (!getAccessToken()) {
-        setUser(null);
-        return;
+        clearAuthState();
+        return false;
       }
 
       const me = await api.get<CurrentUser>("/api/v1/auth/me");
@@ -109,18 +127,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const chosen = valid ? valid.id : me.projects[0].id;
         setCurrentProjectIdState(chosen);
         saveProjectId(chosen);
+      } else {
+        setCurrentProjectIdState(null);
+        clearProjectId();
       }
+      return true;
     } catch {
-      setUser(null);
+      clearAuthState();
+      return false;
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [clearAuthState]);
 
   useEffect(() => {
-    setOnUnauthorized(() => setUser(null));
+    setOnUnauthorized(() => clearAuthState());
     return () => setOnUnauthorized(null);
-  }, []);
+  }, [clearAuthState]);
 
   useEffect(() => {
     refreshAuth();
@@ -134,8 +157,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // ignore
     }
     clearTokens();
-    setUser(null);
-  }, []);
+    clearAuthState();
+  }, [clearAuthState]);
 
   const hasSystemPerm = useCallback(
     (code: string) => {

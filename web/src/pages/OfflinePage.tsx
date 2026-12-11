@@ -47,6 +47,7 @@ import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
 import { useAuth } from "../context/AuthContext";
 import { useTabs } from "../context/TabsContext";
 import { useI18n } from "../i18n";
+import { formatLocalDateTime, formatLocalMonthDayTime } from "../utils/time";
 
 type OfflineEditorTab = "basic" | "mapping" | "schedule" | "script" | "preview";
 
@@ -99,8 +100,7 @@ function formatCompactRows(n: number): string {
 }
 
 function formatTimeShort(ts?: string | null): string {
-  if (!ts) return "-";
-  return String(ts).slice(0, 19).replace("T", " ");
+  return formatLocalDateTime(ts);
 }
 
 function formatScheduleBrief(sched: any): string {
@@ -115,7 +115,7 @@ export const OfflinePage: React.FC = () => {
   const { currentProjectId, hasProjectPerm } = useAuth();
   const canWriteTask = hasProjectPerm("task:write");
   const canOperateTask = hasProjectPerm("task:operate");
-  const { dataRevision } = useTabs();
+  const { dataRevision, notifyDataChanged } = useTabs();
   const { t } = useI18n();
   const { message, modal } = AntdApp.useApp();
   const [tasks, setTasks] = useState<any[]>([]);
@@ -1022,7 +1022,7 @@ export const OfflinePage: React.FC = () => {
                         </span>
                         {lr.started_at && (
                           <span className="rt-sub-meta">
-                            {String(lr.started_at).slice(5, 16).replace("T", " ")}
+                            {formatLocalMonthDayTime(lr.started_at)}
                           </span>
                         )}
                       </div>
@@ -1147,6 +1147,7 @@ export const OfflinePage: React.FC = () => {
                                     `/api/v1/projects/${currentProjectId}/tasks/${r.id}/promote-realtime`,
                                     {},
                                   );
+                                  notifyDataChanged("realtime_tasks");
                                   message.success(`已生成实时任务草稿：${created.name} (#${created.id})，请前往「实时同步」查看与发布`);
                                 } catch (e: any) {
                                   message.error(e.message || "转为实时任务失败");

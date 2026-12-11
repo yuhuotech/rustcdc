@@ -30,6 +30,7 @@ import {
   Typography,
 } from "antd";
 import { api } from "../api/client";
+import { formatLocalDateTime } from "../utils/time";
 import { MetricsChart } from "../components/MetricsChart";
 import { useAuth } from "../context/AuthContext";
 import { useI18n } from "../i18n";
@@ -305,7 +306,7 @@ export const ClusterPage: React.FC = () => {
                     fontSize: 12,
                   }}
                 >
-                  {v ? String(v).slice(0, 19).replace("T", " ") : "-"}
+                  {formatLocalDateTime(v)}
                 </span>
               ),
             },

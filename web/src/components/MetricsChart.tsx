@@ -11,6 +11,7 @@ import { CanvasRenderer } from "echarts/renderers";
 import type { EChartsCoreOption } from "echarts/core";
 import { useTheme } from "../context/ThemeContext";
 import { useI18n } from "../i18n";
+import { formatLocalClock } from "../utils/time";
 
 echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
 
@@ -33,13 +34,7 @@ export interface MetricsChartProps {
 }
 
 function formatShortTime(ts: string): string {
-  if (!ts) return "";
-  // Expect RFC3339 like 2026-12-07T15:04:05.123Z -> 15:04:05
-  const tIdx = ts.indexOf("T");
-  if (tIdx > 0 && ts.length >= tIdx + 9) {
-    return ts.slice(tIdx + 1, tIdx + 9);
-  }
-  return ts.slice(-8);
+  return formatLocalClock(ts, "");
 }
 
 export const MetricsChart: React.FC<MetricsChartProps> = ({

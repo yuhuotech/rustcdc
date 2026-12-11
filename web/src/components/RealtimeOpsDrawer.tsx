@@ -20,7 +20,9 @@ import {
   ToolOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import { subscribeRunLogsStream } from "../utils/sseLogs";
+import { formatLocalDateTime } from "../utils/time";
 import { MetricsChart } from "./MetricsChart";
 import { DateTimeSecondPicker, normalizeTimestampToSecondMs } from "./DateTimeSecondPicker";
 import {
@@ -234,8 +236,7 @@ function formatRate(rps?: number | null, bps?: number | null): string {
 }
 
 function formatTimeShort(ts?: string | null): string {
-  if (!ts) return "-";
-  return String(ts).slice(0, 19).replace("T", " ");
+  return formatLocalDateTime(ts);
 }
 
 export interface RealtimeOpsDrawerProps {
@@ -260,6 +261,9 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
   hideEditAction = false,
 }) => {
   const { message } = AntdApp.useApp();
+  const { hasProjectPerm } = useAuth();
+  const canOperateTask = hasProjectPerm("task:operate", projectId);
+  const canWriteTask = hasProjectPerm("task:write", projectId);
 
   const [enginesMap, setEnginesMap] = useState<Record<string, EngineCapabilityLite>>(
     () => cachedEnginesMap || FALLBACK_ENGINE_CAPS,
@@ -1019,7 +1023,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     size="small"
                     type="primary"
                     icon={<PlayCircleOutlined />}
-                    disabled={acting}
+                    disabled={acting || !canOperateTask}
                     onClick={() =>
                       setConfirmAction({
                         title: "确认启动实时同步任务？",
@@ -1038,7 +1042,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     size="small"
                     type="primary"
                     icon={<PlayCircleOutlined />}
-                    disabled={acting}
+                    disabled={acting || !canOperateTask}
                     onClick={() =>
                       setConfirmAction({
                         title: isRecovering ? "确认立即恢复实时同步任务？" : "确认恢复实时同步任务？",
@@ -1056,7 +1060,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                   <Button
                     size="small"
                     icon={<PauseCircleOutlined />}
-                    disabled={acting}
+                    disabled={acting || !canOperateTask}
                     onClick={() =>
                       setConfirmAction({
                         title: "确认暂停实时同步任务？",
@@ -1081,7 +1085,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                   <Button
                     size="small"
                     icon={<RollbackOutlined />}
-                    disabled={acting}
+                    disabled={acting || !canOperateTask}
                     onClick={() =>
                       setConfirmAction({
                         title: "确认重启实时同步任务？",
@@ -1100,7 +1104,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                     size="small"
                     danger
                     icon={<StopOutlined />}
-                    disabled={acting}
+                    disabled={acting || !canOperateTask}
                     onClick={() =>
                       setConfirmAction({
                         title: "确认停止实时同步任务？",
@@ -1121,7 +1125,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                   <Button
                     size="small"
                     icon={<PlusOutlined />}
-                    disabled={acting}
+                    disabled={acting || !canOperateTask}
                     onClick={() => setAddModalOpen(true)}
                   >
                     动态加表
@@ -1131,7 +1135,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                   <Button
                     size="small"
                     icon={<SyncOutlined />}
-                    disabled={acting}
+                    disabled={acting || !canOperateTask}
                     onClick={() =>
                       void doAction("数据对账", () =>
                         postTaskAction(task.id, "reconcile", {
@@ -1166,7 +1170,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                   </Button>
                 )}
                 {(isPaused || (isStoppedOrFailed && !isDraft)) && (
-                  <Button size="small" type="text" disabled={acting} onClick={openResetModal}>
+                  <Button size="small" type="text" disabled={acting || !canOperateTask} onClick={openResetModal}>
                     重置位点
                   </Button>
                 )}
@@ -1419,7 +1423,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                           <button
                                             type="button"
                                             className="ddp-ops-link ddp-ops-link--emerald"
-                                            disabled={acting}
+                                            disabled={acting || !canOperateTask}
                                             onClick={() =>
                                               void doAction("单表恢复", () =>
                                                 postTaskAction(task.id, "tables/recover", {
@@ -1435,7 +1439,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                         <button
                                           type="button"
                                           className="ddp-ops-link ddp-ops-link--blue"
-                                          disabled={acting}
+                                          disabled={acting || !canOperateTask}
                                           onClick={() =>
                                             setConfirmAction({
                                               title: "确认重跑该表全量快照？",
@@ -1630,6 +1634,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                     size="small"
                                     type="link"
                                     icon={<SendOutlined />}
+                                    disabled={!canOperateTask}
                                     onClick={() => setReplayRecord(dr)}
                                   >
                                     {isReplayed ? "再次重放" : "编辑并重放"}
@@ -1684,7 +1689,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                               size="small"
                               type="primary"
                               icon={<SyncOutlined />}
-                              disabled={acting}
+                              disabled={acting || !canOperateTask}
                               onClick={() =>
                                 void doAction("数据对账", () =>
                                   postTaskAction(task.id, "reconcile", {
@@ -1884,6 +1889,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                                       <button
                                                         type="button"
                                                         className="ddp-ops-link ddp-ops-link--blue"
+                                                        disabled={!canOperateTask}
                                                         onClick={() => setRepairTarget(d)}
                                                       >
                                                         <ToolOutlined style={{ marginRight: 3 }} />
@@ -2093,6 +2099,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                     )}
                                     <Popconfirm
                                       title={`确认基于 v${v.version} 回滚生成新版本？`}
+                                      disabled={acting || !canWriteTask}
                                       onConfirm={() =>
                                         void doAction("版本回滚", () =>
                                           postTaskAction(task.id, `versions/${v.version}/rollback`),
@@ -2102,6 +2109,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                       <button
                                         type="button"
                                         className="ddp-ops-link ddp-ops-link--blue"
+                                        disabled={acting || !canWriteTask}
                                       >
                                         回滚
                                       </button>

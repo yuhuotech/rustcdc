@@ -23,9 +23,11 @@ import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import { useI18n } from "../i18n";
 import { subscribeRunLogsStream, type StreamLogItem } from "../utils/sseLogs";
+import { formatLocalDateTime } from "../utils/time";
 
 export const RunsPage: React.FC = () => {
-  const { currentProjectId } = useAuth();
+  const { currentProjectId, hasProjectPerm } = useAuth();
+  const canOperateTask = hasProjectPerm("task:operate");
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [runs, setRuns] = useState<any[]>([]);
@@ -41,6 +43,7 @@ export const RunsPage: React.FC = () => {
   const [liveTail, setLiveTail] = useState(false);
   const unsubRef = useRef<(() => void) | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const reqSeqRef = useRef(0);
 
   const stopStream = useCallback(() => {
     if (unsubRef.current) {
@@ -55,21 +58,29 @@ export const RunsPage: React.FC = () => {
 
   const load = useCallback(async () => {
     if (!currentProjectId) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const qs = new URLSearchParams({ limit: "100" });
       if (statusFilter) qs.set("status", statusFilter);
       const res = await api.get(`/api/v1/projects/${currentProjectId}/runs?${qs.toString()}`);
+      if (seq !== reqSeqRef.current) return;
       setRuns(res.items || []);
     } catch (e: any) {
+      if (seq !== reqSeqRef.current) return;
       message.error(e.message || t("runs.loadFailed"));
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [currentProjectId, statusFilter, message, t]);
 
   useEffect(() => {
     load();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [load]);
 
   const loadLogs = useCallback(
@@ -230,7 +241,12 @@ export const RunsPage: React.FC = () => {
                 </span>
               ),
             },
-            { title: t("runs.colStartedAt"), dataIndex: "started_at", width: 185 },
+            {
+              title: t("runs.colStartedAt"),
+              dataIndex: "started_at",
+              width: 185,
+              render: (v: string) => formatLocalDateTime(v),
+            },
             {
               title: t("common.actions"),
               width: 220,
@@ -254,6 +270,7 @@ export const RunsPage: React.FC = () => {
                       size="small"
                       danger
                       icon={<StopOutlined />}
+                      disabled={!canOperateTask}
                       onClick={async () => {
                         try {
                           await api.post(`/api/v1/projects/${currentProjectId}/runs/${r.id}/stop`);
@@ -271,6 +288,7 @@ export const RunsPage: React.FC = () => {
                     <Button
                       size="small"
                       icon={<RedoOutlined />}
+                      disabled={!canOperateTask}
                       onClick={async () => {
                         try {
                           await api.post(`/api/v1/projects/${currentProjectId}/runs/${r.id}/retry`);

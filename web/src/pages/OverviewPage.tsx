@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   AlertOutlined,
   ArrowRightOutlined,
@@ -42,29 +42,51 @@ export const OverviewPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<any>(null);
   const [series, setSeries] = useState<any[]>([]);
+  const reqSeqRef = useRef(0);
 
   const load = useCallback(async () => {
     if (!currentProjectId) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const [ovRes, mRes] = await Promise.all([
         api.get(`/api/v1/projects/${currentProjectId}/overview`),
         api.get(`/api/v1/projects/${currentProjectId}/metrics/overview`).catch(() => ({ items: [] })),
       ]);
+      if (seq !== reqSeqRef.current) return;
       setData(ovRes);
       setSeries(mRes.items || []);
     } catch (e: any) {
+      if (seq !== reqSeqRef.current) return;
       message.error(e?.message || "加载总览数据失败");
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [currentProjectId, message]);
 
   useEffect(() => {
     if (!isTabActive) return;
-    load();
-    const t = setInterval(load, 10000);
-    return () => clearInterval(t);
+    if (!document.hidden) {
+      load();
+    }
+    const timer = setInterval(() => {
+      if (!document.hidden) {
+        load();
+      }
+    }, 10000);
+    const onVisChange = () => {
+      if (!document.hidden) {
+        load();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisChange);
+      reqSeqRef.current += 1;
+    };
   }, [isTabActive, load]);
 
   const formatBps = (bps: number) => {

@@ -29,9 +29,11 @@ import {
 } from "../components/ReconcileDiffModals";
 import { useAuth } from "../context/AuthContext";
 import { useI18n } from "../i18n";
+import { formatLocalDateTime } from "../utils/time";
 
 export const ReconcileCenterPage: React.FC = () => {
-  const { currentProjectId } = useAuth();
+  const { currentProjectId, hasProjectPerm } = useAuth();
+  const canOperateTask = hasProjectPerm("task:operate");
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [jobs, setJobs] = useState<any[]>([]);
@@ -127,6 +129,7 @@ export const ReconcileCenterPage: React.FC = () => {
               type="primary"
               icon={<SyncOutlined />}
               loading={triggering}
+              disabled={!canOperateTask}
               onClick={handleTrigger}
             >
               {t("reconcile.runCompare")}
@@ -266,6 +269,7 @@ export const ReconcileCenterPage: React.FC = () => {
                               size="small"
                               type="primary"
                               icon={<ToolOutlined />}
+                              disabled={!canOperateTask}
                               onClick={() => setRepairModalState({ taskId: job.task_id, detail: d })}
                             >
                               {t("reconcile.repairBtn")}
@@ -321,7 +325,12 @@ export const ReconcileCenterPage: React.FC = () => {
               width: 85,
               render: (n: number) => <Tag color={n > 0 ? "red" : "green"}>{n}</Tag>,
             },
-            { title: t("reconcile.colStartedAt"), dataIndex: "started_at", width: 185 },
+            {
+              title: t("reconcile.colStartedAt"),
+              dataIndex: "started_at",
+              width: 185,
+              render: (v: string) => formatLocalDateTime(v),
+            },
           ]}
         />
       </Card>

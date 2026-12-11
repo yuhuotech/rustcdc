@@ -49,6 +49,7 @@ export function subscribeRunLogsStream(opts: LogStreamOptions): () => void {
       });
       if (resp.status === 401) {
         const nextToken = await tryRefreshAccessToken();
+        if (controller.signal.aborted) return;
         if (nextToken) {
           headers.Authorization = `Bearer ${nextToken}`;
           resp = await fetch(url, {
@@ -58,6 +59,7 @@ export function subscribeRunLogsStream(opts: LogStreamOptions): () => void {
           });
         }
       }
+      if (controller.signal.aborted) return;
       if (!resp.ok || !resp.body) {
         throw new Error(`日志流连接失败 (HTTP ${resp.status})`);
       }
@@ -88,7 +90,7 @@ export function subscribeRunLogsStream(opts: LogStreamOptions): () => void {
             const payload = JSON.parse(dataLines.join("\n"));
             const items: StreamLogItem[] = Array.isArray(payload?.items) ? payload.items : [];
             const lastId: number = typeof payload?.last_id === "number" ? payload.last_id : 0;
-            if (items.length > 0) {
+            if (items.length > 0 && !controller.signal.aborted) {
               opts.onBatch(items, lastId);
             }
           } catch {
@@ -96,9 +98,11 @@ export function subscribeRunLogsStream(opts: LogStreamOptions): () => void {
           }
         }
       }
-      opts.onEnd?.();
+      if (!controller.signal.aborted) {
+        opts.onEnd?.();
+      }
     } catch (e: any) {
-      if (e?.name === "AbortError") return;
+      if (e?.name === "AbortError" || controller.signal.aborted) return;
       opts.onError?.(e instanceof Error ? e : new Error(String(e)));
     }
   })();
