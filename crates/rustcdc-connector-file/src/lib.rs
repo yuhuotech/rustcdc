@@ -238,7 +238,7 @@ pub struct FileConnector {
 impl FileConnector {
     pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
         let protocol = FileProtocol::parse(ds);
-        let base_path = ds
+        let raw_base_path = ds
             .extra_config
             .get("base_path")
             .and_then(|v| v.as_str())
@@ -257,6 +257,22 @@ impl FileConnector {
                 FileProtocol::Local => "/tmp/rustcdc_files".to_string(),
                 _ => "/".to_string(),
             });
+        let base_path = match protocol {
+            FileProtocol::Local => {
+                if raw_base_path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+                    || Path::new(&raw_base_path)
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(anyhow!(
+                        "FATAL_POLICY_ERROR: 本地 base_path '{}' 包含非法字符或 '..' 上级目录跳转",
+                        raw_base_path
+                    ));
+                }
+                raw_base_path
+            }
+            _ => normalize_posix_path(&raw_base_path)?,
+        };
         let configured_format = ds
             .extra_config
             .get("file_format")
@@ -530,6 +546,66 @@ impl FileConnector {
         }
     }
 
+    /// Resolves a local path (existing or with missing tail segments) to a canonical path
+    /// by canonicalizing its deepest existing ancestor and re-appending remaining normal segments.
+    async fn resolve_canonical_local_path(p: &Path) -> Result<PathBuf> {
+        let mut cur = p.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            match tokio::fs::canonicalize(&cur).await {
+                Ok(mut canon) => {
+                    for seg in tail.into_iter().rev() {
+                        canon.push(seg);
+                    }
+                    return Ok(canon);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = cur.file_name() else {
+                        return Err(e).with_context(|| {
+                            format!("failed to canonicalize local path '{}'", p.display())
+                        });
+                    };
+                    tail.push(name.to_os_string());
+                    if !cur.pop() {
+                        return Err(e).with_context(|| {
+                            format!("failed to canonicalize local path '{}'", p.display())
+                        });
+                    }
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to canonicalize local path '{}'", p.display())
+                    });
+                }
+            }
+        }
+    }
+
+    /// Ensures a local filesystem path resolves strictly inside `self.base_path` (blocking
+    /// direct symlinks and ancestor symlinks that escape the configured root).
+    async fn ensure_local_path_within_base(&self, candidate: &Path) -> Result<PathBuf> {
+        let canon_base = Self::resolve_canonical_local_path(Path::new(&self.base_path)).await?;
+        let canon_target = Self::resolve_canonical_local_path(candidate).await?;
+        if !canon_target.starts_with(&canon_base) {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 本地文件路径 '{}' 解析后越界离开 base_path '{}'",
+                candidate.display(),
+                self.base_path
+            ));
+        }
+        Ok(canon_target)
+    }
+
+    fn is_forbidden_truncate_root(&self, target_dir: &str) -> bool {
+        match self.protocol {
+            FileProtocol::Local => {
+                let trimmed = target_dir.trim();
+                trimmed.is_empty() || trimmed == "/" || Path::new(trimmed).parent().is_none()
+            }
+            _ => normalize_posix_path(target_dir).map_or(true, |p| p == "/"),
+        }
+    }
+
     async fn list_data_files(&self, root: &str) -> Result<Vec<String>> {
         self.list_data_files_with_limit(root, MAX_TRAVERSE_DIRS)
             .await
@@ -543,7 +619,7 @@ impl FileConnector {
         match self.protocol {
             FileProtocol::Local => {
                 let p = Path::new(root);
-                let meta = match tokio::fs::metadata(p).await {
+                let lmeta = match tokio::fs::symlink_metadata(p).await {
                     Ok(m) => m,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                     Err(e) => {
@@ -551,11 +627,19 @@ impl FileConnector {
                             .with_context(|| format!("failed to stat local path '{}'", root))
                     }
                 };
-                if meta.is_file() {
-                    return Ok(vec![root.to_string()]);
+                // Verify target stays within base_path even if `root` (or an ancestor) is a symlink.
+                let canon_root = self.ensure_local_path_within_base(p).await?;
+                if lmeta.file_type().is_symlink() {
+                    return Err(anyhow!(
+                        "FATAL_POLICY_ERROR: 拒绝跟随本地符号链接路径 '{}'",
+                        root
+                    ));
+                }
+                if lmeta.is_file() {
+                    return Ok(vec![canon_root.to_string_lossy().into_owned()]);
                 }
                 let mut files = Vec::new();
-                let mut stack = vec![p.to_path_buf()];
+                let mut stack = vec![canon_root];
                 let mut visited = 0usize;
                 while let Some(dir) = stack.pop() {
                     if visited >= max_dirs {
@@ -573,6 +657,9 @@ impl FileConnector {
                             continue;
                         }
                         let ft = entry.file_type().await?;
+                        if ft.is_symlink() {
+                            continue;
+                        }
                         if ft.is_dir() {
                             stack.push(entry.path());
                         } else if ft.is_file() {
@@ -706,7 +793,18 @@ impl FileConnector {
     }
 
     async fn read_raw_local_file(&self, path: &str) -> Result<Vec<u8>> {
-        let meta = tokio::fs::metadata(path)
+        let p = Path::new(path);
+        let lmeta = tokio::fs::symlink_metadata(p)
+            .await
+            .with_context(|| format!("failed to stat local file '{}'", path))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 拒绝读取本地符号链接文件 '{}'",
+                path
+            ));
+        }
+        let safe_path = self.ensure_local_path_within_base(p).await?;
+        let meta = tokio::fs::metadata(&safe_path)
             .await
             .with_context(|| format!("failed to stat local file '{}'", path))?;
         if meta.len() as usize > self.max_object_bytes {
@@ -717,7 +815,7 @@ impl FileConnector {
                 self.max_object_bytes
             ));
         }
-        tokio::fs::read(path)
+        tokio::fs::read(&safe_path)
             .await
             .with_context(|| format!("failed to read local file '{}'", path))
     }
@@ -758,7 +856,15 @@ impl FileConnector {
 
         match self.protocol {
             FileProtocol::Local => {
-                let dir_pb = PathBuf::from(target_dir);
+                let dir_pb = self.ensure_local_path_within_base(Path::new(target_dir)).await?;
+                if let Ok(lm) = tokio::fs::symlink_metadata(Path::new(target_dir)).await {
+                    if lm.file_type().is_symlink() {
+                        return Err(anyhow!(
+                            "FATAL_POLICY_ERROR: 拒绝写入本地符号链接目录 '{}'",
+                            target_dir
+                        ));
+                    }
+                }
                 tokio::fs::create_dir_all(&dir_pb).await?;
                 let final_path = dir_pb.join(&file_name);
                 if self.staging_commit {
@@ -1112,12 +1218,19 @@ impl BatchSink for FileConnector {
                 ));
             }
         } else if truncate_before_write || self.write_conflict_mode == "truncate" {
+            if self.is_forbidden_truncate_root(&target_dir) {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: 禁止对根目录 '{}' 执行清空/覆盖 (truncate) 操作",
+                    target_dir
+                ));
+            }
             let existing = self.list_data_files(&target_dir).await?;
             if !existing.is_empty() {
                 match self.protocol {
                     FileProtocol::Local => {
                         for f in existing {
-                            match tokio::fs::remove_file(&f).await {
+                            let safe_f = self.ensure_local_path_within_base(Path::new(&f)).await?;
+                            match tokio::fs::remove_file(&safe_f).await {
                                 Ok(()) => {}
                                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                                 Err(e) => {
@@ -1279,10 +1392,14 @@ impl BatchSink for FileConnector {
         match self.protocol {
             FileProtocol::Local => {
                 for (src, dst) in renames {
-                    tokio::fs::rename(&src, &dst).await?;
+                    let safe_src = self.ensure_local_path_within_base(Path::new(&src)).await?;
+                    let safe_dst = self.ensure_local_path_within_base(Path::new(&dst)).await?;
+                    tokio::fs::rename(&safe_src, &safe_dst).await?;
                 }
                 for dir in stg_dirs {
-                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                    if let Ok(safe_dir) = self.ensure_local_path_within_base(Path::new(&dir)).await {
+                        let _ = tokio::fs::remove_dir_all(&safe_dir).await;
+                    }
                 }
             }
             FileProtocol::Ftp | FileProtocol::Ftps => {
@@ -2056,5 +2173,109 @@ mod tests {
         .err()
         .expect("expected timeout error on stalled FTP server");
         assert!(timeout_err.to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn file_connector_blocks_local_symlink_escape_root_truncate_and_remote_dotdot_base() {
+        // 1. Remote base_path with `..` is rejected at construction
+        let mut ftp_extra = BTreeMap::new();
+        ftp_extra.insert("base_path".into(), serde_json::json!("/exports/../../etc"));
+        let ftp_ds = DataSourceSpec {
+            id: 91,
+            name: "ftp_bad_base".into(),
+            engine_type: EngineType::File,
+            protocol: Some("ftp".into()),
+            host: "127.0.0.1".into(),
+            port: 21,
+            http_port: None,
+            database: String::new(),
+            username: "u".into(),
+            password: "p".into(),
+            verify_ssl: false,
+            extra_config: ftp_extra,
+        };
+        let err = FileConnector::new(&ftp_ds, &EffectiveAdvancedParams::default())
+            .err()
+            .expect("remote base_path containing '..' must be rejected");
+        assert!(err.to_string().contains("FATAL_POLICY_ERROR"));
+
+        // 2. Truncating root "/" is forbidden
+        let mut root_extra = BTreeMap::new();
+        root_extra.insert("base_path".into(), serde_json::json!("/"));
+        let root_ds = DataSourceSpec {
+            id: 92,
+            name: "local_root".into(),
+            engine_type: EngineType::File,
+            protocol: Some("local".into()),
+            host: "localhost".into(),
+            port: 0,
+            http_port: None,
+            database: String::new(),
+            username: String::new(),
+            password: String::new(),
+            verify_ssl: false,
+            extra_config: root_extra,
+        };
+        let root_conn = FileConnector::new(&root_ds, &EffectiveAdvancedParams::default()).unwrap();
+        let trunc_err = root_conn
+            .prepare_target(&ResourceId::new("_default", ""), true, None)
+            .await
+            .unwrap_err();
+        assert!(
+            trunc_err.to_string().contains("FATAL_POLICY_ERROR"),
+            "expected FATAL_POLICY_ERROR on root truncate, got: {}",
+            trunc_err
+        );
+
+        // 3. Local symlink pointing outside base_path must be blocked on read and truncate
+        #[cfg(unix)]
+        {
+            let base = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let secret_file = outside.path().join("secret.csv");
+            std::fs::write(&secret_file, "id\n1\n").unwrap();
+            let link_file = base.path().join("escape_file.csv");
+            std::os::unix::fs::symlink(&secret_file, &link_file).unwrap();
+            let link_dir = base.path().join("escape_dir");
+            std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
+
+            let mut local_extra = BTreeMap::new();
+            local_extra.insert(
+                "base_path".into(),
+                serde_json::json!(base.path().to_string_lossy()),
+            );
+            let local_ds = DataSourceSpec {
+                id: 93,
+                name: "local_sym".into(),
+                engine_type: EngineType::File,
+                protocol: Some("local".into()),
+                host: "localhost".into(),
+                port: 0,
+                http_port: None,
+                database: String::new(),
+                username: String::new(),
+                password: String::new(),
+                verify_ssl: false,
+                extra_config: local_extra,
+            };
+            let local_conn =
+                FileConnector::new(&local_ds, &EffectiveAdvancedParams::default()).unwrap();
+
+            let file_err = local_conn
+                .list_data_files(link_file.to_str().unwrap())
+                .await
+                .unwrap_err();
+            assert!(file_err.to_string().contains("FATAL_POLICY_ERROR"));
+
+            let dir_err = local_conn
+                .prepare_target(&ResourceId::new("_default", "escape_dir"), true, None)
+                .await
+                .unwrap_err();
+            assert!(dir_err.to_string().contains("FATAL_POLICY_ERROR"));
+            assert!(
+                secret_file.exists(),
+                "outside file must NOT be deleted through symlink"
+            );
+        }
     }
 }

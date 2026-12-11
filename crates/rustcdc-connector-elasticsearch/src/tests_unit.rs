@@ -524,3 +524,67 @@ fn es_e1_e2_e4_e5_e8_pure_regression_helpers() {
     )
     .is_ok());
 }
+
+#[tokio::test]
+async fn es_index_validation_prefix_encoding_and_nested_null_merge() {
+    use crate::client::{urlencoding_seg, ElasticsearchConnector};
+    use crate::sink::insert_nested_json_path;
+    use rustcdc_connector_api::BatchSink;
+    use rustcdc_protocol::{DataSourceSpec, EffectiveAdvancedParams, EngineType, ResourceId};
+    use std::collections::BTreeMap;
+
+    // RFC 3986 path-segment encoding uses %20 instead of form '+'
+    assert_eq!(urlencoding_seg("my index/a"), "my%20index%2Fa");
+
+    // extra_config.index_prefix is applied without double-prefixing
+    let mut extra = BTreeMap::new();
+    extra.insert("index_prefix".into(), serde_json::json!("prod_"));
+    let ds = DataSourceSpec {
+        id: 1,
+        name: "es".into(),
+        engine_type: EngineType::Elasticsearch,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 1,
+        http_port: None,
+        database: String::new(),
+        username: String::new(),
+        password: String::new(),
+        verify_ssl: false,
+        extra_config: extra,
+    };
+    let conn = ElasticsearchConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+    assert_eq!(conn.index_name(&ResourceId::new("_default", "orders")), "prod_orders");
+    assert_eq!(conn.index_name(&ResourceId::new("_default", "prod_orders")), "prod_orders");
+
+    // Destructive truncate rejects dangerous index names before touching network
+    let mut ds_plain = ds.clone();
+    ds_plain.extra_config.clear();
+    let plain = ElasticsearchConnector::new(&ds_plain, &EffectiveAdvancedParams::default()).unwrap();
+    for bad in ["", ".", "..", "_all", "*", "idx1,idx2", "a/../b", "-secret", "+idx", "bad name"] {
+        let err = plain
+            .prepare_target(&ResourceId::new("_default", bad), true, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("FATAL_POLICY_ERROR"),
+            "expected FATAL_POLICY_ERROR for '{}', got: {}",
+            bad,
+            err
+        );
+    }
+
+    // insert_nested_json_path preserves existing object under trailing null, merges objects,
+    // and avoids materializing phantom sub-object when parent is absent/null
+    let mut doc = serde_json::Map::new();
+    insert_nested_json_path(&mut doc, "user", serde_json::Value::Null);
+    insert_nested_json_path(&mut doc, "user.age", serde_json::Value::Null);
+    assert_eq!(doc.get("user"), Some(&serde_json::Value::Null));
+
+    insert_nested_json_path(&mut doc, "profile.city", serde_json::json!("HZ"));
+    insert_nested_json_path(&mut doc, "profile", serde_json::json!({ "tier": "vip" }));
+    insert_nested_json_path(&mut doc, "profile", serde_json::Value::Null);
+    let root = serde_json::Value::Object(doc);
+    assert_eq!(root.pointer("/profile/city").and_then(|v| v.as_str()), Some("HZ"));
+    assert_eq!(root.pointer("/profile/tier").and_then(|v| v.as_str()), Some("vip"));
+}

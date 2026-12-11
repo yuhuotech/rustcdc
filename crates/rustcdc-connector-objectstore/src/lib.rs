@@ -1439,6 +1439,12 @@ impl BatchSink for ObjectStoreConnector {
                 ));
             }
         } else if truncate_before_write || self.write_conflict_mode == "truncate" {
+            if list_prefix.is_empty() {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: 禁止清空整个对象存储 Bucket '{}' 根目录（prefix 为空）",
+                    bucket
+                ));
+            }
             let existing = self.list_objects(&bucket, &list_prefix, 0).await?;
             for (k, _) in existing {
                 if !k.ends_with('/') {
@@ -2854,6 +2860,17 @@ mod tests {
         assert_eq!(
             *trunc_deleted.lock().await,
             vec!["trunc/f1.csv".to_string(), "trunc/f2.csv".to_string()]
+        );
+
+        // Bucket-root truncate (empty prefix) must be rejected with FATAL_POLICY_ERROR
+        let root_trunc_err = conn
+            .prepare_target(&ResourceId::new("b1", ""), true, None)
+            .await
+            .unwrap_err();
+        assert!(
+            root_trunc_err.to_string().contains("FATAL_POLICY_ERROR"),
+            "expected FATAL_POLICY_ERROR on bucket-root truncate, got: {}",
+            root_trunc_err
         );
     }
 }

@@ -90,11 +90,25 @@ impl ElasticsearchConnector {
         h
     }
 
-    pub(crate) fn index_name<'a>(&'a self, resource: &'a ResourceId) -> &'a str {
-        if !resource.name.trim().is_empty() {
+    pub(crate) fn index_name(&self, resource: &ResourceId) -> String {
+        let raw = if !resource.name.trim().is_empty() {
             resource.name.trim()
         } else {
             resource.namespace.trim()
+        };
+        if raw.is_empty() {
+            return String::new();
+        }
+        let prefix = self
+            .ds
+            .extra_config
+            .get("index_prefix")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match prefix {
+            Some(p) if !raw.starts_with(p) => format!("{}{}", p, raw),
+            _ => raw.to_string(),
         }
     }
 
@@ -353,8 +367,64 @@ impl Drop for ScrollGuard {
     }
 }
 
+/// Validates an Elasticsearch index/alias name to prevent path traversal, multi-index
+/// wildcards, and accidental cluster-wide destructive operations (e.g. `_all` or `*`).
+pub(crate) fn validate_es_index_name(index: &str, for_destructive: bool) -> Result<()> {
+    let trimmed = index.trim();
+    if trimmed.is_empty()
+        || trimmed != index
+        || matches!(trimmed, "." | "..")
+        || trimmed.eq_ignore_ascii_case("_all")
+    {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 非法的 Elasticsearch 索引名 '{}'",
+            index
+        ));
+    }
+    if trimmed.bytes().any(|b| {
+        b < 0x20
+            || b == 0x7f
+            || b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'/' | b'\\' | b'?' | b'#' | b'"' | b'<' | b'>' | b'|' | b',' | b'*'
+            )
+    }) {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: Elasticsearch 索引名 '{}' 包含非法字符或通配符",
+            index
+        ));
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: Elasticsearch 索引名 '{}' 不能以 '-' 或 '+' 开头",
+            index
+        ));
+    }
+    if for_destructive && trimmed.starts_with('_') {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 禁止对系统/保留 Elasticsearch 索引 '{}' 执行写入或清空操作",
+            index
+        ));
+    }
+    Ok(())
+}
+
+/// RFC 3986 path-segment percent-encoding (encodes space as `%20`, never `+`).
 pub(crate) fn urlencoding_seg(seg: &str) -> String {
-    url::form_urlencoded::byte_serialize(seg.as_bytes()).collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(seg.len());
+    for &b in seg.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 pub(crate) fn es_supports_pit_slice(major: u32, minor: u32) -> bool {

@@ -1,4 +1,6 @@
-use crate::client::{ensure_es_shards_complete, urlencoding_seg, ElasticsearchConnector};
+use crate::client::{
+    ensure_es_shards_complete, urlencoding_seg, validate_es_index_name, ElasticsearchConnector,
+};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{Map, Value as JsonValue};
@@ -206,9 +208,10 @@ impl CatalogClient for ElasticsearchConnector {
 
     async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
         let index = self.index_name(resource);
+        validate_es_index_name(&index, false)?;
         let resp = self
             .http
-            .get(self.url(&format!("{}/_mapping", urlencoding_seg(index))))
+            .get(self.url(&format!("{}/_mapping", urlencoding_seg(&index))))
             .headers(self.base_headers("application/json"))
             .send()
             .await
@@ -226,7 +229,7 @@ impl CatalogClient for ElasticsearchConnector {
         let cols = extract_es_mapping_columns(&body);
         Ok(TableSchema {
             database: "_default".to_string(),
-            table: index.to_string(),
+            table: index,
             columns: cols,
             primary_keys: vec!["_id".to_string()],
             unique_keys: Vec::new(),
@@ -242,9 +245,10 @@ impl CatalogClient for ElasticsearchConnector {
         opts: &CreateTableOptions,
     ) -> Result<()> {
         let index = self.index_name(resource);
+        validate_es_index_name(&index, true)?;
         let head = self
             .http
-            .head(self.url(&urlencoding_seg(index)))
+            .head(self.url(&urlencoding_seg(&index)))
             .headers(self.base_headers("application/json"))
             .send()
             .await?;
@@ -259,7 +263,7 @@ impl CatalogClient for ElasticsearchConnector {
         });
         let put_resp = self
             .http
-            .put(self.url(&urlencoding_seg(index)))
+            .put(self.url(&urlencoding_seg(&index)))
             .headers(self.base_headers("application/json"))
             .json(&payload)
             .send()
@@ -281,10 +285,11 @@ impl CatalogClient for ElasticsearchConnector {
 
     async fn count_rows(&self, resource: &ResourceId, filter: Option<&str>) -> Result<Option<i64>> {
         let index = self.index_name(resource);
+        validate_es_index_name(&index, false)?;
         let query = Self::parse_filter_query(filter);
         let resp = self
             .http
-            .post(self.url(&format!("{}/_count", urlencoding_seg(index))))
+            .post(self.url(&format!("{}/_count", urlencoding_seg(&index))))
             .headers(self.base_headers("application/json"))
             .json(&serde_json::json!({ "query": query }))
             .send()

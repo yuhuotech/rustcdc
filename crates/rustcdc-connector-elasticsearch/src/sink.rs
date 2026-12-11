@@ -1,4 +1,6 @@
-use crate::client::{parse_es_u64_config, urlencoding_seg, ElasticsearchConnector};
+use crate::client::{
+    parse_es_u64_config, urlencoding_seg, validate_es_index_name, ElasticsearchConnector,
+};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{Map, Value as JsonValue};
@@ -136,16 +138,58 @@ pub(crate) fn split_bulk_items_by_unique_id(items: Vec<BulkPendingItem>) -> Vec<
     split_bulk_items(items, usize::MAX)
 }
 
+fn merge_json_objects(target: &mut Map<String, JsonValue>, src: Map<String, JsonValue>) {
+    for (k, v) in src {
+        match (target.get_mut(&k), v) {
+            (Some(JsonValue::Object(existing_sub)), JsonValue::Object(src_sub)) => {
+                merge_json_objects(existing_sub, src_sub);
+            }
+            (Some(JsonValue::Object(_)), JsonValue::Null) => {
+                // Keep populated nested object rather than wiping it with a trailing parent Null
+            }
+            (_, other) => {
+                target.insert(k, other);
+            }
+        }
+    }
+}
+
+fn insert_or_merge_json_leaf(target: &mut Map<String, JsonValue>, key: &str, val: JsonValue) {
+    match (target.get_mut(key), val) {
+        (Some(JsonValue::Object(existing)), JsonValue::Object(src)) => {
+            merge_json_objects(existing, src);
+        }
+        (Some(JsonValue::Object(_)), JsonValue::Null) => {
+            // Preserve previously populated child sub-object keys
+        }
+        (_, other) => {
+            target.insert(key.to_string(), other);
+        }
+    }
+}
+
 /// Inserts a JSON value into a nested JSON object tree when `path` contains dots (e.g. `user.name`).
+/// - Skips inserting `JsonValue::Null` for dotted child paths whose parent is absent or non-object
+///   (so `"user": null` is never corrupted into `"user": { "age": null }`).
+/// - Merges `JsonValue::Object` values into any existing sub-object instead of clobbering it.
 pub fn insert_nested_json_path(obj: &mut Map<String, JsonValue>, path: &str, val: JsonValue) {
     if !path.contains('.') {
-        obj.insert(path.to_string(), val);
+        insert_or_merge_json_leaf(obj, path, val);
         return;
     }
     let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
     if parts.len() <= 1 {
-        obj.insert(path.to_string(), val);
+        insert_or_merge_json_leaf(obj, path, val);
         return;
+    }
+    if val.is_null() {
+        let mut cur_ro: &Map<String, JsonValue> = obj;
+        for seg in &parts[..parts.len() - 1] {
+            match cur_ro.get(*seg) {
+                Some(JsonValue::Object(sub)) => cur_ro = sub,
+                _ => return,
+            }
+        }
     }
     let mut cur = obj;
     for seg in &parts[..parts.len() - 1] {
@@ -161,7 +205,7 @@ pub fn insert_nested_json_path(obj: &mut Map<String, JsonValue>, path: &str, val
             return;
         }
     }
-    cur.insert(parts[parts.len() - 1].to_string(), val);
+    insert_or_merge_json_leaf(cur, parts[parts.len() - 1], val);
 }
 
 #[async_trait]
@@ -180,11 +224,12 @@ impl BatchSink for ElasticsearchConnector {
         }
         if truncate_before_write {
             let index = self.index_name(resource);
+            validate_es_index_name(&index, true)?;
             let resp = self
                 .http
                 .post(self.url(&format!(
                     "{}/_delete_by_query?conflicts=proceed&refresh=true",
-                    urlencoding_seg(index)
+                    urlencoding_seg(&index)
                 )))
                 .headers(self.base_headers("application/json"))
                 .json(&serde_json::json!({ "query": { "match_all": {} } }))
@@ -206,7 +251,7 @@ impl BatchSink for ElasticsearchConnector {
             let body: JsonValue = resp.json().await.with_context(|| {
                 format!("ES truncate (_delete_by_query) returned invalid JSON on '{}'", index)
             })?;
-            validate_es_delete_by_query_response(index, &body)?;
+            validate_es_delete_by_query_response(&index, &body)?;
         }
         Ok(())
     }
@@ -223,6 +268,7 @@ impl BatchSink for ElasticsearchConnector {
             return Ok(SinkWriteOutcome::default());
         }
         let index = self.index_name(resource);
+        validate_es_index_name(&index, true)?;
         let configured_id_field = self
             .ds
             .extra_config

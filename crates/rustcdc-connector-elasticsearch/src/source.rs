@@ -1,6 +1,6 @@
 use crate::client::{
-    ensure_es_shards_complete, es_supports_pit_slice, urlencoding_seg, ElasticsearchConnector,
-    PitGuard, ScrollGuard,
+    ensure_es_shards_complete, es_supports_pit_slice, urlencoding_seg, validate_es_index_name,
+    ElasticsearchConnector, PitGuard, ScrollGuard,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -264,6 +264,7 @@ impl BatchSource for ElasticsearchConnector {
     ) -> Result<Vec<SplitPlan>> {
         let slice_max = concurrency.clamp(1, 32);
         let index = self.index_name(resource);
+        validate_es_index_name(&index, false)?;
         let total_est = self
             .count_rows(resource, filter)
             .await
@@ -278,7 +279,7 @@ impl BatchSource for ElasticsearchConnector {
         let shared_pit_id = if slice_max > 1 {
             let (maj, min) = self.detect_version().await?;
             if es_supports_pit_slice(maj, min) {
-                self.open_pit(index, "10m").await.ok()
+                self.open_pit(&index, "10m").await.ok()
             } else {
                 None
             }
@@ -315,30 +316,31 @@ impl BatchSource for ElasticsearchConnector {
         on_batch: &mut BatchCallback<'_>,
     ) -> Result<u64> {
         let index = self.index_name(resource);
+        validate_es_index_name(&index, false)?;
         let spec: EsSplitSpec = serde_json::from_value(split.spec.clone())
             .context("invalid Elasticsearch split spec")?;
         if spec.shared_pit_id.as_deref().is_some_and(|s| !s.is_empty()) {
             if let Some(n) = self
-                .read_via_pit(index, columns, &spec, batch_size, on_batch)
+                .read_via_pit(&index, columns, &spec, batch_size, on_batch)
                 .await?
             {
                 return Ok(n);
             }
             return self
-                .read_via_scroll(index, columns, &spec, batch_size, on_batch)
+                .read_via_scroll(&index, columns, &spec, batch_size, on_batch)
                 .await;
         }
         let (maj, min) = self.detect_version().await?;
         let supports_pit = es_supports_pit_slice(maj, min);
         if supports_pit {
             if let Some(n) = self
-                .read_via_pit(index, columns, &spec, batch_size, on_batch)
+                .read_via_pit(&index, columns, &spec, batch_size, on_batch)
                 .await?
             {
                 return Ok(n);
             }
         }
-        self.read_via_scroll(index, columns, &spec, batch_size, on_batch)
+        self.read_via_scroll(&index, columns, &spec, batch_size, on_batch)
             .await
     }
 

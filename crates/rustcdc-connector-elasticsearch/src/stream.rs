@@ -1,6 +1,6 @@
 use crate::client::{
-    ensure_es_shards_complete, parse_es_u64_config, urlencoding_seg, ElasticsearchConnector,
-    PitGuard,
+    ensure_es_shards_complete, parse_es_u64_config, urlencoding_seg, validate_es_index_name,
+    ElasticsearchConnector, PitGuard,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -502,7 +502,8 @@ impl StreamingSource for ElasticsearchConnector {
         let mut wm_kind_map: BTreeMap<String, EsWatermarkKind> = BTreeMap::new();
         let mut wm_kind_confirmed: BTreeMap<String, bool> = BTreeMap::new();
         for res in resources {
-            let index = self.index_name(res).to_string();
+            let index = self.index_name(res);
+            validate_es_index_name(&index, false)?;
             let (kind, confirmed) = match self.introspect_schema(res).await {
                 Ok(ts) => match ts.column(&wm_field) {
                     Some(col) => (classify_es_watermark_kind(&col.raw_column_type), true),
@@ -519,7 +520,8 @@ impl StreamingSource for ElasticsearchConnector {
                 if *stop_rx.borrow() {
                     break;
                 }
-                let index = self.index_name(res).to_string();
+                let index = self.index_name(res);
+                validate_es_index_name(&index, false)?;
                 // E-2: Re-introspect mapping at the start of each poll round while unconfirmed,
                 // BEFORE constructing `base_query` / `sort_spec`.
                 if !wm_kind_confirmed.get(&index).copied().unwrap_or(false) {
