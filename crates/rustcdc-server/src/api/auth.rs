@@ -456,9 +456,7 @@ async fn get_me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json
         .map(|(_, v)| v)
         .collect();
 
-    let effective_is_super_admin = user.is_super_admin
-        && user.token_project_id.is_none()
-        && user.token_scopes.as_ref().is_none_or(|s| s.contains("*"));
+    let effective_is_super_admin = user.is_effective_super_admin();
 
     let effective_system_permissions: Vec<String> = if user.token_project_id.is_some() {
         Vec::new()

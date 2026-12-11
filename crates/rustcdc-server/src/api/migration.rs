@@ -1303,6 +1303,9 @@ fn validate_import_task_item(
         };
         let cfg_s = serde_json::to_string(&cfg)
             .map_err(|e| format!("序列化离线任务配置失败: {}", e))?;
+        if let Ok(cfg_val) = serde_json::to_value(&cfg) {
+            crate::api::tasks::validate_config_sql_type_overrides(&cfg_val)?;
+        }
         (cfg_s, sched_s)
     };
 

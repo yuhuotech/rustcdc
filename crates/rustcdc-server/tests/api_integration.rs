@@ -4854,3 +4854,294 @@ async fn med1a_extra_ds_delete_guard_and_existing_db_master_key_validation() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn round1_rereview_server_security_and_boot_cleanup_regressions() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    // 1. Scoped super-admin PAT (`iam:manage` only) must NOT pass is_effective_super_admin()
+    let (st, pat_iam_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(&admin_tok),
+        Some(json!({ "name": "pat-iam-only", "scopes": ["iam:manage"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create iam PAT failed: {:?}", pat_iam_res);
+    let pat_iam = pat_iam_res["token"].as_str().unwrap().to_string();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(&pat_iam),
+        Some(json!({ "code": "evil_star", "name": "Evil", "scope": "system", "permissions": ["*"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "iam-only PAT must not create wildcard role");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&pat_iam),
+        Some(json!({
+            "username": "evil_super",
+            "password": "Password123!",
+            "display_name": "Evil Super",
+            "is_super_admin": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "iam-only PAT must not create super-admin");
+
+    // Super-admin creates a custom cluster-manager role; iam-only PAT must not delete it
+    let (st, high_role) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(&admin_tok),
+        Some(json!({ "code": "custom_cluster_mgr", "name": "Cluster Mgr", "scope": "system", "permissions": ["cluster:manage"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let high_role_id = high_role["id"].as_i64().unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/roles/{}", high_role_id),
+        Some(&pat_iam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "iam-only PAT must not delete higher-priv system role");
+
+    // 2. Project-pinned super-admin PAT must NOT configure local file or SFTP private_key_path
+    let (st, pat_ds_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(&admin_tok),
+        Some(json!({ "name": "pat-proj-ds", "project_id": pid, "scopes": ["datasource:write"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pat_ds = pat_ds_res["token"].as_str().unwrap().to_string();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&pat_ds),
+        Some(json!({
+            "name": "pat-local",
+            "engine_type": "file",
+            "protocol": "local",
+            "host": "localhost",
+            "port": 0,
+            "database_name": "/tmp/rustcdc_files"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "project-pinned PAT must not create local file datasource");
+
+    // 3. project_overview must filter out tasks denied by resource_acls
+    let now = chrono::Utc::now().to_rfc3339();
+    let ds_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'ov-ds', 'mysql', '127.0.0.1', 3306, 'app', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let secret_tid = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_tasks (project_id, task_uid, name, sync_mode, task_type, source_engine, target_engine, source_ds_id, target_ds_id, status, is_submitted, config_json, created_at, updated_at) \
+             VALUES (?, 'uid-secret-ov', 'secret-rt-task', 'realtime', 'whole_db', 'mysql', 'doris', ?, ?, 'running', 1, '{}', ?, ?)",
+            vec![pid.into(), ds_id.into(), ds_id.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let (st, viewer_u) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_tok),
+        Some(json!({ "username": "ov_viewer", "password": "Password123!", "display_name": "Viewer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_id = viewer_u["id"].as_i64().unwrap();
+    let viewer_role_id = state
+        .db
+        .fetch_optional("SELECT id FROM roles WHERE code = 'viewer'", vec![])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("id")
+        .unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO project_members (project_id, user_id, role_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            vec![pid.into(), viewer_id.into(), viewer_role_id.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO resource_acls (project_id, user_id, resource_type, resource_id, effect, actions_json, created_at, updated_at) \
+             VALUES (?, ?, 'task', ?, 'deny', '[\"read\"]', ?, ?)",
+            vec![pid.into(), viewer_id.into(), secret_tid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let (st, login_v) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "ov_viewer", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_tok = login_v["access_token"].as_str().unwrap().to_string();
+    let (st, ov) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/overview", pid),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov["realtime_total"].as_i64(), Some(0));
+    assert!(ov["realtime_tasks"].as_array().unwrap().is_empty(), "denied task leaked into overview: {:?}", ov);
+
+    // 4. Fast agent restart (boot_changed) cleans up in-flight reconcile job and pausing task
+    let rg_id = state
+        .db
+        .fetch_optional("SELECT id FROM resource_groups LIMIT 1", vec![])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("id")
+        .unwrap();
+    let (st, node_resp) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_tok),
+        Some(json!({ "resource_group_id": rg_id, "name": "node-r1b", "max_slots": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_id = node_resp["id"].as_i64().unwrap();
+    let node_key = node_resp["node_key"].as_str().unwrap().to_string();
+    let node_secret = node_resp["node_secret"].as_str().unwrap().to_string();
+
+    let hb1 = serde_json::to_vec(&json!({
+        "hostname": "h1",
+        "host_ip": "127.0.0.1",
+        "version": "0.1.0",
+        "max_slots": 4,
+        "used_slots": 0,
+        "cpu_usage": 1.0,
+        "mem_usage_mb": 100,
+        "mem_total_mb": 1024,
+        "boot_id": "boot-old-1",
+        "workers": []
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/heartbeat", &node_key, &node_secret, hb1, false).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Set task pausing + create dispatched pause & reconcile commands
+    state
+        .db
+        .execute(
+            "UPDATE sync_tasks SET status = 'pausing', assigned_node_id = ? WHERE id = ?",
+            vec![node_id.into(), secret_tid.into()],
+        )
+        .await
+        .unwrap();
+    let rec_job_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_reconcile_jobs (task_id, trigger_type, mode, status, started_at) VALUES (?, 'manual', 'row_count', 'running', ?)",
+            vec![secret_tid.into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO agent_commands (node_id, task_id, command_type, payload_json, status, created_at, updated_at) \
+             VALUES (?, ?, 'reconcile', ?, 'dispatched', ?, ?)",
+            vec![node_id.into(), secret_tid.into(), json!({ "reconcile_job_id": rec_job_id }).to_string().into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO agent_commands (node_id, task_id, command_type, payload_json, status, created_at, updated_at) \
+             VALUES (?, ?, 'pause', '{}', 'dispatched', ?, ?)",
+            vec![node_id.into(), secret_tid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+
+    // Fast restart with fresh boot_id
+    let hb2 = serde_json::to_vec(&json!({
+        "hostname": "h1",
+        "host_ip": "127.0.0.1",
+        "version": "0.1.0",
+        "max_slots": 4,
+        "used_slots": 0,
+        "cpu_usage": 1.0,
+        "mem_usage_mb": 100,
+        "mem_total_mb": 1024,
+        "boot_id": "boot-new-2",
+        "workers": []
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(&app, Method::POST, "/api/v1/agent/heartbeat", &node_key, &node_secret, hb2, false).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let task_st = state
+        .db
+        .fetch_optional("SELECT status FROM sync_tasks WHERE id = ?", vec![secret_tid.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(task_st, "paused", "pausing task must not stay stuck after fast agent restart");
+    let rec_st = state
+        .db
+        .fetch_optional("SELECT status FROM sync_reconcile_jobs WHERE id = ?", vec![rec_job_id.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(rec_st, "failed", "in-flight reconcile job must fail after fast agent restart");
+}

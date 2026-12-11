@@ -484,15 +484,42 @@ async fn agent_heartbeat(
             .map(|w| w.run_id)
             .collect();
 
-        // Any commands already dispatched/acked by the old process instance are gone
+        // Any commands already dispatched/acked by the old process instance are gone;
+        // clean up their linked runs/reconcile/pausing side effects so none remain stuck.
+        let lost_cmds = state
+            .db
+            .fetch_all(
+                "SELECT id, command_type, task_id, run_id, payload_json FROM agent_commands \
+                 WHERE node_id = ? AND status IN ('dispatched', 'acked')",
+                vec![node.id.into()],
+            )
+            .await
+            .unwrap_or_default();
+        let boot_cmd_reason = "执行节点已重启 (boot_id 变更)，旧实例指令作废";
         let _ = state
             .db
             .execute(
-                "UPDATE agent_commands SET status = 'failed', message = '执行节点已重启 (boot_id 变更)，旧实例指令作废', updated_at = ? \
+                "UPDATE agent_commands SET status = 'failed', message = ?, updated_at = ? \
                  WHERE node_id = ? AND status IN ('dispatched', 'acked')",
-                vec![now.clone().into(), node.id.into()],
+                vec![boot_cmd_reason.into(), now.clone().into(), node.id.into()],
             )
             .await;
+        for c in lost_cmds {
+            let ctype = c.get_str("command_type").unwrap_or_default();
+            let tid = c.get_opt_i64("task_id").ok().flatten();
+            let rid = c.get_opt_i64("run_id").ok().flatten();
+            let payload_val = c.get_json("payload_json");
+            crate::services::orchestrator::cleanup_failed_command_side_effects(
+                &state.db,
+                &ctype,
+                tid,
+                rid,
+                &payload_val,
+                boot_cmd_reason,
+                &now,
+            )
+            .await;
+        }
 
         // Collect task_ids/run_ids that have a freshly queued pending launch command about to be delivered
         let pending_launch_rows = state
@@ -515,6 +542,34 @@ async fn agent_heartbeat(
                 }
             } else if let Ok(Some(tid)) = pr.get_opt_i64("task_id") {
                 pending_rt_tasks.insert(tid);
+            }
+        }
+
+        // Transition any remaining orphaned 'pausing' tasks on this restarted node to 'paused'
+        let orphan_pausing = state
+            .db
+            .fetch_all(
+                "SELECT id FROM sync_tasks \
+                 WHERE sync_mode = 'realtime' AND assigned_node_id = ? AND status = 'pausing'",
+                vec![node.id.into()],
+            )
+            .await
+            .unwrap_or_default();
+        for r in orphan_pausing {
+            if let Ok(tid) = r.get_i64("id") {
+                if reported_task_ids.contains(&tid) || pending_rt_tasks.contains(&tid) {
+                    continue;
+                }
+                let reason = "执行节点重启 (boot_id 变更)，原暂停中 Worker 已退出，置为已暂停";
+                let _ = close_open_realtime_runs(&state.db, tid, "paused", reason).await;
+                let _ = state
+                    .db
+                    .execute(
+                        "UPDATE sync_tasks SET status = 'paused', lease_expires_at = NULL, last_error = ?, updated_at = ? \
+                         WHERE id = ? AND assigned_node_id = ? AND status = 'pausing'",
+                        vec![reason.into(), now.clone().into(), tid.into(), node.id.into()],
+                    )
+                    .await;
             }
         }
 

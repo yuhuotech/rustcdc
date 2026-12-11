@@ -113,11 +113,13 @@ pub async fn resolve_rule_threshold(
             fallback = Some((default_val, cooldown));
         }
     }
+    if let Some((val, cd)) = explicitly_disabled {
+        return (false, val, cd);
+    }
     if let Some((val, cd)) = fallback {
         return (true, val, cd);
     }
-    let (val, cd) = explicitly_disabled.unwrap_or((default_val, 300));
-    (false, val, cd)
+    (false, default_val, 300)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +261,7 @@ async fn evaluate_alert_rules_enabled(
         return Ok((false, None));
     }
     let mut fallback_rule_id: Option<i64> = None;
+    let mut explicitly_disabled = false;
     for r in enabled_rules {
         let rid = r.get_i64("id").ok();
         let metrics_raw = r.get_str("metrics_config_json").unwrap_or_default();
@@ -267,12 +270,16 @@ async fn evaluate_alert_rules_enabled(
                 if item.enabled {
                     return Ok((true, rid));
                 }
+                explicitly_disabled = true;
                 continue;
             }
         }
         if fallback_rule_id.is_none() {
             fallback_rule_id = rid;
         }
+    }
+    if explicitly_disabled {
+        return Ok((false, None));
     }
     match fallback_rule_id {
         Some(rid) => Ok((true, Some(rid))),
@@ -760,6 +767,40 @@ mod tests {
         assert!(
             suppressed_metric.is_none(),
             "disabled metric write_error must be suppressed"
+        );
+
+        // 3b. Adding a second enabled rule that omits `write_error` must NOT override explicit disable
+        db.execute(
+            "INSERT INTO alert_rules (project_id, name, scope, enabled, metrics_config_json, channel_ids_json, cooldown_secs, created_at, updated_at) \
+             VALUES (?, 'latency-only-rule', 'realtime', 1, '[]', '[]', 60, ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+        let (thr_enabled, _, _) =
+            resolve_rule_threshold(&db, Some(pid), "realtime", "write_error", 1.0).await;
+        assert!(!thr_enabled, "unrelated rule omitting write_error must not override explicit disable");
+        let still_suppressed = emit_alert(
+            &db,
+            &crypto,
+            AlertEmitInput {
+                project_id: Some(pid),
+                task_id: Some(99),
+                node_id: None,
+                scope: "realtime".into(),
+                event_type: "write_error".into(),
+                severity: "warning".into(),
+                title: "still suppressed".into(),
+                message: "still suppressed".into(),
+                payload: json!({}),
+                cooldown_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            still_suppressed.is_none(),
+            "unrelated rule omitting write_error must not re-enable disabled metric"
         );
 
         // 4. Disabling all matching rules suppresses alerts for that scope

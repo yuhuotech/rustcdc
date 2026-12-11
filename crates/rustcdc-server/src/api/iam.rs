@@ -87,7 +87,7 @@ fn ensure_actor_can_grant_role_perms(
     scope: &str,
     perms: &[String],
 ) -> ApiResult<()> {
-    if actor.is_super_admin {
+    if actor.is_effective_super_admin() {
         return Ok(());
     }
     if perms.iter().any(|p| p.trim() == "*") {
@@ -113,7 +113,7 @@ async fn ensure_actor_can_manage_target_user(
     target_id: i64,
     target_is_super_admin: bool,
 ) -> ApiResult<()> {
-    if actor.is_super_admin {
+    if actor.is_effective_super_admin() {
         return Ok(());
     }
     if target_is_super_admin {
@@ -252,21 +252,38 @@ async fn delete_role(
     require_system_perm(&user, "iam:manage")?;
     let row = state
         .db
-        .fetch_optional("SELECT is_builtin FROM roles WHERE id = ?", vec![role_id.into()])
+        .fetch_optional(
+            "SELECT is_builtin, scope, permissions_json FROM roles WHERE id = ?",
+            vec![role_id.into()],
+        )
         .await?
         .ok_or_else(|| ApiError::not_found("角色不存在"))?;
     if row.get_bool("is_builtin")? {
         return Err(ApiError::bad_request("系统预置角色不可删除"));
     }
-    let used = state
+    let scope = row.get_str("scope")?;
+    let perms: Vec<String> =
+        serde_json::from_str(&row.get_str("permissions_json")?).unwrap_or_default();
+    ensure_actor_can_grant_role_perms(&user, &scope, &perms)?;
+    let used_proj = state
         .db
         .fetch_count(
             "SELECT COUNT(*) AS cnt FROM project_members WHERE role_id = ?",
             vec![role_id.into()],
         )
         .await?;
-    if used > 0 {
+    if used_proj > 0 {
         return Err(ApiError::conflict("该角色仍被项目成员引用，无法删除"));
+    }
+    let used_sys = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM user_system_roles WHERE role_id = ?",
+            vec![role_id.into()],
+        )
+        .await?;
+    if used_sys > 0 {
+        return Err(ApiError::conflict("该系统角色仍被用户引用，请先解绑后再删除"));
     }
     state
         .db
@@ -396,7 +413,7 @@ async fn create_user(
 ) -> ApiResult<Json<Value>> {
     require_system_perm(&user, "iam:manage")?;
     let want_super = body.is_super_admin.unwrap_or(false);
-    if want_super && !user.is_super_admin {
+    if want_super && !user.is_effective_super_admin() {
         return Err(ApiError::forbidden("仅超级管理员可创建超级管理员账号"));
     }
     if let Some(ref rids) = body.system_role_ids {
@@ -492,7 +509,7 @@ async fn update_user(
     let status = body.status.unwrap_or(row.get_str("status")?);
     let was_super = row.get_bool("is_super_admin")?;
     let is_super = body.is_super_admin.unwrap_or(was_super);
-    if (was_super || is_super) && !user.is_super_admin {
+    if (was_super || is_super) && !user.is_effective_super_admin() {
         return Err(ApiError::forbidden(
             "仅超级管理员可修改超级管理员账号或授予超级管理员权限",
         ));

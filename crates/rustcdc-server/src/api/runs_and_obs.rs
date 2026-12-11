@@ -1,5 +1,6 @@
 use crate::api::middleware::{
-    require_cluster_read_perm, require_project_perm, require_resource_perm, require_system_perm,
+    load_denied_resource_ids, require_cluster_read_perm, require_project_perm,
+    require_resource_perm, require_system_perm,
 };
 use crate::db::{now_iso, DbParam};
 use crate::domain::cron_sched::shanghai_today_biz_date;
@@ -82,41 +83,58 @@ async fn project_overview(
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "project:read").await?;
 
-    let ds_total = state
+    let denied_ds = load_denied_resource_ids(&state.db, &user, pid, "datasource", "read").await?;
+    let denied_tasks = load_denied_resource_ids(&state.db, &user, pid, "task", "read").await?;
+
+    let ds_rows = state
         .db
-        .fetch_count(
-            "SELECT COUNT(*) AS cnt FROM data_sources WHERE project_id = ?",
+        .fetch_all(
+            "SELECT id FROM data_sources WHERE project_id = ?",
             vec![pid.into()],
         )
         .await?;
-    let rt_total = state
+    let ds_total = ds_rows
+        .iter()
+        .filter(|r| !denied_ds.contains(&r.get_i64("id").unwrap_or(0)))
+        .count() as i64;
+
+    let all_tasks = state
         .db
-        .fetch_count(
-            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE project_id = ? AND sync_mode = 'realtime'",
+        .fetch_all(
+            "SELECT id, name, sync_mode, status, source_engine, target_engine FROM sync_tasks \
+             WHERE project_id = ? ORDER BY id DESC",
             vec![pid.into()],
         )
         .await?;
-    let rt_running = state
-        .db
-        .fetch_count(
-            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE project_id = ? AND sync_mode = 'realtime' AND status IN ('starting', 'running', 'running_snapshot', 'running_incremental')",
-            vec![pid.into()],
-        )
-        .await?;
-    let rt_failed = state
-        .db
-        .fetch_count(
-            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE project_id = ? AND sync_mode = 'realtime' AND status = 'failed'",
-            vec![pid.into()],
-        )
-        .await?;
-    let off_total = state
-        .db
-        .fetch_count(
-            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE project_id = ? AND sync_mode = 'offline'",
-            vec![pid.into()],
-        )
-        .await?;
+    let mut rt_total = 0i64;
+    let mut rt_running = 0i64;
+    let mut rt_failed = 0i64;
+    let mut off_total = 0i64;
+    let mut visible_rt = Vec::new();
+    for t in all_tasks {
+        let tid = t.get_i64("id")?;
+        if denied_tasks.contains(&tid) {
+            continue;
+        }
+        let mode = t.get_str("sync_mode").unwrap_or_default();
+        let st = t.get_str("status").unwrap_or_default();
+        if mode == "realtime" {
+            rt_total += 1;
+            if matches!(
+                st.as_str(),
+                "starting" | "running" | "running_snapshot" | "running_incremental"
+            ) {
+                rt_running += 1;
+            } else if st == "failed" {
+                rt_failed += 1;
+            }
+            if visible_rt.len() < 10 {
+                visible_rt.push(t);
+            }
+        } else if mode == "offline" {
+            off_total += 1;
+        }
+    }
     let nodes_total = state
         .db
         .fetch_count("SELECT COUNT(*) AS cnt FROM agent_nodes", vec![])
@@ -136,19 +154,11 @@ async fn project_overview(
         )
         .await?;
 
-    // Aggregate live RPS/BPS across active realtime tasks in project
-    let active_rt = state
-        .db
-        .fetch_all(
-            "SELECT id, name, status, source_engine, target_engine FROM sync_tasks \
-             WHERE project_id = ? AND sync_mode = 'realtime' ORDER BY id DESC LIMIT 10",
-            vec![pid.into()],
-        )
-        .await?;
+    // Aggregate live RPS/BPS across visible realtime tasks in project
     let mut total_rps = 0.0f64;
     let mut total_bps = 0.0f64;
     let mut active_task_cards = Vec::new();
-    for t in active_rt {
+    for t in visible_rt {
         let tid = t.get_i64("id")?;
         let mut rps = 0.0;
         let mut bps = 0.0;

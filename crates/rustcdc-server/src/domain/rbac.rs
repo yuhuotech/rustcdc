@@ -149,6 +149,18 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
+    /// True only when the actor is a super-admin AND (for API tokens / PATs) is not pinned to a
+    /// project and carries the wildcard `*` scope.
+    pub fn is_effective_super_admin(&self) -> bool {
+        if !self.is_super_admin || self.token_project_id.is_some() {
+            return false;
+        }
+        if let Some(scopes) = &self.token_scopes {
+            return scopes.contains(PERM_ALL);
+        }
+        true
+    }
+
     pub fn has_system_perm(&self, perm: &str) -> bool {
         if self.token_project_id.is_some() {
             return false;

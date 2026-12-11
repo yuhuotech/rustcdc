@@ -402,7 +402,7 @@ pub async fn load_denied_resource_ids(
     resource_type: &str,
     action: &str,
 ) -> ApiResult<HashSet<i64>> {
-    if user.is_super_admin {
+    if user.is_effective_super_admin() {
         return Ok(HashSet::new());
     }
     let rows = db

@@ -403,7 +403,7 @@ fn validate_file_datasource_access(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !user.is_super_admin {
+        if !user.is_effective_super_admin() {
             return Err(ApiError::forbidden(
                 "SFTP 本地私钥文件路径 (private_key_path) 仅限超级管理员配置与访问，普通用户请改用内联 PEM 私钥 (private_key)",
             ));
@@ -413,7 +413,7 @@ fn validate_file_datasource_access(
     if !is_local_file_protocol(protocol, port, extra_config) {
         return Ok(());
     }
-    if !user.is_super_admin {
+    if !user.is_effective_super_admin() {
         return Err(ApiError::forbidden(
             "本地文件系统数据源仅限超级管理员配置与访问",
         ));
@@ -586,7 +586,7 @@ async fn update_data_source(
             existing.get_opt_str("protocol")?.as_deref(),
             existing.get_i64("port")?,
             &extra_val,
-        ) && !user.is_super_admin
+        ) && !user.is_effective_super_admin()
         {
             return Err(ApiError::forbidden(
                 "仅超级管理员可修改本地文件（local）数据源",

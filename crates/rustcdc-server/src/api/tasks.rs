@@ -1292,7 +1292,7 @@ async fn unlock_task(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("任务不存在"))?;
-    if !user.is_super_admin {
+    if !user.is_effective_super_admin() {
         ensure_not_locked_by_other(&row, user.id)?;
     }
     state
@@ -1966,6 +1966,7 @@ async fn promote_offline_to_realtime(
             "snapshot_concurrency": off_cfg.channel.concurrency.clamp(1, 16),
         }
     });
+    validate_task_config("realtime", &rt_config)?;
 
     let task_uid = format!("rcdc-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let cfg_json = serde_json::to_string(&rt_config)?;
