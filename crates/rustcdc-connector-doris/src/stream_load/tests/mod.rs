@@ -785,3 +785,29 @@ fn binary_decimal_modes_and_csv_stream_load_encoding() {
     assert_eq!(super::encoding::format_doris_delimiter_header(" "), " ");
     assert_eq!(super::encoding::format_doris_delimiter_header("\\x01"), "\\x01");
 }
+
+#[test]
+fn doris_columns_header_emits_raw_input_before_derived_exprs_and_guards_copy_into() {
+    use super::loader::{build_doris_stream_load_columns_header, should_use_copy_into_path};
+    use std::collections::BTreeMap;
+
+    let cols = vec!["id".into(), "uv_bm".into(), "raw_bin".into()];
+    let mut exprs = BTreeMap::new();
+    exprs.insert("uv_bm".into(), "to_bitmap".into());
+    exprs.insert("raw_bin".into(), "to_binary({col}, 'hex')".into());
+
+    let hdr = build_doris_stream_load_columns_header(&cols, Some(&exprs));
+    assert_eq!(
+        hdr,
+        "`id`,`uv_bm`,`raw_bin`,`uv_bm`=to_bitmap(`uv_bm`),`raw_bin`=to_binary(`raw_bin`, 'hex')"
+    );
+    assert_eq!(
+        build_doris_stream_load_columns_header(&cols, None),
+        "`id`,`uv_bm`,`raw_bin`"
+    );
+
+    assert!(should_use_copy_into_path(true, false, false, None));
+    assert!(!should_use_copy_into_path(true, true, false, None));
+    assert!(!should_use_copy_into_path(true, false, true, None));
+    assert!(!should_use_copy_into_path(true, false, false, Some(&exprs)));
+}

@@ -177,6 +177,50 @@ const RESERVED_STREAM_LOAD_HEADERS: &[&str] = &[
     "partial_columns",
 ];
 
+/// Determines whether Doris HTTP `COPY INTO` may safely be used for this batch.
+/// `COPY INTO` does not support 2PC, `partial_columns` updates, or derived `columns` expressions
+/// (`BITMAP`/`HLL`/`to_binary`); when any of those are active, fall back to Stream Load so columns
+/// are never silently nullified or unmapped.
+pub(crate) fn should_use_copy_into_path(
+    use_copy_into: bool,
+    two_phase_commit: bool,
+    partial_columns: bool,
+    special_column_exprs: Option<&BTreeMap<String, String>>,
+) -> bool {
+    use_copy_into
+        && !two_phase_commit
+        && !partial_columns
+        && !special_column_exprs.is_some_and(|m| !m.is_empty())
+}
+
+/// Builds the Doris Stream Load `columns` header.
+/// All raw input columns are emitted first in exact payload order (`col1,col2,...`), followed by
+/// any derived transform expressions (`bm=to_bitmap(bm)`, `bin=to_binary(bin, 'hex')`) so both
+/// positional CSV and JSON Stream Load bind the raw input field before evaluating the expression.
+pub(crate) fn build_doris_stream_load_columns_header(
+    columns: &[String],
+    special_column_exprs: Option<&BTreeMap<String, String>>,
+) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(columns.len() + 2);
+    let mut derived: Vec<String> = Vec::new();
+    for c in columns {
+        let esc = format!("`{}`", c.replace('`', "``"));
+        parts.push(esc.clone());
+        if let Some(expr_fn) = special_column_exprs
+            .and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)))
+            .map(|(_, v)| v.as_str())
+        {
+            if expr_fn.contains("{col}") {
+                derived.push(format!("{}={}", esc, expr_fn.replace("{col}", &esc)));
+            } else {
+                derived.push(format!("{0}={1}({0})", esc, expr_fn));
+            }
+        }
+    }
+    parts.extend(derived);
+    parts.join(",")
+}
+
 impl DorisStreamLoader {
     /// Executes a Stream Load batch against Doris with automatic FE->BE 307 redirect handling,
     /// loopback rewriting, deterministic Label idempotency, optional 2PC, optional `partial_columns`
@@ -410,9 +454,24 @@ impl DorisStreamLoader {
             .sum();
         let use_gzip = rows.len() >= 100 || est_bytes >= 64 * 1024;
 
-        // D-5: COPY INTO always declares `'file.type' = 'json'`; force JSON encoding whenever
-        // COPY INTO is active so payload format never mismatches `file.type`.
-        let use_copy_into_path = self.use_copy_into && !two_phase_commit;
+        // D-5: COPY INTO always declares `'file.type' = 'json'` and does not support 2PC,
+        // `partial_columns`, or derived `special_column_exprs`; fall back to Stream Load when needed.
+        let use_copy_into_path = should_use_copy_into_path(
+            self.use_copy_into,
+            two_phase_commit,
+            partial_columns,
+            special_column_exprs,
+        );
+        if self.use_copy_into && !use_copy_into_path {
+            debug!(
+                "Falling back from Doris COPY INTO to Stream Load on {}.{} (2pc={}, partial_columns={}, special_exprs={})",
+                database,
+                table,
+                two_phase_commit,
+                partial_columns,
+                special_column_exprs.map_or(0, BTreeMap::len)
+            );
+        }
         let use_csv = !use_copy_into_path
             && self
                 .extra_props
@@ -553,27 +612,7 @@ impl DorisStreamLoader {
             HeaderValue::from_str(&initial_timeout_secs.to_string())?,
         );
 
-        let cols_header = columns
-            .iter()
-            .map(|c| {
-                let esc = format!("`{}`", c.replace('`', "``"));
-                if let Some(expr_fn) = special_column_exprs
-                    .and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)))
-                    .map(|(_, v)| v.as_str())
-                {
-                    // Support parameterized templates (e.g. StarRocks `to_binary({col}, 'hex')`)
-                    // as well as simple Doris unary functions (`to_bitmap`, `hll_hash`).
-                    if expr_fn.contains("{col}") {
-                        format!("{}={}", esc, expr_fn.replace("{col}", &esc))
-                    } else {
-                        format!("{0}={1}({0})", esc, expr_fn)
-                    }
-                } else {
-                    esc
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let cols_header = build_doris_stream_load_columns_header(&columns, special_column_exprs);
         // Use `from_bytes` instead of `from_str` so UTF-8 non-ASCII column names (e.g. Chinese columns)
         // are accepted by `http::HeaderValue` and forwarded cleanly to Doris FE/BE.
         headers.insert(

@@ -936,6 +936,7 @@ impl DorisSqlClient {
 
         let mut out: HashMap<(String, String), TableSchema> = HashMap::new();
         let mut comments: HashMap<(String, String), String> = HashMap::new();
+        let mut ambiguous_key_tables: HashSet<(String, String)> = HashSet::new();
 
         for chunk in unique_dbs.chunks(32) {
             let in_list = chunk
@@ -1009,6 +1010,9 @@ impl DorisSqlClient {
                     col.pk_ordinal = Some(idx as u32 + 1);
                     entry.primary_keys.push(name);
                     entry.table_model = Some("UNIQUE_MOR".to_string());
+                    if matches!(key_up.as_str(), "YES" | "TRUE") {
+                        ambiguous_key_tables.insert(key.clone());
+                    }
                 } else if key_up == "DUP" && entry.table_model.is_none() {
                     entry.table_model = Some("DUPLICATE".to_string());
                 } else if key_up == "AGG" && entry.table_model.is_none() {
@@ -1018,7 +1022,56 @@ impl DorisSqlClient {
             }
         }
 
+        // Doris 2.x/3.x reports `COLUMN_KEY = YES/TRUE` for DUPLICATE/AGGREGATE sort keys as well as
+        // UNIQUE keys; confirm authoritative table model via `SHOW CREATE TABLE` so non-UNIQUE tables
+        // never get falsely classified as `UNIQUE_MOR` with bogus primary keys / `__DORIS_DELETE_SIGN__`.
+        if !ambiguous_key_tables.is_empty() {
+            if let Ok(mut conn) = self.get_initialized_conn().await {
+                for key in ambiguous_key_tables {
+                    if let Some(schema) = out.get_mut(&key) {
+                        let create_sql = format!(
+                            "SHOW CREATE TABLE `{}`.`{}`",
+                            schema.database.replace('`', "``"),
+                            schema.table.replace('`', "``")
+                        );
+                        if let Ok(Some(row)) = conn.query_first::<Row, _>(create_sql).await {
+                            if let Some(ddl) = row_opt_str(&row, 1) {
+                                apply_detected_doris_model(
+                                    &mut schema.table_model,
+                                    &mut schema.primary_keys,
+                                    &mut schema.columns,
+                                    &ddl,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(out)
+    }
+
+    /// Refines `table_model`, `primary_keys`, and column PK flags via `SHOW CREATE TABLE`.
+    pub async fn confirm_table_schema(&self, schema: &mut TableSchema) {
+        let Ok(mut conn) = self.get_initialized_conn().await else {
+            return;
+        };
+        let create_sql = format!(
+            "SHOW CREATE TABLE `{}`.`{}`",
+            schema.database.replace('`', "``"),
+            schema.table.replace('`', "``")
+        );
+        if let Ok(Some(row)) = conn.query_first::<Row, _>(create_sql).await {
+            if let Some(ddl) = row_opt_str(&row, 1) {
+                apply_detected_doris_model(
+                    &mut schema.table_model,
+                    &mut schema.primary_keys,
+                    &mut schema.columns,
+                    &ddl,
+                );
+            }
+        }
     }
 
     /// Refines `table_model` (e.g. confirming `UNIQUE_MOW` vs `UNIQUE_MOR`) via `SHOW CREATE TABLE`.
@@ -1382,7 +1435,39 @@ pub(crate) fn select_latest_schema_change_job(
 pub enum DorisWatermarkKind {
     Date,
     DateTime,
+    Numeric,
     Other,
+}
+
+fn is_strict_sql_number(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let body = t
+        .strip_prefix('-')
+        .or_else(|| t.strip_prefix('+'))
+        .unwrap_or(t);
+    if body.is_empty() {
+        return false;
+    }
+    let mut parts = body.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let int_ok = !int_part.is_empty() && int_part.bytes().all(|b| b.is_ascii_digit());
+    let frac_ok = frac_part.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    int_ok && frac_ok
+}
+
+fn format_doris_watermark_literal(val: &str, kind: DorisWatermarkKind) -> String {
+    if kind == DorisWatermarkKind::Numeric && is_strict_sql_number(val) {
+        val.trim().to_string()
+    } else {
+        quote_doris_sql_string(val)
+    }
 }
 
 /// Strictly validates an ISO-8601 `YYYY-MM-DD` date string (never matches negative integers like
@@ -1449,6 +1534,10 @@ pub fn classify_doris_watermark_kind(
         return match base.as_str() {
             "date" | "datev2" => DorisWatermarkKind::Date,
             "datetime" | "datetimev2" | "timestamp" => DorisWatermarkKind::DateTime,
+            "tinyint" | "smallint" | "int" | "integer" | "bigint" | "largeint" | "decimal"
+            | "decimalv2" | "decimalv3" | "numeric" | "float" | "double" => {
+                DorisWatermarkKind::Numeric
+            }
             _ => DorisWatermarkKind::Other,
         };
     }
@@ -1503,13 +1592,22 @@ pub fn format_doris_watermark_where(
                     parts.push(format!("`{}` >= {}", esc_col, quote_doris_sql_string(prev)));
                 }
             }
-            DorisWatermarkKind::DateTime | DorisWatermarkKind::Other => {
-                parts.push(format!("`{}` > {}", esc_col, quote_doris_sql_string(prev)));
+            DorisWatermarkKind::Numeric | DorisWatermarkKind::DateTime | DorisWatermarkKind::Other => {
+                parts.push(format!(
+                    "`{}` > {}",
+                    esc_col,
+                    format_doris_watermark_literal(prev, kind)
+                ));
             }
         }
     }
     if let Some(upper) = upper_wm {
-        parts.push(format!("`{}` <= {}", esc_col, quote_doris_sql_string(upper)));
+        let upper_kind = classify_doris_watermark_kind(upper, col_data_type);
+        parts.push(format!(
+            "`{}` <= {}",
+            esc_col,
+            format_doris_watermark_literal(upper, upper_kind)
+        ));
     }
     if let Some(ef) = extra_filter.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("({})", ef));
@@ -1901,9 +1999,32 @@ mod tests {
             DorisWatermarkKind::DateTime
         );
 
+        assert_eq!(
+            classify_doris_watermark_kind("12345", Some("BIGINT")),
+            DorisWatermarkKind::Numeric
+        );
+        assert_eq!(
+            classify_doris_watermark_kind("12.34", Some("DECIMALV3(18, 2)")),
+            DorisWatermarkKind::Numeric
+        );
+
+        // Numeric columns emit unquoted literals for precision & index pushdown
         let w_neg = format_doris_watermark_where("seq", Some("-5"), Some("10"), None, 60, None, Some("bigint"))
             .unwrap();
-        assert_eq!(w_neg, "`seq` > '-5' AND `seq` <= '10'");
+        assert_eq!(w_neg, "`seq` > -5 AND `seq` <= 10");
+
+        // Non-numeric payload on numeric column still falls back to safe quoting
+        let w_bad_num = format_doris_watermark_where(
+            "seq",
+            Some("1 OR 1=1"),
+            None,
+            None,
+            0,
+            None,
+            Some("bigint"),
+        )
+        .unwrap();
+        assert_eq!(w_bad_num, "`seq` > '1 OR 1=1'");
 
         let w_uuid = format_doris_watermark_where(
             "id",

@@ -240,9 +240,7 @@ pub(super) async fn prepare_table_meta_with_cache(
                         .is_some_and(|o| !o.excluded_columns.is_empty())
                     || !eff_mappings.is_empty();
                 if cached.table_model.as_deref() == Some("UNIQUE_MOR") && may_need_partial_cols {
-                    cached.table_model = dc
-                        .confirm_table_model(&target_db, &target_table, cached.table_model.clone())
-                        .await;
+                    dc.confirm_table_schema(&mut cached).await;
                 }
                 (cached, true)
             } else {
