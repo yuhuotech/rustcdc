@@ -735,6 +735,83 @@ pub async fn run_orchestrator_loop(
     }
 }
 
+/// Reconciles task / run / reconcile-job states when an agent command fails or expires,
+/// preventing tasks/runs/jobs from staying stuck in `starting`, `pausing`, or `running`.
+pub async fn cleanup_failed_command_side_effects(
+    db: &MetaDb,
+    cmd_type: &str,
+    task_id: Option<i64>,
+    run_id: Option<i64>,
+    payload: &Value,
+    reason: &str,
+    now: &str,
+) {
+    match cmd_type {
+        "run_offline" => {
+            if let Some(rid) = run_id.filter(|&r| r > 0) {
+                let _ = db
+                    .execute(
+                        "UPDATE sync_runs SET status = 'failed', error_summary = COALESCE(error_summary, ?), finished_at = ?, updated_at = ? \
+                         WHERE id = ? AND status IN ('pending', 'starting')",
+                        vec![reason.into(), now.into(), now.into(), rid.into()],
+                    )
+                    .await;
+            }
+        }
+        "start" | "resume" | "restart" => {
+            if let Some(tid) = task_id {
+                let _ = db
+                    .execute(
+                        "UPDATE sync_tasks SET status = 'failed', last_error = ?, updated_at = ? \
+                         WHERE id = ? AND status = 'starting'",
+                        vec![reason.into(), now.into(), tid.into()],
+                    )
+                    .await;
+            }
+            if let Some(rid) = run_id.filter(|&r| r > 0) {
+                let _ = db
+                    .execute(
+                        "UPDATE sync_runs SET status = 'failed', error_summary = COALESCE(error_summary, ?), finished_at = ?, updated_at = ? \
+                         WHERE id = ? AND status IN ('pending', 'starting')",
+                        vec![reason.into(), now.into(), now.into(), rid.into()],
+                    )
+                    .await;
+            }
+        }
+        "pause" => {
+            if let Some(tid) = task_id {
+                let is_drain =
+                    payload.get("reason").and_then(|v| v.as_str()) == Some("node_drain");
+                let next_st = if is_drain { "recovering" } else { "paused" };
+                if let Ok(updated) = db
+                    .execute(
+                        "UPDATE sync_tasks SET status = ?, lease_expires_at = NULL, last_error = ?, updated_at = ? \
+                         WHERE id = ? AND status = 'pausing'",
+                        vec![next_st.into(), reason.into(), now.into(), tid.into()],
+                    )
+                    .await
+                {
+                    if updated == 1 {
+                        let _ = close_open_realtime_runs(db, tid, "paused", reason).await;
+                    }
+                }
+            }
+        }
+        "reconcile" => {
+            if let Some(jid) = payload.get("reconcile_job_id").and_then(|v| v.as_i64()) {
+                let _ = db
+                    .execute(
+                        "UPDATE sync_reconcile_jobs SET status = 'failed', finished_at = ? \
+                         WHERE id = ? AND status = 'running'",
+                        vec![now.into(), jid.into()],
+                    )
+                    .await;
+            }
+        }
+        _ => {}
+    }
+}
+
 pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: u64) -> anyhow::Result<()> {
     let now = now_iso();
 
@@ -758,13 +835,57 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
         )
         .await?;
 
-        // Fail stale pending/dispatched commands on dead node
+        // Fail stale pending/dispatched commands on dead node and reconcile linked runs/jobs/tasks
+        let dead_cmds = db
+            .fetch_all(
+                "SELECT id, task_id, run_id, command_type, payload_json FROM agent_commands \
+                 WHERE node_id = ? AND status IN ('pending', 'dispatched', 'acked')",
+                vec![nid.into()],
+            )
+            .await
+            .unwrap_or_default();
         db.execute(
             "UPDATE agent_commands SET status = 'failed', message = '节点心跳超时失联，指令作废', updated_at = ? \
              WHERE node_id = ? AND status IN ('pending', 'dispatched', 'acked')",
             vec![now.clone().into(), nid.into()],
         )
         .await?;
+        for cmd in dead_cmds {
+            let ctype = cmd.get_str("command_type").unwrap_or_default();
+            let ctid = cmd.get_opt_i64("task_id").ok().flatten();
+            let crid = cmd.get_opt_i64("run_id").ok().flatten();
+            let cpayload = cmd.get_json("payload_json");
+            cleanup_failed_command_side_effects(
+                db,
+                &ctype,
+                ctid,
+                crid,
+                &cpayload,
+                "节点心跳超时失联，指令作废",
+                &now,
+            )
+            .await;
+        }
+
+        // Unblock any realtime tasks stuck in 'pausing' on the dead node
+        let stuck_pausing = db
+            .fetch_all(
+                "SELECT id FROM sync_tasks WHERE sync_mode = 'realtime' AND assigned_node_id = ? AND status = 'pausing'",
+                vec![nid.into()],
+            )
+            .await
+            .unwrap_or_default();
+        for pt in stuck_pausing {
+            if let Ok(ptid) = pt.get_i64("id") {
+                let _ = db
+                    .execute(
+                        "UPDATE sync_tasks SET status = 'paused', lease_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'pausing'",
+                        vec![now.clone().into(), ptid.into()],
+                    )
+                    .await;
+                let _ = close_open_realtime_runs(db, ptid, "paused", "执行节点失联，暂停完成").await;
+            }
+        }
 
         // Fail open offline runs pinned to the dead node so serial_on_success tasks never deadlock
         db.execute(
@@ -1051,12 +1172,29 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
         vec![now.clone().into(), stale_cmd_cutoff.clone().into()],
     )
     .await?;
+    let expired_cmds = db
+        .fetch_all(
+            "SELECT id, task_id, run_id, command_type, payload_json FROM agent_commands \
+             WHERE status = 'dispatched' AND dispatched_at IS NOT NULL AND dispatched_at < ? AND delivery_attempts >= 3",
+            vec![stale_cmd_cutoff.clone().into()],
+        )
+        .await
+        .unwrap_or_default();
+    let expired_msg = "指令派发超时且超过最大重试次数 (3)";
     db.execute(
-        "UPDATE agent_commands SET status = 'failed', message = '指令派发超时且超过最大重试次数 (3)', updated_at = ? \
+        "UPDATE agent_commands SET status = 'failed', message = ?, updated_at = ? \
          WHERE status = 'dispatched' AND dispatched_at IS NOT NULL AND dispatched_at < ? AND delivery_attempts >= 3",
-        vec![now.clone().into(), stale_cmd_cutoff.into()],
+        vec![expired_msg.into(), now.clone().into(), stale_cmd_cutoff.into()],
     )
     .await?;
+    for cmd in expired_cmds {
+        let ctype = cmd.get_str("command_type").unwrap_or_default();
+        let ctid = cmd.get_opt_i64("task_id").ok().flatten();
+        let crid = cmd.get_opt_i64("run_id").ok().flatten();
+        let cpayload = cmd.get_json("payload_json");
+        cleanup_failed_command_side_effects(db, &ctype, ctid, crid, &cpayload, expired_msg, &now)
+            .await;
+    }
 
     // 5. Execute due offline retries (skip stopped tasks and atomically claim old run as 'retried' first)
     let due_retries = db

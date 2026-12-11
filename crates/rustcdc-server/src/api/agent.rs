@@ -684,8 +684,10 @@ async fn agent_command_ack(
 
     let cmd_type = row.get_str("command_type")?;
     let cmd_payload = row.get_json("payload_json");
-    if let Some(tid) = row.get_opt_i64("task_id")? {
-        if cmd_type == "pause" && payload.status == "done" {
+    let cmd_task_id = row.get_opt_i64("task_id")?;
+    let cmd_run_id = row.get_opt_i64("run_id")?;
+    if cmd_type == "pause" && payload.status == "done" {
+        if let Some(tid) = cmd_task_id {
             let is_drain = cmd_payload.get("reason").and_then(|v| v.as_str()) == Some("node_drain");
             let next_st = if is_drain { "recovering" } else { "paused" };
             let updated = state
@@ -698,18 +700,19 @@ async fn agent_command_ack(
             if updated == 1 {
                 let _ = close_open_realtime_runs(&state.db, tid, "paused", "任务已暂停").await;
             }
-        } else if payload.status == "failed"
-            && matches!(cmd_type.as_str(), "start" | "resume" | "restart")
-        {
-            let msg = payload.message.unwrap_or_else(|| "启动指令执行失败".into());
-            let _ = state
-                .db
-                .execute(
-                    "UPDATE sync_tasks SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND status = 'starting'",
-                    vec![msg.clone().into(), now.into(), tid.into()],
-                )
-                .await;
         }
+    } else if payload.status == "failed" {
+        let msg = payload.message.unwrap_or_else(|| "指令执行失败".into());
+        crate::services::orchestrator::cleanup_failed_command_side_effects(
+            &state.db,
+            &cmd_type,
+            cmd_task_id,
+            cmd_run_id,
+            &cmd_payload,
+            &msg,
+            &now,
+        )
+        .await;
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -1123,7 +1126,8 @@ async fn agent_report_status(
                     .unwrap_or(5);
                 let cur_retries = run_row.get_i64("retry_count")?;
                 let cfg_snap = run_row.get_json("config_snapshot_json");
-                let non_idem = is_non_idempotent_append_offline(&cfg_snap) && report.rows_written > 0;
+                // Check accumulated next_rows_written (not raw report.rows_written which is 0 on crash)
+                let non_idem = is_non_idempotent_append_offline(&cfg_snap) && next_rows_written > 0;
                 if cur_retries < max_retries && !non_idem {
                     final_run_status = "retry_waiting".into();
                     next_retry_at = Some(iso_after_secs(retry_wait * 60));
@@ -1131,12 +1135,20 @@ async fn agent_report_status(
             }
         }
 
+        let run_update_sql = if sync_mode == "offline" {
+            "UPDATE sync_runs \
+             SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, restart_count = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = ?, next_retry_at = ?, finished_at = ?, updated_at = ? \
+             WHERE id = ? AND task_id = ? AND node_id = ? AND fencing_token = ? \
+               AND status NOT IN ('stopped', 'success', 'retried')"
+        } else {
+            "UPDATE sync_runs \
+             SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, restart_count = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = ?, next_retry_at = ?, finished_at = ?, updated_at = ? \
+             WHERE id = ? AND task_id = ? AND node_id = ? AND fencing_token = ?"
+        };
         let updated_run = state
             .db
             .execute(
-                "UPDATE sync_runs \
-                 SET status = ?, worker_pid = COALESCE(?, worker_pid), rows_read = ?, rows_written = ?, bytes_written = ?, dirty_rows = ?, business_lag_ms = ?, transport_lag_ms = ?, backpressure_pct = ?, rss_mb = ?, restart_count = ?, telemetry_json = COALESCE(?, telemetry_json), error_summary = ?, next_retry_at = ?, finished_at = ?, updated_at = ? \
-                 WHERE id = ? AND task_id = ? AND node_id = ? AND fencing_token = ?",
+                run_update_sql,
                 vec![
                     final_run_status.clone().into(),
                     report.worker_pid.map(|p| p as i64).into(),
@@ -1684,7 +1696,7 @@ async fn agent_report_reconcile(
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 vec![
                     report.task_id.into(),
-                    report.run_id.into(),
+                    report.run_id.filter(|&r| r > 0).into(),
                     report.trigger_type.into(),
                     report.mode.into(),
                     report.status.clone().into(),
@@ -1754,6 +1766,9 @@ async fn agent_report_logs(
         true,
     )
     .await?;
+    if batch.run_id <= 0 {
+        return Ok(Json(json!({ "ok": true, "skipped": batch.entries.len() })));
+    }
     for entry in batch.entries {
         let fields_str = if entry.fields.is_empty() {
             None

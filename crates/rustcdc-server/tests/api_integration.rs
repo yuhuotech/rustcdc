@@ -4237,3 +4237,287 @@ async fn retry_run_validates_status_and_marks_failed_run_retried() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "double-retrying a run must return 409");
 }
+
+#[tokio::test]
+async fn agent_crash_append_guard_terminal_run_guard_failed_cmd_cleanup_and_reconcile_zero_run_id() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+    let rg_id = state
+        .db
+        .fetch_optional("SELECT id FROM resource_groups LIMIT 1", vec![])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("id")
+        .unwrap();
+
+    // Register node via API to get valid node_key / node_secret
+    let (st, node_resp) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_tok),
+        Some(json!({ "resource_group_id": rg_id, "name": "node-cor1b", "max_slots": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_id = node_resp["id"].as_i64().unwrap();
+    let node_key = node_resp["node_key"].as_str().unwrap().to_string();
+    let node_secret = node_resp["node_secret"].as_str().unwrap().to_string();
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let ds_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'ds-cor1b', 'mysql', '127.0.0.1', 3306, 'app', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let append_cfg = json!({
+        "source": { "engine_type": "mysql", "data_source_id": ds_id },
+        "target": { "engine_type": "doris", "data_source_id": ds_id, "write_mode": "append", "truncate_before_write": false }
+    })
+    .to_string();
+    let sched_retry = json!({ "max_retries": 3, "retry_wait_minutes": 1 }).to_string();
+    let tid = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_tasks (project_id, task_uid, name, sync_mode, task_type, source_engine, target_engine, source_ds_id, target_ds_id, status, is_submitted, resource_group_id, assigned_node_id, fencing_token, config_json, published_config_json, schedule_json, published_schedule_json, created_at, updated_at) \
+             VALUES (?, 'uid-cor1b', 'cor1b-off', 'offline', 'single_table', 'mysql', 'doris', ?, ?, 'idle', 1, ?, ?, 5, ?, ?, ?, ?, ?, ?)",
+            vec![
+                pid.into(),
+                ds_id.into(),
+                ds_id.into(),
+                rg_id.into(),
+                node_id.into(),
+                append_cfg.clone().into(),
+                append_cfg.clone().into(),
+                sched_retry.clone().into(),
+                sched_retry.into(),
+                now.clone().into(),
+                now.clone().into(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // 1. Non-idempotent append offline crash after 1000 rows written (crash report carries rows_written=0)
+    let rid_crash = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, node_id, run_type, task_version, config_snapshot_json, fencing_token, status, rows_written, created_at, updated_at) \
+             VALUES (?, ?, 'scheduled', 1, ?, 5, 'running', 1000, ?, ?)",
+            vec![tid.into(), node_id.into(), append_cfg.clone().into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let crash_body = serde_json::to_vec(&json!({
+        "task_id": tid,
+        "run_id": rid_crash,
+        "fencing_token": 5,
+        "status": "worker_crash",
+        "rows_read": 0,
+        "rows_written": 0,
+        "bytes_written": 0,
+        "dirty_rows": 0,
+        "business_lag_ms": 0,
+        "transport_lag_ms": 0,
+        "backpressure_pct": 0.0,
+        "rss_mb": 0.0,
+        "error_summary": "Worker pid=999 exited with signal 9"
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/status",
+        &node_key,
+        &node_secret,
+        crash_body,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let crash_st = state
+        .db
+        .fetch_optional("SELECT status FROM sync_runs WHERE id = ?", vec![rid_crash.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(
+        crash_st, "failed",
+        "non-idempotent append crash with prior rows_written=1000 must NOT enter retry_waiting"
+    );
+
+    // 2. Stopped offline run must NOT be overwritten back to 'running' by stale status report
+    let rid_stopped = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, node_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) \
+             VALUES (?, ?, 'manual', 1, ?, 5, 'stopped', ?, ?)",
+            vec![tid.into(), node_id.into(), append_cfg.clone().into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let stale_body = serde_json::to_vec(&json!({
+        "task_id": tid,
+        "run_id": rid_stopped,
+        "fencing_token": 5,
+        "status": "running",
+        "rows_read": 10,
+        "rows_written": 10,
+        "bytes_written": 100,
+        "dirty_rows": 0,
+        "business_lag_ms": 0,
+        "transport_lag_ms": 0,
+        "backpressure_pct": 0.0,
+        "rss_mb": 10.0
+    }))
+    .unwrap();
+    let _ = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/status",
+        &node_key,
+        &node_secret,
+        stale_body,
+        false,
+    )
+    .await;
+    let st_after = state
+        .db
+        .fetch_optional("SELECT status FROM sync_runs WHERE id = ?", vec![rid_stopped.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(st_after, "stopped", "stopped offline run must not revert to running");
+
+    // 3. Failed run_offline & reconcile command ACKs must transition linked run / reconcile job to 'failed'
+    let rid_cmd = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, node_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) \
+             VALUES (?, ?, 'manual', 1, ?, 5, 'starting', ?, ?)",
+            vec![tid.into(), node_id.into(), append_cfg.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let off_cmd_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO agent_commands (node_id, task_id, run_id, command_type, payload_json, status, created_at, updated_at) \
+             VALUES (?, ?, ?, 'run_offline', '{}', 'dispatched', ?, ?)",
+            vec![node_id.into(), tid.into(), rid_cmd.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let ack_body = serde_json::to_vec(&json!({ "status": "failed", "message": "spawn failed" })).unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        &format!("/api/v1/agent/commands/{}/ack", off_cmd_id),
+        &node_key,
+        &node_secret,
+        ack_body.clone(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rid_cmd_st = state
+        .db
+        .fetch_optional("SELECT status FROM sync_runs WHERE id = ?", vec![rid_cmd.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(rid_cmd_st, "failed", "failed run_offline ack must fail linked starting run");
+
+    let rec_job_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_reconcile_jobs (task_id, trigger_type, mode, status, started_at) \
+             VALUES (?, 'manual', 'row_count', 'running', ?)",
+            vec![tid.into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let rec_cmd_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO agent_commands (node_id, task_id, command_type, payload_json, status, created_at, updated_at) \
+             VALUES (?, ?, 'reconcile', ?, 'dispatched', ?, ?)",
+            vec![
+                node_id.into(),
+                tid.into(),
+                json!({ "reconcile_job_id": rec_job_id }).to_string().into(),
+                now.clone().into(),
+                now.clone().into(),
+            ],
+        )
+        .await
+        .unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        &format!("/api/v1/agent/commands/{}/ack", rec_cmd_id),
+        &node_key,
+        &node_secret,
+        ack_body,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rec_st = state
+        .db
+        .fetch_optional("SELECT status FROM sync_reconcile_jobs WHERE id = ?", vec![rec_job_id.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(rec_st, "failed", "failed reconcile ack must fail linked reconcile job");
+
+    // 4. agent_report_reconcile with run_id=Some(0) must map to NULL rather than hitting FK error
+    let rec_report = serde_json::to_vec(&json!({
+        "task_id": tid,
+        "run_id": 0,
+        "trigger_type": "manual",
+        "mode": "row_count",
+        "status": "matched",
+        "total_tables": 1,
+        "matched_tables": 1,
+        "diff_tables": 0,
+        "details": []
+    }))
+    .unwrap();
+    let (st, body) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/reconcile-report",
+        &node_key,
+        &node_secret,
+        rec_report,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reconcile report with run_id=0 must succeed: {:?}", body);
+}

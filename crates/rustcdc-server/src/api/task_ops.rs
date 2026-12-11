@@ -371,12 +371,11 @@ async fn pause_task(
         }
 
         close_open_realtime_runs(&state.db, id, "paused", "用户暂停任务").await?;
-        let new_tok = tok + 1;
         state
             .db
             .execute(
-                "UPDATE sync_tasks SET status = 'paused', fencing_token = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
-                vec![new_tok.into(), now.into(), id.into()],
+                "UPDATE sync_tasks SET status = 'paused', fencing_token = fencing_token + 1, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+                vec![now.into(), id.into()],
             )
             .await?;
         record_audit(
@@ -462,7 +461,6 @@ async fn stop_task(
     require_resource_perm(&state.db, &user, pid, "task", id, "operate", "task:operate").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let old_tok = task.get_i64("fencing_token")?;
-    let new_tok = old_tok + 1;
     let node_id = task.get_opt_i64("assigned_node_id")?;
     let now = now_iso();
 
@@ -496,8 +494,8 @@ async fn stop_task(
     state
         .db
         .execute(
-            "UPDATE sync_tasks SET status = 'stopped', fencing_token = ?, lease_expires_at = NULL, next_run_at = NULL, updated_at = ? WHERE id = ?",
-            vec![new_tok.into(), now.into(), id.into()],
+            "UPDATE sync_tasks SET status = 'stopped', fencing_token = fencing_token + 1, lease_expires_at = NULL, next_run_at = NULL, updated_at = ? WHERE id = ?",
+            vec![now.into(), id.into()],
         )
         .await?;
 
@@ -822,7 +820,8 @@ async fn reset_checkpoint(
             )
         };
 
-    let new_tok = task.get_i64("fencing_token")? + 1;
+    let old_tok = task.get_i64("fencing_token")?;
+    let new_tok = old_tok + 1;
     let now = now_iso();
     let cp_json = json!({
         "task_id": id,
@@ -841,13 +840,18 @@ async fn reset_checkpoint(
         "updated_at": now,
     });
 
-    state
+    let bumped = state
         .db
         .execute(
-            "UPDATE sync_tasks SET fencing_token = ?, updated_at = ? WHERE id = ?",
-            vec![new_tok.into(), now.clone().into(), id.into()],
+            "UPDATE sync_tasks SET fencing_token = fencing_token + 1, updated_at = ? \
+             WHERE id = ? AND fencing_token = ? \
+               AND status NOT IN ('starting', 'running', 'running_snapshot', 'running_incremental', 'pausing', 'recovering')",
+            vec![now.clone().into(), id.into(), old_tok.into()],
         )
         .await?;
+    if bumped != 1 {
+        return Err(ApiError::conflict("任务状态或位点已变更，请确认任务已停止/暂停后重试"));
+    }
 
     let exists = state
         .db
