@@ -1,6 +1,8 @@
 use crate::crypto::CryptoService;
 use crate::db::{iso_after_secs, iso_before_secs, now_iso, DbRow, MetaDb};
-use crate::domain::cron_sched::{compute_next_run_at, shanghai_today_biz_date};
+use crate::domain::cron_sched::{
+    compute_next_run_at, shanghai_biz_date_for, shanghai_today_biz_date,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::services::alerting::{emit_alert, AlertEmitInput};
 use crate::services::catalog::load_data_source_spec;
@@ -976,7 +978,7 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
             if self_dep == "serial_on_success" {
                 let last_run = db
                     .fetch_optional(
-                        "SELECT status FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                        "SELECT status FROM sync_runs WHERE task_id = ? AND status != 'retried' ORDER BY id DESC LIMIT 1",
                         vec![tid.into()],
                     )
                     .await?;
@@ -989,7 +991,7 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
         }
 
         let scheduled_for = t.get_opt_str("next_run_at")?;
-        let biz_date = shanghai_today_biz_date();
+        let biz_date = shanghai_biz_date_for(scheduled_for.as_deref());
         match compute_next_run_at(&sched, Utc::now()) {
             Ok(next_opt) => {
                 match trigger_offline_run(
@@ -1056,11 +1058,13 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
     )
     .await?;
 
-    // 5. Execute due offline retries
+    // 5. Execute due offline retries (skip stopped tasks and atomically claim old run as 'retried' first)
     let due_retries = db
         .fetch_all(
-            "SELECT id, task_id, biz_date, scheduled_for, retry_count, config_snapshot_json FROM sync_runs \
-             WHERE status = 'retry_waiting' AND next_retry_at IS NOT NULL AND next_retry_at <= ?",
+            "SELECT r.id, r.task_id, r.biz_date, r.scheduled_for, r.retry_count, r.config_snapshot_json, r.next_retry_at \
+             FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id \
+             WHERE r.status = 'retry_waiting' AND r.next_retry_at IS NOT NULL AND r.next_retry_at <= ? \
+               AND t.status != 'stopped'",
             vec![now.clone().into()],
         )
         .await?;
@@ -1071,17 +1075,28 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
             .get_opt_str("biz_date")?
             .unwrap_or_else(shanghai_today_biz_date);
         let sched_for = r.get_opt_str("scheduled_for")?;
+        let old_next_retry_at = r.get_opt_str("next_retry_at")?;
         let retry_n = r.get_i64("retry_count")? + 1;
         let snap = r.get_opt_str("config_snapshot_json")?;
-        if trigger_offline_run(db, tid, "auto_retry", &biz, sched_for, retry_n, snap, None)
-            .await
-            .is_ok()
-        {
-            db.execute(
-                "UPDATE sync_runs SET status = 'retried', updated_at = ? WHERE id = ?",
+        let claimed = db
+            .execute(
+                "UPDATE sync_runs SET status = 'retried', next_retry_at = NULL, updated_at = ? \
+                 WHERE id = ? AND status = 'retry_waiting'",
                 vec![now.clone().into(), old_run_id.into()],
             )
             .await?;
+        if claimed != 1 {
+            continue;
+        }
+        if let Err(e) = trigger_offline_run(db, tid, "auto_retry", &biz, sched_for, retry_n, snap, None).await {
+            tracing::warn!("Auto-retry for run #{} (task #{}) deferred: {}", old_run_id, tid, e);
+            let _ = db
+                .execute(
+                    "UPDATE sync_runs SET status = 'retry_waiting', next_retry_at = ?, updated_at = ? \
+                     WHERE id = ? AND status = 'retried'",
+                    vec![old_next_retry_at.into(), now_iso().into(), old_run_id.into()],
+                )
+                .await;
         }
     }
 
@@ -1271,16 +1286,32 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
                 )
                 .await?;
             if active_cnt > 0 {
+                serial_dispatched_tasks.insert(tid);
                 continue;
             }
             if self_dep == "serial_on_success" {
                 let prev = db
                     .fetch_optional(
-                        "SELECT status FROM sync_runs WHERE task_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
+                        "SELECT status FROM sync_runs WHERE task_id = ? AND id < ? AND status != 'retried' ORDER BY id DESC LIMIT 1",
                         vec![tid.into(), run_id.into()],
                     )
                     .await?;
-                if prev.as_ref().and_then(|p| p.get_str("status").ok()).as_deref() == Some("failed") {
+                if matches!(
+                    prev.as_ref().and_then(|p| p.get_str("status").ok()).as_deref(),
+                    Some("failed" | "pending" | "starting" | "running" | "retry_waiting")
+                ) {
+                    serial_dispatched_tasks.insert(tid);
+                    continue;
+                }
+            } else {
+                let earlier_unfinished = db
+                    .fetch_count(
+                        "SELECT COUNT(*) AS cnt FROM sync_runs WHERE task_id = ? AND id < ? AND status IN ('pending', 'starting', 'running', 'retry_waiting')",
+                        vec![tid.into(), run_id.into()],
+                    )
+                    .await?;
+                if earlier_unfinished > 0 {
+                    serial_dispatched_tasks.insert(tid);
                     continue;
                 }
             }
@@ -1295,6 +1326,9 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
             .max_by_key(|(_, (_, _, spare))| *spare)
             .map(|(i, _)| i);
         let Some(idx) = chosen_idx else {
+            if self_dep != "parallel" {
+                serial_dispatched_tasks.insert(tid);
+            }
             continue;
         };
         let node_id = node_slots[idx].0;
@@ -1306,6 +1340,9 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
             )
             .await?
         else {
+            if self_dep != "parallel" {
+                serial_dispatched_tasks.insert(tid);
+            }
             continue;
         };
         let prev_tok = trow.get_i64("fencing_token")?;
@@ -1317,6 +1354,9 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
             )
             .await?;
         if bumped != 1 {
+            if self_dep != "parallel" {
+                serial_dispatched_tasks.insert(tid);
+            }
             continue;
         }
 
@@ -1327,6 +1367,9 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
             )
             .await?;
         if claimed_run != 1 {
+            if self_dep != "parallel" {
+                serial_dispatched_tasks.insert(tid);
+            }
             continue;
         }
         node_slots[idx].2 -= 1;
@@ -1348,4 +1391,188 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
         .await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::CryptoService;
+    use crate::domain::rbac::seed_defaults;
+
+    #[tokio::test]
+    async fn offline_scheduler_enforces_fifo_no_stopped_retry_and_scheduled_biz_date() {
+        let db = MetaDb::connect("sqlite::memory:").await.unwrap();
+        db.run_migrations().await.unwrap();
+        let crypto = CryptoService::from_master_key("orch-test-key");
+        seed_defaults(&db, &crypto, None, None).await.unwrap();
+        let now = now_iso();
+
+        let proj_id = db
+            .fetch_optional("SELECT id FROM projects LIMIT 1", vec![])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("id")
+            .unwrap();
+        let rg_id = db
+            .fetch_optional("SELECT id FROM resource_groups LIMIT 1", vec![])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("id")
+            .unwrap();
+        let ds_id = db
+            .insert_returning_id(
+                "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+                 VALUES (?, 'ds1', 'mysql', '127.0.0.1', 3306, 'app', 'u', 'p', '{}', ?, ?)",
+                vec![proj_id.into(), now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
+        let node_id = db
+            .insert_returning_id(
+                "INSERT INTO agent_nodes (resource_group_id, name, node_key, node_secret_encrypted, status, max_slots, used_slots, last_heartbeat_at, created_at, updated_at) \
+                 VALUES (?, 'n1', 'nk1', 'sec', 'online', 8, 0, ?, ?, ?)",
+                vec![rg_id.into(), now.clone().into(), now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
+
+        let sched_json = json!({
+            "schedule_type": "periodic",
+            "cycle": "day",
+            "execution_time": "23:59",
+            "self_dependency": "serial_on_success"
+        })
+        .to_string();
+
+        // 1. FIFO violation check: run #1 failed, run #2 pending, run #3 pending -> neither #2 nor #3 may dispatch
+        let tid_fifo = db
+            .insert_returning_id(
+                "INSERT INTO sync_tasks (project_id, task_uid, name, sync_mode, task_type, source_engine, target_engine, source_ds_id, target_ds_id, status, is_submitted, resource_group_id, config_json, published_config_json, schedule_json, published_schedule_json, created_at, updated_at) \
+                 VALUES (?, 'uid-fifo', 'fifo-task', 'offline', 'single_table', 'mysql', 'mysql', ?, ?, 'idle', 1, ?, '{}', '{}', ?, ?, ?, ?)",
+                vec![
+                    proj_id.into(),
+                    ds_id.into(),
+                    ds_id.into(),
+                    rg_id.into(),
+                    sched_json.clone().into(),
+                    sched_json.clone().into(),
+                    now.clone().into(),
+                    now.clone().into(),
+                ],
+            )
+            .await
+            .unwrap();
+        let _r1 = db
+            .insert_returning_id(
+                "INSERT INTO sync_runs (task_id, node_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) \
+                 VALUES (?, ?, 'scheduled', 1, '{}', 1, 'failed', ?, ?)",
+                vec![tid_fifo.into(), node_id.into(), now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
+        let r2 = db
+            .insert_returning_id(
+                "INSERT INTO sync_runs (task_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) \
+                 VALUES (?, 'backfill', 1, '{}', 0, 'pending', ?, ?)",
+                vec![tid_fifo.into(), now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
+        let r3 = db
+            .insert_returning_id(
+                "INSERT INTO sync_runs (task_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) \
+                 VALUES (?, 'backfill', 1, '{}', 0, 'pending', ?, ?)",
+                vec![tid_fifo.into(), now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
+
+        dispatch_pending_offline_runs(&db, &now).await.unwrap();
+        let s2 = db
+            .fetch_optional("SELECT status FROM sync_runs WHERE id = ?", vec![r2.into()])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status")
+            .unwrap();
+        let s3 = db
+            .fetch_optional("SELECT status FROM sync_runs WHERE id = ?", vec![r3.into()])
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status")
+            .unwrap();
+        assert_eq!(s2, "pending", "run #2 must stay blocked by failed run #1");
+        assert_eq!(s3, "pending", "run #3 must NOT jump ahead of blocked run #2");
+
+        // 2. Stopped offline task must NOT execute due auto-retry
+        let tid_stopped = db
+            .insert_returning_id(
+                "INSERT INTO sync_tasks (project_id, task_uid, name, sync_mode, task_type, source_engine, target_engine, source_ds_id, target_ds_id, status, is_submitted, resource_group_id, config_json, published_config_json, schedule_json, published_schedule_json, created_at, updated_at) \
+                 VALUES (?, 'uid-stopped', 'stopped-task', 'offline', 'single_table', 'mysql', 'mysql', ?, ?, 'stopped', 1, ?, '{}', '{}', ?, ?, ?, ?)",
+                vec![
+                    proj_id.into(),
+                    ds_id.into(),
+                    ds_id.into(),
+                    rg_id.into(),
+                    sched_json.clone().into(),
+                    sched_json.clone().into(),
+                    now.clone().into(),
+                    now.clone().into(),
+                ],
+            )
+            .await
+            .unwrap();
+        let past = iso_before_secs(60);
+        db.execute(
+            "INSERT INTO sync_runs (task_id, run_type, task_version, config_snapshot_json, fencing_token, status, next_retry_at, created_at, updated_at) \
+             VALUES (?, 'scheduled', 1, '{}', 1, 'retry_waiting', ?, ?, ?)",
+            vec![tid_stopped.into(), past.clone().into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+
+        // 3. Scheduled offline task derives biz_date from scheduled_for (Asia/Shanghai), not Utc::now()
+        let tid_biz = db
+            .insert_returning_id(
+                "INSERT INTO sync_tasks (project_id, task_uid, name, sync_mode, task_type, source_engine, target_engine, source_ds_id, target_ds_id, status, is_submitted, resource_group_id, config_json, published_config_json, schedule_json, published_schedule_json, next_run_at, created_at, updated_at) \
+                 VALUES (?, 'uid-biz', 'biz-date-task', 'offline', 'single_table', 'mysql', 'mysql', ?, ?, 'idle', 1, ?, '{}', '{}', ?, ?, '2025-05-01T15:59:55.000Z', ?, ?)",
+                vec![
+                    proj_id.into(),
+                    ds_id.into(),
+                    ds_id.into(),
+                    rg_id.into(),
+                    sched_json.clone().into(),
+                    sched_json.into(),
+                    now.clone().into(),
+                    now.clone().into(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        orchestrator_tick(&db, &crypto, 1).await.unwrap();
+
+        let stopped_runs = db
+            .fetch_count("SELECT COUNT(*) AS cnt FROM sync_runs WHERE task_id = ?", vec![tid_stopped.into()])
+            .await
+            .unwrap();
+        assert_eq!(stopped_runs, 1, "stopped task must not spawn auto-retry runs");
+
+        let biz_row = db
+            .fetch_optional(
+                "SELECT biz_date FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                vec![tid_biz.into()],
+            )
+            .await
+            .unwrap()
+            .expect("scheduled run must be created");
+        assert_eq!(
+            biz_row.get_str("biz_date").unwrap(),
+            "2025-05-01",
+            "scheduled biz_date must derive from scheduled_for in Asia/Shanghai"
+        );
+    }
 }

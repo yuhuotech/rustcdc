@@ -4121,3 +4121,119 @@ async fn alert_channel_list_masks_config_url_and_preserves_on_update() {
         item["config"]
     );
 }
+
+#[tokio::test]
+async fn retry_run_validates_status_and_marks_failed_run_retried() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    // Seed offline task + failed run + success run directly
+    let now = chrono::Utc::now().to_rfc3339();
+    let rg_id = state
+        .db
+        .fetch_optional("SELECT id FROM resource_groups LIMIT 1", vec![])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("id")
+        .unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO agent_nodes (resource_group_id, name, node_key, node_secret_encrypted, status, max_slots, used_slots, last_heartbeat_at, created_at, updated_at) \
+             VALUES (?, 'n1', 'nk-retry', 'sec', 'online', 4, 0, ?, ?, ?)",
+            vec![rg_id.into(), now.clone().into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let ds_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'ds-retry', 'mysql', '127.0.0.1', 3306, 'app', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let tid = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_tasks (project_id, task_uid, name, sync_mode, task_type, source_engine, target_engine, source_ds_id, target_ds_id, status, is_submitted, resource_group_id, config_json, published_config_json, schedule_json, published_schedule_json, created_at, updated_at) \
+             VALUES (?, 'uid-retry-task', 'retry-task', 'offline', 'single_table', 'mysql', 'mysql', ?, ?, 'idle', 1, ?, '{}', '{}', '{\"self_dependency\":\"serial_on_success\"}', '{\"self_dependency\":\"serial_on_success\"}', ?, ?)",
+            vec![pid.into(), ds_id.into(), ds_id.into(), rg_id.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let failed_rid = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) \
+             VALUES (?, 'scheduled', 1, '{}', 1, 'failed', ?, ?)",
+            vec![tid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let success_rid = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) \
+             VALUES (?, 'scheduled', 1, '{}', 1, 'success', ?, ?)",
+            vec![tid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+
+    // Retrying a succeeded run must be rejected with 409 Conflict
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/runs/{}/retry", pid, success_rid),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "retrying succeeded run must return 409");
+
+    // Retrying a failed run marks old run 'retried' so serial_on_success is unblocked
+    let (st, retried) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/runs/{}/retry", pid, failed_rid),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "retry failed run error: {:?}", retried);
+    let old_st = state
+        .db
+        .fetch_optional("SELECT status FROM sync_runs WHERE id = ?", vec![failed_rid.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(old_st, "retried", "retried failed run must transition to 'retried'");
+
+    // Retrying the same already-retried run again must be rejected with 409
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/runs/{}/retry", pid, failed_rid),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "double-retrying a run must return 409");
+}

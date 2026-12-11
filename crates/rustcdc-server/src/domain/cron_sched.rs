@@ -12,6 +12,13 @@ pub fn shanghai_today_biz_date() -> String {
         .to_string()
 }
 
+pub fn shanghai_biz_date_for(rfc3339: Option<&str>) -> String {
+    rfc3339
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Shanghai).format("%Y-%m-%d").to_string())
+        .unwrap_or_else(shanghai_today_biz_date)
+}
+
 fn shanghai_start_of_day(d: NaiveDate) -> DateTime<chrono_tz::Tz> {
     let midnight = d.and_hms_opt(0, 0, 0).expect("valid midnight");
     Shanghai
@@ -74,11 +81,28 @@ fn translate_unix_dow_to_quartz(dow: &str) -> Result<String> {
                     return Err(anyhow!("无效的星期范围 '{}'", item));
                 }
                 if (a == 0 && b == 7) || (a == 1 && b == 7) || (a == 0 && b == 6) {
-                    let mapped = match step_opt {
-                        Some(s) => format!("1-7/{}", s),
-                        None => "1-7".to_string(),
-                    };
-                    out_parts.push(mapped);
+                    if let Some(s) = step_opt {
+                        let step: usize = s
+                            .parse::<usize>()
+                            .map_err(|_| anyhow!("无效的步长 '{}'", s))
+                            .and_then(|v| {
+                                if v == 0 {
+                                    Err(anyhow!("步长不能为 0"))
+                                } else {
+                                    Ok(v)
+                                }
+                            })?;
+                        let mut seen = Vec::new();
+                        for d in (a..=b).step_by(step) {
+                            let q = map_unix_dow_num(d)?;
+                            if !seen.contains(&q) {
+                                seen.push(q);
+                                out_parts.push(q.to_string());
+                            }
+                        }
+                    } else {
+                        out_parts.push("1-7".to_string());
+                    }
                 } else if a <= b && b <= 6 {
                     let qa = map_unix_dow_num(a)?;
                     let qb = map_unix_dow_num(b)?;
@@ -332,5 +356,16 @@ mod tests {
         assert_eq!(dst_runs.len(), 2);
         assert_eq!(dst_runs[0].0, "1986-05-04");
         assert_eq!(dst_runs[1].0, "1986-05-05");
+
+        // Stepped full-week Unix DOW `1-7/2` means Mon(1),Wed(3),Fri(5),Sun(7) -> Quartz 2,4,6,1
+        assert_eq!(
+            normalize_cron_expr("0 2 * * 1-7/2").unwrap(),
+            "0 0 2 ? * 2,4,6,1 *"
+        );
+        // `0-6/2` means Sun(0),Tue(2),Thu(4),Sat(6) -> Quartz 1,3,5,7
+        assert_eq!(
+            normalize_cron_expr("0 2 * * 0-6/2").unwrap(),
+            "0 0 2 ? * 1,3,5,7 *"
+        );
     }
 }

@@ -643,7 +643,7 @@ async fn retry_run(
     let row = match state
         .db
         .fetch_optional(
-            "SELECT r.* FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
+            "SELECT r.*, t.sync_mode, t.status AS task_status FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id WHERE r.id = ? AND t.project_id = ?",
             vec![run_id.into(), pid.into()],
         )
         .await?
@@ -659,14 +659,38 @@ async fn retry_run(
             return Err(ApiError::not_found("运行实例不存在"));
         }
     };
+    if row.get_str("sync_mode")? != "offline" {
+        return Err(ApiError::conflict("仅离线同步实例支持重试，实时任务请使用启动/恢复操作"));
+    }
+    if row.get_str("task_status")? == "stopped" {
+        return Err(ApiError::conflict("所属离线任务已停止，请先重新提交后再重试"));
+    }
     let tid = row.get_i64("task_id")?;
     let old_status = row.get_str("status")?;
+    if !matches!(old_status.as_str(), "failed" | "stopped" | "retry_waiting") {
+        return Err(ApiError::conflict(format!(
+            "当前运行实例状态 '{}' 不允许重试（仅 failed / stopped / retry_waiting 可重试）",
+            old_status
+        )));
+    }
+    let old_next_retry_at = row.get_opt_str("next_retry_at")?;
+    let claimed = state
+        .db
+        .execute(
+            "UPDATE sync_runs SET status = 'retried', next_retry_at = NULL, updated_at = ? \
+             WHERE id = ? AND status = ?",
+            vec![now_iso().into(), run_id.into(), old_status.clone().into()],
+        )
+        .await?;
+    if claimed != 1 {
+        return Err(ApiError::conflict("运行实例状态已变更或已被其他请求重试"));
+    }
     let biz = row
         .get_opt_str("biz_date")?
         .unwrap_or_else(shanghai_today_biz_date);
     let sched_for = row.get_opt_str("scheduled_for")?;
     let snap = row.get_opt_str("config_snapshot_json")?;
-    let (new_rid, cmd_id) = trigger_offline_run(
+    let (new_rid, cmd_id) = match trigger_offline_run(
         &state.db,
         tid,
         "manual_retry",
@@ -676,17 +700,26 @@ async fn retry_run(
         snap,
         Some(user.id),
     )
-    .await?;
-    if old_status == "retry_waiting" {
-        let _ = state
-            .db
-            .execute(
-                "UPDATE sync_runs SET status = 'retried', next_retry_at = NULL, updated_at = ? \
-                 WHERE id = ? AND status = 'retry_waiting'",
-                vec![now_iso().into(), run_id.into()],
-            )
-            .await;
-    }
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = state
+                .db
+                .execute(
+                    "UPDATE sync_runs SET status = ?, next_retry_at = ?, updated_at = ? \
+                     WHERE id = ? AND status = 'retried'",
+                    vec![
+                        old_status.into(),
+                        old_next_retry_at.into(),
+                        now_iso().into(),
+                        run_id.into(),
+                    ],
+                )
+                .await;
+            return Err(e);
+        }
+    };
     Ok(Json(json!({ "ok": true, "run_id": new_rid, "command_id": cmd_id })))
 }
 
