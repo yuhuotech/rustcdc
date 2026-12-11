@@ -62,40 +62,62 @@ pub async fn resolve_rule_threshold(
     code: &str,
     default_val: f64,
 ) -> (bool, f64, i64) {
-    let row_opt = match project_id {
+    let all_rules = match project_id {
         Some(pid) => db
-            .fetch_optional(
-                "SELECT metrics_config_json, cooldown_secs FROM alert_rules \
-                 WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL) \
-                 ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END ASC, id ASC LIMIT 1",
+            .fetch_all(
+                "SELECT id, enabled, metrics_config_json, cooldown_secs FROM alert_rules \
+                 WHERE (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL) \
+                 ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END ASC, id ASC",
                 vec![scope.into(), pid.into()],
             )
             .await
-            .ok()
-            .flatten(),
+            .unwrap_or_default(),
         None => db
-            .fetch_optional(
-                "SELECT metrics_config_json, cooldown_secs FROM alert_rules \
-                 WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND project_id IS NULL \
-                 ORDER BY id ASC LIMIT 1",
+            .fetch_all(
+                "SELECT id, enabled, metrics_config_json, cooldown_secs FROM alert_rules \
+                 WHERE (scope = ? OR scope = 'all') AND project_id IS NULL \
+                 ORDER BY id ASC",
                 vec![scope.into()],
             )
             .await
-            .ok()
-            .flatten(),
+            .unwrap_or_default(),
     };
-    let Some(row) = row_opt else {
+    if all_rules.is_empty() {
         return (true, default_val, 300);
-    };
-    let cooldown = row.get_i64("cooldown_secs").unwrap_or(300);
-    if let Ok(items) = serde_json::from_str::<Vec<MetricThresholdItem>>(
-        &row.get_str("metrics_config_json").unwrap_or_default(),
-    ) {
-        if let Some(m) = items.into_iter().find(|i| i.code == code) {
-            return (m.enabled, m.threshold, cooldown);
+    }
+    let enabled_rules: Vec<_> = all_rules
+        .into_iter()
+        .filter(|r| r.get_bool("enabled").unwrap_or(false))
+        .collect();
+    if enabled_rules.is_empty() {
+        return (false, default_val, 300);
+    }
+    let mut fallback: Option<(f64, i64)> = None;
+    let mut explicitly_disabled: Option<(f64, i64)> = None;
+    for row in enabled_rules {
+        let cooldown = row.get_i64("cooldown_secs").unwrap_or(300);
+        if let Ok(items) = serde_json::from_str::<Vec<MetricThresholdItem>>(
+            &row.get_str("metrics_config_json").unwrap_or_default(),
+        ) {
+            if let Some(m) = items.into_iter().find(|i| i.code == code) {
+                if m.enabled {
+                    return (true, m.threshold, cooldown);
+                }
+                if explicitly_disabled.is_none() {
+                    explicitly_disabled = Some((m.threshold, cooldown));
+                }
+                continue;
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some((default_val, cooldown));
         }
     }
-    (true, default_val, cooldown)
+    if let Some((val, cd)) = fallback {
+        return (true, val, cd);
+    }
+    let (val, cd) = explicitly_disabled.unwrap_or((default_val, 300));
+    (false, val, cd)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +213,70 @@ pub fn alert_group_key(event_type: &str, scope: &str, target_id: i64) -> String 
             format!("{}:{}:backpressure", scope, target_id)
         }
         "reconcile_diff" => format!("{}:{}:reconcile", scope, target_id),
+        "write_error" => format!("{}:{}:write_error", scope, target_id),
+        "dirty_threshold_exceeded" => format!("{}:{}:dirty", scope, target_id),
+        "schedule_no_resource" => format!("{}:{}:schedule", scope, target_id),
+        "worker_memory_high" => format!("{}:{}:memory", scope, target_id),
         _ => format!("{}:{}:task", scope, target_id),
+    }
+}
+
+/// Evaluates whether an alert event is enabled by matching rules and returns the primary matching rule ID.
+async fn evaluate_alert_rules_enabled(
+    db: &MetaDb,
+    project_id: Option<i64>,
+    scope: &str,
+    event_type: &str,
+) -> Result<(bool, Option<i64>)> {
+    let rules = match project_id {
+        Some(pid) => {
+            db.fetch_all(
+                "SELECT id, enabled, metrics_config_json FROM alert_rules \
+                 WHERE (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL) \
+                 ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END ASC, id ASC",
+                vec![scope.into(), pid.into()],
+            )
+            .await?
+        }
+        None => {
+            db.fetch_all(
+                "SELECT id, enabled, metrics_config_json FROM alert_rules \
+                 WHERE (scope = ? OR scope = 'all') AND project_id IS NULL \
+                 ORDER BY id ASC",
+                vec![scope.into()],
+            )
+            .await?
+        }
+    };
+    if rules.is_empty() {
+        return Ok((true, None));
+    }
+    let enabled_rules: Vec<_> = rules
+        .into_iter()
+        .filter(|r| r.get_bool("enabled").unwrap_or(false))
+        .collect();
+    if enabled_rules.is_empty() {
+        return Ok((false, None));
+    }
+    let mut fallback_rule_id: Option<i64> = None;
+    for r in enabled_rules {
+        let rid = r.get_i64("id").ok();
+        let metrics_raw = r.get_str("metrics_config_json").unwrap_or_default();
+        if let Ok(items) = serde_json::from_str::<Vec<MetricThresholdItem>>(&metrics_raw) {
+            if let Some(item) = items.into_iter().find(|i| i.code == event_type) {
+                if item.enabled {
+                    return Ok((true, rid));
+                }
+                continue;
+            }
+        }
+        if fallback_rule_id.is_none() {
+            fallback_rule_id = rid;
+        }
+    }
+    match fallback_rule_id {
+        Some(rid) => Ok((true, Some(rid))),
+        None => Ok((false, None)),
     }
 }
 
@@ -215,6 +300,12 @@ pub async fn emit_alert(
     crypto: &CryptoService,
     input: AlertEmitInput,
 ) -> Result<Option<i64>> {
+    let (allowed, rule_id) =
+        evaluate_alert_rules_enabled(db, input.project_id, &input.scope, &input.event_type).await?;
+    if !allowed {
+        return Ok(None);
+    }
+
     let target_id = input.task_id.or(input.node_id).unwrap_or(0);
     let group_key = alert_group_key(&input.event_type, &input.scope, target_id);
     let now = now_iso();
@@ -262,25 +353,6 @@ pub async fn emit_alert(
         dispatch_notifications(db, crypto, input.project_id, &input.scope, &input.severity, &input.title, &input.message, false).await;
         return Ok(Some(inc_id));
     }
-
-    // Match rule for linkage
-    let rule_row = match input.project_id {
-        Some(pid) => {
-            db.fetch_optional(
-                "SELECT id FROM alert_rules WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL) ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END ASC, id ASC LIMIT 1",
-                vec![input.scope.clone().into(), pid.into()],
-            )
-            .await?
-        }
-        None => {
-            db.fetch_optional(
-                "SELECT id FROM alert_rules WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND project_id IS NULL ORDER BY id ASC LIMIT 1",
-                vec![input.scope.clone().into()],
-            )
-            .await?
-        }
-    };
-    let rule_id = rule_row.and_then(|r| r.get_i64("id").ok());
 
     let inc_id = db
         .insert_returning_id(
@@ -585,4 +657,139 @@ pub async fn send_channel_notification(
         return Err(anyhow!("Webhook 返回 HTTP {}: {}", code, summary));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn alert_group_keys_isolate_domains_and_emit_alert_honors_rule_enabled() {
+        // 1. Domain isolation: write_error, dirty_threshold_exceeded, schedule_no_resource must not collide with task_failed
+        let gk_task = alert_group_key("task_failed", "realtime", 42);
+        let gk_write = alert_group_key("write_error", "realtime", 42);
+        let gk_dirty = alert_group_key("dirty_threshold_exceeded", "offline", 42);
+        let gk_sched = alert_group_key("schedule_no_resource", "realtime", 42);
+        assert_ne!(gk_write, gk_task);
+        assert_ne!(gk_dirty, alert_group_key("task_failed", "offline", 42));
+        assert_ne!(gk_sched, gk_task);
+
+        let db = MetaDb::connect("sqlite::memory:").await.unwrap();
+        db.run_migrations().await.unwrap();
+        let crypto = CryptoService::from_master_key("alert-test-key");
+        let now = now_iso();
+        let pid = db
+            .insert_returning_id(
+                "INSERT INTO projects (name, code, created_at, updated_at) VALUES ('p1', 'p1', ?, ?)",
+                vec![now.clone().into(), now.clone().into()],
+            )
+            .await
+            .unwrap();
+        ensure_default_alert_rules(&db, Some(pid)).await.unwrap();
+
+        // 2. Firing write_error must NOT suppress subsequent critical task_failed within cooldown
+        let inc1 = emit_alert(
+            &db,
+            &crypto,
+            AlertEmitInput {
+                project_id: Some(pid),
+                task_id: Some(42),
+                node_id: None,
+                scope: "realtime".into(),
+                event_type: "write_error".into(),
+                severity: "warning".into(),
+                title: "dirty row".into(),
+                message: "dirty".into(),
+                payload: json!({}),
+                cooldown_secs: 300,
+            },
+        )
+        .await
+        .unwrap();
+        let inc2 = emit_alert(
+            &db,
+            &crypto,
+            AlertEmitInput {
+                project_id: Some(pid),
+                task_id: Some(42),
+                node_id: None,
+                scope: "realtime".into(),
+                event_type: "task_failed".into(),
+                severity: "critical".into(),
+                title: "task crashed".into(),
+                message: "fatal".into(),
+                payload: json!({}),
+                cooldown_secs: 300,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inc1.is_some() && inc2.is_some() && inc1 != inc2);
+
+        // 3. Disabling metric `write_error` in the rule suppresses new write_error alerts
+        let mut metrics = default_realtime_thresholds();
+        for m in &mut metrics {
+            if m.code == "write_error" {
+                m.enabled = false;
+            }
+        }
+        db.execute(
+            "UPDATE alert_rules SET metrics_config_json = ? WHERE project_id = ? AND scope = 'realtime'",
+            vec![serde_json::to_string(&metrics).unwrap().into(), pid.into()],
+        )
+        .await
+        .unwrap();
+        let suppressed_metric = emit_alert(
+            &db,
+            &crypto,
+            AlertEmitInput {
+                project_id: Some(pid),
+                task_id: Some(99),
+                node_id: None,
+                scope: "realtime".into(),
+                event_type: "write_error".into(),
+                severity: "warning".into(),
+                title: "suppressed".into(),
+                message: "suppressed".into(),
+                payload: json!({}),
+                cooldown_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            suppressed_metric.is_none(),
+            "disabled metric write_error must be suppressed"
+        );
+
+        // 4. Disabling all matching rules suppresses alerts for that scope
+        db.execute(
+            "UPDATE alert_rules SET enabled = 0 WHERE project_id = ? AND scope = 'realtime'",
+            vec![pid.into()],
+        )
+        .await
+        .unwrap();
+        let suppressed_rule = emit_alert(
+            &db,
+            &crypto,
+            AlertEmitInput {
+                project_id: Some(pid),
+                task_id: Some(100),
+                node_id: None,
+                scope: "realtime".into(),
+                event_type: "task_failed".into(),
+                severity: "critical".into(),
+                title: "suppressed rule".into(),
+                message: "suppressed".into(),
+                payload: json!({}),
+                cooldown_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            suppressed_rule.is_none(),
+            "alert must be suppressed when all matching rules are disabled"
+        );
+    }
 }
