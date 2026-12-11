@@ -14,6 +14,7 @@ import {
 import { api } from "../api/client";
 
 export interface TableRefItem {
+  data_source_id?: number | null;
   database: string;
   table: string;
 }

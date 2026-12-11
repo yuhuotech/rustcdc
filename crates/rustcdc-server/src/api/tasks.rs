@@ -572,6 +572,47 @@ fn validate_task_config(sync_mode: &str, config: &Value) -> ApiResult<()> {
     Ok(())
 }
 
+/// Keeps embedded `config.source` and `config.target` endpoint IDs and engine types aligned
+/// with the task's validated top-level `source_ds_id` / `target_ds_id` columns.
+fn normalize_task_config_endpoints(
+    config: &mut Value,
+    source_ds_id: i64,
+    source_engine: &str,
+    target_ds_id: i64,
+    target_engine: &str,
+) {
+    let Some(root) = config.as_object_mut() else {
+        return;
+    };
+    if let Some(src) = root.get_mut("source").and_then(|v| v.as_object_mut()) {
+        src.insert("data_source_id".into(), json!(source_ds_id));
+        src.insert("engine_type".into(), json!(source_engine));
+    }
+    if let Some(tgt) = root.get_mut("target").and_then(|v| v.as_object_mut()) {
+        tgt.insert("data_source_id".into(), json!(target_ds_id));
+        tgt.insert("engine_type".into(), json!(target_engine));
+    }
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn normalize_opt_description(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
 async fn validate_extra_source_data_sources(
     db: &crate::db::MetaDb,
     user: &AuthUser,
@@ -701,7 +742,15 @@ async fn create_task(
             "single_table".into()
         }
     });
-    let cfg_json = serde_json::to_string(&body.config)?;
+    let mut normalized_cfg = body.config;
+    normalize_task_config_endpoints(
+        &mut normalized_cfg,
+        body.source_ds_id,
+        &src_eng,
+        body.target_ds_id,
+        &tgt_eng,
+    );
+    let cfg_json = serde_json::to_string(&normalized_cfg)?;
     let sched_json = body
         .schedule
         .as_ref()
@@ -709,6 +758,7 @@ async fn create_task(
         .transpose()?;
     let owners_json = serde_json::to_string(&body.owner_ids.unwrap_or_else(|| vec![user.id]))?;
     let alerts_json = serde_json::to_string(&body.alert_rule_ids.unwrap_or_default())?;
+    let description = normalize_opt_description(body.description);
     let now = now_iso();
 
     let id = state
@@ -721,7 +771,7 @@ async fn create_task(
                 task_uid.clone().into(),
                 pid.into(),
                 body.name.trim().into(),
-                body.description.into(),
+                description.into(),
                 body.sync_mode.clone().into(),
                 task_type.into(),
                 body.config_mode.unwrap_or_else(|| "form".into()).into(),
@@ -785,7 +835,8 @@ async fn create_task(
 #[derive(Deserialize)]
 struct TaskUpdateIn {
     name: Option<String>,
-    description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    description: Option<Option<String>>,
     task_type: Option<String>,
     config_mode: Option<String>,
     source_ds_id: Option<i64>,
@@ -869,13 +920,18 @@ async fn update_task(
     let tgt_eng = tgt_row.get_str("engine_type")?;
 
     let prev_cfg_val = existing.get_json("config_json");
-    let new_cfg_val = match body.config {
+    let mut new_cfg_val = match body.config {
         Some(inc) => merge_masked_json_secrets(&inc, &prev_cfg_val),
         None => prev_cfg_val,
     };
+    normalize_task_config_endpoints(&mut new_cfg_val, new_src_id, &src_eng, new_tgt_id, &tgt_eng);
     validate_task_config(&sync_mode, &new_cfg_val)?;
     validate_extra_source_data_sources(&state.db, &user, pid, &new_cfg_val).await?;
     let cfg_json = serde_json::to_string(&new_cfg_val)?;
+    let next_description = match body.description {
+        Some(opt) => normalize_opt_description(opt),
+        None => existing.get_opt_str("description")?,
+    };
     let prev_sched_val = existing.get_json("schedule_json");
     let sched_json = match body.schedule {
         Some(inc) => Some(serde_json::to_string(&merge_masked_json_secrets(&inc, &prev_sched_val))?),
@@ -907,7 +963,7 @@ async fn update_task(
              WHERE id = ? AND current_version = ?",
             vec![
                 body.name.unwrap_or(existing.get_str("name")?).trim().into(),
-                body.description.or(existing.get_opt_str("description")?).into(),
+                next_description.into(),
                 body.task_type.unwrap_or(existing.get_str("task_type")?).into(),
                 body.config_mode.unwrap_or(existing.get_str("config_mode")?).into(),
                 src_eng.into(),

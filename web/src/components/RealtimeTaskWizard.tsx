@@ -46,6 +46,7 @@ import { DateTimeSecondPicker } from "./DateTimeSecondPicker";
 import { SourceTablePicker } from "./SourceTablePicker";
 
 export interface DatabaseRuleRow {
+  data_source_id?: number | null;
   database: string;
   table_regex: string;
   exclude_table_regex?: string;
@@ -216,8 +217,10 @@ export interface RealtimeTaskWizardProps {
   pickerNs: string;
   srcTables: string[];
   catalogLoading: boolean;
-  selectedTables: { database: string; table: string }[];
-  setSelectedTables: React.Dispatch<React.SetStateAction<{ database: string; table: string }[]>>;
+  selectedTables: { data_source_id?: number | null; database: string; table: string }[];
+  setSelectedTables: React.Dispatch<
+    React.SetStateAction<{ data_source_id?: number | null; database: string; table: string }[]>
+  >;
   tableOverrides: WizardTableOverrideRow[];
   setTableOverrides: React.Dispatch<React.SetStateAction<WizardTableOverrideRow[]>>;
   globalFieldMappings: FieldMappingRow[];

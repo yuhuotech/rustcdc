@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   App as AntdApp,
@@ -375,6 +375,7 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
       setTaskModeFilter(defaultSyncMode);
       setTestResult(null);
       setDiscoveredProjects([]);
+      setSelectedProfileId(null);
       setSelectedTaskIds([]);
       setPreviewItems([]);
       setEditedNames({});
@@ -393,24 +394,49 @@ export const MigrationAssistantModal: React.FC<MigrationAssistantModalProps> = (
     [profiles, provider],
   );
 
-  // Auto-select first saved profile for active provider
+  // Track provider changes separately from profile list refreshes so testing a connection
+  // (which reloads profile status) never wipes testResult, discoveredProjects, connMode,
+  // or user-edited region/project_ref overrides.
+  const prevProviderRef = useRef(provider);
   useEffect(() => {
-    setTestResult(null);
-    setDiscoveredProjects([]);
-    setAdhocRegion(PROVIDER_META[provider].defaultRegion);
-    if (providerProfiles.length > 0) {
-      const stillValid = providerProfiles.find((p) => p.id === selectedProfileId);
-      const target = stillValid || providerProfiles[0];
-      setSelectedProfileId(target.id);
-      setOverrideRegion(target.region || PROVIDER_META[provider].defaultRegion);
-      setOverrideProjectRef(target.project_ref || "");
-      setConnMode("saved");
-    } else {
-      setSelectedProfileId(null);
-      setOverrideRegion(PROVIDER_META[provider].defaultRegion);
-      setOverrideProjectRef("");
+    const providerChanged = prevProviderRef.current !== provider;
+    prevProviderRef.current = provider;
+
+    if (providerChanged) {
+      setTestResult(null);
+      setDiscoveredProjects([]);
+      setAdhocRegion(PROVIDER_META[provider].defaultRegion);
+      if (providerProfiles.length > 0) {
+        const first = providerProfiles[0];
+        setSelectedProfileId(first.id);
+        setOverrideRegion(first.region || PROVIDER_META[provider].defaultRegion);
+        setOverrideProjectRef(first.project_ref || "");
+        setConnMode("saved");
+      } else {
+        setSelectedProfileId(null);
+        setOverrideRegion(PROVIDER_META[provider].defaultRegion);
+        setOverrideProjectRef("");
+      }
+      return;
     }
-  }, [provider, providerProfiles]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    if (providerProfiles.length === 0) {
+      if (selectedProfileId !== null) {
+        setSelectedProfileId(null);
+        setOverrideRegion(PROVIDER_META[provider].defaultRegion);
+        setOverrideProjectRef("");
+      }
+      return;
+    }
+
+    const stillValid = providerProfiles.some((p) => p.id === selectedProfileId);
+    if (!stillValid) {
+      const first = providerProfiles[0];
+      setSelectedProfileId(first.id);
+      setOverrideRegion(first.region || PROVIDER_META[provider].defaultRegion);
+      setOverrideProjectRef(first.project_ref || "");
+    }
+  }, [provider, providerProfiles, selectedProfileId]);
 
   const handleSelectProfile = (prof: MigrationProfile) => {
     setSelectedProfileId(prof.id);

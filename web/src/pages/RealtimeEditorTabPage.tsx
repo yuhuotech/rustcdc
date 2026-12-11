@@ -43,7 +43,9 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
   const [pickerNs, setPickerNs] = useState<string>("");
   const [srcTables, setSrcTables] = useState<string[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
-  const [selectedTables, setSelectedTables] = useState<{ database: string; table: string }[]>([]);
+  const [selectedTables, setSelectedTables] = useState<
+    { data_source_id?: number | null; database: string; table: string }[]
+  >([]);
 
   const [tableOverrides, setTableOverrides] = useState<WizardTableOverrideRow[]>([]);
   const [globalFieldMappings, setGlobalFieldMappings] = useState<FieldMappingRow[]>([]);
@@ -112,6 +114,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
 
           setSelectedTables(
             (c.source?.selected_tables || []).map((t: any) => ({
+              ...(t.data_source_id != null ? { data_source_id: t.data_source_id } : {}),
               database: t.database,
               table: t.table,
             })),
@@ -162,6 +165,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
             database_rules:
               Array.isArray(c.source?.database_rules) && c.source.database_rules.length > 0
                 ? c.source.database_rules.map((r: any) => ({
+                    ...(r.data_source_id != null ? { data_source_id: r.data_source_id } : {}),
                     database: r.database || "",
                     table_regex: r.table_regex || ".*",
                     exclude_table_regex: r.exclude_table_regex || "",
@@ -483,16 +487,19 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
 
   const handleSave = async (andSubmit: boolean) => {
     if (!currentProjectId) return;
-    let vals: any;
+    let validatedVals: any;
     try {
-      vals = await form.validateFields();
+      validatedVals = await form.validateFields();
     } catch (err: any) {
       const firstErr = err?.errorFields?.[0]?.errors?.[0];
       message.warning(firstErr || "请先补全必填项（任务名称、源数据源、目标数据源）");
       return;
     }
 
+    const vals = { ...initialValues, ...form.getFieldsValue(true), ...validatedVals };
     const srcDs = dataSources.find((d) => d.id === vals.source_ds_id);
+    const existingSource = editingTask?.config?.source || {};
+    const existingRuntime = editingTask?.config?.runtime || {};
     const sourceAdv: Record<string, string> = {};
     const runtimeAdv: Record<string, string> = {};
     for (const row of advParams) {
@@ -519,6 +526,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
                   .map((s: string) => s.trim())
                   .filter(Boolean)
                   .map((dbName: string) => ({
+                    ...(r?.data_source_id != null ? { data_source_id: r.data_source_id } : {}),
                     database: dbName,
                     table_regex: String(r?.table_regex || "").trim() || ".*",
                     exclude_table_regex: String(r?.exclude_table_regex || "").trim() || null,
@@ -527,7 +535,11 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
             : [],
         selected_tables:
           scopeMode === "selected_tables"
-            ? selectedTables.map((t) => ({ database: t.database, table: t.table }))
+            ? selectedTables.map((t) => ({
+                ...(t.data_source_id != null ? { data_source_id: t.data_source_id } : {}),
+                database: t.database,
+                table: t.table,
+              }))
             : [],
         read_mode: vals.read_mode,
         startup_position: {
@@ -546,6 +558,12 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
         filtered_ops: vals.filtered_ops || [],
         timezone: vals.timezone || "Asia/Shanghai",
         sync_ghost_temp_tables: Boolean(vals.sync_ghost_temp_tables),
+        ...(existingSource.snapshot_fetch_size != null
+          ? { snapshot_fetch_size: existingSource.snapshot_fetch_size }
+          : {}),
+        ...(existingSource.doris_incremental != null
+          ? { doris_incremental: existingSource.doris_incremental }
+          : {}),
         advanced_params: sourceAdv,
       },
       target: buildTargetConfigForApi(vals),
@@ -565,15 +583,15 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
         table_overrides: editingTask?.config?.reconcile?.table_overrides || [],
       },
       runtime: {
-        resource_alloc_mode: "by_phase",
+        resource_alloc_mode: existingRuntime.resource_alloc_mode || "by_phase",
         snapshot_resource: {
-          manager_spec: 1.0,
-          worker_spec: 1.5,
+          manager_spec: existingRuntime.snapshot_resource?.manager_spec ?? 1.0,
+          worker_spec: existingRuntime.snapshot_resource?.worker_spec ?? 1.5,
           parallelism: vals.snapshot_parallelism ?? 2,
         },
         incremental_resource: {
-          manager_spec: 1.0,
-          worker_spec: 1.5,
+          manager_spec: existingRuntime.incremental_resource?.manager_spec ?? 1.0,
+          worker_spec: existingRuntime.incremental_resource?.worker_spec ?? 1.5,
           parallelism: vals.incremental_parallelism ?? 2,
         },
         checkpoint_interval_secs: vals.checkpoint_interval_secs ?? 10,
@@ -606,7 +624,7 @@ export const RealtimeEditorTabPage: React.FC<RealtimeEditorTabPageProps> = ({ ta
       source_ds_id: vals.source_ds_id,
       target_ds_id: vals.target_ds_id,
       resource_group_id: vals.resource_group_id || null,
-      description: vals.description || null,
+      description: String(vals.description ?? "").trim() || null,
       config,
       alert_rule_ids: vals.alert_rule_ids || [],
       commit_message: editingTask ? "更新实时同步配置" : "创建实时同步任务",

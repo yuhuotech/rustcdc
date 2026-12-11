@@ -4521,3 +4521,126 @@ async fn agent_crash_append_guard_terminal_run_guard_failed_cmd_cleanup_and_reco
     .await;
     assert_eq!(st, StatusCode::OK, "reconcile report with run_id=0 must succeed: {:?}", body);
 }
+
+#[tokio::test]
+async fn task_import_normalizes_endpoints_and_update_clears_description() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let src_ds_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'src-pg', 'postgres', '127.0.0.1', 5432, 'app', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let tgt_ds_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'tgt-doris', 'doris', '127.0.0.1', 9030, 'ods', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let tgt_ch_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'tgt-ch', 'clickhouse', '127.0.0.1', 8123, 'ods', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+
+    // 1. Import task whose embedded config has stale datasource IDs & engine types
+    let (st, imported) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks/import", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "imported-norm-task",
+            "description": "initial desc",
+            "sync_mode": "realtime",
+            "task_type": "whole_db",
+            "source_ds_id": src_ds_id,
+            "target_ds_id": tgt_ds_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": { "engine_type": "mysql", "data_source_id": 9999 },
+                "target": { "engine_type": "mysql", "data_source_id": 8888 }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "import failed: {:?}", imported);
+    let tid = imported["id"].as_i64().unwrap();
+    assert_eq!(imported["config"]["source"]["data_source_id"].as_i64(), Some(src_ds_id));
+    assert_eq!(imported["config"]["source"]["engine_type"].as_str(), Some("postgres"));
+    assert_eq!(imported["config"]["target"]["data_source_id"].as_i64(), Some(tgt_ds_id));
+    assert_eq!(imported["config"]["target"]["engine_type"].as_str(), Some("doris"));
+    assert_eq!(imported["description"].as_str(), Some("initial desc"));
+
+    // 2. Partial update omitting description keeps it, and updates target_ds_id inside config
+    let (st, updated1) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/tasks/{}", pid, tid),
+        Some(&admin_tok),
+        Some(json!({ "target_ds_id": tgt_ch_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update1 failed: {:?}", updated1);
+    assert_eq!(updated1["description"].as_str(), Some("initial desc"));
+    assert_eq!(updated1["config"]["target"]["data_source_id"].as_i64(), Some(tgt_ch_id));
+    assert_eq!(updated1["config"]["target"]["engine_type"].as_str(), Some("clickhouse"));
+
+    // 3. Explicit empty string clears description to NULL
+    let (st, updated2) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/tasks/{}", pid, tid),
+        Some(&admin_tok),
+        Some(json!({ "description": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update2 failed: {:?}", updated2);
+    assert!(updated2["description"].is_null(), "empty description must clear to null: {:?}", updated2["description"]);
+
+    // 4. Re-set then clear via explicit JSON null
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/tasks/{}", pid, tid),
+        Some(&admin_tok),
+        Some(json!({ "description": "restored" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, updated3) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/tasks/{}", pid, tid),
+        Some(&admin_tok),
+        Some(json!({ "description": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update3 failed: {:?}", updated3);
+    assert!(updated3["description"].is_null(), "explicit null description must clear to null: {:?}", updated3["description"]);
+}

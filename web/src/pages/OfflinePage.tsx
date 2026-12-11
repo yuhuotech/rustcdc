@@ -598,11 +598,11 @@ export const OfflinePage: React.FC = () => {
         setEditorTab("basic");
         return;
       }
-      const merged = { ...editorInitialVals, ...v };
+      const merged = { ...editorInitialVals, ...form.getFieldsValue(true), ...v };
       const { config, schedule } = buildConfigAndScheduleFromForm(merged);
       payload = {
         name: merged.name,
-        description: merged.description,
+        description: String(merged.description ?? "").trim() || null,
         sync_mode: "offline",
         task_type: "single_table",
         config_mode: "form",

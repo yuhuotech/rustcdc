@@ -211,7 +211,9 @@ export const RealtimePage: React.FC = () => {
   const [pickerNs, setPickerNs] = useState<string>("");
   const [srcTables, setSrcTables] = useState<string[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
-  const [selectedTables, setSelectedTables] = useState<{ database: string; table: string }[]>([]);
+  const [selectedTables, setSelectedTables] = useState<
+    { data_source_id?: number | null; database: string; table: string }[]
+  >([]);
 
   // Step 3 table overrides, global/per-table field mappings & mapping preview
   const [tableOverrides, setTableOverrides] = useState<TableOverrideRow[]>([]);
@@ -675,6 +677,7 @@ export const RealtimePage: React.FC = () => {
 
     setSelectedTables(
       (c.source?.selected_tables || []).map((t: any) => ({
+        ...(t.data_source_id != null ? { data_source_id: t.data_source_id } : {}),
         database: t.database,
         table: t.table,
       })),
@@ -727,6 +730,7 @@ export const RealtimePage: React.FC = () => {
       database_rules:
         Array.isArray(c.source?.database_rules) && c.source.database_rules.length > 0
           ? c.source.database_rules.map((r: any) => ({
+              ...(r.data_source_id != null ? { data_source_id: r.data_source_id } : {}),
               database: r.database || "",
               table_regex: r.table_regex || ".*",
               exclude_table_regex: r.exclude_table_regex || "",
@@ -792,15 +796,18 @@ export const RealtimePage: React.FC = () => {
 
   const saveWizard = async (andSubmit: boolean) => {
     if (!currentProjectId) return;
-    let vals: any;
+    let validatedVals: any;
     try {
-      vals = await form.validateFields();
+      validatedVals = await form.validateFields();
     } catch (err: any) {
       const firstErr = err?.errorFields?.[0]?.errors?.[0];
       message.warning(firstErr || "请先补全必填项（任务名称、源数据源、目标数据源）");
       return;
     }
+    const vals = { ...wizardInitialValues, ...form.getFieldsValue(true), ...validatedVals };
     const srcDs = dataSources.find((d) => d.id === vals.source_ds_id);
+    const existingSource = editingTask?.config?.source || {};
+    const existingRuntime = editingTask?.config?.runtime || {};
 
     const sourceAdv: Record<string, string> = {};
     const runtimeAdv: Record<string, string> = {};
@@ -828,6 +835,7 @@ export const RealtimePage: React.FC = () => {
                   .map((s: string) => s.trim())
                   .filter(Boolean)
                   .map((dbName: string) => ({
+                    ...(r?.data_source_id != null ? { data_source_id: r.data_source_id } : {}),
                     database: dbName,
                     table_regex: String(r?.table_regex || "").trim() || ".*",
                     exclude_table_regex: String(r?.exclude_table_regex || "").trim() || null,
@@ -836,7 +844,11 @@ export const RealtimePage: React.FC = () => {
             : [],
         selected_tables:
           scopeMode === "selected_tables"
-            ? selectedTables.map((t) => ({ database: t.database, table: t.table }))
+            ? selectedTables.map((t) => ({
+                ...(t.data_source_id != null ? { data_source_id: t.data_source_id } : {}),
+                database: t.database,
+                table: t.table,
+              }))
             : [],
         read_mode: vals.read_mode,
         startup_position: {
@@ -855,6 +867,12 @@ export const RealtimePage: React.FC = () => {
         filtered_ops: vals.filtered_ops || [],
         timezone: vals.timezone || "Asia/Shanghai",
         sync_ghost_temp_tables: Boolean(vals.sync_ghost_temp_tables),
+        ...(existingSource.snapshot_fetch_size != null
+          ? { snapshot_fetch_size: existingSource.snapshot_fetch_size }
+          : {}),
+        ...(existingSource.doris_incremental != null
+          ? { doris_incremental: existingSource.doris_incremental }
+          : {}),
         advanced_params: sourceAdv,
       },
       target: buildTargetConfigForApi(vals),
@@ -874,15 +892,15 @@ export const RealtimePage: React.FC = () => {
         table_overrides: editingTask?.config?.reconcile?.table_overrides || [],
       },
       runtime: {
-        resource_alloc_mode: "by_phase",
+        resource_alloc_mode: existingRuntime.resource_alloc_mode || "by_phase",
         snapshot_resource: {
-          manager_spec: 1.0,
-          worker_spec: 1.5,
+          manager_spec: existingRuntime.snapshot_resource?.manager_spec ?? 1.0,
+          worker_spec: existingRuntime.snapshot_resource?.worker_spec ?? 1.5,
           parallelism: vals.snapshot_parallelism ?? 2,
         },
         incremental_resource: {
-          manager_spec: 1.0,
-          worker_spec: 1.5,
+          manager_spec: existingRuntime.incremental_resource?.manager_spec ?? 1.0,
+          worker_spec: existingRuntime.incremental_resource?.worker_spec ?? 1.5,
           parallelism: vals.incremental_parallelism ?? 2,
         },
         checkpoint_interval_secs: vals.checkpoint_interval_secs ?? 10,
@@ -909,7 +927,7 @@ export const RealtimePage: React.FC = () => {
 
     const payload = {
       name: vals.name,
-      description: vals.description,
+      description: String(vals.description ?? "").trim() || null,
       sync_mode: "realtime",
       task_type: vals.task_type || "whole_db",
       source_ds_id: vals.source_ds_id,
@@ -1005,6 +1023,31 @@ export const RealtimePage: React.FC = () => {
     }
     setImporting(true);
     try {
+      const srcDs = dataSources.find((d) => d.id === vals.source_ds_id);
+      const tgtDs = dataSources.find((d) => d.id === vals.target_ds_id);
+      const rawCfg = parsed.config || parsed;
+      const normalizedConfig =
+        rawCfg && typeof rawCfg === "object"
+          ? {
+              ...rawCfg,
+              source:
+                rawCfg.source && typeof rawCfg.source === "object"
+                  ? {
+                      ...rawCfg.source,
+                      data_source_id: vals.source_ds_id,
+                      ...(srcDs?.engine_type ? { engine_type: srcDs.engine_type } : {}),
+                    }
+                  : rawCfg.source,
+              target:
+                rawCfg.target && typeof rawCfg.target === "object"
+                  ? {
+                      ...rawCfg.target,
+                      data_source_id: vals.target_ds_id,
+                      ...(tgtDs?.engine_type ? { engine_type: tgtDs.engine_type } : {}),
+                    }
+                  : rawCfg.target,
+            }
+          : rawCfg;
       await api.post(`/api/v1/projects/${currentProjectId}/tasks/import`, {
         name: vals.name || parsed.name || "imported_realtime_task",
         description: parsed.description || "JSON 导入",
@@ -1013,7 +1056,7 @@ export const RealtimePage: React.FC = () => {
         source_ds_id: vals.source_ds_id,
         target_ds_id: vals.target_ds_id,
         resource_group_id: resourceGroups[0]?.id,
-        config: parsed.config || parsed,
+        config: normalizedConfig,
       });
       message.success("任务已成功导入");
       setImportOpen(false);
