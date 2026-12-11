@@ -4,7 +4,7 @@ use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use parquet::basic::{
-    Compression as ParquetCompression, ConvertedType, LogicalType, Repetition,
+    Compression as ParquetCompression, ConvertedType, GzipLevel, LogicalType, Repetition,
     Type as PhysicalType,
 };
 use parquet::column::writer::ColumnWriter;
@@ -973,6 +973,53 @@ fn parquet_type_from_column_schema(col: &ColumnSchema) -> (PhysicalType, Convert
     }
 }
 
+fn estimate_json_value_bytes(v: &JsonValue) -> usize {
+    match v {
+        JsonValue::Null => 4,
+        JsonValue::Bool(_) => 5,
+        JsonValue::Number(_) => 16,
+        JsonValue::String(s) => s.len().saturating_add(2),
+        JsonValue::Array(items) => items.iter().fold(2usize, |acc, it| {
+            acc.saturating_add(estimate_json_value_bytes(it))
+                .saturating_add(1)
+        }),
+        JsonValue::Object(map) => map.iter().fold(2usize, |acc, (k, val)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_json_value_bytes(val))
+                .saturating_add(4)
+        }),
+    }
+}
+
+fn estimate_cell_value_bytes(v: &CellValue) -> usize {
+    match v {
+        CellValue::Null => 4,
+        CellValue::Bool(_) => 5,
+        CellValue::Int(_) | CellValue::UInt(_) | CellValue::Float(_) => 16,
+        CellValue::Decimal(s) | CellValue::String(s) => s.len().saturating_add(4),
+        CellValue::Bytes(b) => b.len().saturating_add(4),
+        CellValue::Json(j) => estimate_json_value_bytes(j).saturating_add(4),
+        CellValue::Array(items) => items.iter().fold(8usize, |acc, it| {
+            acc.saturating_add(estimate_cell_value_bytes(it))
+        }),
+        CellValue::Map(m) => m.iter().fold(8usize, |acc, (k, val)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_cell_value_bytes(val))
+                .saturating_add(4)
+        }),
+    }
+}
+
+/// Zero-allocation recursive byte size estimate for a `RowRecord`, used by ObjectStore, HDFS,
+/// and File rolling buffers so wide/BLOB rows never bypass `max_file_size_mb` and OOM.
+pub fn estimate_row_record_bytes(row: &RowRecord) -> usize {
+    let payload: usize = row
+        .values
+        .iter()
+        .fold(0usize, |acc, v| acc.saturating_add(estimate_cell_value_bytes(v)));
+    payload.max(32)
+}
+
 /// Writes `RowRecord`s into a real Snappy-compressed pure-Rust Apache Parquet binary buffer.
 /// Merges the union of column names across ALL rows and looks up every cell strictly BY NAME
 /// (never by positional index) so reordered or heterogeneous rows never swap columns or drop values.
@@ -985,6 +1032,15 @@ pub fn encode_parquet(rows: &[RowRecord]) -> Result<Vec<u8>> {
 pub fn encode_parquet_with_schema(
     rows: &[RowRecord],
     target_schema: Option<&TableSchema>,
+) -> Result<Vec<u8>> {
+    encode_parquet_with_schema_and_compression(rows, target_schema, FileCompression::Snappy)
+}
+
+/// Schema-aware Parquet encoder honoring the configured [`FileCompression`] codec.
+pub fn encode_parquet_with_schema_and_compression(
+    rows: &[RowRecord],
+    target_schema: Option<&TableSchema>,
+    compression: FileCompression,
 ) -> Result<Vec<u8>> {
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -1054,9 +1110,19 @@ pub fn encode_parquet_with_schema(
             .with_fields(fields)
             .build()?,
     );
+    let pq_comp = match compression {
+        FileCompression::None => ParquetCompression::UNCOMPRESSED,
+        FileCompression::Gzip => ParquetCompression::GZIP(GzipLevel::default()),
+        FileCompression::Snappy => ParquetCompression::SNAPPY,
+        FileCompression::Zstd => {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: Parquet 写入暂未启用 ZSTD 压缩特性，请改用 snappy、gzip 或 none"
+            ));
+        }
+    };
     let props = Arc::new(
         WriterProperties::builder()
-            .set_compression(ParquetCompression::SNAPPY)
+            .set_compression(pq_comp)
             .build(),
     );
 
@@ -1643,5 +1709,30 @@ mod tests {
         assert!(!cols[0].nullable);
         assert_eq!(cols[1].name, "name");
         assert!(cols[1].nullable);
+    }
+
+    #[test]
+    fn parquet_compression_codecs_and_row_byte_estimation_work() {
+        let rows = vec![RowRecord {
+            columns: vec!["id".into(), "blob".into()],
+            values: vec![CellValue::Int(1), CellValue::String("A".repeat(4096))],
+        }];
+        assert!(estimate_row_record_bytes(&rows[0]) >= 4096);
+
+        for (comp, expected_codec) in [
+            (FileCompression::None, ParquetCompression::UNCOMPRESSED),
+            (FileCompression::Snappy, ParquetCompression::SNAPPY),
+            (FileCompression::Gzip, ParquetCompression::GZIP(GzipLevel::default())),
+        ] {
+            let bytes = encode_parquet_with_schema_and_compression(&rows, None, comp).unwrap();
+            let reader = SerializedFileReader::new(Bytes::from(bytes.clone())).unwrap();
+            let codec = reader.metadata().row_group(0).column(0).compression();
+            assert_eq!(codec, expected_codec);
+            let decoded = parse_parquet(bytes).unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].get("id"), Some(&CellValue::Int(1)));
+        }
+        // ZSTD returns explicit fail-fast error instead of panicking inside parquet writer
+        assert!(encode_parquet_with_schema_and_compression(&rows, None, FileCompression::Zstd).is_err());
     }
 }

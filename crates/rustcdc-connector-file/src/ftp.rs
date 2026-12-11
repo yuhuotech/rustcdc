@@ -105,16 +105,40 @@ fn trim_crlf_bytes(mut buf: &[u8]) -> &[u8] {
     buf
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim())
+}
+
+fn should_fallback_epsv_to_pasv(code: u16) -> bool {
+    matches!(code, 500 | 501 | 502 | 504 | 522)
+}
+
+async fn read_line_bounded<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut limited = reader.take(cap);
+    let n = limited.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(buf);
+    }
+    if buf.len() > max_bytes {
+        return Err(anyhow!("FTP control response line exceeded maximum length"));
+    }
+    Ok(buf)
+}
+
 pub(crate) async fn read_ftp_response<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<(u16, String)> {
-    let mut first_buf = Vec::new();
-    let n = reader.read_until(b'\n', &mut first_buf).await?;
-    if n == 0 {
+    let first_buf = read_line_bounded(reader, MAX_FTP_RESPONSE_BYTES).await?;
+    if first_buf.is_empty() {
         return Err(anyhow!("FTP control connection closed unexpectedly"));
-    }
-    if first_buf.len() > MAX_FTP_RESPONSE_BYTES {
-        return Err(anyhow!("FTP control response line exceeded maximum length"));
     }
     let trimmed = trim_crlf_bytes(&first_buf);
     if trimmed.len() < 3 || !trimmed[..3].iter().all(|b| b.is_ascii_digit()) {
@@ -139,9 +163,9 @@ pub(crate) async fn read_ftp_response<R: AsyncRead + Unpin>(
     // Multi-line FTP response: `XYZ-...` continues until `XYZ ...`
     if trimmed.get(3) == Some(&b'-') {
         for _ in 0..MAX_FTP_RESPONSE_LINES {
-            let mut line_buf = Vec::new();
-            let rn = reader.read_until(b'\n', &mut line_buf).await?;
-            if rn == 0 {
+            let remaining = MAX_FTP_RESPONSE_BYTES.saturating_sub(total_bytes);
+            let line_buf = read_line_bounded(reader, remaining.saturating_add(2)).await?;
+            if line_buf.is_empty() {
                 return Err(anyhow!(
                     "FTP control connection closed mid-multiline response ({})",
                     code
@@ -301,8 +325,34 @@ fn slice_after_n_tokens(s: &str, count: usize) -> Option<&str> {
     }
 }
 
+fn is_iso_date_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_time_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 5
+        && b[2] == b':'
+        && b[0..2].iter().all(u8::is_ascii_digit)
+        && b[3..5].iter().all(u8::is_ascii_digit)
+}
+
+fn is_tz_offset_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 5
+        && matches!(b[0], b'+' | b'-')
+        && b[1..5].iter().all(u8::is_ascii_digit)
+}
+
 /// Parses a single line of FTP `LIST` output into `(entry_name, is_dir)`, preserving filenames with spaces
-/// and stripping `" -> ..."` symlink targets.
+/// and stripping `" -> ..."` symlink targets. Supports classic 8-token Unix dates (`Dec 10 08:00`) as well
+/// as modern 7-token ISO-8601 (`2026-12-10 08:00`) and 8-token full-ISO (`2026-12-10 08:00:00 +0000`) formats.
 pub(crate) fn parse_unix_list_line(line: &str) -> Option<(String, bool)> {
     let stripped = line.trim_end_matches(['\r', '\n']);
     let trimmed_start = stripped.trim_start();
@@ -320,7 +370,24 @@ pub(crate) fn parse_unix_list_line(line: &str) -> Option<(String, bool)> {
     let (name_raw, is_dir) = if looks_unix {
         let is_dir = first_byte == b'd';
         let is_symlink = first_byte == b'l';
-        let remainder = slice_after_n_tokens(trimmed_start, 8)?;
+        let mut toks = trimmed_start.split_ascii_whitespace();
+        let tok5 = toks.nth(5).unwrap_or("");
+        let tok6 = toks.next().unwrap_or("");
+        let tok7 = toks.next().unwrap_or("");
+        let meta_tokens = if is_iso_date_token(tok5) {
+            if is_time_token(tok6) {
+                if is_tz_offset_token(tok7) {
+                    8
+                } else {
+                    7
+                }
+            } else {
+                6
+            }
+        } else {
+            8
+        };
+        let remainder = slice_after_n_tokens(trimmed_start, meta_tokens)?;
         let cleaned = if is_symlink {
             remainder
                 .split_once(" -> ")
@@ -430,6 +497,7 @@ impl FtpClient {
         verify_ssl: bool,
         timeout: Duration,
     ) -> Result<Self> {
+        let host = strip_ipv6_brackets(host);
         let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
             .await
             .map_err(|_| anyhow!("FTP connect timed out ({}:{})", host, port))??;
@@ -518,15 +586,18 @@ impl FtpClient {
     /// Opens the passive-mode TCP data connection BEFORE upgrading to TLS (RFC 4217 requires
     /// sending the transfer command and receiving 125/150 before the data TLS handshake).
     async fn open_passive_tcp(&mut self) -> Result<TcpStream> {
-        let data_port = match self.ctrl.send_cmd("EPSV", self.timeout).await {
-            Ok((229, resp)) => parse_epsv_port(&resp)?,
-            Ok(_) | Err(_) => {
+        let data_port = match self.ctrl.send_cmd("EPSV", self.timeout).await? {
+            (229, resp) => parse_epsv_port(&resp)?,
+            (code, _) if should_fallback_epsv_to_pasv(code) => {
                 let (code, resp) = self.ctrl.send_cmd("PASV", self.timeout).await?;
                 if code != 227 {
                     return Err(anyhow!("FTP PASV failed ({}): {}", code, resp));
                 }
                 let (_ignored_ip, port) = parse_pasv_addr(&resp)?;
                 port
+            }
+            (code, resp) => {
+                return Err(anyhow!("FTP EPSV failed ({}): {}", code, resp));
             }
         };
         // Always connect to `self.host` (never a server-advertised PASV IP) to avoid NAT failures & SSRF.
@@ -859,6 +930,24 @@ mod tests {
             parse_unix_list_line("drwxr-xr-x 2 root root 4096 Dec 10 08:00 .."),
             None
         );
+        // 7-token ISO-8601 (`ls --time-style=long-iso`) and 8-token full-ISO dates
+        assert_eq!(
+            parse_unix_list_line(
+                "-rw-r--r-- 1 user group 1234 2026-12-10 08:00 my iso report.csv"
+            ),
+            Some(("my iso report.csv".to_string(), false))
+        );
+        assert_eq!(
+            parse_unix_list_line(
+                "drwxr-xr-x 2 user group 4096 2026-12-10 08:00:00.000 +0000 sub dir"
+            ),
+            Some(("sub dir".to_string(), true))
+        );
+        assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
+        assert_eq!(strip_ipv6_brackets("ftp.example.com"), "ftp.example.com");
+        assert!(should_fallback_epsv_to_pasv(502));
+        assert!(!should_fallback_epsv_to_pasv(421));
+        assert!(!should_fallback_epsv_to_pasv(530));
     }
 
     #[tokio::test]
@@ -881,6 +970,11 @@ mod tests {
         let (c3, m3) = read_ftp_response(&mut r3).await.unwrap();
         assert_eq!(c3, 220);
         assert!(m3.contains("220 Ready"));
+
+        // Oversized line without newline must be rejected boundedly without OOM
+        let huge = vec![b'A'; MAX_FTP_RESPONSE_BYTES + 1024];
+        let mut r4 = BufReader::new(huge.as_slice());
+        assert!(read_ftp_response(&mut r4).await.is_err());
     }
 
     #[tokio::test]

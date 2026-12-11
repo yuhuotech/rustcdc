@@ -28,8 +28,9 @@ use rustcdc_connector_api::{
 };
 use rustcdc_connector_objectstore::formats::{
     compress_bytes, decompress_bounded, encode_delimited_with_options, encode_jsonl_with_encoding,
-    encode_parquet_with_schema, parse_delimited_with_options, parse_delimiter_escapes,
-    parse_jsonl_with_encoding, parse_parquet, FileCompression, ObjectFileFormat, TextFormatOptions,
+    encode_parquet_with_schema_and_compression, estimate_row_record_bytes,
+    parse_delimited_with_options, parse_delimiter_escapes, parse_jsonl_with_encoding,
+    parse_parquet, FileCompression, ObjectFileFormat, TextFormatOptions,
 };
 use rustcdc_protocol::{
     CellValue, DataSourceSpec, DmlOp, EffectiveAdvancedParams, EngineType, ResourceId, RowRecord,
@@ -528,7 +529,7 @@ impl FileConnector {
         let comp_suf = self.compression.ext_suffix();
         match fmt {
             ObjectFileFormat::Parquet => Ok((
-                encode_parquet_with_schema(rows, target_schema)?,
+                encode_parquet_with_schema_and_compression(rows, target_schema, self.compression)?,
                 "parquet".to_string(),
             )),
             ObjectFileFormat::Csv => {
@@ -1301,7 +1302,7 @@ impl BatchSink for FileConnector {
                 for r in rows {
                     entry.approx_bytes = entry
                         .approx_bytes
-                        .saturating_add(r.values.len().saturating_mul(24).max(32));
+                        .saturating_add(estimate_row_record_bytes(&r));
                     entry.rows.push(r);
                 }
                 if entry.approx_bytes >= self.max_file_size_bytes {

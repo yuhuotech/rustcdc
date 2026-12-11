@@ -155,6 +155,11 @@ impl SftpClient {
         auth: &SftpAuth,
         timeout: Duration,
     ) -> Result<Self> {
+        let host = host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host.trim());
         let cfg = client::Config {
             inactivity_timeout: Some(timeout.max(Duration::from_secs(30))),
             ..Default::default()

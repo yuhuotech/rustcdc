@@ -3,10 +3,10 @@ pub mod sigv4;
 
 use crate::formats::{
     compress_bytes, decompress_bounded, encode_delimited_with_options, encode_jsonl_with_encoding,
-    encode_parquet_with_schema, introspect_parquet_schema, parse_delimited_with_options,
-    parse_delimiter_escapes, parse_jsonl_with_encoding, parse_parquet,
-    truncate_delimited_head_sample_with_delim, FileCompression, ObjectFileFormat,
-    TextFormatOptions,
+    encode_parquet_with_schema_and_compression, estimate_row_record_bytes,
+    introspect_parquet_schema, parse_delimited_with_options, parse_delimiter_escapes,
+    parse_jsonl_with_encoding, parse_parquet, truncate_delimited_head_sample_with_delim,
+    FileCompression, ObjectFileFormat, TextFormatOptions,
 };
 use crate::sigv4::{
     parse_list_objects_v2_xml, sha256_hex, sign_s3_request_with_extra_headers,
@@ -75,11 +75,22 @@ fn is_objectstore_marker_key(key: &str) -> bool {
     if key.is_empty() || key.ends_with('/') {
         return true;
     }
+    // Check EVERY path segment so staged temp prefixes (`_rcdc_tmp_<nonce>/part_0001.parquet`)
+    // and hidden directories (`.spark-staging/...`) are always excluded from reads/introspection.
+    for seg in key.split('/') {
+        if seg.starts_with("_rcdc_tmp_") || seg.starts_with('.') {
+            return true;
+        }
+    }
     let fname = key.rsplit('/').next().unwrap_or(key);
     fname.eq_ignore_ascii_case("_SUCCESS")
-        || fname.starts_with('.')
         || fname.ends_with(".crc")
         || fname.starts_with("_$")
+}
+
+fn is_ascii_compatible_encoding(encoding: &str) -> bool {
+    let e = encoding.trim().to_ascii_lowercase();
+    e.is_empty() || matches!(e.as_str(), "utf-8" | "utf8" | "ascii" | "us-ascii")
 }
 
 fn select_introspect_sample_object(objs: &[(String, u64)]) -> Option<(&str, u64)> {
@@ -1070,7 +1081,7 @@ impl ObjectStoreConnector {
         let comp_suf = self.compression.ext_suffix();
         match fmt {
             ObjectFileFormat::Parquet => Ok((
-                encode_parquet_with_schema(rows, target_schema)?,
+                encode_parquet_with_schema_and_compression(rows, target_schema, self.compression)?,
                 "parquet".to_string(),
             )),
             ObjectFileFormat::Csv => {
@@ -1207,15 +1218,17 @@ impl CatalogClient for ObjectStoreConnector {
         let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), first_key);
         let is_compressed =
             FileCompression::detect_from_key_and_magic(first_key, &[]) != FileCompression::None;
+        let utf8_safe = is_ascii_compatible_encoding(&self.encoding);
         let can_head_sample = match fmt {
             ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
                 let default_delim = if fmt == ObjectFileFormat::Tsv { "\t" } else { "," };
                 let opts = self.text_format_options(default_delim);
                 !is_compressed
+                    && utf8_safe
                     && opts.field_delimiter.len() == 1
                     && (opts.line_delimiter == "\n" || opts.line_delimiter == "\r\n")
             }
-            ObjectFileFormat::Jsonl => !is_compressed,
+            ObjectFileFormat::Jsonl => !is_compressed && utf8_safe,
             ObjectFileFormat::Parquet => false,
         };
         let raw = if can_head_sample {
@@ -1490,7 +1503,7 @@ impl BatchSink for ObjectStoreConnector {
                 for r in rows {
                     entry.approx_bytes = entry
                         .approx_bytes
-                        .saturating_add(r.values.len().saturating_mul(24).max(32));
+                        .saturating_add(estimate_row_record_bytes(&r));
                     entry.rows.push(r);
                 }
                 if entry.approx_bytes >= self.max_file_size_bytes {
@@ -2872,5 +2885,12 @@ mod tests {
             "expected FATAL_POLICY_ERROR on bucket-root truncate, got: {}",
             root_trunc_err
         );
+
+        // Staging prefixes (`_rcdc_tmp_*`) and hidden segments are excluded at any depth
+        assert!(is_objectstore_marker_key("orders/_rcdc_tmp_abc123/part_0001.parquet"));
+        assert!(is_objectstore_marker_key("orders/.staging/part_0001.csv"));
+        assert!(!is_objectstore_marker_key("orders/dt=2026-12-10/part_0001.parquet"));
+        assert!(!is_ascii_compatible_encoding("GBK"));
+        assert!(is_ascii_compatible_encoding("UTF-8"));
     }
 }

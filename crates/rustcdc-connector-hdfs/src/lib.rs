@@ -19,8 +19,10 @@ use rustcdc_connector_api::{
 };
 use rustcdc_connector_objectstore::formats::{
     compress_bytes, decompress_bounded, encode_delimited_with_options, encode_jsonl_with_encoding,
-    encode_parquet_with_schema, parse_delimited_with_options, parse_delimiter_escapes,
-    parse_jsonl_with_encoding, parse_parquet, FileCompression, ObjectFileFormat, TextFormatOptions,
+    encode_parquet_with_schema_and_compression, estimate_row_record_bytes,
+    introspect_parquet_schema, parse_delimited_with_options, parse_delimiter_escapes,
+    parse_jsonl_with_encoding, parse_parquet, truncate_delimited_head_sample_with_delim,
+    FileCompression, ObjectFileFormat, TextFormatOptions,
 };
 use rustcdc_protocol::{
     CellValue, DataSourceSpec, DmlOp, EffectiveAdvancedParams, EngineType, ResourceId, RowRecord,
@@ -373,13 +375,14 @@ struct HdfsTableBuffer {
     rows: Vec<RowRecord>,
     approx_bytes: usize,
     target_schema: Option<TableSchema>,
+    target_dir: Option<String>,
     staged_renames: Vec<(String, String)>, // (staging_file_path, final_file_path)
     staging_dirs: Vec<String>,
 }
 
 #[derive(Debug, Default)]
 struct HdfsWriteBuffer {
-    tables: HashMap<String, HdfsTableBuffer>,
+    tables: HashMap<(String, String), HdfsTableBuffer>,
 }
 
 /// Pure-Rust Apache HDFS / Hive storage connector over WebHDFS / HttpFS REST API v1.
@@ -732,6 +735,26 @@ impl HdfsConnector {
                             body
                         ));
                     }
+                    if matches!(
+                        resp.status(),
+                        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+                    ) && total > 1
+                    {
+                        let st = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        warn!(
+                            "WebHDFS NameNode {} returned HTTP {}; failing over to next NameNode",
+                            nn,
+                            st.as_u16()
+                        );
+                        last_err = Some(anyhow!(
+                            "NameNode {} HTTP {}: {}",
+                            nn,
+                            st.as_u16(),
+                            body
+                        ));
+                        continue;
+                    }
                     self.active_nn.store(idx, Ordering::Relaxed);
                     return Ok((resp, nn.clone()));
                 }
@@ -874,8 +897,23 @@ impl HdfsConnector {
     }
 
     async fn read_file_bytes(&self, hdfs_path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.read_file_bytes_with_length(hdfs_path, max_bytes, None)
+            .await
+    }
+
+    async fn read_file_bytes_with_length(
+        &self,
+        hdfs_path: &str,
+        max_bytes: usize,
+        length: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let len_str = length.map(|n| n.to_string());
+        let extra: Vec<(&str, &str)> = match len_str.as_deref() {
+            Some(l) => vec![("offset", "0"), ("length", l)],
+            None => Vec::new(),
+        };
         let (resp, nn_base) = self
-            .send_namenode_request(Method::GET, hdfs_path, "OPEN", &[])
+            .send_namenode_request(Method::GET, hdfs_path, "OPEN", &extra)
             .await?;
         let status = resp.status();
         if status.is_redirection() {
@@ -1092,11 +1130,39 @@ impl HdfsConnector {
         Ok(())
     }
 
+    fn detect_file_format(&self, file_path: &str, magic: &[u8]) -> ObjectFileFormat {
+        if magic.len() >= 4 && &magic[..4] == b"PAR1" {
+            return ObjectFileFormat::Parquet;
+        }
+        if let Some(cfg_fmt) = self.ds.extra_config.get("file_format").and_then(|v| v.as_str()) {
+            if !cfg_fmt.trim().is_empty() {
+                return ObjectFileFormat::detect(Some(cfg_fmt), file_path);
+            }
+        }
+        let low = file_path.to_ascii_lowercase();
+        let bare = low
+            .strip_suffix(".gz")
+            .or_else(|| low.strip_suffix(".zst"))
+            .or_else(|| low.strip_suffix(".zstd"))
+            .or_else(|| low.strip_suffix(".snappy"))
+            .or_else(|| low.strip_suffix(".sz"))
+            .unwrap_or(&low);
+        if bare.ends_with(".parquet") || bare.ends_with(".pq") {
+            ObjectFileFormat::Parquet
+        } else if bare.ends_with(".csv") || bare.ends_with(".txt") || bare.ends_with(".dat") {
+            ObjectFileFormat::Csv
+        } else if bare.ends_with(".tsv") {
+            ObjectFileFormat::Tsv
+        } else if bare.ends_with(".json") || bare.ends_with(".jsonl") || bare.ends_with(".ndjson") {
+            ObjectFileFormat::Jsonl
+        } else {
+            // Extensionless Hive bucket files (e.g. `000000_0`) fall back to connector default format
+            self.file_format
+        }
+    }
+
     fn decode_file_rows(&self, file_path: &str, raw_bytes: Vec<u8>) -> Result<Vec<RowRecord>> {
-        let fmt = ObjectFileFormat::detect(
-            self.ds.extra_config.get("file_format").and_then(|v| v.as_str()),
-            file_path,
-        );
+        let fmt = self.detect_file_format(file_path, &raw_bytes);
         let max_uncompressed = self.max_object_bytes as u64;
         match fmt {
             ObjectFileFormat::Parquet => parse_parquet(raw_bytes),
@@ -1125,7 +1191,7 @@ impl HdfsConnector {
         let comp_suf = self.compression.ext_suffix();
         match self.file_format {
             ObjectFileFormat::Parquet => Ok((
-                encode_parquet_with_schema(rows, target_schema)?,
+                encode_parquet_with_schema_and_compression(rows, target_schema, self.compression)?,
                 "parquet".to_string(),
             )),
             ObjectFileFormat::Jsonl => {
@@ -1202,20 +1268,51 @@ impl HdfsConnector {
     }
 }
 
+fn widen_inferred_type(existing: &str, incoming: &str) -> &'static str {
+    if existing == incoming {
+        return match existing {
+            "boolean" => "boolean",
+            "bigint" => "bigint",
+            "double" => "double",
+            "decimal" => "decimal",
+            "binary" => "binary",
+            "array" => "array",
+            "json" => "json",
+            _ => "string",
+        };
+    }
+    match (existing, incoming) {
+        ("bigint", "double") | ("double", "bigint") => "double",
+        ("bigint", "decimal") | ("decimal", "bigint") => "decimal",
+        _ => "string",
+    }
+}
+
 fn infer_schema_from_rows(resource: &ResourceId, rows: &[RowRecord]) -> TableSchema {
     let mut cols: Vec<ColumnSchema> = Vec::new();
+    let mut seen_non_null: Vec<bool> = Vec::new();
     for r in rows.iter().take(200) {
         for (c, v) in r.columns.iter().zip(r.values.iter()) {
-            if let Some(existing) = cols.iter_mut().find(|x| x.name == *c) {
-                if existing.data_type == "string" && !matches!(v, CellValue::Null | CellValue::String(_)) {
-                    existing.data_type = infer_cell_logical_type(v).to_string();
-                    existing.raw_column_type = existing.data_type.clone();
+            let is_non_null = !v.is_null();
+            if let Some(pos) = cols.iter().position(|x| x.name == *c) {
+                if is_non_null {
+                    let dt = infer_cell_logical_type(v);
+                    if !seen_non_null[pos] {
+                        cols[pos].data_type = dt.to_string();
+                        cols[pos].raw_column_type = dt.to_string();
+                        seen_non_null[pos] = true;
+                    } else {
+                        let widened = widen_inferred_type(&cols[pos].data_type, dt);
+                        cols[pos].data_type = widened.to_string();
+                        cols[pos].raw_column_type = widened.to_string();
+                    }
                 }
             } else {
                 let dt = infer_cell_logical_type(v);
                 let mut col = ColumnSchema::from_raw_type(c, dt);
                 col.nullable = true;
                 cols.push(col);
+                seen_non_null.push(is_non_null);
             }
         }
     }
@@ -1321,15 +1418,119 @@ impl CatalogClient for HdfsConnector {
             });
         };
         let introspect_cap = self.max_object_bytes.min(MAX_INTROSPECT_BYTES);
-        if *sample_len > introspect_cap as u64 {
-            return Err(anyhow!(
-                "WebHDFS sample file '{}' size {} exceeds schema introspection limit ({} bytes)",
-                sample_file,
-                sample_len,
-                introspect_cap
-            ));
+        let fmt_hint = self.detect_file_format(sample_file, &[]);
+        let is_compressed =
+            FileCompression::detect_from_key_and_magic(sample_file, &[]) != FileCompression::None;
+        let utf8_safe = {
+            let e = self.encoding.trim().to_ascii_lowercase();
+            e.is_empty() || matches!(e.as_str(), "utf-8" | "utf8" | "ascii" | "us-ascii")
+        };
+        let can_head_sample = *sample_len > introspect_cap as u64
+            && !is_compressed
+            && utf8_safe
+            && match fmt_hint {
+                ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
+                    let default_delim = if fmt_hint == ObjectFileFormat::Tsv {
+                        "\t"
+                    } else {
+                        ","
+                    };
+                    let opts = self.text_format_options(default_delim);
+                    opts.field_delimiter.len() == 1
+                        && (opts.line_delimiter == "\n" || opts.line_delimiter == "\r\n")
+                }
+                ObjectFileFormat::Jsonl => true,
+                ObjectFileFormat::Parquet => false,
+            };
+
+        let raw = if can_head_sample {
+            let sample_len_cap = 65_536usize.min(introspect_cap);
+            let mut sample = self
+                .read_file_bytes_with_length(sample_file, sample_len_cap, Some(sample_len_cap))
+                .await?;
+            if FileCompression::detect_from_key_and_magic(sample_file, &sample)
+                != FileCompression::None
+            {
+                return Err(anyhow!(
+                    "WebHDFS sample file '{}' size {} exceeds schema introspection limit ({} bytes)",
+                    sample_file,
+                    sample_len,
+                    introspect_cap
+                ));
+            }
+            let truncated_ok = match fmt_hint {
+                ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
+                    let default_delim = if fmt_hint == ObjectFileFormat::Tsv {
+                        "\t"
+                    } else {
+                        ","
+                    };
+                    let delim_byte = self
+                        .text_format_options(default_delim)
+                        .field_delimiter
+                        .as_bytes()[0];
+                    if let Some(cut) = truncate_delimited_head_sample_with_delim(&sample, delim_byte)
+                    {
+                        sample.truncate(cut);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ObjectFileFormat::Jsonl => {
+                    if let Some(last_nl) = sample.iter().rposition(|&b| b == b'\n') {
+                        sample.truncate(last_nl + 1);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ObjectFileFormat::Parquet => false,
+            };
+            if !truncated_ok {
+                return Err(anyhow!(
+                    "WebHDFS sample file '{}' size {} exceeds schema introspection limit ({} bytes)",
+                    sample_file,
+                    sample_len,
+                    introspect_cap
+                ));
+            }
+            sample
+        } else {
+            if *sample_len > introspect_cap as u64 {
+                return Err(anyhow!(
+                    "WebHDFS sample file '{}' size {} exceeds schema introspection limit ({} bytes)",
+                    sample_file,
+                    sample_len,
+                    introspect_cap
+                ));
+            }
+            self.read_file_bytes(sample_file, introspect_cap).await?
+        };
+
+        let effective_fmt = self.detect_file_format(sample_file, &raw);
+        if effective_fmt == ObjectFileFormat::Parquet {
+            let mut cols = introspect_parquet_schema(raw)?;
+            if self.parse_hive_partitions {
+                for (pk, _) in extract_hive_partitions(&table_dir, sample_file) {
+                    if !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&pk)) {
+                        let mut pcol = ColumnSchema::from_raw_type(&pk, "string");
+                        pcol.nullable = true;
+                        cols.push(pcol);
+                    }
+                }
+            }
+            return Ok(TableSchema {
+                database: resource.namespace.clone(),
+                table: resource.name.clone(),
+                columns: cols,
+                primary_keys: Vec::new(),
+                unique_keys: Vec::new(),
+                comment: None,
+                table_model: Some("HDFS".to_string()),
+            });
         }
-        let raw = self.read_file_bytes(sample_file, introspect_cap).await?;
+
         let mut rows = self.decode_file_rows(sample_file, raw)?;
         if self.parse_hive_partitions {
             let parts = extract_hive_partitions(&table_dir, sample_file);
@@ -1529,20 +1730,31 @@ impl BatchSink for HdfsConnector {
             return Ok(SinkWriteOutcome::default());
         }
         let row_count = rows.len() as u64;
-        let target_dir = self.resolve_write_target_dir_path(resource).await?;
+        let buf_key = (resource.namespace.clone(), resource.name.clone());
+        let target_dir = {
+            let guard = self.write_buf.lock().await;
+            guard.tables.get(&buf_key).and_then(|e| e.target_dir.clone())
+        };
+        let target_dir = match target_dir {
+            Some(dir) => dir,
+            None => self.resolve_write_target_dir_path(resource).await?,
+        };
 
         if self.max_file_size_bytes > 0 {
             let mut flush_rows: Option<(Vec<RowRecord>, Option<TableSchema>)> = None;
             {
                 let mut guard = self.write_buf.lock().await;
-                let entry = guard.tables.entry(target_dir.clone()).or_default();
+                let entry = guard.tables.entry(buf_key.clone()).or_default();
+                if entry.target_dir.is_none() {
+                    entry.target_dir = Some(target_dir.clone());
+                }
                 if entry.target_schema.is_none() {
                     entry.target_schema = target_schema.cloned();
                 }
                 for r in rows {
                     entry.approx_bytes = entry
                         .approx_bytes
-                        .saturating_add(r.values.len().saturating_mul(24).max(32));
+                        .saturating_add(estimate_row_record_bytes(&r));
                     entry.rows.push(r);
                 }
                 if entry.approx_bytes >= self.max_file_size_bytes {
@@ -1559,7 +1771,10 @@ impl BatchSink for HdfsConnector {
                 bytes_written = b;
                 if let Some((stg_dir, stg_path, final_path)) = staged {
                     let mut guard = self.write_buf.lock().await;
-                    let entry = guard.tables.entry(target_dir).or_default();
+                    let entry = guard.tables.entry(buf_key).or_default();
+                    if entry.target_dir.is_none() {
+                        entry.target_dir = Some(target_dir);
+                    }
                     entry.staged_renames.push((stg_path, final_path));
                     if !entry.staging_dirs.contains(&stg_dir) {
                         entry.staging_dirs.push(stg_dir);
@@ -1580,7 +1795,10 @@ impl BatchSink for HdfsConnector {
             .await?;
         if let Some((stg_dir, stg_path, final_path)) = staged {
             let mut guard = self.write_buf.lock().await;
-            let entry = guard.tables.entry(target_dir).or_default();
+            let entry = guard.tables.entry(buf_key).or_default();
+            if entry.target_dir.is_none() {
+                entry.target_dir = Some(target_dir);
+            }
             entry.staged_renames.push((stg_path, final_path));
             if !entry.staging_dirs.contains(&stg_dir) {
                 entry.staging_dirs.push(stg_dir);
@@ -1605,10 +1823,14 @@ impl BatchSink for HdfsConnector {
                 "FATAL_POLICY_ERROR: HDFS 连接器不支持后置 SQL (post_sql)"
             ));
         }
-        let target_dir = self.resolve_write_target_dir_path(resource).await?;
+        let buf_key = (resource.namespace.clone(), resource.name.clone());
         let table_buf = {
             let mut guard = self.write_buf.lock().await;
-            guard.tables.remove(&target_dir).unwrap_or_default()
+            guard.tables.remove(&buf_key).unwrap_or_default()
+        };
+        let target_dir = match table_buf.target_dir {
+            Some(dir) => dir,
+            None => self.resolve_write_target_dir_path(resource).await?,
         };
         let mut renames = table_buf.staged_renames;
         let mut stg_dirs = table_buf.staging_dirs;
@@ -2549,5 +2771,32 @@ mod tests {
             "delegation token leaked in error chain: {}",
             err_chain
         );
+    }
+
+    #[test]
+    fn hdfs_infer_schema_never_narrows_string_and_widens_mixed_types() {
+        let res = ResourceId::new("dw", "events");
+        let rows = vec![
+            RowRecord {
+                columns: vec!["code".into(), "opt_id".into(), "amt".into()],
+                values: vec![
+                    CellValue::String("ABC".into()),
+                    CellValue::Null,
+                    CellValue::Int(10),
+                ],
+            },
+            RowRecord {
+                columns: vec!["code".into(), "opt_id".into(), "amt".into()],
+                values: vec![
+                    CellValue::Int(123),
+                    CellValue::Int(42),
+                    CellValue::Float(10.5),
+                ],
+            },
+        ];
+        let schema = infer_schema_from_rows(&res, &rows);
+        assert_eq!(schema.column("code").unwrap().data_type, "string");
+        assert_eq!(schema.column("opt_id").unwrap().data_type, "bigint");
+        assert_eq!(schema.column("amt").unwrap().data_type, "double");
     }
 }
