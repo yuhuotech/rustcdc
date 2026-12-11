@@ -780,14 +780,16 @@ pub(super) fn build_realtime_reconcile_pairs(
 
     let quote_tgt_col = |raw_col: &str| {
         let cased = apply_case(raw_col, config.target.case_strategy);
-        if target_engine == EngineType::Postgres {
+        if target_engine.is_postgres_protocol() {
             format!("\"{}\"", cased.replace('"', "\"\""))
+        } else if target_engine == EngineType::Sqlserver {
+            format!("[{}]", cased.replace(']', "]]"))
         } else {
             format!("`{}`", cased.replace('`', "``"))
         }
     };
     let quote_sql_str = |v: &str| {
-        if target_engine == EngineType::Postgres {
+        if target_engine.is_postgres_protocol() || target_engine == EngineType::Sqlserver {
             format!("'{}'", v.replace('\'', "''"))
         } else {
             format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''"))

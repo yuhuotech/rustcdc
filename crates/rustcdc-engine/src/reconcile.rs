@@ -487,6 +487,7 @@ async fn reconcile_single_pair(
         target_count: 0,
         diff_count: 0,
         matched: false,
+        pk_columns: pair.primary_keys.clone(),
         checksum_source: None,
         checksum_target: None,
         sample_diff_keys: vec![],
@@ -536,6 +537,7 @@ async fn reconcile_single_pair(
             let mut extra_target_keys = Vec::new();
             let mut compared_columns = Vec::new();
             let mut skipped_columns = Vec::new();
+            let mut resolved_pk_columns = pair.primary_keys.clone();
             let mut err_detail = None;
 
             match mode {
@@ -606,6 +608,9 @@ async fn reconcile_single_pair(
                 ReconcileMode::SampleRowDiff => {
                     let (src_pks, tgt_pks) =
                         resolve_pk_columns(src_client, tgt_client, pair).await;
+                    if !src_pks.is_empty() {
+                        resolved_pk_columns = src_pks.clone();
+                    }
                     let resolved = resolve_checksum_columns(src_client, tgt_client, pair).await;
                     compared_columns = resolved.compared_names;
                     skipped_columns = resolved.skipped_names;
@@ -710,6 +715,7 @@ async fn reconcile_single_pair(
                 target_count: tc,
                 diff_count: diff,
                 matched,
+                pk_columns: resolved_pk_columns,
                 checksum_source,
                 checksum_target,
                 sample_diff_keys,
@@ -736,6 +742,7 @@ async fn reconcile_single_pair(
                 target_count: -1,
                 diff_count: 0,
                 matched: false,
+                pk_columns: pair.primary_keys.clone(),
                 checksum_source: None,
                 checksum_target: None,
                 sample_diff_keys: Vec::new(),
@@ -759,6 +766,7 @@ async fn reconcile_metadata_pair(
     let mut schema_diffs = Vec::new();
     let mut index_diffs = Vec::new();
     let mut compared_columns = Vec::new();
+    let mut resolved_pk_columns = pair.primary_keys.clone();
     let mut err_detail = None;
 
     match mode {
@@ -768,14 +776,19 @@ async fn reconcile_metadata_pair(
                 tgt_client.introspect(&pair.target_db, &pair.target_table).await,
             ) {
                 (Ok(src_s), Ok(tgt_s)) => {
+                    if !src_s.primary_keys.is_empty() {
+                        resolved_pk_columns = src_s.primary_keys.clone();
+                    }
                     let s_pks: Vec<String> = src_s
                         .primary_keys
                         .iter()
+                        .filter(|k| !is_xsync_system_metadata_col(k))
                         .map(|k| k.to_ascii_lowercase())
                         .collect();
                     let t_pks: Vec<String> = tgt_s
                         .primary_keys
                         .iter()
+                        .filter(|k| !is_xsync_system_metadata_col(k))
                         .map(|k| k.to_ascii_lowercase())
                         .collect();
                     if s_pks != t_pks {
@@ -907,6 +920,7 @@ async fn reconcile_metadata_pair(
         target_count: 0,
         diff_count,
         matched,
+        pk_columns: resolved_pk_columns,
         checksum_source: None,
         checksum_target: None,
         sample_diff_keys: Vec::new(),
@@ -1151,15 +1165,20 @@ async fn resolve_checksum_columns(
 }
 
 fn is_xsync_system_metadata_col(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        lower.as_str(),
         "__src_ds_id__"
             | "__src_db__"
             | "__src_table__"
             | "__op_type__"
             | "__event_time__"
             | "__sync_time__"
-    )
+            | "processing_time_wedata_di"
+            | "_rustcdc_ingest_time"
+            | "__doris_delete_sign__"
+            | "__doris_sequence_col__"
+    ) || lower.starts_with("processing_time_")
 }
 
 async fn resolve_pk_columns(
@@ -1289,8 +1308,9 @@ fn normalized_col_expr_mssql(col: &str, data_type: &str) -> String {
         "bit" | "boolean" | "bool" => format!("CASE WHEN [{esc}] = 1 THEN N'1' ELSE N'0' END"),
         _ => format!("CAST([{esc}] AS NVARCHAR(MAX))"),
     };
+    // Use DATALENGTH(NVARCHAR)/2 instead of LEN() because T-SQL LEN() strips trailing spaces.
     format!(
-        "CASE WHEN [{esc}] IS NULL THEN N'__XSYNC_NULL__' ELSE CONCAT(CAST(LEN({cast_expr}) AS NVARCHAR(20)), N':', {cast_expr}) END"
+        "CASE WHEN [{esc}] IS NULL THEN N'__XSYNC_NULL__' ELSE CONCAT(CAST(DATALENGTH(CAST({cast_expr} AS NVARCHAR(MAX))) / 2 AS NVARCHAR(20)), N':', {cast_expr}) END"
     )
 }
 
@@ -1491,7 +1511,7 @@ fn build_sample_row_digest_sql_dialect(
                 .map(|c| {
                     let esc = c.replace(']', "]]");
                     format!(
-                        "CASE WHEN [{esc}] IS NULL THEN N'__XSYNC_NULL__' ELSE CONCAT(CAST(LEN(CAST([{esc}] AS NVARCHAR(MAX))) AS NVARCHAR(20)), N':', CAST([{esc}] AS NVARCHAR(MAX))) END"
+                        "CASE WHEN [{esc}] IS NULL THEN N'__XSYNC_NULL__' ELSE CONCAT(CAST(DATALENGTH(CAST([{esc}] AS NVARCHAR(MAX))) / 2 AS NVARCHAR(20)), N':', CAST([{esc}] AS NVARCHAR(MAX))) END"
                     )
                 })
                 .collect();
@@ -1898,6 +1918,115 @@ pub async fn run_diff_repair(
     .await
 }
 
+/// Optional task transform context applied during diff repair so repaired rows respect
+/// task field mappings, excluded columns, case strategy, row filter, and system metadata.
+#[derive(Debug, Clone)]
+pub struct DiffRepairTransformContext {
+    pub source_ds_id: Option<i64>,
+    pub case_strategy: rustcdc_protocol::CaseStrategy,
+    pub excluded_columns: Vec<String>,
+    pub field_mappings: Vec<rustcdc_protocol::FieldMappingItem>,
+    pub system_metadata: rustcdc_protocol::SystemMetadataConfig,
+    pub where_filter: Option<String>,
+    pub timezone: String,
+}
+
+impl Default for DiffRepairTransformContext {
+    fn default() -> Self {
+        Self {
+            source_ds_id: None,
+            case_strategy: rustcdc_protocol::CaseStrategy::KeepSource,
+            excluded_columns: Vec::new(),
+            field_mappings: Vec::new(),
+            system_metadata: rustcdc_protocol::SystemMetadataConfig::default(),
+            where_filter: None,
+            timezone: "Asia/Shanghai".to_string(),
+        }
+    }
+}
+
+fn transform_repaired_source_row(
+    row: rustcdc_protocol::RowRecord,
+    source_db: &str,
+    source_table: &str,
+    target_schema: Option<&TableSchema>,
+    ctx: &DiffRepairTransformContext,
+) -> Result<Option<rustcdc_protocol::RowRecord>> {
+    if let Some(wf) = ctx.where_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expr = crate::transform::RowFilterExpr::parse(wf)?;
+        if !expr.eval(&row).unwrap_or(false) {
+            return Ok(None);
+        }
+    }
+    let pre_row = if ctx.excluded_columns.is_empty() {
+        row
+    } else {
+        let mut cols = Vec::with_capacity(row.columns.len());
+        let mut vals = Vec::with_capacity(row.values.len());
+        for (c, v) in row.columns.into_iter().zip(row.values) {
+            if !ctx
+                .excluded_columns
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&c))
+            {
+                cols.push(c);
+                vals.push(v);
+            }
+        }
+        rustcdc_protocol::RowRecord {
+            columns: cols,
+            values: vals,
+        }
+    };
+    let eff_tz = if ctx.timezone.trim().is_empty() {
+        "Asia/Shanghai"
+    } else {
+        ctx.timezone.trim()
+    };
+    let mapped = if !ctx.field_mappings.is_empty() {
+        let filtered_mappings: Vec<_> = if ctx.excluded_columns.is_empty() {
+            ctx.field_mappings.clone()
+        } else {
+            ctx.field_mappings
+                .iter()
+                .filter(|m| {
+                    !m.source_column.as_deref().is_some_and(|sc| {
+                        ctx.excluded_columns
+                            .iter()
+                            .any(|ex| ex.eq_ignore_ascii_case(sc))
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        crate::transform::apply_field_mappings_with_options_at_tz(
+            &pre_row,
+            &filtered_mappings,
+            "",
+            None,
+            &std::collections::BTreeMap::new(),
+            false,
+            eff_tz,
+        )?
+    } else {
+        pre_row
+    };
+    crate::transform::prepare_realtime_target_row_with_ds(
+        &mapped,
+        ctx.source_ds_id,
+        source_db,
+        source_table,
+        rustcdc_protocol::DmlOp::Insert,
+        chrono::Utc::now().timestamp_millis(),
+        ctx.case_strategy,
+        &[],
+        target_schema,
+        rustcdc_protocol::NotNullEnforcer::Default,
+        &ctx.system_metadata,
+        eff_tz,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_diff_repair_with_options(
     source_ds: &DataSourceSpec,
@@ -1911,6 +2040,38 @@ pub async fn run_diff_repair_with_options(
     adv: &EffectiveAdvancedParams,
     allow_reverse_delete: bool,
     max_rows: usize,
+) -> Result<DiffRepairOutcome> {
+    run_diff_repair_with_context(
+        source_ds,
+        target_ds,
+        source_db,
+        source_table,
+        target_db,
+        target_table,
+        pk_columns,
+        diff_keys,
+        adv,
+        allow_reverse_delete,
+        max_rows,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_diff_repair_with_context(
+    source_ds: &DataSourceSpec,
+    target_ds: &DataSourceSpec,
+    source_db: &str,
+    source_table: &str,
+    target_db: &str,
+    target_table: &str,
+    pk_columns: &[String],
+    diff_keys: &[String],
+    adv: &EffectiveAdvancedParams,
+    allow_reverse_delete: bool,
+    max_rows: usize,
+    transform_ctx: Option<&DiffRepairTransformContext>,
 ) -> Result<DiffRepairOutcome> {
     if pk_columns.is_empty() {
         return Err(anyhow!("差异修复需要明确指定主键列"));
@@ -1984,7 +2145,35 @@ pub async fn run_diff_repair_with_options(
             continue;
         }
 
-        let rows = fetched.lock().await.clone();
+        let raw_rows = fetched.lock().await.clone();
+        let rows = if let Some(ctx) = transform_ctx {
+            let mut transformed = Vec::with_capacity(raw_rows.len());
+            let mut tf_err: Option<anyhow::Error> = None;
+            for r in raw_rows {
+                match transform_repaired_source_row(
+                    r,
+                    source_db,
+                    source_table,
+                    tgt_schema.as_ref(),
+                    ctx,
+                ) {
+                    Ok(Some(tr)) => transformed.push(tr),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tf_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = tf_err {
+                failed_keys.push(format!("{}(transform): {}", clean_key, e));
+                continue;
+            }
+            transformed
+        } else {
+            raw_rows
+        };
+
         if rows.is_empty() {
             if !allow_reverse_delete {
                 failed_keys.push(format!(
@@ -1993,9 +2182,24 @@ pub async fn run_diff_repair_with_options(
                 ));
                 continue;
             }
-            // Row no longer exists on source -> delete from target
+            let del_pk_col = transform_ctx
+                .map(|ctx| {
+                    let mapped_pk = ctx
+                        .field_mappings
+                        .iter()
+                        .find(|m| {
+                            m.source_column
+                                .as_deref()
+                                .is_some_and(|sc| sc.eq_ignore_ascii_case(&pk_columns[0]))
+                        })
+                        .map(|m| m.target_column.clone())
+                        .unwrap_or_else(|| pk_columns[0].clone());
+                    rustcdc_schema::apply_case(&mapped_pk, ctx.case_strategy)
+                })
+                .unwrap_or_else(|| pk_columns[0].clone());
+            // Row no longer exists on source (or filtered out) -> delete from target
             let del_row = rustcdc_protocol::RowRecord {
-                columns: vec![pk_columns[0].clone()],
+                columns: vec![del_pk_col],
                 values: vec![rustcdc_protocol::CellValue::String(clean_key.clone())],
             };
             match tgt_sink
@@ -2238,7 +2442,7 @@ mod tests {
         assert!(ms_ck.contains("HASHBYTES('MD5'"));
         assert!(ms_ck.contains("CONVERT(varchar(19), [created_at], 120)"));
         assert!(ms_ck.contains("CAST(ROUND([score], 6) AS DECIMAL(38, 6))"));
-        assert!(ms_ck.contains("LEN("));
+        assert!(ms_ck.contains("DATALENGTH("));
         assert!(ms_ck.contains("FROM [dbo].[orders] WHERE (id > 0)"));
 
         let ms_sample = build_sample_row_digest_sql_dialect(
@@ -2308,5 +2512,51 @@ mod tests {
             ReconcileDialect::Mysql
         )
         .is_ok());
+
+        // HIGH-COR-3b: extended system metadata cols & diff repair transform context
+        for col in [
+            "processing_time_wedata_di",
+            "processing_time_custom",
+            "_rustcdc_ingest_time",
+            "__doris_delete_sign__",
+        ] {
+            assert!(is_xsync_system_metadata_col(col), "expected system meta col: {}", col);
+        }
+        assert!(!is_xsync_system_metadata_col("order_id"));
+
+        let ctx = DiffRepairTransformContext {
+            source_ds_id: Some(7),
+            case_strategy: rustcdc_protocol::CaseStrategy::Lower,
+            excluded_columns: vec!["secret".into()],
+            field_mappings: serde_json::from_value(serde_json::json!([
+                { "source_column": "OrderId", "target_column": "order_id" },
+                { "source_column": "Secret", "target_column": "secret_out" }
+            ]))
+            .unwrap(),
+            system_metadata: rustcdc_protocol::SystemMetadataConfig::default(),
+            where_filter: Some("OrderId > 10".into()),
+            timezone: "UTC".into(),
+        };
+        let row_skip = rustcdc_protocol::RowRecord {
+            columns: vec!["OrderId".into(), "Secret".into()],
+            values: vec![
+                rustcdc_protocol::CellValue::Int(5),
+                rustcdc_protocol::CellValue::String("x".into()),
+            ],
+        };
+        assert!(transform_repaired_source_row(row_skip, "app", "orders", None, &ctx)
+            .unwrap()
+            .is_none());
+        let row_keep = rustcdc_protocol::RowRecord {
+            columns: vec!["OrderId".into(), "Secret".into()],
+            values: vec![
+                rustcdc_protocol::CellValue::Int(42),
+                rustcdc_protocol::CellValue::String("x".into()),
+            ],
+        };
+        let out = transform_repaired_source_row(row_keep, "app", "orders", None, &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.columns, vec!["order_id"]);
     }
 }

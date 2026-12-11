@@ -73,22 +73,26 @@ export const ReconcileFieldDiffModal: React.FC<ReconcileFieldDiffModalProps> = (
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open || !projectId || !taskId || !detail) return;
+    if (!open || !projectId || !taskId || !detail) {
+      setItems([]);
+      setErrMsg(null);
+      return;
+    }
     let cancelled = false;
+    setItems([]);
+    setErrMsg(null);
     const keys = extractDiffKeys(detail);
     if (keys.length === 0) {
-      setItems([]);
       return;
     }
     setLoading(true);
-    setErrMsg(null);
     api
       .post(`/api/v1/projects/${projectId}/tasks/${taskId}/reconcile/diff-detail`, {
         source_db: detail.source_db,
         source_table: detail.source_table,
         target_db: detail.target_db || detail.source_db,
         target_table: detail.target_table || detail.source_table,
-        pk_columns: detail.pk_columns && detail.pk_columns.length > 0 ? detail.pk_columns : ["id"],
+        pk_columns: detail.pk_columns && detail.pk_columns.length > 0 ? detail.pk_columns : [],
         diff_keys: keys.slice(0, 30),
       })
       .then((res) => {
@@ -298,7 +302,7 @@ export const ReconcileRepairModal: React.FC<ReconcileRepairModalProps> = ({
           source_table: detail.source_table,
           target_db: detail.target_db || detail.source_db,
           target_table: detail.target_table || detail.source_table,
-          pk_columns: detail.pk_columns && detail.pk_columns.length > 0 ? detail.pk_columns : ["id"],
+          pk_columns: detail.pk_columns && detail.pk_columns.length > 0 ? detail.pk_columns : [],
           diff_keys: keys,
           allow_reverse_delete: allowReverseDelete,
           max_rows: maxRows,

@@ -457,6 +457,9 @@ pub struct ReconcileTableResult {
     pub target_count: i64,
     pub diff_count: i64,
     pub matched: bool,
+    /// Effective primary key columns used for sample diff / detail inspection / repair.
+    #[serde(default)]
+    pub pk_columns: Vec<String>,
     #[serde(default)]
     pub checksum_source: Option<String>,
     #[serde(default)]

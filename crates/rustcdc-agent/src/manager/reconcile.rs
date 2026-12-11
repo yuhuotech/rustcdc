@@ -38,6 +38,7 @@ pub(super) fn build_failed_reconcile_report(
             target_count: 0,
             diff_count: 0,
             matched: false,
+            pk_columns: vec![],
             checksum_source: None,
             checksum_target: None,
             sample_diff_keys: vec![],
@@ -232,13 +233,28 @@ async fn build_reconcile_groups_from_bootstrap(
             let source_table = render(&config.source.table);
             let target_db = render(&config.target.database);
             let target_table = render(&config.target.table);
-            let rendered_where = config
-                .source
-                .where_clause
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(render);
+            let rendered_where = {
+                let sql_where = config
+                    .source
+                    .where_clause
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(render);
+                let row_filter = config
+                    .source
+                    .row_filter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(render);
+                match (sql_where, row_filter) {
+                    (Some(w), Some(rf)) => Some(format!("({}) AND ({})", w, rf)),
+                    (Some(w), None) => Some(w),
+                    (None, Some(rf)) => Some(rf),
+                    (None, None) => None,
+                }
+            };
             let has_renamed_cols = config.field_mappings.iter().any(|m| {
                 m.source_column
                     .as_deref()

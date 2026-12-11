@@ -996,8 +996,141 @@ struct DiffDetailIn {
     source_table: String,
     target_db: String,
     target_table: String,
+    #[serde(default)]
     pk_columns: Vec<String>,
     diff_keys: Vec<String>,
+}
+
+async fn resolve_effective_reconcile_pks(
+    task: &crate::db::DbRow,
+    src_spec: &rustcdc_protocol::DataSourceSpec,
+    source_db: &str,
+    source_table: &str,
+    requested_pks: &[String],
+    adv: &rustcdc_protocol::EffectiveAdvancedParams,
+) -> Vec<String> {
+    let cleaned: Vec<String> = requested_pks
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    let cfg_str = task
+        .get_opt_str("published_config_json")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| task.get_str("config_json").unwrap_or_else(|_| "{}".into()));
+    if let Ok(cfg) = serde_json::from_str::<Value>(&cfg_str) {
+        if let Some(arr) = cfg.pointer("/reconcile/table_overrides").and_then(|v| v.as_array()) {
+            for ov in arr {
+                let sdb = ov.get("source_db").and_then(|v| v.as_str()).unwrap_or("");
+                let stbl = ov.get("source_table").and_then(|v| v.as_str()).unwrap_or("");
+                if sdb.eq_ignore_ascii_case(source_db) && stbl.eq_ignore_ascii_case(source_table) {
+                    if let Some(pks) = ov.get("sync_primary_keys").and_then(|v| v.as_array()) {
+                        let out: Vec<String> = pks
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                            .collect();
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(arr) = cfg.pointer("/target/table_overrides").and_then(|v| v.as_array()) {
+            for ov in arr {
+                let sdb = ov.get("source_db").and_then(|v| v.as_str()).unwrap_or("");
+                let stbl = ov.get("source_table").and_then(|v| v.as_str()).unwrap_or("");
+                if sdb.eq_ignore_ascii_case(source_db) && stbl.eq_ignore_ascii_case(source_table) {
+                    if let Some(pks) = ov.get("custom_primary_keys").and_then(|v| v.as_array()) {
+                        let out: Vec<String> = pks
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                            .collect();
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let reg = rustcdc_engine::build_default_registry();
+    if let Ok(factory) = reg.get(src_spec.engine_type) {
+        if let Ok(cat) = factory.create_catalog(src_spec, adv) {
+            if let Ok(schema) = cat
+                .introspect_schema(&rustcdc_protocol::ResourceId::new(source_db, source_table))
+                .await
+            {
+                if !schema.primary_keys.is_empty() {
+                    return schema.primary_keys;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn build_diff_repair_transform_context(
+    task: &crate::db::DbRow,
+    src_ds_id: i64,
+    source_db: &str,
+    source_table: &str,
+) -> Option<rustcdc_engine::DiffRepairTransformContext> {
+    let cfg_str = task
+        .get_opt_str("published_config_json")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| task.get_str("config_json").unwrap_or_else(|_| "{}".into()));
+    let sync_mode = task.get_str("sync_mode").unwrap_or_default();
+    if sync_mode == "realtime" {
+        let rt: rustcdc_protocol::RealtimeTaskConfig = serde_json::from_str(&cfg_str).ok()?;
+        let ov = rt.target.table_overrides.iter().find(|o| {
+            o.source_db.eq_ignore_ascii_case(source_db)
+                && o.source_table.eq_ignore_ascii_case(source_table)
+        });
+        let field_mappings = ov
+            .filter(|o| !o.field_mappings.is_empty())
+            .map(|o| o.field_mappings.clone())
+            .unwrap_or_else(|| rt.target.field_mappings.clone());
+        let excluded_columns = ov.map(|o| o.excluded_columns.clone()).unwrap_or_default();
+        let where_filter = ov.and_then(|o| o.where_filter.clone());
+        return Some(rustcdc_engine::DiffRepairTransformContext {
+            source_ds_id: Some(src_ds_id),
+            case_strategy: rt.target.case_strategy,
+            excluded_columns,
+            field_mappings,
+            system_metadata: rt.target.system_metadata,
+            where_filter,
+            timezone: rt.source.timezone,
+        });
+    }
+    if sync_mode == "offline" {
+        let off: rustcdc_protocol::OfflineTaskConfig = serde_json::from_str(&cfg_str).ok()?;
+        let tz = off
+            .source
+            .advanced_params
+            .get("timezone")
+            .or_else(|| off.source.advanced_params.get("server-time-zone"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Asia/Shanghai".to_string());
+        return Some(rustcdc_engine::DiffRepairTransformContext {
+            source_ds_id: Some(src_ds_id),
+            case_strategy: rustcdc_protocol::CaseStrategy::KeepSource,
+            excluded_columns: Vec::new(),
+            field_mappings: off.field_mappings,
+            system_metadata: rustcdc_protocol::SystemMetadataConfig::default(),
+            where_filter: off.source.row_filter,
+            timezone: tz,
+        });
+    }
+    None
 }
 
 async fn inspect_reconcile_diff_detail(
@@ -1035,6 +1168,16 @@ async fn inspect_reconcile_diff_detail(
         Some(pid),
     )
     .await?;
+    let adv = rustcdc_protocol::EffectiveAdvancedParams::default();
+    let eff_pks = resolve_effective_reconcile_pks(
+        &task,
+        &src_spec,
+        &body.source_db,
+        &body.source_table,
+        &body.pk_columns,
+        &adv,
+    )
+    .await;
     let items = rustcdc_engine::inspect_reconcile_key_diff(
         &src_spec,
         &tgt_spec,
@@ -1042,13 +1185,13 @@ async fn inspect_reconcile_diff_detail(
         &body.source_table,
         &body.target_db,
         &body.target_table,
-        &body.pk_columns,
+        &eff_pks,
         &body.diff_keys,
-        &rustcdc_protocol::EffectiveAdvancedParams::default(),
+        &adv,
     )
     .await
     .map_err(|e| ApiError::bad_request(format!("读取差异字段明细失败: {}", e)))?;
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(json!({ "items": items, "pk_columns": eff_pks })))
 }
 
 #[derive(Deserialize)]
@@ -1057,6 +1200,7 @@ struct RepairDiffIn {
     source_table: String,
     target_db: String,
     target_table: String,
+    #[serde(default)]
     pk_columns: Vec<String>,
     diff_keys: Vec<String>,
     #[serde(default)]
@@ -1100,19 +1244,32 @@ async fn repair_reconcile_diff(
         Some(pid),
     )
     .await?;
+    let adv = rustcdc_protocol::EffectiveAdvancedParams::default();
+    let eff_pks = resolve_effective_reconcile_pks(
+        &task,
+        &src_spec,
+        &body.source_db,
+        &body.source_table,
+        &body.pk_columns,
+        &adv,
+    )
+    .await;
+    let transform_ctx =
+        build_diff_repair_transform_context(&task, src_ds_id, &body.source_db, &body.source_table);
     let max_rows = body.max_rows.unwrap_or(100).clamp(1, 500);
-    let outcome = rustcdc_engine::run_diff_repair_with_options(
+    let outcome = rustcdc_engine::run_diff_repair_with_context(
         &src_spec,
         &tgt_spec,
         &body.source_db,
         &body.source_table,
         &body.target_db,
         &body.target_table,
-        &body.pk_columns,
+        &eff_pks,
         &body.diff_keys,
-        &rustcdc_protocol::EffectiveAdvancedParams::default(),
+        &adv,
         body.allow_reverse_delete,
         max_rows,
+        transform_ctx.as_ref(),
     )
     .await
     .map_err(|e| ApiError::bad_request(format!("差异数据修复失败: {}", e)))?;
