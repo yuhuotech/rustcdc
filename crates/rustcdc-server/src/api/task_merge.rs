@@ -1008,6 +1008,7 @@ pub(crate) fn build_realtime_merge_plan(
 
     let mut merged_selected_tables: Vec<Value> = Vec::new();
     let mut merged_database_rules: Vec<Value> = Vec::new();
+    let mut merged_global_field_mappings: Vec<Value> = Vec::new();
     let mut duplicate_source_tables: Vec<Value> = Vec::new();
     let mut target_collisions: Vec<Value> = Vec::new();
     let mut cross_target_db_count: usize = 0;
@@ -1333,9 +1334,28 @@ pub(crate) fn build_realtime_merge_plan(
         // selected_databases (regex rules)
         let mut seen_rule_keys: HashSet<(String, String, String)> = HashSet::new();
         let mut seen_db_exclude: HashMap<String, (String, String)> = HashMap::new();
+        let base_field_mappings: Vec<Value> = base_task
+            .config
+            .get("target")
+            .and_then(|t| t.get("field_mappings"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        merged_global_field_mappings = base_field_mappings.clone();
         for task in &ordered_tasks {
             let src = task.config.get("source");
             let tgt = task.config.get("target");
+            let task_field_mappings: Vec<Value> = tgt
+                .and_then(|t| t.get("field_mappings"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if task_field_mappings != base_field_mappings {
+                errors.push(format!(
+                    "按库正则任务「{}」的全局字段映射 (field_mappings) 与基准任务「{}」不一致，动态正则表无法拆分为单表覆盖，暂不支持直接合并",
+                    task.name, base_task.name
+                ));
+            }
             let t_db_strat = tgt
                 .and_then(|t| t.get("db_match_strategy"))
                 .and_then(|v| v.as_str())
@@ -1756,7 +1776,7 @@ pub(crate) fn build_realtime_merge_plan(
             "case_strategy": eff_case,
             "system_metadata": resolved_settings["system_metadata"],
             "table_overrides": ordered_overrides,
-            "field_mappings": [],
+            "field_mappings": merged_global_field_mappings,
             "advanced_params": merged_tgt_adv,
         },
         "reconcile": Value::Object(reconcile_obj),
@@ -2475,5 +2495,53 @@ mod tests {
             "expected warning for differing exclude_table_regex, got {:?}",
             rplan["warnings"]
         );
+    }
+
+    #[test]
+    fn selected_databases_preserves_matching_field_mappings_and_flags_mismatch() {
+        let src = mk_ds(1, "src", "mysql");
+        let tgt = mk_ds(2, "tgt", "doris");
+        let fm = json!([
+            { "source_column": "user_id", "target_column": "uid" }
+        ]);
+        let r1 = mk_task(
+            10,
+            "DbRuleA",
+            json!({
+                "source": {
+                    "scope_mode": "selected_databases",
+                    "database_rules": [{ "database": "db_a", "table_regex": ".*" }]
+                },
+                "target": { "field_mappings": fm }
+            }),
+        );
+        let r2_same = mk_task(
+            11,
+            "DbRuleB",
+            json!({
+                "source": {
+                    "scope_mode": "selected_databases",
+                    "database_rules": [{ "database": "db_b", "table_regex": ".*" }]
+                },
+                "target": { "field_mappings": fm }
+            }),
+        );
+        let plan_ok = build_realtime_merge_plan(&[r1.clone(), r2_same], &src, &tgt, &default_opts()).unwrap();
+        assert_eq!(plan_ok["can_merge"], true, "identical mappings must merge cleanly: {:?}", plan_ok["errors"]);
+        assert_eq!(plan_ok["merged_config"]["target"]["field_mappings"], fm);
+
+        let r2_diff = mk_task(
+            12,
+            "DbRuleC",
+            json!({
+                "source": {
+                    "scope_mode": "selected_databases",
+                    "database_rules": [{ "database": "db_c", "table_regex": ".*" }]
+                },
+                "target": { "field_mappings": [] }
+            }),
+        );
+        let plan_err = build_realtime_merge_plan(&[r1, r2_diff], &src, &tgt, &default_opts()).unwrap();
+        assert_eq!(plan_err["can_merge"], false, "conflicting global field_mappings on selected_databases must block merge");
     }
 }

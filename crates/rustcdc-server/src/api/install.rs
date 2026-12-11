@@ -203,6 +203,49 @@ fn default_true() -> bool {
     true
 }
 
+async fn verify_existing_db_master_key(db: &MetaDb, crypto: &CryptoService) -> ApiResult<()> {
+    const CHECKS: &[(&str, &str)] = &[
+        (
+            "SELECT password_encrypted AS val FROM data_sources WHERE password_encrypted LIKE 'v1:%' LIMIT 5",
+            "data_sources.password_encrypted",
+        ),
+        (
+            "SELECT extra_config_encrypted AS val FROM data_sources WHERE extra_config_encrypted LIKE 'v1:%' LIMIT 5",
+            "data_sources.extra_config_encrypted",
+        ),
+        (
+            "SELECT node_secret_encrypted AS val FROM agent_nodes WHERE node_secret_encrypted LIKE 'v1:%' LIMIT 5",
+            "agent_nodes.node_secret_encrypted",
+        ),
+        (
+            "SELECT config_encrypted AS val FROM alert_channels WHERE config_encrypted LIKE 'v1:%' LIMIT 5",
+            "alert_channels.config_encrypted",
+        ),
+        (
+            "SELECT client_secret_encrypted AS val FROM sso_providers WHERE client_secret_encrypted LIKE 'v1:%' LIMIT 5",
+            "sso_providers.client_secret_encrypted",
+        ),
+        (
+            "SELECT credentials_enc AS val FROM migration_profiles WHERE credentials_enc LIKE 'v1:%' LIMIT 5",
+            "migration_profiles.credentials_enc",
+        ),
+    ];
+    for (sql, label) in CHECKS {
+        let rows = db.fetch_all(sql, vec![]).await?;
+        for r in rows {
+            if let Ok(Some(ct)) = r.get_opt_str("val") {
+                if !ct.is_empty() && crypto.decrypt_secret(&ct).is_err() {
+                    return Err(ApiError::bad_request(format!(
+                        "所提供的主密钥 (master_key) 无法解密已有元数据库中的加密字段 ({})，请核对原主密钥",
+                        label
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn setup_complete(
     State(ctx): State<InstallContext>,
     headers: HeaderMap,
@@ -219,15 +262,15 @@ async fn setup_complete(
         .resolve()
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    // 2. Validate system parameters
-    let master_key = match body.master_key.as_deref().map(str::trim) {
+    // 2. Validate explicit master_key format if provided (existing-DB requirement checked after DB probe)
+    let explicit_master_key = match body.master_key.as_deref().map(str::trim) {
         Some(k) if !k.is_empty() => {
             if k.len() < 16 {
                 return Err(ApiError::bad_request("数据加密主密钥长度至少需要 16 位字符"));
             }
-            k.to_string()
+            Some(k.to_string())
         }
-        _ => generate_master_key(),
+        _ => None,
     };
 
     let public_url = body
@@ -267,11 +310,21 @@ async fn setup_complete(
         .await
         .map_err(|e| ApiError::internal(format!("数据库初始化/迁移失败: {}", e)))?;
 
-    // 4. Validate admin account if target DB has zero users
+    // 4. Validate admin account & master_key against existing DB state
     let existing_users = db
         .fetch_count("SELECT COUNT(*) AS cnt FROM users", vec![])
         .await?;
     let attached_existing_db = existing_users > 0;
+
+    let master_key = if attached_existing_db {
+        explicit_master_key.ok_or_else(|| {
+            ApiError::bad_request(
+                "附着已有元数据库时必须填写原有的数据加密主密钥 (master_key)，否则已加密的数据源与凭证将无法解密",
+            )
+        })?
+    } else {
+        explicit_master_key.unwrap_or_else(generate_master_key)
+    };
 
     if !attached_existing_db {
         let Some(ref admin) = body.admin else {
@@ -290,8 +343,11 @@ async fn setup_complete(
     std::fs::create_dir_all(&wal_dir)
         .map_err(|e| ApiError::bad_request(format!("无法创建 WAL 目录 '{}': {}", wal_dir, e)))?;
 
-    // 6. Seed RBAC builtin roles, default workspace, default resource group & alert rules
+    // 6. Verify master_key can decrypt existing encrypted credentials before mutating DB/config
     let crypto = CryptoService::from_master_key(&master_key);
+    if attached_existing_db {
+        verify_existing_db_master_key(&db, &crypto).await?;
+    }
     seed_defaults(&db, &crypto, None, None).await?;
 
     // 7. Build AppState

@@ -821,6 +821,40 @@ async fn clone_data_source(
     Ok(Json(serialize_data_source(&state, &row)))
 }
 
+fn task_config_references_ds(cfg: &Value, ds_id: i64) -> bool {
+    let Some(src) = cfg.get("source") else {
+        return false;
+    };
+    if src
+        .get("extra_data_source_ids")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|x| x.as_i64() == Some(ds_id)))
+    {
+        return true;
+    }
+    if src
+        .get("database_rules")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|r| r.get("data_source_id").and_then(|v| v.as_i64()) == Some(ds_id))
+        })
+    {
+        return true;
+    }
+    if src
+        .get("selected_tables")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|t| t.get("data_source_id").and_then(|v| v.as_i64()) == Some(ds_id))
+        })
+    {
+        return true;
+    }
+    false
+}
+
 async fn delete_data_source(
     State(state): State<AppState>,
     user: AuthUser,
@@ -839,6 +873,30 @@ async fn delete_data_source(
         return Err(ApiError::conflict(format!(
             "该数据源仍被 {} 个同步任务引用，请先解绑或删除任务",
             refs
+        )));
+    }
+    let project_tasks = state
+        .db
+        .fetch_all(
+            "SELECT id, name, config_json, published_config_json FROM sync_tasks WHERE project_id = ?",
+            vec![pid.into()],
+        )
+        .await?;
+    let mut shard_ref_names = Vec::new();
+    for t in project_tasks {
+        let cfg = t.get_json("config_json");
+        let pub_cfg = t.get_json("published_config_json");
+        if task_config_references_ds(&cfg, id) || task_config_references_ds(&pub_cfg, id) {
+            shard_ref_names.push(t.get_str("name").unwrap_or_else(|_| {
+                format!("#{}", t.get_i64("id").unwrap_or(0))
+            }));
+        }
+    }
+    if !shard_ref_names.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "该数据源仍被 {} 个分库分表同步任务作为附加分片源引用（{}），请先解绑后再删除",
+            shard_ref_names.len(),
+            shard_ref_names.into_iter().take(3).collect::<Vec<_>>().join("、")
         )));
     }
     state

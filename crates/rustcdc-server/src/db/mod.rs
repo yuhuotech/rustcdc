@@ -465,6 +465,60 @@ impl MetaDb {
     }
 
     pub async fn run_migration_specs(&self, specs: &[MigrationSpec]) -> Result<MigrationReport> {
+        const PG_MIGRATION_LOCK_KEY: i64 = 0x7275_7374_6364_6301;
+        const MYSQL_MIGRATION_LOCK_NAME: &str = "rustcdc_schema_migrations";
+
+        match self {
+            MetaDb::Sqlite(_) => {
+                static SQLITE_MIGRATION_LOCK: tokio::sync::Mutex<()> =
+                    tokio::sync::Mutex::const_new(());
+                let _guard = SQLITE_MIGRATION_LOCK.lock().await;
+                self.run_migration_specs_unlocked(specs).await
+            }
+            MetaDb::Postgres(pool) => {
+                let mut lock_conn = pool
+                    .acquire()
+                    .await
+                    .context("failed to acquire postgres connection for migration advisory lock")?;
+                sqlx::query("SELECT pg_advisory_lock($1)")
+                    .bind(PG_MIGRATION_LOCK_KEY)
+                    .execute(&mut *lock_conn)
+                    .await
+                    .context("failed to acquire postgres migration advisory lock")?;
+                let res = self.run_migration_specs_unlocked(specs).await;
+                let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                    .bind(PG_MIGRATION_LOCK_KEY)
+                    .execute(&mut *lock_conn)
+                    .await;
+                res
+            }
+            MetaDb::MySql(pool) => {
+                let mut lock_conn = pool
+                    .acquire()
+                    .await
+                    .context("failed to acquire mysql connection for migration advisory lock")?;
+                let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, 60)")
+                    .bind(MYSQL_MIGRATION_LOCK_NAME)
+                    .fetch_one(&mut *lock_conn)
+                    .await
+                    .context("failed to acquire mysql migration advisory lock")?;
+                if acquired != Some(1) {
+                    return Err(anyhow!(
+                        "timed out waiting for MySQL migration advisory lock '{}'",
+                        MYSQL_MIGRATION_LOCK_NAME
+                    ));
+                }
+                let res = self.run_migration_specs_unlocked(specs).await;
+                let _ = sqlx::query("SELECT RELEASE_LOCK(?)")
+                    .bind(MYSQL_MIGRATION_LOCK_NAME)
+                    .execute(&mut *lock_conn)
+                    .await;
+                res
+            }
+        }
+    }
+
+    async fn run_migration_specs_unlocked(&self, specs: &[MigrationSpec]) -> Result<MigrationReport> {
         self.ensure_migrations_table().await?;
 
         let existing_rows = self
@@ -1071,5 +1125,27 @@ mod tests {
         assert!(!info.is_existing_rustcdc_db);
         assert_eq!(info.pending_migrations.len(), 4);
         assert!(!db_file.exists(), "probe_url must not leave a stray sqlite file behind");
+    }
+
+    #[tokio::test]
+    async fn concurrent_migrations_serialize_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcdc-mig-lock-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_file = tmp_dir.join("concurrent.db");
+        let url = format!("sqlite://{}?mode=rwc", db_file.display());
+        let db1 = MetaDb::connect(&url).await.unwrap();
+        let db2 = MetaDb::connect(&url).await.unwrap();
+
+        let (r1, r2) = tokio::join!(db1.run_migrations(), db2.run_migrations());
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.newly_applied.len() + r2.newly_applied.len(), 4);
+        assert_eq!(r1.current_version.as_deref(), Some("0004_migration_profiles"));
+        assert_eq!(r2.current_version.as_deref(), Some("0004_migration_profiles"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

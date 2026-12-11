@@ -4644,3 +4644,213 @@ async fn task_import_normalizes_endpoints_and_update_clears_description() {
     assert_eq!(st, StatusCode::OK, "update3 failed: {:?}", updated3);
     assert!(updated3["description"].is_null(), "explicit null description must clear to null: {:?}", updated3["description"]);
 }
+
+#[tokio::test]
+async fn med1a_extra_ds_delete_guard_and_existing_db_master_key_validation() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let primary_ds = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'shard-0', 'mysql', '127.0.0.1', 3306, 'db0', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let extra_ds = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'shard-1', 'mysql', '127.0.0.1', 3307, 'db1', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let tgt_ds = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'tgt-doris', 'doris', '127.0.0.1', 9030, 'ods', 'u', 'p', '{}', ?, ?)",
+            vec![pid.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+
+    // Create a sharding task referencing extra_ds inside config.source.extra_data_source_ids
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "sharding-guard-task",
+            "sync_mode": "realtime",
+            "task_type": "sharding",
+            "source_ds_id": primary_ds,
+            "target_ds_id": tgt_ds,
+            "config": {
+                "task_type": "sharding",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": primary_ds,
+                    "extra_data_source_ids": [extra_ds]
+                },
+                "target": { "engine_type": "doris", "data_source_id": tgt_ds }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create sharding task failed: {:?}", created);
+
+    // 1. Deleting shard datasource extra_ds must fail with 409 Conflict
+    let (st, del_body) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{}/data-sources/{}", pid, extra_ds),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "extra_data_source_ids ref must block delete: {:?}", del_body);
+
+    // 2. Attaching existing DB in installer must require matching master_key
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rustcdc-install-attach-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("existing.db");
+    let cfg_path = tmp_dir.join("rustcdc.config.json");
+    let wal_path = tmp_dir.join("wal");
+
+    let real_master = "original-master-key-for-attach-test-01";
+    let real_crypto = rustcdc_server::crypto::CryptoService::from_master_key(real_master);
+    let existing_db = rustcdc_server::db::MetaDb::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        db_path.display()
+    ))
+    .await
+    .unwrap();
+    existing_db.run_migrations().await.unwrap();
+    rustcdc_server::domain::rbac::seed_defaults(&existing_db, &real_crypto, None, None)
+        .await
+        .unwrap();
+    let pw_hash = real_crypto.hash_password("AdminPass123!").unwrap();
+    existing_db
+        .execute(
+            "INSERT INTO users (username, password_hash, display_name, is_super_admin, status, created_at, updated_at) \
+             VALUES ('orig_admin', ?, 'Orig Admin', 1, 'active', ?, ?)",
+            vec![pw_hash.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let enc_pw = real_crypto.encrypt_secret("secret-db-pass").unwrap();
+    let proj_id = existing_db
+        .fetch_optional("SELECT id FROM projects LIMIT 1", vec![])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("id")
+        .unwrap();
+    existing_db
+        .execute(
+            "INSERT INTO data_sources (project_id, name, engine_type, host, port, database_name, username, password_encrypted, extra_config_encrypted, created_at, updated_at) \
+             VALUES (?, 'enc-ds', 'mysql', '127.0.0.1', 3306, 'db', 'u', ?, '{}', ?, ?)",
+            vec![proj_id.into(), enc_pw.into(), now.clone().into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let install_app = rustcdc_server::build_bootstrap_router(
+        rustcdc_server::BootstrapOptions {
+            listen_addr: "127.0.0.1:18081".into(),
+            config_path: cfg_path.clone(),
+            default_public_url: "http://127.0.0.1:18081".into(),
+            default_wal_dir: wal_path.to_string_lossy().to_string(),
+            default_embedded_agent: false,
+        },
+        rx,
+        None,
+    );
+
+    // 2a. Omitting master_key on existing DB must be rejected with 400
+    let (st, res_missing) = send_json(
+        &install_app,
+        Method::POST,
+        "/api/v1/install/complete",
+        None,
+        Some(json!({
+            "db": {
+                "connect_mode": "form",
+                "dialect": "sqlite",
+                "sqlite_path": db_path.to_string_lossy(),
+            },
+            "public_url": "http://127.0.0.1:18081",
+            "wal_dir": wal_path.to_string_lossy(),
+            "embedded_agent": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "attaching existing DB without master_key must fail: {:?}", res_missing);
+
+    // 2b. Wrong master_key must be rejected with 400 when encrypted rows exist
+    let (st, res_wrong) = send_json(
+        &install_app,
+        Method::POST,
+        "/api/v1/install/complete",
+        None,
+        Some(json!({
+            "db": {
+                "connect_mode": "form",
+                "dialect": "sqlite",
+                "sqlite_path": db_path.to_string_lossy(),
+            },
+            "master_key": "wrong-master-key-cannot-decrypt-01",
+            "public_url": "http://127.0.0.1:18081",
+            "wal_dir": wal_path.to_string_lossy(),
+            "embedded_agent": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "attaching existing DB with wrong master_key must fail: {:?}", res_wrong);
+
+    // 2c. Correct original master_key succeeds cleanly
+    let (st, res_ok) = send_json(
+        &install_app,
+        Method::POST,
+        "/api/v1/install/complete",
+        None,
+        Some(json!({
+            "db": {
+                "connect_mode": "form",
+                "dialect": "sqlite",
+                "sqlite_path": db_path.to_string_lossy(),
+            },
+            "master_key": real_master,
+            "public_url": "http://127.0.0.1:18081",
+            "wal_dir": wal_path.to_string_lossy(),
+            "embedded_agent": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "attaching existing DB with correct master_key must succeed: {:?}", res_ok);
+    assert_eq!(res_ok["attached_existing_db"], true);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
