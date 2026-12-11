@@ -243,6 +243,93 @@ fn parse_host_and_optional_port(raw: &str) -> Result<(String, Option<u16>)> {
     Ok((s.to_string(), None))
 }
 
+fn is_forbidden_metadata_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // Link-local / AWS/GCP/Azure metadata (169.254.0.0/16) and Aliyun metadata (100.100.100.200)
+    (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200]
+}
+
+fn validate_datanode_redirect_url(nn_base: &url::Url, dn: &url::Url) -> Result<()> {
+    let scheme = dn.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: WebHDFS DataNode 重定向仅允许 http/https 协议 (got '{}')",
+            scheme
+        ));
+    }
+    if nn_base.scheme() == "https" && scheme != "https" {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 禁止 WebHDFS DataNode 重定向从 HTTPS 降级为 HTTP"
+        ));
+    }
+    match dn.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if is_forbidden_metadata_ipv4(v4) {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: WebHDFS DataNode 重定向指向受限链路本地/云元数据地址 {}",
+                    v4
+                ));
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            let mapped_forbidden = v6.to_ipv4_mapped().is_some_and(is_forbidden_metadata_ipv4);
+            if is_link_local || mapped_forbidden {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: WebHDFS DataNode 重定向指向受限 IPv6 链路本地/云元数据地址 {}",
+                    v6
+                ));
+            }
+        }
+        Some(url::Host::Domain(d)) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || lower.ends_with(".metadata.google.internal")
+            {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: WebHDFS DataNode 重定向指向受限元数据域名 '{}'",
+                    d
+                ));
+            }
+        }
+        None => {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: WebHDFS DataNode 重定向缺少合法主机名"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn urls_same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn redact_url_for_log(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut u) => {
+            let had_query = u.query().is_some();
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            if had_query {
+                format!("{}?<redacted>", u)
+            } else {
+                u.to_string()
+            }
+        }
+        Err(_) => raw.split('?').next().unwrap_or("<redacted>").to_string(),
+    }
+}
+
 fn parse_namenode_endpoints(ds: &DataSourceSpec) -> Vec<String> {
     let scheme = match ds.protocol.as_deref().map(str::trim) {
         Some(p) if p.eq_ignore_ascii_case("https") || p.eq_ignore_ascii_case("swebhdfs") => "https",
@@ -572,12 +659,25 @@ impl HdfsConnector {
         req
     }
 
+    fn apply_datanode_auth(
+        &self,
+        req: reqwest::RequestBuilder,
+        dn_url: &str,
+        nn_base: &str,
+    ) -> reqwest::RequestBuilder {
+        if urls_same_origin(dn_url, nn_base) {
+            self.apply_auth(req)
+        } else {
+            req
+        }
+    }
+
     fn rewrite_datanode_location(&self, raw_loc: &str, nn_base: &str) -> Result<String> {
         let base = url::Url::parse(nn_base)
-            .with_context(|| format!("invalid active NameNode URL '{}'", nn_base))?;
+            .with_context(|| format!("invalid active NameNode URL '{}'", redact_url_for_log(nn_base)))?;
         let mut parsed = base
             .join(raw_loc)
-            .with_context(|| format!("invalid WebHDFS Location header '{}'", raw_loc))?;
+            .with_context(|| "invalid WebHDFS Location header".to_string())?;
         if let Some(ref override_host) = self.datanode_host_override {
             let (host, port) = parse_host_and_optional_port(override_host)?;
             parsed
@@ -593,6 +693,7 @@ impl HdfsConnector {
                 })?;
             }
         }
+        validate_datanode_redirect_url(&base, &parsed)?;
         Ok(parsed.to_string())
     }
 
@@ -784,11 +885,18 @@ impl HdfsConnector {
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| anyhow!("WebHDFS OPEN redirect missing Location header"))?;
             let dn_url = self.rewrite_datanode_location(loc, &nn_base)?;
+            let safe_dn_url = redact_url_for_log(&dn_url);
             let dn_resp = self
-                .apply_auth(self.http.get(&dn_url))
+                .apply_datanode_auth(self.http.get(&dn_url), &dn_url, &nn_base)
                 .send()
                 .await
-                .with_context(|| format!("WebHDFS DataNode GET failed: {}", dn_url))?;
+                .map_err(|e| {
+                    anyhow!(
+                        "WebHDFS DataNode GET failed ({}): {}",
+                        safe_dn_url,
+                        e.without_url()
+                    )
+                })?;
             if !dn_resp.status().is_success() {
                 let code = dn_resp.status().as_u16();
                 let body = dn_resp.text().await.unwrap_or_default();
@@ -829,17 +937,26 @@ impl HdfsConnector {
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| anyhow!("WebHDFS CREATE redirect missing Location header"))?;
             let dn_url = self.rewrite_datanode_location(loc, &nn_base)?;
-            debug!("WebHDFS CREATE redirecting {} -> {}", hdfs_path, dn_url);
+            let safe_dn_url = redact_url_for_log(&dn_url);
+            debug!("WebHDFS CREATE redirecting {} -> {}", hdfs_path, safe_dn_url);
             let dn_resp = self
-                .apply_auth(
+                .apply_datanode_auth(
                     self.http
                         .put(&dn_url)
                         .header(CONTENT_TYPE, "application/octet-stream")
                         .body(payload),
+                    &dn_url,
+                    &nn_base,
                 )
                 .send()
                 .await
-                .with_context(|| format!("WebHDFS DataNode PUT failed: {}", dn_url))?;
+                .map_err(|e| {
+                    anyhow!(
+                        "WebHDFS DataNode PUT failed ({}): {}",
+                        safe_dn_url,
+                        e.without_url()
+                    )
+                })?;
             if !dn_resp.status().is_success() {
                 let code = dn_resp.status().as_u16();
                 let body = dn_resp.text().await.unwrap_or_default();
@@ -2328,5 +2445,109 @@ mod tests {
         assert!(bad_ov_conn
             .rewrite_datanode_location("http://dn0:9864/webhdfs/v1/x", "http://nn1:9870")
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn hdfs_redirect_blocks_ssrf_downgrade_strips_cross_origin_bearer_and_redacts_query() {
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        extra.insert("bearer_token".into(), serde_json::json!("super-secret-bearer"));
+        let conn = HdfsConnector::new(&make_hdfs_ds(9870, extra), &EffectiveAdvancedParams::default())
+            .unwrap();
+
+        // 1. Reject non-HTTP(S) schemes, HTTPS->HTTP downgrade, and link-local / cloud metadata targets
+        for (loc, nn) in [
+            ("file:///etc/passwd", "http://nn1:9870"),
+            ("ftp://dn1:21/a", "http://nn1:9870"),
+            ("http://dn1:9864/webhdfs/v1/a?op=OPEN", "https://nn1:9871"),
+            ("http://169.254.169.254/latest/meta-data/", "http://nn1:9870"),
+            ("http://100.100.100.200/latest/meta-data/", "http://nn1:9870"),
+            ("http://[fe80::1]:9864/webhdfs/v1/a", "http://nn1:9870"),
+            ("http://[::ffff:169.254.169.254]/latest", "http://nn1:9870"),
+            ("http://metadata.google.internal/computeMetadata/v1/", "http://nn1:9870"),
+        ] {
+            let err = conn
+                .rewrite_datanode_location(loc, nn)
+                .expect_err(&format!("expected '{}' from '{}' to be rejected", loc, nn));
+            assert!(
+                err.to_string().contains("FATAL_POLICY_ERROR"),
+                "expected FATAL_POLICY_ERROR for '{}', got: {}",
+                loc,
+                err
+            );
+        }
+
+        // 2. Cross-origin DataNode redirect must strip Authorization: Bearer
+        //    and DataNode connect errors must redact delegation=... query params.
+        let seen_auth = Arc::new(tokio::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_auth_dn = seen_auth.clone();
+        let dn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dn_port = dn_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = dn_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let auth_hdr = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(|s| s.to_string());
+                seen_auth_dn.lock().await.push(auth_hdr);
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+            }
+        });
+
+        let nn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nn_port = nn_listener.local_addr().unwrap().port();
+        // Also find an unused port for connect-error redaction test
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = nn_listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                    let target_port = if idx == 0 { dn_port } else { closed_port };
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{}/webhdfs/v1/warehouse/f.csv?op=OPEN&delegation=VERY_SECRET_DELEGATION\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        target_port
+                    );
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let mut extra2 = BTreeMap::new();
+        extra2.insert("base_path".into(), serde_json::json!("/warehouse"));
+        extra2.insert("bearer_token".into(), serde_json::json!("super-secret-bearer"));
+        let conn2 = HdfsConnector::new(
+            &make_hdfs_ds(nn_port, extra2),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+
+        let bytes = conn2.read_file_bytes("/warehouse/f.csv", 1024).await.unwrap();
+        assert_eq!(bytes, b"ok");
+        let auths = seen_auth.lock().await;
+        assert_eq!(auths.len(), 1);
+        assert!(
+            auths[0].is_none(),
+            "cross-origin DataNode redirect must NOT receive Authorization header, got {:?}",
+            auths[0]
+        );
+
+        let err = conn2.read_file_bytes("/warehouse/f.csv", 1024).await.unwrap_err();
+        let err_chain = format!("{:#}", err);
+        assert!(
+            !err_chain.contains("VERY_SECRET_DELEGATION"),
+            "delegation token leaked in error chain: {}",
+            err_chain
+        );
     }
 }

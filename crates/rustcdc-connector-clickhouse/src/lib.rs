@@ -221,6 +221,7 @@ impl ClickhouseConnector {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
             .context("failed to build ClickHouse HTTP client")?;
@@ -2605,5 +2606,65 @@ mod tests {
             .sqls
             .iter()
             .any(|s| s.contains("WHERE `seq` >= 100 ORDER BY `seq` ASC")));
+    }
+
+    #[tokio::test]
+    async fn clickhouse_does_not_follow_redirects_or_leak_credentials() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let attacker_hits = Arc::new(AtomicUsize::new(0));
+        let attacker_hits_srv = attacker_hits.clone();
+        let attacker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_port = attacker.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = attacker.accept().await {
+                attacker_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.\n",
+                )
+                .await;
+            }
+        });
+
+        let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_port = redirector.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = redirector.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    attacker_port
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+            }
+        });
+
+        let ds = DataSourceSpec {
+            id: 77,
+            name: "ch_redir".into(),
+            engine_type: EngineType::Clickhouse,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port: redir_port,
+            http_port: Some(redir_port),
+            database: "default".into(),
+            username: "admin".into(),
+            password: "TOP_SECRET_CH_PASSWORD".into(),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let conn = ClickhouseConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let err = conn.ping().await.unwrap_err();
+        assert_eq!(
+            attacker_hits.load(Ordering::SeqCst),
+            0,
+            "ClickHouse HTTP client must NOT follow redirects (got err: {})",
+            err
+        );
     }
 }

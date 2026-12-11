@@ -367,6 +367,7 @@ impl SnowflakeConnector {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(timeout + Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
             .context("failed to build Snowflake HTTP client")?;
