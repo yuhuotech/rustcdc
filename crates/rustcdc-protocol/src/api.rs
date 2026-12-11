@@ -30,7 +30,14 @@ pub struct DataSourceSpec {
 
 fn is_secret_key_name(key: &str) -> bool {
     let lk = key.to_ascii_lowercase();
+    if matches!(
+        lk.as_str(),
+        "token_type" | "private_key_path" | "auth_mode" | "auth_type"
+    ) {
+        return false;
+    }
     lk.contains("password")
+        || lk.contains("passphrase")
         || lk.contains("secret")
         || lk.contains("token")
         || lk.contains("api_key")
@@ -38,7 +45,7 @@ fn is_secret_key_name(key: &str) -> bool {
         || lk.contains("private_key")
 }
 
-fn redact_uri_creds(raw: &str) -> String {
+pub fn redact_uri_creds_with_mask(raw: &str, mask: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(scheme_pos) = rest.find("://") {
@@ -55,7 +62,7 @@ fn redact_uri_creds(raw: &str) -> String {
             let userinfo = &authority[..at_pos];
             if let Some(colon_pos) = userinfo.find(':') {
                 out.push_str(&userinfo[..=colon_pos]);
-                out.push_str("***REDACTED***");
+                out.push_str(mask);
                 out.push_str(&authority[at_pos..]);
             } else {
                 out.push_str(authority);
@@ -67,6 +74,10 @@ fn redact_uri_creds(raw: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+pub fn redact_uri_creds(raw: &str) -> String {
+    redact_uri_creds_with_mask(raw, "***REDACTED***")
 }
 
 fn redact_json_value(v: &serde_json::Value, force_secret: bool) -> serde_json::Value {

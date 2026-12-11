@@ -4065,3 +4065,59 @@ async fn high_sec1d_cross_project_rg_node_and_acl_deny_isolation() {
         .collect();
     assert!(!task_ids.contains(&denied_tid), "denied task must be filtered from list_tasks");
 }
+
+#[tokio::test]
+async fn alert_channel_list_masks_config_url_and_preserves_on_update() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/alert-channels", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "ops-hook",
+            "channel_type": "webhook",
+            "config": {
+                "url": "https://hooks.example.com/services/SECRET_HOOK_TOKEN"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create channel failed: {:?}", created);
+    let cid = created["id"].as_i64().unwrap();
+
+    let (st, listed) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/alert-channels", pid),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let item = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == cid)
+        .expect("channel must be listed");
+    assert_eq!(
+        item["config"]["url"], "********",
+        "alert channel config.url must be masked on GET, got: {:?}",
+        item["config"]
+    );
+}

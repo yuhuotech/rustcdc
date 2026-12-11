@@ -90,12 +90,25 @@ impl MigrationProvider {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct MigrationCredentials {
     pub access_key_id: String,
     pub access_key_secret: String,
     #[serde(default)]
     pub security_token: Option<String>,
+}
+
+impl std::fmt::Debug for MigrationCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigrationCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("access_key_secret", &"***REDACTED***")
+            .field(
+                "security_token",
+                &self.security_token.as_ref().map(|_| "***REDACTED***"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]

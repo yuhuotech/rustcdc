@@ -75,18 +75,33 @@ async fn list_channels(
                 raw
             };
             let cfg: Value = serde_json::from_str(&plain).unwrap_or(json!({}));
+            let ch_type = r.get_str("channel_type").unwrap_or_default();
             json!({
                 "id": r.get_i64("id").unwrap_or(0),
                 "project_id": r.get_opt_i64("project_id").ok().flatten(),
                 "name": r.get_str("name").unwrap_or_default(),
-                "channel_type": r.get_str("channel_type").unwrap_or_default(),
-                "config": mask_json_secrets(&cfg),
+                "channel_type": ch_type,
+                "config": mask_alert_channel_config(&ch_type, &cfg),
                 "enabled": r.get_bool("enabled").unwrap_or(true),
                 "created_at": r.get_str("created_at").unwrap_or_default(),
             })
         })
         .collect();
     Ok(Json(json!({ "items": items })))
+}
+
+fn mask_alert_channel_config(channel_type: &str, cfg: &Value) -> Value {
+    let mut masked = mask_json_secrets(cfg);
+    if !channel_type.eq_ignore_ascii_case("email") {
+        if let Some(obj) = masked.as_object_mut() {
+            if let Some(url_val) = obj.get_mut("url") {
+                if url_val.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    *url_val = Value::String(REDACTED_MASK.to_string());
+                }
+            }
+        }
+    }
+    masked
 }
 
 #[derive(Deserialize)]

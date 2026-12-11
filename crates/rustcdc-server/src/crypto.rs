@@ -170,6 +170,12 @@ pub const REDACTED_MASK: &str = "********";
 
 pub fn is_sensitive_key(key: &str) -> bool {
     let lk = key.to_ascii_lowercase();
+    if matches!(
+        lk.as_str(),
+        "token_type" | "private_key_path" | "auth_mode" | "auth_type"
+    ) {
+        return false;
+    }
     lk.contains("password")
         || lk.contains("passphrase")
         || lk.contains("secret")
@@ -182,30 +188,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
 }
 
 pub fn redact_uri_creds(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(pos) = rest.find("://") {
-        let after = pos + 3;
-        out.push_str(&rest[..after]);
-        let tail = &rest[after..];
-        let auth_end = tail.find('/').unwrap_or(tail.len());
-        let auth = &tail[..auth_end];
-        if let Some(at) = auth.rfind('@') {
-            let userinfo = &auth[..at];
-            if let Some(colon) = userinfo.find(':') {
-                out.push_str(&userinfo[..=colon]);
-                out.push_str(REDACTED_MASK);
-                out.push_str(&auth[at..]);
-            } else {
-                out.push_str(auth);
-            }
-        } else {
-            out.push_str(auth);
-        }
-        rest = &tail[auth_end..];
-    }
-    out.push_str(rest);
-    out
+    rustcdc_protocol::redact_uri_creds_with_mask(raw, REDACTED_MASK)
 }
 
 pub fn mask_json_secrets(val: &serde_json::Value) -> serde_json::Value {
@@ -236,14 +219,65 @@ fn mask_json_inner(val: &serde_json::Value, force: bool) -> serde_json::Value {
     }
 }
 
+fn extract_uri_password(raw: &str) -> Option<&str> {
+    let scheme_pos = raw.find("://")?;
+    let tail = &raw[scheme_pos + 3..];
+    let delim_end = tail
+        .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
+        .unwrap_or(tail.len());
+    let next_scheme_end = tail.find("://").unwrap_or(tail.len());
+    let authority = &tail[..delim_end.min(next_scheme_end)];
+    let at_pos = authority.rfind('@')?;
+    let userinfo = &authority[..at_pos];
+    let colon_pos = userinfo.find(':')?;
+    Some(&userinfo[colon_pos + 1..])
+}
+
+fn replace_masked_uri_password(incoming: &str, existing: &str) -> Option<String> {
+    let ext_pass = extract_uri_password(existing)?;
+    let scheme_pos = incoming.find("://")?;
+    let after_scheme = scheme_pos + 3;
+    let tail = &incoming[after_scheme..];
+    let delim_end = tail
+        .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
+        .unwrap_or(tail.len());
+    let next_scheme_end = tail.find("://").unwrap_or(tail.len());
+    let auth_end = delim_end.min(next_scheme_end);
+    let authority = &tail[..auth_end];
+    let at_pos = authority.rfind('@')?;
+    let userinfo = &authority[..at_pos];
+    let colon_pos = userinfo.find(':')?;
+    if &userinfo[colon_pos + 1..] != REDACTED_MASK {
+        return None;
+    }
+    let mut out = String::with_capacity(incoming.len() + ext_pass.len());
+    out.push_str(&incoming[..after_scheme]);
+    out.push_str(&userinfo[..=colon_pos]);
+    out.push_str(ext_pass);
+    out.push_str(&authority[at_pos..]);
+    out.push_str(&tail[auth_end..]);
+    Some(out)
+}
+
 /// Preserves existing encrypted/secret JSON values when user sends back masked placeholders on update.
 pub fn merge_masked_json_secrets(
     incoming: &serde_json::Value,
     existing: &serde_json::Value,
 ) -> serde_json::Value {
     match (incoming, existing) {
+        (serde_json::Value::String(s), ext_v) if s == REDACTED_MASK => ext_v.clone(),
+        (serde_json::Value::String(s), serde_json::Value::String(ext_s))
+            if s.contains(REDACTED_MASK) && s.contains("://") =>
+        {
+            if let Some(merged) = replace_masked_uri_password(s, ext_s) {
+                if !merged.contains(REDACTED_MASK) {
+                    return serde_json::Value::String(merged);
+                }
+            }
+            serde_json::Value::String(ext_s.clone())
+        }
         (serde_json::Value::String(s), ext_v)
-            if s == REDACTED_MASK || (s.contains(REDACTED_MASK) && s.contains("://")) =>
+            if s.contains(REDACTED_MASK) && s.contains("://") =>
         {
             ext_v.clone()
         }
@@ -585,5 +619,58 @@ mod tests {
         );
         assert!(old_c.decrypt_secret(&row.get_str("node_secret_encrypted").unwrap()).is_err());
         assert!(old_c.decrypt_secret(&mig_row.get_str("credentials_enc").unwrap()).is_err());
+    }
+
+    #[test]
+    fn secret_masking_uri_redaction_and_migration_credentials_debug() {
+        // 1. Multi-URI & query-delimited URIs redact every password
+        let multi = "mongodb://u1:PASS_ONE@h1:27017?rs=a mongodb://u2:PASS_TWO@h2:27017/db";
+        let redacted = redact_uri_creds(multi);
+        assert!(!redacted.contains("PASS_ONE"), "leaked 1st password: {}", redacted);
+        assert!(!redacted.contains("PASS_TWO"), "leaked 2nd password: {}", redacted);
+        assert!(redacted.contains("u1:********@h1:27017?rs=a"));
+        assert!(redacted.contains("u2:********@h2:27017/db"));
+
+        // 2. Non-secret metadata keys are NOT masked, while real secrets ARE masked
+        let cfg = serde_json::json!({
+            "token_type": "KEYPAIR_JWT",
+            "private_key_path": "/etc/rustcdc/keys/id_ed25519",
+            "auth_mode": "oauth",
+            "bearer_token": "real-token",
+            "private_key": "-----BEGIN PRIVATE KEY-----",
+            "password": "p1",
+            "webhook_url": "https://hooks.example.com/secret"
+        });
+        let masked = mask_json_secrets(&cfg);
+        assert_eq!(masked["token_type"], "KEYPAIR_JWT");
+        assert_eq!(masked["private_key_path"], "/etc/rustcdc/keys/id_ed25519");
+        assert_eq!(masked["auth_mode"], "oauth");
+        assert_eq!(masked["bearer_token"], REDACTED_MASK);
+        assert_eq!(masked["private_key"], REDACTED_MASK);
+        assert_eq!(masked["password"], REDACTED_MASK);
+        assert_eq!(masked["webhook_url"], REDACTED_MASK);
+
+        // 3. Updating mongo_uri host/query while keeping masked password preserves the real password
+        let existing = serde_json::json!({
+            "mongo_uri": "mongodb://admin:REAL_PASS@old.host:27017/db?authSource=admin"
+        });
+        let incoming = serde_json::json!({
+            "mongo_uri": "mongodb://admin:********@new.host:27017/db2?authSource=admin"
+        });
+        let merged = merge_masked_json_secrets(&incoming, &existing);
+        assert_eq!(
+            merged["mongo_uri"],
+            "mongodb://admin:REAL_PASS@new.host:27017/db2?authSource=admin"
+        );
+
+        // 4. MigrationCredentials Debug must never leak access_key_secret or security_token
+        let creds = crate::services::migration::MigrationCredentials {
+            access_key_id: "AKID_PUBLIC".into(),
+            access_key_secret: "SUPER_SECRET_AK_SK".into(),
+            security_token: Some("STS_SECRET_TOKEN".into()),
+        };
+        let dbg = format!("{:?}", creds);
+        assert!(!dbg.contains("SUPER_SECRET_AK_SK"), "leaked secret in Debug: {}", dbg);
+        assert!(!dbg.contains("STS_SECRET_TOKEN"), "leaked token in Debug: {}", dbg);
     }
 }
