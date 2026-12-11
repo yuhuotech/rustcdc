@@ -74,6 +74,7 @@ export const ReconcileFieldDiffModal: React.FC<ReconcileFieldDiffModalProps> = (
 
   useEffect(() => {
     if (!open || !projectId || !taskId || !detail) {
+      setLoading(false);
       setItems([]);
       setErrMsg(null);
       return;
@@ -83,6 +84,7 @@ export const ReconcileFieldDiffModal: React.FC<ReconcileFieldDiffModalProps> = (
     setErrMsg(null);
     const keys = extractDiffKeys(detail);
     if (keys.length === 0) {
+      setLoading(false);
       return;
     }
     setLoading(true);

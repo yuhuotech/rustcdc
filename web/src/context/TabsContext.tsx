@@ -298,12 +298,12 @@ export const TabsProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActiveKey(resolved.key);
   }, [location.pathname]);
 
-  // Persist open tabs in sessionStorage only while authenticated; clear in-memory tabs on logout
+  // Persist open tabs in sessionStorage only while authenticated; reset in-memory tabs idempotently on logout
   useEffect(() => {
     if (!user) {
       tabsRef.current = [HOME_TAB];
-      setTabs([HOME_TAB]);
-      setActiveKey("/");
+      setTabs((prev) => (prev.length === 1 && prev[0].key === "/" ? prev : [HOME_TAB]));
+      setActiveKey((prev) => (prev === "/" ? prev : "/"));
       try {
         sessionStorage.removeItem(STORAGE_KEY);
       } catch {
