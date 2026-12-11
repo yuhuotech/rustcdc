@@ -116,6 +116,28 @@ fn is_ch_unsigned_int64_or_smaller(raw: &str) -> bool {
     )
 }
 
+fn is_ch_integer_type(raw: &str) -> bool {
+    matches!(
+        unwrap_ch_type(raw).to_ascii_lowercase().as_str(),
+        "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "int128"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uint128"
+    )
+}
+
+fn is_ch_decimal_type(raw: &str) -> bool {
+    unwrap_ch_type(raw)
+        .to_ascii_lowercase()
+        .starts_with("decimal")
+}
+
 fn is_ch_numeric_type(raw: &str) -> bool {
     let base = unwrap_ch_type(raw).to_ascii_lowercase();
     matches!(
@@ -355,7 +377,13 @@ impl ClickhouseConnector {
             format!("{} FORMAT JSONEachRow", trimmed)
         };
         let body = self
-            .execute_sql_with_params(&full_sql, &[("output_format_json_quote_64bit_integers", "0")])
+            .execute_sql_with_params(
+                &full_sql,
+                &[
+                    ("output_format_json_quote_64bit_integers", "0"),
+                    ("output_format_json_quote_decimals", "1"),
+                ],
+            )
             .await?;
         let mut rows = Vec::new();
         for line in body.lines() {
@@ -462,14 +490,24 @@ fn parse_ch_ndjson_line(raw: &[u8]) -> Result<Option<Map<String, JsonValue>>> {
 }
 
 fn coerce_ch_json_cell(val: JsonValue, raw_type: Option<&str>) -> CellValue {
-    if let (JsonValue::String(ref s), Some(rt)) = (&val, raw_type) {
-        if is_ch_signed_int64_or_smaller(rt) {
-            if let Ok(i) = s.trim().parse::<i64>() {
-                return CellValue::Int(i);
-            }
-        } else if is_ch_unsigned_int64_or_smaller(rt) {
-            if let Ok(u) = s.trim().parse::<u64>() {
-                return CellValue::UInt(u);
+    if let Some(rt) = raw_type {
+        if is_ch_decimal_type(rt) {
+            return match val {
+                JsonValue::Null => CellValue::Null,
+                JsonValue::String(s) => CellValue::Decimal(s),
+                JsonValue::Number(n) => CellValue::Decimal(n.to_string()),
+                other => CellValue::from_json_value(other),
+            };
+        }
+        if let JsonValue::String(ref s) = val {
+            if is_ch_signed_int64_or_smaller(rt) {
+                if let Ok(i) = s.trim().parse::<i64>() {
+                    return CellValue::Int(i);
+                }
+            } else if is_ch_unsigned_int64_or_smaller(rt) {
+                if let Ok(u) = s.trim().parse::<u64>() {
+                    return CellValue::UInt(u);
+                }
             }
         }
     }
@@ -613,7 +651,7 @@ impl CatalogClient for ClickhouseConnector {
     async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
         let db = self.resolve_database(resource);
         let sql = format!(
-            "SELECT name, type, default_expression, comment, is_in_primary_key, is_in_sorting_key \
+            "SELECT name, type, default_kind, default_expression, comment, is_in_primary_key, is_in_sorting_key \
              FROM system.columns \
              WHERE database = {} AND table = {} \
              ORDER BY position",
@@ -632,6 +670,15 @@ impl CatalogClient for ClickhouseConnector {
         let mut pk_cols = Vec::new();
         let mut sort_cols = Vec::new();
         for r in rows {
+            let default_kind = r
+                .get("default_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim();
+            // EPHEMERAL columns are write-only placeholders that cannot be selected from ClickHouse.
+            if default_kind.eq_ignore_ascii_case("EPHEMERAL") {
+                continue;
+            }
             let name = r
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -662,6 +709,9 @@ impl CatalogClient for ClickhouseConnector {
             let mut col = ColumnSchema::from_raw_type(&name, &raw_type);
             col.nullable = nullable;
             col.is_primary_key = is_pk;
+            col.is_generated = default_kind.eq_ignore_ascii_case("MATERIALIZED")
+                || default_kind.eq_ignore_ascii_case("ALIAS");
+            col.is_virtual_generated = default_kind.eq_ignore_ascii_case("ALIAS");
             col.default_value = default_expr;
             col.comment = comment;
             if is_pk {
@@ -799,6 +849,7 @@ impl BatchSource for ClickhouseConnector {
                     .map(|c| c.nullable)
                     .unwrap_or(false);
                 let is_numeric_col = is_ch_numeric_type(&col_raw_ty);
+                let is_int_col = col_raw_ty.is_empty() || is_ch_integer_type(&col_raw_ty);
                 let where_sql = base_filter
                     .map(|f| format!(" WHERE {}", f))
                     .unwrap_or_default();
@@ -810,10 +861,26 @@ impl BatchSource for ClickhouseConnector {
                 );
                 if let Ok(rows) = self.query_json_rows(&bounds_sql).await {
                     if let Some(r) = rows.first() {
-                        let min_i128 = r.get("min_v").and_then(parse_ch_json_i128);
-                        let max_i128 = r.get("max_v").and_then(parse_ch_json_i128);
-                        let min_u128 = r.get("min_v").and_then(parse_ch_json_u128);
-                        let max_u128 = r.get("max_v").and_then(parse_ch_json_u128);
+                        let min_i128 = if is_int_col {
+                            r.get("min_v").and_then(parse_ch_json_i128)
+                        } else {
+                            None
+                        };
+                        let max_i128 = if is_int_col {
+                            r.get("max_v").and_then(parse_ch_json_i128)
+                        } else {
+                            None
+                        };
+                        let min_u128 = if is_int_col {
+                            r.get("min_v").and_then(parse_ch_json_u128)
+                        } else {
+                            None
+                        };
+                        let max_u128 = if is_int_col {
+                            r.get("max_v").and_then(parse_ch_json_u128)
+                        } else {
+                            None
+                        };
                         let cnt = r.get("cnt").and_then(parse_ch_json_u64).unwrap_or(0);
                         if let (Some(lo), Some(hi)) = (min_i128, max_i128) {
                             if cnt > 0 && hi > lo {
@@ -1066,7 +1133,10 @@ impl BatchSource for ClickhouseConnector {
             where_sql
         );
         let resp = self
-            .build_request(&[("output_format_json_quote_64bit_integers", "0")])
+            .build_request(&[
+                ("output_format_json_quote_64bit_integers", "0"),
+                ("output_format_json_quote_decimals", "1"),
+            ])
             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(sql)
             .send()
@@ -1300,7 +1370,21 @@ impl BatchSink for ClickhouseConnector {
                 pos += 1;
             }
             let refs: Vec<&RowRecord> = events[start..pos].iter().map(|(_, r)| r).collect();
-            bytes_written += self.insert_json_each_row(resource, run_cols, &refs).await?;
+            let writable_cols: Vec<String> = if let Some(ts) = eff_schema {
+                run_cols
+                    .iter()
+                    .filter(|c| !ts.column(c).is_some_and(|col| col.is_generated))
+                    .cloned()
+                    .collect()
+            } else {
+                run_cols.clone()
+            };
+            if writable_cols.is_empty() {
+                continue;
+            }
+            bytes_written += self
+                .insert_json_each_row(resource, &writable_cols, &refs)
+                .await?;
             written += refs.len() as u64;
         }
 
@@ -1399,6 +1483,10 @@ impl BatchSink for ClickhouseConnector {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum ChStreamCursor {
+    CompositeMulti {
+        wm: String,
+        pks: Vec<String>,
+    },
     Composite {
         wm: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1410,22 +1498,24 @@ enum ChStreamCursor {
 impl ChStreamCursor {
     fn wm(&self) -> &str {
         match self {
-            Self::Composite { wm, .. } => wm.as_str(),
-            Self::WatermarkOnly(wm) => wm.as_str(),
+            Self::CompositeMulti { wm, .. }
+            | Self::Composite { wm, .. }
+            | Self::WatermarkOnly(wm) => wm.as_str(),
         }
     }
 
-    fn pk(&self) -> Option<&str> {
+    fn pk_values(&self) -> Vec<&str> {
         match self {
-            Self::Composite { pk, .. } => pk.as_deref(),
-            Self::WatermarkOnly(_) => None,
+            Self::CompositeMulti { pks, .. } => pks.iter().map(String::as_str).collect(),
+            Self::Composite { pk: Some(p), .. } => vec![p.as_str()],
+            Self::Composite { pk: None, .. } | Self::WatermarkOnly(_) => Vec::new(),
         }
     }
 }
 
 struct ChStreamTableMeta {
     wm_is_numeric: bool,
-    tie_pk: Option<(String, bool)>,
+    tie_pks: Vec<(String, bool)>,
     column_types: BTreeMap<String, String>,
 }
 
@@ -1517,18 +1607,22 @@ impl StreamingSource for ClickhouseConnector {
                 .and_then(|s| s.column(&wm_col))
                 .map(|c| is_ch_numeric_type(&c.raw_column_type))
                 .unwrap_or(false);
-            let tie_pk = schema.as_ref().and_then(|s| {
-                s.primary_keys
-                    .iter()
-                    .find(|pk| !pk.eq_ignore_ascii_case(&wm_col))
-                    .map(|pk| {
-                        let pk_num = s
-                            .column(pk)
-                            .map(|c| is_ch_numeric_type(&c.raw_column_type))
-                            .unwrap_or(false);
-                        (pk.clone(), pk_num)
-                    })
-            });
+            let tie_pks: Vec<(String, bool)> = schema
+                .as_ref()
+                .map(|s| {
+                    s.primary_keys
+                        .iter()
+                        .filter(|pk| !pk.eq_ignore_ascii_case(&wm_col))
+                        .map(|pk| {
+                            let pk_num = s
+                                .column(pk)
+                                .map(|c| is_ch_numeric_type(&c.raw_column_type))
+                                .unwrap_or(false);
+                            (pk.clone(), pk_num)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let column_types = schema
                 .as_ref()
                 .map(|s| {
@@ -1542,7 +1636,7 @@ impl StreamingSource for ClickhouseConnector {
                 res.canonical_key(),
                 ChStreamTableMeta {
                     wm_is_numeric,
-                    tie_pk,
+                    tie_pks,
                     column_types,
                 },
             );
@@ -1562,44 +1656,50 @@ impl StreamingSource for ClickhouseConnector {
                 let key = res.canonical_key();
                 let meta = table_metas.get(&key);
                 let wm_is_numeric = meta.is_some_and(|m| m.wm_is_numeric);
-                let tie_pk = meta.and_then(|m| m.tie_pk.as_ref());
+                let empty_pks: Vec<(String, bool)> = Vec::new();
+                let tie_pks = meta.map(|m| m.tie_pks.as_slice()).unwrap_or(&empty_pks);
+                let has_tie_pk = !tie_pks.is_empty();
                 let empty_types = BTreeMap::new();
                 let col_types = meta.map(|m| &m.column_types).unwrap_or(&empty_types);
 
                 let wm_id = escape_ch_ident(&wm_col);
                 let prev_cursor = watermarks.get(&key).cloned();
 
-                let (where_sql, order_sql, offset_sql) = match (&prev_cursor, tie_pk) {
-                    (Some(cur), Some((pk_col, pk_is_numeric))) => {
-                        let pk_id = escape_ch_ident(pk_col);
+                let (where_sql, order_sql, offset_sql) = match (&prev_cursor, has_tie_pk) {
+                    (Some(cur), true) => {
                         let wm_lit = format_ch_watermark_literal(cur.wm(), wm_is_numeric)?;
-                        let where_clause = if let Some(prev_pk) = cur.pk() {
-                            let pk_lit = format_ch_watermark_literal(prev_pk, *pk_is_numeric)?;
-                            format!(
-                                "WHERE ({wm}, {pk}) > ({wm_lit}, {pk_lit})",
-                                wm = wm_id,
-                                pk = pk_id,
-                                wm_lit = wm_lit,
-                                pk_lit = pk_lit
-                            )
+                        let prev_pk_vals = cur.pk_values();
+                        let pk_idents: Vec<String> =
+                            tie_pks.iter().map(|(c, _)| escape_ch_ident(c)).collect();
+                        let where_clause = if prev_pk_vals.len() == tie_pks.len() {
+                            let mut lhs = vec![wm_id.clone()];
+                            lhs.extend(pk_idents.iter().cloned());
+                            let mut rhs = vec![wm_lit];
+                            for ((_, pk_num), val) in tie_pks.iter().zip(prev_pk_vals.iter()) {
+                                rhs.push(format_ch_watermark_literal(val, *pk_num)?);
+                            }
+                            format!("WHERE ({}) > ({})", lhs.join(", "), rhs.join(", "))
                         } else {
                             format!("WHERE {wm} > {wm_lit}", wm = wm_id, wm_lit = wm_lit)
                         };
-                        (
-                            where_clause,
-                            format!("ORDER BY {} ASC, {} ASC", wm_id, pk_id),
-                            String::new(),
-                        )
+                        let mut order_parts = vec![format!("{} ASC", wm_id)];
+                        for pid in &pk_idents {
+                            order_parts.push(format!("{} ASC", pid));
+                        }
+                        (where_clause, format!("ORDER BY {}", order_parts.join(", ")), String::new())
                     }
-                    (None, Some((pk_col, _))) => {
-                        let pk_id = escape_ch_ident(pk_col);
+                    (None, true) => {
+                        let mut order_parts = vec![format!("{} ASC", wm_id)];
+                        for (c, _) in tie_pks {
+                            order_parts.push(format!("{} ASC", escape_ch_ident(c)));
+                        }
                         (
                             format!("WHERE {} IS NOT NULL", wm_id),
-                            format!("ORDER BY {} ASC, {} ASC", wm_id, pk_id),
+                            format!("ORDER BY {}", order_parts.join(", ")),
                             String::new(),
                         )
                     }
-                    (Some(cur), None) => {
+                    (Some(cur), false) => {
                         let wm_lit = format_ch_watermark_literal(cur.wm(), wm_is_numeric)?;
                         let off = no_pk_same_wm_offset.get(&key).copied().unwrap_or(0);
                         let off_sql = if off > 0 {
@@ -1613,7 +1713,7 @@ impl StreamingSource for ClickhouseConnector {
                             off_sql,
                         )
                     }
-                    (None, None) => (
+                    (None, false) => (
                         format!("WHERE {} IS NOT NULL", wm_id),
                         format!("ORDER BY {} ASC", wm_id),
                         String::new(),
@@ -1635,16 +1735,16 @@ impl StreamingSource for ClickhouseConnector {
                 }
 
                 let mut latest_wm: Option<String> = None;
-                let mut latest_pk: Option<String> = None;
+                let mut latest_pks: Option<Vec<String>> = None;
                 let mut emitted_any = false;
                 let now_ms = Utc::now().timestamp_millis();
                 let used_no_pk_offset =
-                    tie_pk.is_none() && no_pk_same_wm_offset.get(&key).copied().unwrap_or(0) > 0;
+                    !has_tie_pk && no_pk_same_wm_offset.get(&key).copied().unwrap_or(0) > 0;
                 let mut page_boundary_counts: Option<(String, HashMap<String, usize>)> = None;
 
                 for obj in rows {
                     let row_wm = obj.get(&wm_col).and_then(json_cell_to_cursor_str);
-                    if tie_pk.is_none() {
+                    if !has_tie_pk {
                         if let Some(ref wm_val) = row_wm {
                             let fp = serde_json::to_string(&obj).unwrap_or_default();
                             let entry = match page_boundary_counts {
@@ -1673,8 +1773,12 @@ impl StreamingSource for ClickhouseConnector {
 
                     if let Some(wm_val) = row_wm {
                         latest_wm = Some(wm_val);
-                        if let Some((pk_col, _)) = tie_pk {
-                            latest_pk = obj.get(pk_col).and_then(json_cell_to_cursor_str);
+                        if has_tie_pk {
+                            let vals: Option<Vec<String>> = tie_pks
+                                .iter()
+                                .map(|(pk_col, _)| obj.get(pk_col).and_then(json_cell_to_cursor_str))
+                                .collect();
+                            latest_pks = vals;
                         }
                     }
 
@@ -1692,7 +1796,11 @@ impl StreamingSource for ClickhouseConnector {
                     .await?;
                 }
 
-                if tie_pk.is_none() {
+                if !has_tie_pk {
+                    let tail_wm_rows: usize = page_boundary_counts
+                        .as_ref()
+                        .map(|(_, counts)| counts.values().sum())
+                        .unwrap_or(0);
                     if let Some((b_wm, b_counts)) = page_boundary_counts {
                         match no_pk_seen.get_mut(&key) {
                             Some((prev_wm, prev_counts)) if *prev_wm == b_wm => {
@@ -1715,21 +1823,34 @@ impl StreamingSource for ClickhouseConnector {
                         }
                     }
                     let prev_wm = prev_cursor.as_ref().map(ChStreamCursor::wm);
-                    if fetched_len >= PAGE_LIMIT && latest_wm.as_deref() == prev_wm {
-                        *no_pk_same_wm_offset.entry(key.clone()).or_insert(0) += fetched_len;
-                    } else if latest_wm.as_deref() != prev_wm {
+                    if fetched_len > 0 && latest_wm.as_deref() == prev_wm {
+                        if used_no_pk_offset || fetched_len >= PAGE_LIMIT {
+                            // Advance offset by all tail rows at this watermark (including partial final pages
+                            // once offset pagination started) so rows are never infinitely re-emitted.
+                            *no_pk_same_wm_offset.entry(key.clone()).or_insert(0) +=
+                                tail_wm_rows.max(fetched_len);
+                        }
+                    } else if fetched_len >= PAGE_LIMIT && tail_wm_rows > 0 {
+                        // Overflowed PAGE_LIMIT on a brand-new watermark; resume directly past the tail rows.
+                        no_pk_same_wm_offset.insert(key.clone(), tail_wm_rows);
+                    } else if latest_wm.is_some() && latest_wm.as_deref() != prev_wm {
                         no_pk_same_wm_offset.remove(&key);
                     }
                 }
 
                 if let Some(wm) = latest_wm {
-                    let new_cursor = if let Some(pk) = latest_pk {
-                        ChStreamCursor::Composite { wm, pk: Some(pk) }
-                    } else {
-                        ChStreamCursor::WatermarkOnly(wm)
+                    let new_cursor = match latest_pks {
+                        Some(pks) if pks.len() == 1 => ChStreamCursor::Composite {
+                            wm,
+                            pk: pks.into_iter().next(),
+                        },
+                        Some(pks) if pks.len() > 1 => ChStreamCursor::CompositeMulti { wm, pks },
+                        _ => ChStreamCursor::WatermarkOnly(wm),
                     };
                     let changed = match watermarks.get(&key) {
-                        Some(old) => old.wm() != new_cursor.wm() || old.pk() != new_cursor.pk(),
+                        Some(old) => {
+                            old.wm() != new_cursor.wm() || old.pk_values() != new_cursor.pk_values()
+                        }
                         None => true,
                     };
                     if changed || emitted_any {
@@ -2665,6 +2786,27 @@ mod tests {
             0,
             "ClickHouse HTTP client must NOT follow redirects (got err: {})",
             err
+        );
+    }
+
+    #[test]
+    fn clickhouse_integer_gate_and_decimal_coercion_preserve_precision() {
+        assert!(is_ch_integer_type("Int64"));
+        assert!(is_ch_integer_type("Nullable(UInt32)"));
+        assert!(!is_ch_integer_type("Decimal(18, 4)"));
+        assert!(!is_ch_integer_type("Float64"));
+        assert!(!is_ch_integer_type("String"));
+
+        assert_eq!(
+            coerce_ch_json_cell(
+                JsonValue::String("999999999999999999.123456".into()),
+                Some("Nullable(Decimal128(6))")
+            ),
+            CellValue::Decimal("999999999999999999.123456".into())
+        );
+        assert_eq!(
+            coerce_ch_json_cell(JsonValue::Null, Some("Nullable(Decimal(18, 4))")),
+            CellValue::Null
         );
     }
 }

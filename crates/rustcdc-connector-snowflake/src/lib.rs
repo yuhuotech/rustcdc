@@ -71,6 +71,72 @@ fn resolve_sf_col_name<'a>(col: &'a str, schema: Option<&'a TableSchema>) -> &'a
         .unwrap_or(col)
 }
 
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn is_sf_integer_col(col: &ColumnSchema) -> bool {
+    let dt = col.data_type.trim().to_ascii_lowercase();
+    if matches!(
+        dt.as_str(),
+        "int" | "integer" | "bigint" | "smallint" | "tinyint" | "byteint"
+    ) {
+        return true;
+    }
+    if matches!(dt.as_str(), "number" | "decimal" | "numeric" | "fixed") {
+        let parsed = rustcdc_schema::parse_sql_type(&col.raw_column_type);
+        let scale = col
+            .numeric_scale
+            .or_else(|| parsed.args.get(1).map(|v| *v as u32))
+            .unwrap_or(0);
+        return scale == 0;
+    }
+    false
+}
+
+fn is_sf_variant_col_schema(col: Option<&ColumnSchema>) -> bool {
+    col.is_some_and(|c| {
+        matches!(
+            c.data_type.trim().to_ascii_lowercase().as_str(),
+            "variant" | "object" | "array"
+        )
+    })
+}
+
+fn is_sf_binary_col_schema(col: Option<&ColumnSchema>) -> bool {
+    col.is_some_and(|c| {
+        matches!(
+            c.data_type.trim().to_ascii_lowercase().as_str(),
+            "binary" | "varbinary"
+        )
+    })
+}
+
+fn format_sf_union_cell(
+    val: Option<&CellValue>,
+    is_variant_col: bool,
+    is_binary_col: bool,
+) -> String {
+    match val {
+        None | Some(CellValue::Null) => {
+            if is_variant_col {
+                "CAST(NULL AS VARIANT)".to_string()
+            } else if is_binary_col {
+                "CAST(NULL AS BINARY)".to_string()
+            } else {
+                "NULL".to_string()
+            }
+        }
+        Some(v) => format_sf_literal(v),
+    }
+}
+
 fn format_sf_literal(val: &CellValue) -> String {
     match val {
         CellValue::Null => "NULL".to_string(),
@@ -93,7 +159,7 @@ fn format_sf_literal(val: &CellValue) -> String {
             }
         }
         CellValue::String(s) => escape_sf_string(s),
-        CellValue::Bytes(b) => escape_sf_string(&String::from_utf8_lossy(b)),
+        CellValue::Bytes(b) => format!("TO_BINARY('{}', 'HEX')", encode_hex_lower(b)),
         CellValue::Json(v) => format!("PARSE_JSON({})", escape_sf_string(&v.to_string())),
         CellValue::Array(arr) => {
             let j = CellValue::Array(arr.clone()).to_json_value();
@@ -866,12 +932,11 @@ impl BatchSource for SnowflakeConnector {
         if concurrency > 1 {
             if let Some(k) = split_key.map(str::trim).filter(|s| !s.is_empty()) {
                 let schema = self.introspect_schema(resource).await.ok();
-                let col_nullable = schema
-                    .as_ref()
-                    .and_then(|s| s.column(k))
-                    .map(|c| c.nullable)
-                    .unwrap_or(false);
-                let ki = escape_sf_ident(k);
+                let resolved_k = resolve_sf_col_name(k, schema.as_ref());
+                let split_col_schema = schema.as_ref().and_then(|s| s.column(resolved_k));
+                let col_is_int = split_col_schema.is_none_or(is_sf_integer_col);
+                let col_nullable = split_col_schema.map(|c| c.nullable).unwrap_or(false);
+                let ki = escape_sf_ident(resolved_k);
                 let w = base_filter
                     .map(|f| format!(" WHERE {}", f))
                     .unwrap_or_default();
@@ -881,6 +946,7 @@ impl BatchSource for SnowflakeConnector {
                     fq = self.fq_table(resource),
                     w = w
                 );
+                if col_is_int {
                 if let Ok(res) = self.execute_statement(&sql).await {
                     if let Some(row) = res.rows.first() {
                         let lo = row
@@ -956,6 +1022,7 @@ impl BatchSource for SnowflakeConnector {
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -1250,6 +1317,21 @@ impl BatchSink for SnowflakeConnector {
                     for (idx, (_, r)) in chunk.iter().enumerate() {
                         last_idx_by_pk.insert(r.primary_key_tuple(&resolved_pks), idx);
                     }
+                    let col_flags: Vec<(bool, bool)> = resolved_cols
+                        .iter()
+                        .map(|(src, tgt)| {
+                            let schema_col = eff_schema.and_then(|s| s.column(tgt));
+                            let is_var = is_sf_variant_col_schema(schema_col)
+                                || chunk
+                                    .iter()
+                                    .any(|(_, r)| r.get(src).is_some_and(cell_uses_parse_json));
+                            let is_bin = is_sf_binary_col_schema(schema_col)
+                                || chunk
+                                    .iter()
+                                    .any(|(_, r)| matches!(r.get(src), Some(CellValue::Bytes(_))));
+                            (is_var, is_bin)
+                        })
+                        .collect();
                     let union_rows: Vec<String> = chunk
                         .iter()
                         .enumerate()
@@ -1259,11 +1341,9 @@ impl BatchSink for SnowflakeConnector {
                         .map(|(_, (_, r))| {
                             let exprs: Vec<String> = resolved_cols
                                 .iter()
-                                .map(|(src, tgt)| {
-                                    let lit = r
-                                        .get(src)
-                                        .map(format_sf_literal)
-                                        .unwrap_or_else(|| "NULL".into());
+                                .zip(col_flags.iter())
+                                .map(|((src, tgt), &(is_var, is_bin))| {
+                                    let lit = format_sf_union_cell(r.get(src), is_var, is_bin);
                                     format!("{} AS {}", lit, escape_sf_ident(tgt))
                                 })
                                 .collect();
@@ -1290,21 +1370,31 @@ impl BatchSink for SnowflakeConnector {
                     .collect::<Vec<_>>()
                     .join(", ");
                 for chunk in run.chunks(SF_INSERT_CHUNK_ROWS) {
-                    let has_parse_json = chunk.iter().any(|(_, r)| {
-                        resolved_cols
-                            .iter()
-                            .any(|(src, _)| r.get(src).is_some_and(cell_uses_parse_json))
-                    });
+                    let col_flags: Vec<(bool, bool)> = resolved_cols
+                        .iter()
+                        .map(|(src, tgt)| {
+                            let schema_col = eff_schema.and_then(|s| s.column(tgt));
+                            let is_var = is_sf_variant_col_schema(schema_col)
+                                || chunk
+                                    .iter()
+                                    .any(|(_, r)| r.get(src).is_some_and(cell_uses_parse_json));
+                            let is_bin = is_sf_binary_col_schema(schema_col)
+                                || chunk
+                                    .iter()
+                                    .any(|(_, r)| matches!(r.get(src), Some(CellValue::Bytes(_))));
+                            (is_var, is_bin)
+                        })
+                        .collect();
+                    let has_parse_json = col_flags.iter().any(|&(is_var, _)| is_var);
                     let sql = if has_parse_json {
                         let select_rows: Vec<String> = chunk
                             .iter()
                             .map(|(_, r)| {
                                 let vals: Vec<String> = resolved_cols
                                     .iter()
-                                    .map(|(src, _)| {
-                                        r.get(src)
-                                            .map(format_sf_literal)
-                                            .unwrap_or_else(|| "NULL".into())
+                                    .zip(col_flags.iter())
+                                    .map(|((src, _), &(is_var, is_bin))| {
+                                        format_sf_union_cell(r.get(src), is_var, is_bin)
                                     })
                                     .collect();
                                 format!("SELECT {}", vals.join(", "))
@@ -2139,5 +2229,31 @@ mod tests {
         let conn_bad =
             SnowflakeConnector::new(&ds_bad, &EffectiveAdvancedParams::default()).unwrap();
         assert!(conn_bad.execute_statement("SELECT 1").await.is_err());
+    }
+
+    #[test]
+    fn snowflake_binary_hex_typed_union_nulls_and_integer_split_gate() {
+        assert_eq!(
+            format_sf_literal(&CellValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef])),
+            "TO_BINARY('deadbeef', 'HEX')"
+        );
+        assert_eq!(
+            format_sf_union_cell(Some(&CellValue::Null), true, false),
+            "CAST(NULL AS VARIANT)"
+        );
+        assert_eq!(
+            format_sf_union_cell(None, false, true),
+            "CAST(NULL AS BINARY)"
+        );
+        assert_eq!(format_sf_union_cell(None, false, false), "NULL");
+
+        let int_num = ColumnSchema::from_raw_type("ID", "NUMBER(38,0)");
+        assert!(is_sf_integer_col(&int_num));
+
+        let dec_num = ColumnSchema::from_raw_type("AMT", "NUMBER(18,2)");
+        assert!(!is_sf_integer_col(&dec_num));
+
+        let str_col = ColumnSchema::from_raw_type("CODE", "VARCHAR(32)");
+        assert!(!is_sf_integer_col(&str_col));
     }
 }
