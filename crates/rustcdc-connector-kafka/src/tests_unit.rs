@@ -714,3 +714,39 @@ fn kafka_record_batch_v2_verifies_crc32c_and_handles_log_append_time() {
     assert_eq!(dec_create.len(), 1);
     assert_eq!(dec_create[0].timestamp_ms, 1_000);
 }
+
+#[test]
+fn kafka_config_aliases_sasl_creds_and_explicit_plaintext_protocol_work() {
+    assert_eq!(KafkaMessageFormat::from_opt(Some("debezium_json")), KafkaMessageFormat::Debezium);
+    assert_eq!(KafkaMessageFormat::from_opt(Some("canal_json")), KafkaMessageFormat::Canal);
+
+    let mut extra = BTreeMap::new();
+    extra.insert("brokers".into(), serde_json::json!("k1:9092,k2:9093"));
+    extra.insert("codec".into(), serde_json::json!("debezium_json"));
+    extra.insert("security_protocol".into(), serde_json::json!("SASL_PLAINTEXT"));
+    extra.insert("sasl_mechanism".into(), serde_json::json!("SCRAM-SHA-256"));
+    extra.insert("sasl_username".into(), serde_json::json!("alice"));
+    extra.insert("sasl_password".into(), serde_json::json!("secret"));
+    let ds = DataSourceSpec {
+        id: 88,
+        name: "kafka_cfg".into(),
+        engine_type: EngineType::Kafka,
+        host: String::new(),
+        port: 9092,
+        http_port: None,
+        username: String::new(),
+        password: String::new(),
+        database: String::new(),
+        protocol: None,
+        verify_ssl: true, // Explicit SASL_PLAINTEXT MUST NOT be forced to TLS!
+        extra_config: extra,
+    };
+    let conn = KafkaConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+    assert_eq!(conn.format, KafkaMessageFormat::Debezium);
+    assert_eq!(
+        conn.bootstrap_brokers(),
+        vec![("k1".to_string(), 9092), ("k2".to_string(), 9093)]
+    );
+    assert_eq!(conn.effective_sasl_credentials(), ("alice", "secret"));
+    assert_eq!(conn.security_params(), (false, Some("SCRAM-SHA-256".to_string())));
+}

@@ -79,6 +79,17 @@ impl MongoDbConnector {
     }
 
     pub fn build_connection_uri(&self) -> String {
+        if let Some(raw_uri) = self
+            .ds
+            .extra_config
+            .get("mongo_uri")
+            .or_else(|| self.ds.extra_config.get("uri"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("mongodb://") || s.starts_with("mongodb+srv://"))
+        {
+            return raw_uri.to_string();
+        }
         let scheme = match self.ds.protocol.as_deref().map(str::trim) {
             Some(p) if p.eq_ignore_ascii_case("mongodb+srv") => "mongodb+srv",
             _ => "mongodb",

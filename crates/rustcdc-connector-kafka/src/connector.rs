@@ -35,7 +35,10 @@ pub struct KafkaConnector {
 impl KafkaConnector {
     pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
         let format = KafkaMessageFormat::from_opt(
-            ds.extra_config.get("format").and_then(|v| v.as_str()),
+            ds.extra_config
+                .get("format")
+                .or_else(|| ds.extra_config.get("codec"))
+                .and_then(|v| v.as_str()),
         );
         Ok(Self {
             ds: ds.clone(),
@@ -109,12 +112,13 @@ impl KafkaConnector {
         Ok(meta)
     }
 
-    fn bootstrap_brokers(&self) -> Vec<(String, u16)> {
+    pub(crate) fn bootstrap_brokers(&self) -> Vec<(String, u16)> {
         let default_port = if self.ds.port > 0 { self.ds.port } else { 9092 };
         if let Some(raw) = self
             .ds
             .extra_config
             .get("bootstrap_servers")
+            .or_else(|| self.ds.extra_config.get("brokers"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -135,35 +139,70 @@ impl KafkaConnector {
         vec![(self.ds.host.clone(), default_port)]
     }
 
+    pub(crate) fn effective_sasl_credentials(&self) -> (&str, &str) {
+        let user = self
+            .ds
+            .extra_config
+            .get("sasl_username")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.ds.username.as_str());
+        let pass = self
+            .ds
+            .extra_config
+            .get("sasl_password")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.ds.password.as_str());
+        (user, pass)
+    }
+
     pub fn security_params(&self) -> (bool, Option<String>) {
-        let sec_proto = self
+        let (eff_user, _) = self.effective_sasl_credentials();
+        let explicit_sec = self
             .ds
             .extra_config
             .get("security_protocol")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                match self
-                    .ds
-                    .protocol
-                    .as_deref()
-                    .map(|p| p.trim().to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("ssl") | Some("tls") => "SSL".to_string(),
-                    Some("sasl_ssl") => "SASL_SSL".to_string(),
-                    Some("sasl_plaintext") => "SASL_PLAINTEXT".to_string(),
-                    _ => {
-                        if !self.ds.username.trim().is_empty() {
-                            "SASL_PLAINTEXT".to_string()
-                        } else {
-                            "PLAINTEXT".to_string()
-                        }
+            .filter(|s| !s.is_empty());
+        let explicit_proto = self
+            .ds
+            .protocol
+            .as_deref()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let (sec_proto, has_explicit_plaintext) = if let Some(sp) = explicit_sec {
+            let is_plain = sp == "PLAINTEXT" || sp == "SASL_PLAINTEXT";
+            (sp, is_plain)
+        } else {
+            match explicit_proto.as_deref() {
+                Some("ssl") | Some("tls") => ("SSL".to_string(), false),
+                Some("sasl_ssl") => ("SASL_SSL".to_string(), false),
+                Some("sasl_plaintext") => ("SASL_PLAINTEXT".to_string(), true),
+                Some("plaintext") | Some("tcp") | Some("kafka") => {
+                    if !eff_user.trim().is_empty() {
+                        ("SASL_PLAINTEXT".to_string(), true)
+                    } else {
+                        ("PLAINTEXT".to_string(), true)
                     }
                 }
-            });
-        let use_tls = sec_proto.contains("SSL") || self.ds.verify_ssl;
+                _ => {
+                    if !eff_user.trim().is_empty() {
+                        ("SASL_PLAINTEXT".to_string(), false)
+                    } else {
+                        ("PLAINTEXT".to_string(), false)
+                    }
+                }
+            }
+        };
+        let use_tls = if has_explicit_plaintext {
+            false
+        } else {
+            sec_proto.contains("SSL") || self.ds.verify_ssl
+        };
         let sasl_mech = if sec_proto.contains("SASL") {
             Some(
                 self.ds
@@ -183,14 +222,15 @@ impl KafkaConnector {
 
     pub(crate) async fn connect_broker(&self, host: &str, port: u16) -> Result<KafkaConn> {
         let (use_tls, sasl_mech) = self.security_params();
+        let (user, pass) = self.effective_sasl_credentials();
         KafkaConn::connect(
             host,
             port,
             use_tls,
             self.ds.verify_ssl,
             sasl_mech.as_deref(),
-            &self.ds.username,
-            &self.ds.password,
+            user,
+            pass,
             self.timeout,
         )
         .await
@@ -292,17 +332,27 @@ impl CatalogClient for KafkaConnector {
         let topic = self.topic_name(resource);
         let mut conn = self.connect_any_bootstrap().await?;
         let meta = conn.metadata(Some(&[topic.to_string()])).await?;
-        let mut col_types: BTreeMap<String, String> = BTreeMap::new();
+        let mut col_types: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut sampled_records = 0usize;
 
         if let Some(tmeta) = meta.topics.iter().find(|t| t.name == topic) {
-            if let Some(p0) = tmeta.partitions.iter().find(|p| p.is_healthy()) {
-                let (lh, lp) = self.resolve_leader_addr(&meta, p0.leader);
+            for part in tmeta.partitions.iter().filter(|p| p.is_healthy()).take(16) {
+                if sampled_records >= 20 {
+                    break;
+                }
+                let (lh, lp) = self.resolve_leader_addr(&meta, part.leader);
                 if let Ok(mut lconn) = self.connect_broker(&lh, lp).await {
-                    let earliest = lconn.list_offsets(topic, p0.partition_id, -2).await.unwrap_or(0);
-                    let latest = lconn.list_offsets(topic, p0.partition_id, -1).await.unwrap_or(earliest);
+                    let earliest = lconn.list_offsets(topic, part.partition_id, -2).await.unwrap_or(0);
+                    let latest = lconn.list_offsets(topic, part.partition_id, -1).await.unwrap_or(earliest);
+                    if latest <= earliest {
+                        continue;
+                    }
                     let sample_off = (latest - 10).max(earliest);
-                    if let Ok(fetched) = lconn.fetch(topic, p0.partition_id, sample_off, 1000, 1024 * 1024).await {
-                        for rec in fetched.records.iter().take(20) {
+                    if let Ok(fetched) = lconn
+                        .fetch(topic, part.partition_id, sample_off, 1000, 1024 * 1024)
+                        .await
+                    {
+                        for rec in fetched.records.iter().take(20usize.saturating_sub(sampled_records)) {
                             if let Some(ref payload) = rec.value {
                                 if let Ok(evs) = decode_kafka_message(
                                     self.format,
@@ -311,11 +361,24 @@ impl CatalogClient for KafkaConnector {
                                     payload,
                                     rec.timestamp_ms,
                                 ) {
+                                    sampled_records += 1;
                                     for ev in evs {
                                         for (c, v) in ev.row.columns.iter().zip(ev.row.values.iter()) {
-                                            col_types
-                                                .entry(c.clone())
-                                                .or_insert_with(|| infer_col_type(v).to_string());
+                                            let slot = col_types.entry(c.clone()).or_insert(None);
+                                            if !v.is_null() {
+                                                let inferred = infer_col_type(v);
+                                                match slot {
+                                                    None => *slot = Some(inferred.to_string()),
+                                                    Some(existing) if existing != inferred => {
+                                                        let widened = match (existing.as_str(), inferred) {
+                                                            ("bigint", "double") | ("double", "bigint") => "double",
+                                                            _ => "string",
+                                                        };
+                                                        *existing = widened.to_string();
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -328,7 +391,7 @@ impl CatalogClient for KafkaConnector {
 
         let columns: Vec<ColumnSchema> = col_types
             .into_iter()
-            .map(|(name, dt)| ColumnSchema::from_raw_type(name, dt))
+            .map(|(name, dt)| ColumnSchema::from_raw_type(name, dt.unwrap_or_else(|| "string".to_string())))
             .collect();
         Ok(TableSchema {
             database: "_default".to_string(),

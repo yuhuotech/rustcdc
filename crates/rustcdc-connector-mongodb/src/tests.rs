@@ -1012,3 +1012,41 @@ fn mongodb_m2_m3_m4_m5_m6_regression_fixes() {
         other => panic!("expected Change event, got {:?}", other),
     }
 }
+
+#[test]
+fn mongo_uri_override_and_exact_single_index_guard_work() {
+    use crate::source::index_matches_single_asc_key;
+    use std::collections::BTreeMap;
+
+    let mut extra = BTreeMap::new();
+    extra.insert(
+        "mongo_uri".into(),
+        serde_json::json!("mongodb+srv://u:p@cluster0.example.net/app?retryWrites=true"),
+    );
+    let ds = DataSourceSpec {
+        id: 1,
+        name: "m".into(),
+        engine_type: EngineType::Mongodb,
+        host: "127.0.0.1".into(),
+        port: 27017,
+        http_port: None,
+        username: String::new(),
+        password: String::new(),
+        database: "app".into(),
+        protocol: None,
+        verify_ssl: false,
+        extra_config: extra,
+    };
+    let conn = MongoDbConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+    assert_eq!(
+        conn.build_connection_uri(),
+        "mongodb+srv://u:p@cluster0.example.net/app?retryWrites=true"
+    );
+
+    assert!(index_matches_single_asc_key(&doc! { "user_id": 1 }, "user_id"));
+    assert!(!index_matches_single_asc_key(&doc! { "user_id": -1 }, "user_id"));
+    assert!(!index_matches_single_asc_key(
+        &doc! { "user_id": 1, "created_at": 1 },
+        "user_id"
+    ));
+}

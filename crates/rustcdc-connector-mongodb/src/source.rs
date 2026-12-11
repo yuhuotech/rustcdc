@@ -32,6 +32,16 @@ pub(crate) struct MongoSplitQuery {
     pub(crate) max: Option<Document>,
 }
 
+pub(crate) fn index_matches_single_asc_key(keys: &Document, split_field: &str) -> bool {
+    if keys.len() != 1 {
+        return false;
+    }
+    matches!(
+        keys.get(split_field),
+        Some(Bson::Int32(1)) | Some(Bson::Int64(1))
+    ) || matches!(keys.get(split_field), Some(Bson::Double(v)) if (*v - 1.0).abs() < f64::EPSILON)
+}
+
 /// Pure testable builder constructing `split_points.len() + 1` disjoint, gapless half-open
 /// MongoDB range splits `(-inf, p0), [p0, p1), ..., [p_{k-1}, +inf)` using Extended JSON bounds.
 pub(crate) fn build_mongo_range_splits(
@@ -331,7 +341,29 @@ impl BatchSource for MongoDbConnector {
             }
         }
 
-        let use_index_bounds = split_field == "_id" || split_vector_succeeded;
+        let has_exact_single_index = if split_field == "_id" {
+            true
+        } else if split_vector_succeeded {
+            let coll = db.collection::<Document>(&resource.name);
+            let mut exact = false;
+            if let Ok(Ok(mut idx_cur)) =
+                tokio::time::timeout(self.timeout, coll.list_indexes()).await
+            {
+                while let Ok(Some(Ok(idx_model))) =
+                    tokio::time::timeout(self.timeout, idx_cur.next()).await
+                {
+                    if index_matches_single_asc_key(&idx_model.keys, split_field) {
+                        exact = true;
+                        break;
+                    }
+                }
+            }
+            exact
+        } else {
+            false
+        };
+        let use_index_bounds =
+            split_field == "_id" || (split_vector_succeeded && has_exact_single_index);
         let splits = build_mongo_range_splits(
             resource,
             filter,

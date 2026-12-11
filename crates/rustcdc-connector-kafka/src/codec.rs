@@ -13,8 +13,8 @@ pub enum KafkaMessageFormat {
 impl KafkaMessageFormat {
     pub fn from_opt(raw: Option<&str>) -> Self {
         match raw.map(str::trim).unwrap_or("json").to_ascii_lowercase().as_str() {
-            "debezium" => Self::Debezium,
-            "canal" => Self::Canal,
+            "debezium" | "debezium_json" | "debezium-json" => Self::Debezium,
+            "canal" | "canal_json" | "canal-json" => Self::Canal,
             _ => Self::Json,
         }
     }

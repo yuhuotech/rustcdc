@@ -281,7 +281,13 @@ fn validate_stream_columns(specs: &[StreamColumnSpec]) -> Result<()> {
         let ty = spec.col_type.trim().to_ascii_lowercase();
         if matches!(ty.as_str(), "float" | "double" | "decimal" | "numeric") {
             let (lo, hi) = effective_float_range(spec);
-            if !lo.is_finite() || !hi.is_finite() || lo > hi || !(hi - lo).is_finite() {
+            let span = hi - lo;
+            if !lo.is_finite()
+                || !hi.is_finite()
+                || lo > hi
+                || !span.is_finite()
+                || !(span / (1.0 - f64::EPSILON)).is_finite()
+            {
                 return Err(anyhow!(
                     "stream column '{}' has invalid float/decimal range [{}..={}]",
                     spec.name,
@@ -957,5 +963,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no_such_col"));
+
+        // Float range 0..=f64::MAX overflows rand::UniformFloat scale; must be rejected cleanly
+        let mut overflow_float = BTreeMap::new();
+        overflow_float.insert(
+            "columns".into(),
+            serde_json::json!([{"name": "f", "type": "double", "min": 0.0, "max": f64::MAX}]),
+        );
+        assert!(
+            StreamConnector::new(&make_stream_ds(overflow_float), &EffectiveAdvancedParams::default())
+                .is_err()
+        );
     }
 }

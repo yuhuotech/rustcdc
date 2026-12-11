@@ -343,6 +343,7 @@ impl StreamingSource for KafkaConnector {
             .unwrap_or("earliest")
             .trim()
             .to_ascii_lowercase();
+        let strict_no_reset = auto_offset_reset == "none" || auto_offset_reset == "error";
         let reset_ts: i64 = if auto_offset_reset == "latest" { -1 } else { -2 };
         let max_consecutive_errors: u32 = self
             .ds
@@ -398,6 +399,14 @@ impl StreamingSource for KafkaConnector {
                     let entry = offsets.entry(topic.to_string()).or_default();
                     let pkey = p.partition_id.to_string();
                     if let std::collections::btree_map::Entry::Vacant(e) = entry.entry(pkey) {
+                        if strict_no_reset {
+                            return Err(anyhow!(
+                                "FATAL_POLICY_ERROR: Kafka partition {}[p{}] has no initial offset and auto_offset_reset={}",
+                                topic,
+                                p.partition_id,
+                                auto_offset_reset
+                            ));
+                        }
                         match self.connect_broker(&lh, lp).await {
                             Ok(mut lconn) => {
                                 match lconn.list_offsets(topic, p.partition_id, reset_ts).await {
@@ -520,6 +529,14 @@ impl StreamingSource for KafkaConnector {
                 let next_off = match offsets.get(topic).and_then(|m| m.get(&part_id.to_string())).copied() {
                     Some(off) => off,
                     None => {
+                        if strict_no_reset && !target.discovered_after_start {
+                            return Err(anyhow!(
+                                "FATAL_POLICY_ERROR: Kafka partition {}[p{}] has no initial offset and auto_offset_reset={}",
+                                topic,
+                                part_id,
+                                auto_offset_reset
+                            ));
+                        }
                         let init_ts = if target.discovered_after_start { -2 } else { reset_ts };
                         match conn.list_offsets(topic, *part_id, init_ts).await {
                             Ok(start_off) => {
@@ -772,6 +789,14 @@ impl StreamingSource for KafkaConnector {
                                         if let std::collections::btree_map::Entry::Vacant(e) =
                                             entry.entry(pkey)
                                         {
+                                            if strict_no_reset && !is_new {
+                                                return Err(anyhow!(
+                                                    "FATAL_POLICY_ERROR: Kafka partition {}[p{}] has no initial offset and auto_offset_reset={}",
+                                                    topic,
+                                                    p.partition_id,
+                                                    auto_offset_reset
+                                                ));
+                                            }
                                             // Runtime newly discovered partitions MUST initialize from earliest (-2);
                                             // startup partitions that were leaderless use `reset_ts`.
                                             let init_ts = if is_new { -2 } else { reset_ts };
@@ -883,6 +908,9 @@ impl StreamingSource for KafkaConnector {
                         }
                         Err(_) => {
                             still_unhealthy = true;
+                            last_meta_refresh = tokio::time::Instant::now()
+                                .checked_sub(meta_refresh_interval.saturating_sub(Duration::from_secs(2)))
+                                .unwrap_or_else(tokio::time::Instant::now);
                         }
                     },
                     Err(ce) if classify_kafka_error(&ce) == KafkaErrorClass::Fatal => {
@@ -890,6 +918,9 @@ impl StreamingSource for KafkaConnector {
                     }
                     Err(_) => {
                         still_unhealthy = true;
+                        last_meta_refresh = tokio::time::Instant::now()
+                            .checked_sub(meta_refresh_interval.saturating_sub(Duration::from_secs(2)))
+                            .unwrap_or_else(tokio::time::Instant::now);
                     }
                 }
                 if has_leaderless_target || still_unhealthy {

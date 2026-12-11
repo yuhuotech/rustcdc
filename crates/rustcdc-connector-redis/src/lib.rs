@@ -391,9 +391,31 @@ pub fn validate_redis_structure(raw: &str) -> Result<&'static str> {
     }
 }
 
-/// Renders key template such as `user:tag:${user_id}` using a single-pass `${...}` scanner
-/// (case-insensitive column lookup; immune to secondary template injection when field values contain `${`).
-/// Fails explicitly if any `${...}` placeholder is missing/NULL or the rendered key is empty
+fn find_next_redis_placeholder(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            return Some((i, 2));
+        }
+        if bytes[i] == b'{' {
+            return Some((i, 1));
+        }
+    }
+    None
+}
+
+fn resolve_redis_use_tls(ds: &DataSourceSpec) -> bool {
+    match ds.protocol.as_deref().map(str::trim) {
+        Some(p) if p.eq_ignore_ascii_case("rediss") || p.eq_ignore_ascii_case("tls") => true,
+        Some(p) if p.eq_ignore_ascii_case("redis") || p.eq_ignore_ascii_case("tcp") => false,
+        _ => ds.verify_ssl,
+    }
+}
+
+/// Renders key template such as `user:tag:${user_id}` or `{table}:{id}` using a single-pass scanner
+/// (case-insensitive column lookup; `${table}` / `{table}` falls back to `prefix`; immune to secondary
+/// template injection when field values contain `${` or `{`).
+/// Fails explicitly if any placeholder is missing/NULL or the rendered key is empty
 /// so rows never silently collapse onto the same unresolved literal key.
 pub fn render_redis_key(
     template: &str,
@@ -402,12 +424,12 @@ pub fn render_redis_key(
     prefix: &str,
 ) -> Result<String> {
     let tpl = template.trim();
-    if !tpl.is_empty() && tpl.contains("${") {
+    if !tpl.is_empty() && find_next_redis_placeholder(tpl).is_some() {
         let mut out = String::with_capacity(tpl.len() + 16);
         let mut rest = tpl;
-        while let Some(open) = rest.find("${") {
+        while let Some((open, prefix_len)) = find_next_redis_placeholder(rest) {
             out.push_str(&rest[..open]);
-            let after_open = &rest[open + 2..];
+            let after_open = &rest[open + prefix_len..];
             let Some(close) = after_open.find('}') else {
                 return Err(anyhow!(
                     "Redis key_template '{}' 包含未闭合的占位符",
@@ -418,16 +440,19 @@ pub fn render_redis_key(
             if col_name.is_empty() {
                 return Err(anyhow!("Redis key_template '{}' 包含空占位符 ${{}}", tpl));
             }
-            let Some(val) = row.get_path(col_name) else {
+            let rep = if let Some(val) = row.get_path(col_name) {
+                val.to_display_string().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    anyhow!(
+                        "Redis key_template '{}' 引用的字段 '{}' 为 NULL 或空字符串",
+                        tpl,
+                        col_name
+                    )
+                })?
+            } else if col_name.eq_ignore_ascii_case("table") && !prefix.trim().is_empty() {
+                prefix.trim().to_string()
+            } else {
                 return Err(anyhow!(
                     "Redis key_template '{}' 引用了行中缺失的列 '{}'",
-                    tpl,
-                    col_name
-                ));
-            };
-            let Some(rep) = val.to_display_string().filter(|s| !s.is_empty()) else {
-                return Err(anyhow!(
-                    "Redis key_template '{}' 引用的字段 '{}' 为 NULL 或空字符串",
                     tpl,
                     col_name
                 ));
@@ -565,12 +590,7 @@ impl RedisConnector {
             .with_context(|| format!("Redis connect failed: {}", addr))?;
         let _ = tcp.set_nodelay(true);
 
-        let use_tls = self
-            .ds
-            .protocol
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("rediss"))
-            || self.ds.verify_ssl;
+        let use_tls = resolve_redis_use_tls(&self.ds);
         let mut stream = if use_tls {
             #[allow(deprecated)] // Workspace Cargo.toml explicitly enables rustls `ring`.
             let provider = rustls::crypto::CryptoProvider::get_default()
@@ -2156,5 +2176,26 @@ mod tests {
             "R-3: flush_pipeline must enforce a single shared deadline, elapsed={:?}",
             elapsed
         );
+
+        // Single-brace {table}/{col} placeholders & explicit plaintext `protocol="redis"`
+        let row = RowRecord {
+            columns: vec!["id".into()],
+            values: vec![CellValue::Int(42)],
+        };
+        assert_eq!(
+            render_redis_key("{table}:{id}", &row, &[], "orders").unwrap(),
+            "orders:42"
+        );
+        assert_eq!(
+            render_redis_key("${table}:${id}", &row, &[], "orders").unwrap(),
+            "orders:42"
+        );
+        let mut ds_plain = ds_slow.clone();
+        ds_plain.protocol = Some("redis".into());
+        ds_plain.verify_ssl = true;
+        assert!(!resolve_redis_use_tls(&ds_plain));
+        ds_plain.protocol = Some("rediss".into());
+        ds_plain.verify_ssl = false;
+        assert!(resolve_redis_use_tls(&ds_plain));
     }
 }
