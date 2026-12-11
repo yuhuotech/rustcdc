@@ -976,22 +976,54 @@ pub fn eval_offline_row_filter(
     filter.eval(&merged).unwrap_or(false)
 }
 
-/// Estimates serialized byte size of a `RowRecord` for accurate MB/s rate limiting & flush byte caps.
+fn estimate_json_value_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(items) => items.iter().fold(2usize, |acc, it| {
+            acc.saturating_add(estimate_json_value_bytes(it))
+                .saturating_add(1)
+        }),
+        serde_json::Value::Object(map) => map.iter().fold(2usize, |acc, (k, val)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_json_value_bytes(val))
+                .saturating_add(4)
+        }),
+    }
+}
+
+fn estimate_cell_value_bytes(val: &CellValue) -> usize {
+    match val {
+        CellValue::Null => 4,
+        CellValue::Bool(_) => 5,
+        CellValue::Int(_) | CellValue::UInt(_) => 12,
+        CellValue::Float(_) => 16,
+        CellValue::Decimal(s) | CellValue::String(s) => s.len().saturating_add(2),
+        CellValue::Bytes(b) => b.len().saturating_mul(2).saturating_add(2),
+        CellValue::Json(v) => estimate_json_value_bytes(v).saturating_add(2),
+        CellValue::Array(items) => items.iter().fold(4usize, |acc, it| {
+            acc.saturating_add(estimate_cell_value_bytes(it))
+                .saturating_add(1)
+        }),
+        CellValue::Map(entries) => entries.iter().fold(4usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_cell_value_bytes(v))
+                .saturating_add(4)
+        }),
+    }
+}
+
+/// Estimates serialized byte size of a `RowRecord` for accurate MB/s rate limiting & flush byte caps
+/// without allocating temporary JSON strings on the hot path.
 pub fn estimate_row_bytes(row: &RowRecord) -> usize {
     let mut total = 16usize;
     for (col, val) in row.columns.iter().zip(row.values.iter()) {
-        total += col.len() + 6;
-        total += match val {
-            CellValue::Null => 4,
-            CellValue::Bool(_) => 5,
-            CellValue::Int(_) | CellValue::UInt(_) => 12,
-            CellValue::Float(_) => 16,
-            CellValue::Decimal(s) | CellValue::String(s) => s.len() + 2,
-            CellValue::Bytes(b) => b.len() * 2 + 2,
-            CellValue::Json(v) => v.to_string().len() + 2,
-            CellValue::Array(items) => items.len() * 20 + 4,
-            CellValue::Map(entries) => entries.len() * 28 + 4,
-        };
+        total = total
+            .saturating_add(col.len())
+            .saturating_add(6)
+            .saturating_add(estimate_cell_value_bytes(val));
     }
     total
 }

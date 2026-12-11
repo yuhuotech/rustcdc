@@ -365,11 +365,18 @@ impl KafkaConn {
             client_first_bare, server_first_str, client_final_without_proof
         );
 
-        let (client_proof, expected_server_sig) = if use_sha512 {
-            compute_scram_proof_sha512(password.as_bytes(), &salt, iter_count, auth_msg.as_bytes())
-        } else {
-            compute_scram_proof_sha256(password.as_bytes(), &salt, iter_count, auth_msg.as_bytes())
-        };
+        let pwd_bytes = password.as_bytes().to_vec();
+        let salt_owned = salt;
+        let auth_bytes = auth_msg.into_bytes();
+        let (client_proof, expected_server_sig) = tokio::task::spawn_blocking(move || {
+            if use_sha512 {
+                compute_scram_proof_sha512(&pwd_bytes, &salt_owned, iter_count, &auth_bytes)
+            } else {
+                compute_scram_proof_sha256(&pwd_bytes, &salt_owned, iter_count, &auth_bytes)
+            }
+        })
+        .await
+        .context("SCRAM PBKDF2 worker task panicked")?;
 
         let client_final_msg = format!(
             "{},p={}",
@@ -495,13 +502,14 @@ pub(crate) fn verify_scram_server_final(server_final_str: &str, expected_server_
 }
 
 pub(crate) fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(password).expect("hmac key");
+    let base_mac = <Hmac<Sha256> as Mac>::new_from_slice(password).expect("hmac key");
+    let mut mac = base_mac.clone();
     mac.update(salt);
     mac.update(&1u32.to_be_bytes());
     let mut u: [u8; 32] = mac.finalize().into_bytes().into();
     let mut out = u;
     for _ in 1..iterations {
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(password).expect("hmac key");
+        let mut m = base_mac.clone();
         m.update(&u);
         u = m.finalize().into_bytes().into();
         for i in 0..32 {
@@ -542,13 +550,14 @@ pub(crate) fn compute_scram_proof_sha256(
 }
 
 fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 64] {
-    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(password).expect("hmac key");
+    let base_mac = <Hmac<Sha512> as Mac>::new_from_slice(password).expect("hmac key");
+    let mut mac = base_mac.clone();
     mac.update(salt);
     mac.update(&1u32.to_be_bytes());
     let mut u: [u8; 64] = mac.finalize().into_bytes().into();
     let mut out = u;
     for _ in 1..iterations {
-        let mut m = <Hmac<Sha512> as Mac>::new_from_slice(password).expect("hmac key");
+        let mut m = base_mac.clone();
         m.update(&u);
         u = m.finalize().into_bytes().into();
         for i in 0..64 {

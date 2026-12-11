@@ -448,7 +448,11 @@ impl StreamingSource for MongoDbConnector {
         };
 
         let hb_period = Duration::from_secs(15);
+        let offset_emit_period = Duration::from_secs(1);
+        const OFFSET_EMIT_BATCH: usize = 500;
         let mut last_hb = tokio::time::Instant::now();
+        let mut last_offset_emit = tokio::time::Instant::now();
+        let mut events_since_offset: usize = 0;
         let mut last_persisted_tok: Option<serde_json::Value> = None;
 
         // Sequential `next_if_any()` loop bounded by `max_await_time(5s)`:
@@ -466,6 +470,15 @@ impl StreamingSource for MongoDbConnector {
                 .map_err(|_| anyhow!("MongoDB Change Stream next_if_any() timed out"))?
                 .map_err(classify_mongo_stream_error)?;
             if *stop_rx.borrow() {
+                if events_since_offset > 0 {
+                    if let Some(tok) = stream.resume_token() {
+                        if let Ok(v) = serde_json::to_value(&tok) {
+                            if last_persisted_tok.as_ref() != Some(&v) {
+                                let _ = on_message(StreamMessage::Offset(v)).await;
+                            }
+                        }
+                    }
+                }
                 break;
             }
             if let Some(ev) = ev_opt {
@@ -509,12 +522,33 @@ impl StreamingSource for MongoDbConnector {
                         ev.ns
                     );
                 }
+                events_since_offset += 1;
+                if events_since_offset >= OFFSET_EMIT_BATCH
+                    || last_offset_emit.elapsed() >= offset_emit_period
+                {
+                    if let Some(tok) = stream.resume_token() {
+                        if let Ok(v) = serde_json::to_value(&tok) {
+                            if last_persisted_tok.as_ref() != Some(&v) {
+                                last_persisted_tok = Some(v.clone());
+                                on_message(StreamMessage::Offset(v)).await?;
+                            }
+                        }
+                    }
+                    events_since_offset = 0;
+                    last_offset_emit = tokio::time::Instant::now();
+                }
+            } else if events_since_offset > 0 {
+                // Stream went idle after a burst: flush the latest resume token immediately.
                 if let Some(tok) = stream.resume_token() {
                     if let Ok(v) = serde_json::to_value(&tok) {
-                        last_persisted_tok = Some(v.clone());
-                        on_message(StreamMessage::Offset(v)).await?;
+                        if last_persisted_tok.as_ref() != Some(&v) {
+                            last_persisted_tok = Some(v.clone());
+                            on_message(StreamMessage::Offset(v)).await?;
+                        }
                     }
                 }
+                events_since_offset = 0;
+                last_offset_emit = tokio::time::Instant::now();
             }
             if last_hb.elapsed() >= hb_period {
                 // Persist latest postBatchResumeToken so idle collections keep pace with oplog rollover.
@@ -526,6 +560,8 @@ impl StreamingSource for MongoDbConnector {
                         }
                     }
                 }
+                events_since_offset = 0;
+                last_offset_emit = tokio::time::Instant::now();
                 on_message(StreamMessage::Heartbeat {
                     ts_ms: Utc::now().timestamp_millis(),
                 })

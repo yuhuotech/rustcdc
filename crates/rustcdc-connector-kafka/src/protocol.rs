@@ -97,15 +97,30 @@ fn checked_array_len(raw_len: i32, ctx: &str) -> Result<usize> {
     Ok(len)
 }
 
-/// Castagnoli CRC-32C (polynomial 0x82F63B78) required by Apache Kafka RecordBatch v2.
+const CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78u32 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Castagnoli CRC-32C (polynomial 0x82F63B78) required by Apache Kafka RecordBatch v2,
+/// accelerated via a compile-time 256-entry lookup table.
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78u32 & mask);
-        }
+        let idx = ((crc ^ byte as u32) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
     }
     !crc
 }

@@ -173,15 +173,61 @@ pub fn gtid_set_is_subset(candidate: &str, superset: &str) -> bool {
 }
 
 /// Returns true iff a single transaction `(uuid, gno)` is already contained inside `gtid_set`.
+/// Scans `gtid_set` with zero heap allocations on standard formatted GTID sets (handling untagged
+/// and MySQL 8.0+ tagged `uuid:tag:lo-hi` entries identically to `parse_gtid_intervals`).
 pub fn gtid_set_contains_tx(gtid_set: &str, uuid: &str, gno: u64) -> bool {
-    let key = uuid.trim().to_ascii_lowercase();
-    if key.is_empty() || gno == 0 {
+    let trimmed_key = uuid.trim();
+    if trimmed_key.is_empty() || gno == 0 || gtid_set.is_empty() {
         return false;
     }
-    let intervals = parse_gtid_intervals(gtid_set);
-    intervals
-        .get(&key)
-        .is_some_and(|ivs| ivs.iter().any(|&(lo, hi)| lo <= gno && gno <= hi))
+    let (want_uuid, want_tag) = match trimmed_key.split_once(':') {
+        Some((u, t)) => (u.trim(), Some(t.trim()).filter(|s| !s.is_empty())),
+        None => (trimmed_key, None),
+    };
+    if want_uuid.is_empty() {
+        return false;
+    }
+
+    for raw_part in gtid_set.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        // Fallback if malformed/internal whitespace appears inside a single UUID:interval token
+        if part.bytes().any(|b| b.is_ascii_whitespace()) {
+            let key = trimmed_key.to_ascii_lowercase();
+            let intervals = parse_gtid_intervals(gtid_set);
+            return intervals
+                .get(&key)
+                .is_some_and(|ivs| ivs.iter().any(|&(lo, hi)| lo <= gno && gno <= hi));
+        }
+        let mut segs = part.split(':');
+        let Some(part_uuid) = segs.next().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        if !part_uuid.eq_ignore_ascii_case(want_uuid) {
+            continue;
+        }
+        let mut current_tag: Option<&str> = None;
+        for seg in segs {
+            if seg.is_empty() {
+                continue;
+            }
+            if let Some((lo, hi)) = parse_gtid_interval(seg) {
+                let tag_matches = match (current_tag, want_tag) {
+                    (None, None) => true,
+                    (Some(cur), Some(want)) => cur.eq_ignore_ascii_case(want),
+                    _ => false,
+                };
+                if tag_matches && lo <= gno && gno <= hi {
+                    return true;
+                }
+            } else {
+                current_tag = Some(seg);
+            }
+        }
+    }
+    false
 }
 
 /// Persisted point-in-time source column definition so restarts across DDL decode historical
