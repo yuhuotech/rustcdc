@@ -884,3 +884,143 @@ fn fixes_mysql_alter_defaults_newline_alter_pg_safe_using_and_quote_aware_rename
         Some("ALTER TABLE \"tgt\".\"orders\" ADD COLUMN \"`wrapped`\" INTEGER")
     );
 }
+
+#[test]
+fn high_cor4b_fallback_create_table_rename_targets_multi_partition_and_literal_defaults() {
+    let policy = DdlPolicyConfig {
+        create_table: DdlAction::AutoApply,
+        rename_table: DdlAction::AutoApply,
+        truncate_table: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    // 1. CREATE TABLE with MySQL syntax unsupported by sqlparser (e.g. PARTITION BY HASH) still emits CreateTable
+    let ct_ops = translate_mysql_ddl(
+        "CREATE TABLE IF NOT EXISTS `ec`.`new_orders` (`id` BIGINT NOT NULL, `amt` DECIMAL(10, 2) UNSIGNED) PARTITION BY HASH(`id`) PARTITIONS 4",
+        "ec",
+        "ods",
+        "",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ct_ops.len(), 1, "ct_ops={:?}", ct_ops);
+    assert_eq!(ct_ops[0].kind, DdlEventKind::CreateTable);
+    assert_eq!(ct_ops[0].source_db, "ec");
+    assert_eq!(ct_ops[0].source_table, "new_orders");
+    assert_eq!(ct_ops[0].action, DdlAction::AutoApply);
+
+    // CREATE TEMPORARY TABLE must NOT trigger CreateTable fallback
+    let tmp_ops = translate_mysql_ddl(
+        "CREATE TEMPORARY TABLE `ec`.`tmp_t` (`id` INT) PARTITION BY HASH(`id`) PARTITIONS 2",
+        "ec",
+        "ods",
+        "",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_ne!(tmp_ops[0].kind, DdlEventKind::CreateTable);
+
+    // 2. RenameTable target SQL for ClickHouse, Snowflake, and SQL Server (both RENAME TABLE and ALTER TABLE RENAME TO)
+    for (eng, expected_rename, expected_alter) in [
+        (
+            EngineType::Clickhouse,
+            "RENAME TABLE `dw`.`orders` TO `dw`.`orders_v2`",
+            "RENAME TABLE `dw`.`orders` TO `dw`.`orders_v2`",
+        ),
+        (
+            EngineType::Snowflake,
+            "ALTER TABLE \"dw\".\"orders\" RENAME TO \"dw\".\"orders_v2\"",
+            "ALTER TABLE \"dw\".\"orders\" RENAME TO \"dw\".\"orders_v2\"",
+        ),
+        (
+            EngineType::Sqlserver,
+            "EXEC sp_rename N'[dw].[orders]', N'orders_v2';",
+            "EXEC sp_rename N'[dw].[orders]', N'orders_v2';",
+        ),
+    ] {
+        let r1 = translate_mysql_ddl(
+            "RENAME TABLE `ec`.`orders` TO `ec`.`orders_v2`",
+            "ec",
+            "dw",
+            "orders",
+            eng,
+            CaseStrategy::KeepSource,
+            &policy,
+            None,
+        );
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].target_sql.as_deref(), Some(expected_rename), "eng={:?}", eng);
+
+        let r2 = translate_mysql_ddl(
+            "ALTER TABLE `ec`.`orders` RENAME TO `ec`.`orders_v2`",
+            "ec",
+            "dw",
+            "orders",
+            eng,
+            CaseStrategy::KeepSource,
+            &policy,
+            None,
+        );
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].target_sql.as_deref(), Some(expected_alter), "eng={:?}", eng);
+    }
+
+    // 3. Multi-partition DROP PARTITION with trailing online DDL options merges cleanly
+    let part_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` DROP PARTITION `p1`, `p2` ALGORITHM=INPLACE LOCK=NONE",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(part_ops.len(), 2, "part_ops={:?}", part_ops);
+    assert_eq!(part_ops[0].kind, DdlEventKind::DropPartition);
+    assert_eq!(part_ops[1].kind, DdlEventKind::DropPartition);
+    assert!(
+        part_ops[0].target_sql.as_deref().unwrap().contains("`p1`")
+            && part_ops[1].target_sql.as_deref().unwrap().contains("`p2`"),
+        "part_ops={:?}",
+        part_ops
+    );
+
+    // 4. Literal defaults 'NULL' and 'CURRENT_TIMESTAMP' on VARCHAR, plus balanced-paren expression (1)+(2)
+    let lit_ops = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` \
+         ADD COLUMN `c_null` VARCHAR(16) NOT NULL DEFAULT 'NULL', \
+         ADD COLUMN `c_ts` VARCHAR(32) NOT NULL DEFAULT 'CURRENT_TIMESTAMP', \
+         ADD COLUMN `c_expr` INT NOT NULL DEFAULT ((1) + (2))",
+        "ec",
+        "tgt",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(lit_ops.len(), 3, "lit_ops={:?}", lit_ops);
+    assert_eq!(
+        lit_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `tgt`.`orders` ADD COLUMN `c_null` VARCHAR(16) NOT NULL DEFAULT 'NULL'")
+    );
+    assert_eq!(
+        lit_ops[1].target_sql.as_deref(),
+        Some("ALTER TABLE `tgt`.`orders` ADD COLUMN `c_ts` VARCHAR(32) NOT NULL DEFAULT 'CURRENT_TIMESTAMP'")
+    );
+    assert!(
+        lit_ops[2]
+            .target_sql
+            .as_deref()
+            .unwrap()
+            .contains("DEFAULT ((1) + (2))"),
+        "sql={:?}",
+        lit_ops[2].target_sql
+    );
+}

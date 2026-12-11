@@ -192,7 +192,8 @@ pub(super) async fn execute_offline_pipeline(
         &config.target.table,
     );
     let pre_sql_is_self_truncate = rendered_pre_sql.is_some_and(|pre| {
-        let expanded_live = expand_table_placeholder(pre, &qual_live_tgt);
+        let expanded_live =
+            expand_table_placeholder_for_engine(pre, &qual_live_tgt, target_ds.engine_type);
         is_single_target_truncate_sql(&expanded_live, &config.target.database, &config.target.table)
     });
     let effective_truncate = config.target.truncate_before_write || pre_sql_is_self_truncate;
@@ -306,7 +307,8 @@ pub(super) async fn execute_offline_pipeline(
                     &write_cfg_ref.target.database,
                     &write_cfg_ref.target.table,
                 );
-                let expanded_pre = expand_table_placeholder(pre, &qual_write);
+                let expanded_pre =
+                    expand_table_placeholder_for_engine(pre, &qual_write, target_ds.engine_type);
                 execute_target_statements(target_ds, &expanded_pre, adv_tgt, timezone).await?;
             }
         }
@@ -1213,7 +1215,8 @@ pub(super) async fn execute_offline_pipeline(
             &config.target.database,
             &config.target.table,
         );
-        let expanded_post = expand_table_placeholder(post, &qual_real);
+        let expanded_post =
+            expand_table_placeholder_for_engine(post, &qual_real, target_ds.engine_type);
         if let Err(post_err) =
             execute_target_statements(target_ds, &expanded_post, adv_tgt, timezone).await
         {

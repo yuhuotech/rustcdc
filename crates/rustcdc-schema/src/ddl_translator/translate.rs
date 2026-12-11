@@ -8,7 +8,7 @@ use super::preprocess::preprocess_mysql_alter_ddl_plan;
 use super::sql_ast::{
     apply_default_expr_to_column, escape_ident, escape_ident_for_engine, extract_column_from_def,
     extract_fallback_ddl_target, format_alter_comment, format_mysql_alter_default,
-    format_postgres_rename_table_sql, format_sqlserver_rename_column_sql, split_object_name,
+    format_rename_table_sql, format_sqlserver_rename_column_sql, split_object_name,
     unwrap_xsync_bit_expr,
 };
 use super::{DdlEventKind, TranslatedDdlOp};
@@ -155,13 +155,35 @@ pub fn translate_mysql_ddl_with_context(
 
     let dialect = MySqlDialect {};
     let Ok(stmts) = Parser::parse_sql(&dialect, &cleaned) else {
-        let (fallback_db, fallback_tbl) =
-            extract_fallback_ddl_target(uncommented, default_source_db)
-                .unwrap_or_else(|| (default_source_db.to_string(), target_table.to_string()));
+        let extracted_target = extract_fallback_ddl_target(uncommented, default_source_db);
+        let first_word = read_word_at(&cleaned, 0);
+        // When `CREATE TABLE` fails `sqlparser` (e.g. `DECIMAL(10,2) UNSIGNED`, `PARTITION BY ...`),
+        // still emit `CreateTable` when the target table name is parsed cleanly so newly created
+        // tables matching `database_rules` are never silently dropped.
+        let is_fallback_create_table = extracted_target.is_some()
+            && first_word.is_some_and(|(w, next)| {
+                w.eq_ignore_ascii_case("CREATE")
+                    && read_word_at(&cleaned, next)
+                        .is_some_and(|(w2, _)| w2.eq_ignore_ascii_case("TABLE"))
+            });
+        let (fallback_db, fallback_tbl) = extracted_target
+            .unwrap_or_else(|| (default_source_db.to_string(), target_table.to_string()));
+        if is_fallback_create_table {
+            out.push(TranslatedDdlOp {
+                kind: DdlEventKind::CreateTable,
+                source_db: fallback_db,
+                source_table: fallback_tbl,
+                new_source_table: None,
+                action: policy.create_table,
+                target_sql: None,
+                description: "Create table detected from binlog (fallback parser)".to_string(),
+            });
+            return out;
+        }
         // Mark unparsed ALTER TABLE with `UnparsedAlter` so the runtime engine NEVER silently
         // reports it as `applied` while leaving source column ordinals drifted.
         let is_schema_mutating =
-            read_word_at(&cleaned, 0).is_some_and(|(w, _)| w.eq_ignore_ascii_case("ALTER"));
+            first_word.is_some_and(|(w, _)| w.eq_ignore_ascii_case("ALTER"));
         out.push(TranslatedDdlOp {
             kind: if is_schema_mutating {
                 DdlEventKind::UnparsedAlter
@@ -814,31 +836,15 @@ fn translate_alter_op(
                 });
                 return;
             }
-            let target_sql = if policy.rename_table == DdlAction::AutoApply
-                && target_engine.is_relational_sql()
-            {
-                match target_engine {
-                    EngineType::Doris => Some(format!(
-                        "ALTER TABLE {} RENAME {}",
-                        target_fq,
-                        escape_ident(&new_target_tbl)
-                    )),
-                    EngineType::Mysql | EngineType::Oceanbase => Some(format!(
-                        "ALTER TABLE {} RENAME TO {}.{}",
-                        target_fq,
-                        escape_ident(&new_target_db),
-                        escape_ident(&new_target_tbl)
-                    )),
-                    EngineType::Postgres | EngineType::Kingbase => Some(
-                        format_postgres_rename_table_sql(
-                            target_db,
-                            target_table,
-                            &new_target_db,
-                            &new_target_tbl,
-                        ),
-                    ),
-                    _ => None,
-                }
+            let target_sql = if policy.rename_table == DdlAction::AutoApply {
+                format_rename_table_sql(
+                    target_engine,
+                    target_db,
+                    target_table,
+                    &new_target_db,
+                    &new_target_tbl,
+                    true,
+                )
             } else {
                 None
             };

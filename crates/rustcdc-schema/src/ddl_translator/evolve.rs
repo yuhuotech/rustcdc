@@ -113,7 +113,11 @@ pub fn evolve_source_schema_from_mysql_ddl(
                     }
                     changed = true;
                 }
-                AlterTableOperation::DropColumn { column_name, .. } => {
+                AlterTableOperation::DropColumn {
+                    column_name,
+                    if_exists,
+                    ..
+                } => {
                     let cname = &column_name.value;
                     let before = working.columns.len();
                     working
@@ -129,6 +133,9 @@ pub fn evolve_source_schema_from_mysql_ddl(
                         .retain(|uk| !uk.iter().any(|k| k.eq_ignore_ascii_case(cname)));
                     if working.columns.len() != before {
                         changed = true;
+                    } else if !if_exists {
+                        // Missing column indicates cached source schema already drifted; force re-introspection.
+                        return false;
                     }
                 }
                 AlterTableOperation::RenameColumn {
@@ -137,11 +144,16 @@ pub fn evolve_source_schema_from_mysql_ddl(
                 } => {
                     let old_c = &old_column_name.value;
                     let new_c = &new_column_name.value;
+                    let mut found = false;
                     for col in &mut working.columns {
                         if col.name.eq_ignore_ascii_case(old_c) {
                             col.name = new_c.clone();
+                            found = true;
                             changed = true;
                         }
+                    }
+                    if !found {
+                        return false;
                     }
                     for pk in &mut working.primary_keys {
                         if pk.eq_ignore_ascii_case(old_c) {

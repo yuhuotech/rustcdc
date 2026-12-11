@@ -1446,6 +1446,13 @@ pub(super) async fn handle_live_ddl(
                         status = "failed".to_string();
                         err_msg = Some(reason);
                     }
+                } else {
+                    // AutoApply op with `target_sql: None` (unsupported engine/DDL) must NOT be audited as "applied".
+                    status = "skipped_unsupported".to_string();
+                    err_msg = Some(format!(
+                        "目标数据源引擎 ({:?}) 未生成可执行 DDL: {}",
+                        target_ds.engine_type, op.description
+                    ));
                 }
             }
         }

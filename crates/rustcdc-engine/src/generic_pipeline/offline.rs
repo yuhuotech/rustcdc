@@ -5,7 +5,7 @@ use crate::offline::{
     AbortOnDropGuard, PreparedOfflineBatch,
 };
 use rustcdc_connector_api::split_util::{
-    effective_split_count, expand_db_table_patterns, expand_table_placeholder,
+    effective_split_count, expand_db_table_patterns, expand_table_placeholder_for_engine,
     format_qualified_table, round_robin_interleave_by_key,
 };
 use std::sync::atomic::AtomicU64;
@@ -71,8 +71,10 @@ pub(crate) async fn run_generic_offline_pipeline(
         &config.target.database,
         &config.target.table,
     );
-    let expanded_pre_sql = rendered_pre_sql.map(|s| expand_table_placeholder(s, &qual_tgt));
-    let expanded_post_sql = rendered_post_sql.map(|s| expand_table_placeholder(s, &qual_tgt));
+    let expanded_pre_sql = rendered_pre_sql
+        .map(|s| expand_table_placeholder_for_engine(s, &qual_tgt, target_ds.engine_type));
+    let expanded_post_sql = rendered_post_sql
+        .map(|s| expand_table_placeholder_for_engine(s, &qual_tgt, target_ds.engine_type));
     let pre_sql_is_self_truncate = expanded_pre_sql.as_deref().is_some_and(|pre| {
         is_single_target_truncate_sql(pre, &config.target.database, &config.target.table)
     });
@@ -808,10 +810,14 @@ pub(super) fn resolve_atomic_swap_staging_pre_sql(
 ) -> Option<String> {
     let raw = rendered_pre_sql.map(str::trim).filter(|s| !s.is_empty())?;
     let qual_tgt = format_qualified_table(target_engine, target_db, target_table);
-    let expanded_live = expand_table_placeholder(raw, &qual_tgt);
+    let expanded_live = expand_table_placeholder_for_engine(raw, &qual_tgt, target_engine);
     if is_single_target_truncate_sql(&expanded_live, target_db, target_table) {
         return None;
     }
     let qual_stg = format_qualified_table(target_engine, &staging.namespace, &staging.name);
-    Some(expand_table_placeholder(raw, &qual_stg))
+    Some(expand_table_placeholder_for_engine(
+        raw,
+        &qual_stg,
+        target_engine,
+    ))
 }

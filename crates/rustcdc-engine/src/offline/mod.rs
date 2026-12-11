@@ -9,7 +9,7 @@ use crate::transform::{
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use rustcdc_connector_api::split_util::{
-    effective_split_count, expand_db_table_patterns, expand_table_placeholder,
+    effective_split_count, expand_db_table_patterns, expand_table_placeholder_for_engine,
     format_qualified_table, validate_hook_sql_ast,
 };
 use sha2::{Digest, Sha256};

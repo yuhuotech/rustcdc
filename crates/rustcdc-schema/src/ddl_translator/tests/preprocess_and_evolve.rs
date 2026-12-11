@@ -622,3 +622,54 @@ fn unquote_ident_strips_single_matching_quote_pair_and_unescapes_doubled_quotes(
     assert_eq!(unquote_ident("plain"), "plain");
     assert_eq!(unquote_ident("`mismatch\""), "`mismatch\"");
 }
+
+#[test]
+fn evolve_returns_false_on_missing_drop_or_rename_column_and_wraps_compound_paren_expr_default() {
+    let mut expr_col = ColumnSchema::from_raw_type("n", "int");
+    expr_col.default_is_expr = true;
+    expr_col.default_value = Some("(1) + (2)".into());
+    assert_eq!(
+        format_mysql_alter_default(&expr_col, false, "INT"),
+        " DEFAULT ((1) + (2))"
+    );
+
+    let make_schema = || TableSchema {
+        database: "db1".into(),
+        table: "t1".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("name", "varchar(64)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+
+    // Multi-clause ALTER with missing DROP COLUMN (without IF EXISTS) MUST return false
+    let mut s1 = make_schema();
+    assert!(!evolve_source_schema_from_mysql_ddl(
+        &mut s1,
+        "ALTER TABLE `db1`.`t1` ADD COLUMN `extra` INT, DROP COLUMN `nonexistent`",
+        "db1"
+    ));
+    assert_eq!(s1.columns.len(), 2, "failed evolve must not mutate schema");
+
+    // Multi-clause ALTER with missing RENAME COLUMN MUST return false
+    let mut s2 = make_schema();
+    assert!(!evolve_source_schema_from_mysql_ddl(
+        &mut s2,
+        "ALTER TABLE `db1`.`t1` ADD COLUMN `extra` INT, RENAME COLUMN `ghost` TO `ghost2`",
+        "db1"
+    ));
+    assert_eq!(s2.columns.len(), 2, "failed evolve must not mutate schema");
+
+    // DROP COLUMN IF EXISTS on missing column alongside valid ADD COLUMN remains allowed
+    let mut s3 = make_schema();
+    assert!(evolve_source_schema_from_mysql_ddl(
+        &mut s3,
+        "ALTER TABLE `db1`.`t1` ADD COLUMN `extra` INT, DROP COLUMN IF EXISTS `nonexistent`",
+        "db1"
+    ));
+    assert_eq!(s3.columns.len(), 3);
+}

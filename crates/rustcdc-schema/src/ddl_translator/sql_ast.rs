@@ -63,6 +63,63 @@ pub(super) fn parse_mysql_bit_literal(raw: &str) -> Option<u128> {
     u128::from_str_radix(inner, 2).ok()
 }
 
+fn has_enclosing_parens(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i == bytes.len() - 1;
+                    }
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(super) fn format_mysql_alter_default(
     col: &ColumnSchema,
     default_is_sql_null: bool,
@@ -80,7 +137,9 @@ pub(super) fn format_mysql_alter_default(
     };
     let trimmed = raw_def.trim();
     let upper = trimmed.to_ascii_uppercase();
-    if upper == "NULL" {
+    // Only treat `NULL` as SQL NULL when it is an unquoted expression; string literal `'NULL'`
+    // has `default_is_sql_null == false` and `col.default_is_expr == false` and must stay `'NULL'`.
+    if col.default_is_expr && upper == "NULL" {
         return if col.nullable {
             " DEFAULT NULL".to_string()
         } else {
@@ -106,7 +165,9 @@ pub(super) fn format_mysql_alter_default(
     {
         return String::new();
     }
-    if upper.starts_with("CURRENT_TIMESTAMP") {
+    if upper.starts_with("CURRENT_TIMESTAMP")
+        && (col.default_is_expr || matches!(target_base, "datetime" | "timestamp"))
+    {
         // Align CURRENT_TIMESTAMP(fsp) precision with the mapped DATETIME/TIMESTAMP(fsp).
         if !matches!(target_base, "datetime" | "timestamp") {
             return String::new();
@@ -126,7 +187,7 @@ pub(super) fn format_mysql_alter_default(
         return format!(" DEFAULT {}", trimmed);
     }
     if col.default_is_expr {
-        if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        if has_enclosing_parens(trimmed) {
             return format!(" DEFAULT {}", trimmed);
         }
         return format!(" DEFAULT ({})", trimmed);
@@ -305,6 +366,93 @@ pub(super) fn is_any_generated_option(opt: &ColumnOption) -> bool {
             ..
         }
     )
+}
+
+pub(super) fn format_sqlserver_rename_table_sql(
+    old_db: &str,
+    old_tbl: &str,
+    new_db: &str,
+    new_tbl: &str,
+) -> String {
+    let old_s = escape_ident_for_engine(old_db, EngineType::Sqlserver);
+    let old_t = escape_ident_for_engine(old_tbl, EngineType::Sqlserver);
+    let new_s = escape_ident_for_engine(new_db, EngineType::Sqlserver);
+    let new_lit = new_tbl.replace('\'', "''");
+    if !old_db.eq_ignore_ascii_case(new_db) {
+        if !old_tbl.eq_ignore_ascii_case(new_tbl) {
+            let moved_obj = format!("{}.{}", new_s, old_t).replace('\'', "''");
+            format!(
+                "ALTER SCHEMA {} TRANSFER {}.{}; EXEC sp_rename N'{}', N'{}';",
+                new_s, old_s, old_t, moved_obj, new_lit
+            )
+        } else {
+            format!("ALTER SCHEMA {} TRANSFER {}.{};", new_s, old_s, old_t)
+        }
+    } else {
+        let obj = format!("{}.{}", old_s, old_t).replace('\'', "''");
+        format!("EXEC sp_rename N'{}', N'{}';", obj, new_lit)
+    }
+}
+
+pub(super) fn format_rename_table_sql(
+    target_engine: EngineType,
+    old_db: &str,
+    old_tbl: &str,
+    new_db: &str,
+    new_tbl: &str,
+    prefer_alter_syntax: bool,
+) -> Option<String> {
+    if !target_engine.is_relational_sql() {
+        return None;
+    }
+    match target_engine {
+        EngineType::Doris => Some(format!(
+            "ALTER TABLE {}.{} RENAME {}",
+            escape_ident(old_db),
+            escape_ident(old_tbl),
+            escape_ident(new_tbl)
+        )),
+        EngineType::Mysql | EngineType::Oceanbase => {
+            if prefer_alter_syntax {
+                Some(format!(
+                    "ALTER TABLE {}.{} RENAME TO {}.{}",
+                    escape_ident(old_db),
+                    escape_ident(old_tbl),
+                    escape_ident(new_db),
+                    escape_ident(new_tbl)
+                ))
+            } else {
+                Some(format!(
+                    "RENAME TABLE {}.{} TO {}.{}",
+                    escape_ident(old_db),
+                    escape_ident(old_tbl),
+                    escape_ident(new_db),
+                    escape_ident(new_tbl)
+                ))
+            }
+        }
+        EngineType::Postgres | EngineType::Kingbase => Some(format_postgres_rename_table_sql(
+            old_db, old_tbl, new_db, new_tbl,
+        )),
+        EngineType::Clickhouse => Some(format!(
+            "RENAME TABLE {}.{} TO {}.{}",
+            escape_ident_for_engine(old_db, EngineType::Clickhouse),
+            escape_ident_for_engine(old_tbl, EngineType::Clickhouse),
+            escape_ident_for_engine(new_db, EngineType::Clickhouse),
+            escape_ident_for_engine(new_tbl, EngineType::Clickhouse)
+        )),
+        EngineType::Snowflake => Some(format!(
+            "ALTER TABLE {}.{} RENAME TO {}.{}",
+            escape_ident_for_engine(old_db, EngineType::Snowflake),
+            escape_ident_for_engine(old_tbl, EngineType::Snowflake),
+            escape_ident_for_engine(new_db, EngineType::Snowflake),
+            escape_ident_for_engine(new_tbl, EngineType::Snowflake)
+        )),
+        EngineType::Sqlserver => Some(format_sqlserver_rename_table_sql(
+            old_db, old_tbl, new_db, new_tbl,
+        )),
+        _ => None,
+    }
 }
 
 pub(super) fn format_postgres_rename_table_sql(

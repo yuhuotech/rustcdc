@@ -740,6 +740,7 @@ fn offline_retry_label_attempt_local_counters_and_at_table_truncate_detection() 
 
     // 3. Expanding @table BEFORE is_single_target_truncate_sql recognizes TRUNCATE TABLE @table
     let qual = format_qualified_table(EngineType::Doris, "dw", "orders");
-    let expanded = expand_table_placeholder("TRUNCATE TABLE @table;", &qual);
+    let expanded =
+        expand_table_placeholder_for_engine("TRUNCATE TABLE @table;", &qual, EngineType::Mysql);
     assert!(is_single_target_truncate_sql(&expanded, "dw", "orders"));
 }

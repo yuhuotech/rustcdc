@@ -754,14 +754,17 @@ pub(super) fn preprocess_mysql_alter_ddl_plan(sql: &str, default_db: &str) -> Pr
         }
         // Keep comma-separated partition names attached to their preceding DROP/TRUNCATE PARTITION clause
         // without absorbing standalone table options like `FORCE` (`DROP PARTITION p1, FORCE`).
+        // Strip trailing online DDL options (e.g. `p2 ALGORITHM=INPLACE LOCK=NONE`) before checking
+        // whether the remaining token is a single partition identifier.
         if let Some(prev) = merged_parts.last_mut() {
-            if is_partition_drop_or_truncate_clause(prev)
-                && is_single_sql_ident(t)
-                && !is_pure_table_options_clause(t)
-            {
-                prev.push_str(", ");
-                prev.push_str(t);
-                continue;
+            if is_partition_drop_or_truncate_clause(prev) && !is_pure_table_options_clause(t) {
+                let cleaned_t = strip_unsupported_tokens_outside_quotes(t, false);
+                let cleaned_t = cleaned_t.trim();
+                if is_single_sql_ident(cleaned_t) && !is_pure_table_options_clause(cleaned_t) {
+                    prev.push_str(", ");
+                    prev.push_str(cleaned_t);
+                    continue;
+                }
             }
         }
         merged_parts.push(t.to_string());

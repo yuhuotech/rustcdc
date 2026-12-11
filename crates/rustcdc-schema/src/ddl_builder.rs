@@ -305,8 +305,12 @@ fn format_doris_default(
             }
         }
         NormalizedDefault::CurrentTimestamp { .. } => {
-            // Doris requires matching precision: DATETIME(3) -> DEFAULT CURRENT_TIMESTAMP(3).
-            if let Some(rest) = mapped.sql_type.strip_prefix("DATETIME") {
+            // Doris requires matching precision: DATETIME(3) / DATETIMEV2(3) -> DEFAULT CURRENT_TIMESTAMP(3).
+            let up = mapped.sql_type.trim().to_ascii_uppercase();
+            if let Some(rest) = up
+                .strip_prefix("DATETIMEV2")
+                .or_else(|| up.strip_prefix("DATETIME"))
+            {
                 let trimmed_rest = rest.trim();
                 if trimmed_rest.starts_with('(') && trimmed_rest.ends_with(')') {
                     return format!(" DEFAULT CURRENT_TIMESTAMP{}", trimmed_rest);
@@ -317,17 +321,18 @@ fn format_doris_default(
         }
         NormalizedDefault::MysqlExpr(_) | NormalizedDefault::Skip => String::new(),
         NormalizedDefault::Literal(val) => {
+            let up = mapped.sql_type.trim().to_ascii_uppercase();
             // MySQL zero-date fallback aligned with production ods_ddp tables
             if val.trim().starts_with("0000-00-00") {
-                if mapped.sql_type.starts_with("DATETIME") {
+                if up.starts_with("DATETIME") {
                     return " DEFAULT \"1970-01-01 00:00:00\"".to_string();
                 }
-                if mapped.sql_type == "DATE" {
+                if up == "DATE" || up == "DATEV2" {
                     return " DEFAULT \"1970-01-01\"".to_string();
                 }
             }
             // BIT literal like b'0' / b'1' / b'101'
-            if mapped.sql_type == "BOOLEAN" {
+            if up == "BOOLEAN" || up == "BOOL" {
                 if val.trim() == "1"
                     || parse_mysql_bit_literal(&val).is_some_and(|v| v != 0)
                     || val.trim().eq_ignore_ascii_case("true")
@@ -705,10 +710,8 @@ pub fn validate_sql_type_override(raw: &str) -> Result<String, String> {
                 ));
             }
         }
-        if b == b'(' || b == b'<' || b == b'[' {
-            if paren_depth + angle_depth + bracket_depth == 1 {
-                top_level_tokens.push(' ');
-            }
+        if (b == b'(' || b == b'<' || b == b'[') && paren_depth + angle_depth + bracket_depth == 1 {
+            top_level_tokens.push(' ');
         }
         i += 1;
     }
@@ -2884,5 +2887,73 @@ mod tests {
                 malicious
             );
         }
+    }
+
+    #[test]
+    fn doris_default_formatting_handles_datetimev2_datev2_and_lowercase_overrides() {
+        let mut ts_col = ColumnSchema::from_raw_type("updated_at", "datetime(3)");
+        ts_col.nullable = false;
+        ts_col.default_value = Some("CURRENT_TIMESTAMP(3)".into());
+
+        let mut dt_col = ColumnSchema::from_raw_type("biz_date", "date");
+        dt_col.nullable = false;
+        dt_col.default_value = Some("0000-00-00".into());
+
+        let mut bool_col = ColumnSchema::from_raw_type("is_active", "bit(1)");
+        bool_col.nullable = false;
+        bool_col.default_value = Some("b'1'".into());
+
+        let schema = TableSchema {
+            database: "ec".into(),
+            table: "t_defaults".into(),
+            columns: vec![
+                ColumnSchema::from_raw_type("id", "bigint"),
+                ts_col,
+                dt_col,
+                bool_col,
+            ],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let mut ov = BTreeMap::new();
+        ov.insert("updated_at".into(), "datetimev2(3)".into());
+        ov.insert("biz_date".into(), "datev2".into());
+        ov.insert("is_active".into(), "boolean".into());
+
+        let built = build_create_table_ddl(
+            &schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Doris,
+                target_db: "ods".into(),
+                target_table: "t_defaults".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: ov,
+                excluded_columns: vec![],
+            },
+        );
+        assert!(
+            built.ddl.contains("DEFAULT CURRENT_TIMESTAMP(3)"),
+            "expected precision-matched CURRENT_TIMESTAMP(3) for datetimev2(3), got:\n{}",
+            built.ddl
+        );
+        assert!(
+            built.ddl.contains("DEFAULT \"1970-01-01\""),
+            "expected zero-date rewrite for datev2, got:\n{}",
+            built.ddl
+        );
+        assert!(
+            built.ddl.contains("DEFAULT \"true\""),
+            "expected boolean bit literal rewrite for lowercase boolean override, got:\n{}",
+            built.ddl
+        );
     }
 }

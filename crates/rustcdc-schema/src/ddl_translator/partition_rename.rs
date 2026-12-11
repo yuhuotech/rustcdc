@@ -2,7 +2,7 @@ use super::lexer::{
     read_sql_ident_at, read_word_at, skip_ws, split_top_level_commas, strip_leading_sql_comments,
 };
 use super::sql_ast::{
-    escape_ident, escape_ident_for_engine, format_postgres_rename_table_sql, unquote_ident,
+    escape_ident, escape_ident_for_engine, format_rename_table_sql, unquote_ident,
 };
 use super::{DdlEventKind, TranslatedDdlOp};
 use crate::naming::{apply_case, is_ghost_or_osc_temp_table, resolve_target_names};
@@ -301,33 +301,15 @@ pub(super) fn translate_rename_table(
             });
             continue;
         }
-        let target_sql = if policy.rename_table == DdlAction::AutoApply
-            && target_engine.is_relational_sql()
-        {
-            match target_engine {
-                EngineType::Doris => Some(format!(
-                    "ALTER TABLE {}.{} RENAME {}",
-                    escape_ident(&old_target_db),
-                    escape_ident(&old_target_tbl),
-                    escape_ident(&new_target_tbl)
-                )),
-                EngineType::Mysql | EngineType::Oceanbase => Some(format!(
-                    "RENAME TABLE {}.{} TO {}.{}",
-                    escape_ident(&old_target_db),
-                    escape_ident(&old_target_tbl),
-                    escape_ident(&new_target_db),
-                    escape_ident(&new_target_tbl)
-                )),
-                EngineType::Postgres | EngineType::Kingbase => Some(
-                    format_postgres_rename_table_sql(
-                        &old_target_db,
-                        &old_target_tbl,
-                        &new_target_db,
-                        &new_target_tbl,
-                    ),
-                ),
-                _ => None,
-            }
+        let target_sql = if policy.rename_table == DdlAction::AutoApply {
+            format_rename_table_sql(
+                target_engine,
+                &old_target_db,
+                &old_target_tbl,
+                &new_target_db,
+                &new_target_tbl,
+                false,
+            )
         } else {
             None
         };

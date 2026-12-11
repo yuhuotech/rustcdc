@@ -109,7 +109,9 @@ fn sql_to_canonical(
                 CanonicalLogicalType::Int16
             }
         }
-        "mediumint" | "int3" | "int" | "integer" | "int4" => {
+        // MySQL MEDIUMINT UNSIGNED max is 16,777,215 (24-bit), which fits cleanly in signed Int32.
+        "mediumint" | "int3" => CanonicalLogicalType::Int32,
+        "int" | "integer" | "int4" => {
             if is_unsigned {
                 CanonicalLogicalType::UInt32
             } else {
@@ -522,7 +524,14 @@ fn snowflake_to_canonical(
     } else {
         parsed.base_type.as_str()
     };
-    if raw_lower.starts_with("timestamp_tz") || raw_lower.starts_with("timestamp_ltz") {
+    if raw_lower.starts_with("timestamp_tz")
+        || raw_lower.starts_with("timestamp_ltz")
+        || base == "timestamp_tz"
+        || base == "timestamp_ltz"
+        || base == "timestamptz"
+        || raw_lower.contains("with time zone")
+        || raw_lower.contains("with local time zone")
+    {
         return CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
@@ -532,7 +541,11 @@ fn snowflake_to_canonical(
             with_tz: true,
         };
     }
-    if raw_lower.starts_with("timestamp_ntz") || base == "timestamp" || base == "datetime" {
+    if raw_lower.starts_with("timestamp_ntz")
+        || base == "timestamp_ntz"
+        || base == "timestamp"
+        || base == "datetime"
+    {
         return CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
@@ -572,7 +585,11 @@ fn snowflake_to_canonical(
         }
         "date" => CanonicalLogicalType::Date,
         "time" => CanonicalLogicalType::Time {
-            precision: col.datetime_precision.unwrap_or(0).min(6),
+            precision: col
+                .datetime_precision
+                .or_else(|| parsed.args.first().map(sat_u8))
+                .unwrap_or(0)
+                .min(6),
         },
         "binary" | "varbinary" => CanonicalLogicalType::Binary,
         "variant" | "object" => CanonicalLogicalType::Json,
@@ -1036,10 +1053,10 @@ fn canonical_to_postgres(
         CanonicalLogicalType::Float32 => "REAL".into(),
         CanonicalLogicalType::Float64 => "DOUBLE PRECISION".into(),
         CanonicalLogicalType::Decimal { precision, scale } => {
-            if *precision == 0 {
+            if *precision == 0 || *precision > 1000 || *scale > 1000 || *scale > *precision {
                 "NUMERIC".into()
             } else {
-                format!("NUMERIC({}, {})", (*precision).clamp(1, 1000), scale)
+                format!("NUMERIC({}, {})", precision, scale)
             }
         }
         CanonicalLogicalType::Char { max_chars } => format!("CHAR({})", (*max_chars).max(1)),
@@ -1560,6 +1577,59 @@ mod tests {
             from_canonical(EngineType::Snowflake, &CanonicalLogicalType::Int128, false, None)
                 .sql_type,
             "VARCHAR(64)"
+        );
+
+        // 5. MEDIUMINT UNSIGNED fits in Int32 (INTEGER on PG, INT on Doris)
+        let med_u = ColumnSchema::from_raw_type("m", "mediumint unsigned");
+        assert_eq!(to_canonical(EngineType::Mysql, &med_u), CanonicalLogicalType::Int32);
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Postgres, &med_u, false, None).sql_type,
+            "INTEGER"
+        );
+
+        // 6. PostgreSQL NUMERIC avoids illegal scale > precision or precision/scale > 1000
+        assert_eq!(
+            from_canonical(
+                EngineType::Postgres,
+                &CanonicalLogicalType::Decimal {
+                    precision: 3,
+                    scale: 5,
+                },
+                false,
+                None
+            )
+            .sql_type,
+            "NUMERIC"
+        );
+        assert_eq!(
+            from_canonical(
+                EngineType::Postgres,
+                &CanonicalLogicalType::Decimal {
+                    precision: 1200,
+                    scale: 1001,
+                },
+                false,
+                None
+            )
+            .sql_type,
+            "NUMERIC"
+        );
+
+        // 7. Snowflake TIMESTAMP_TZ (via data_type alone) and TIME(3) precision
+        let mut sf_tz = ColumnSchema::from_raw_type("ts", "");
+        sf_tz.data_type = "TIMESTAMP_TZ".into();
+        sf_tz.datetime_precision = Some(6);
+        assert_eq!(
+            to_canonical(EngineType::Snowflake, &sf_tz),
+            CanonicalLogicalType::Timestamp {
+                precision: 6,
+                with_tz: true,
+            }
+        );
+        let sf_time = ColumnSchema::from_raw_type("tm", "TIME(3)");
+        assert_eq!(
+            to_canonical(EngineType::Snowflake, &sf_time),
+            CanonicalLogicalType::Time { precision: 3 }
         );
     }
 }

@@ -5,7 +5,10 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeDelta};
 use encoding_rs::Encoding;
 use rustcdc_protocol::EngineType;
-use sqlparser::dialect::{GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::dialect::{
+    ClickHouseDialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
+    SnowflakeDialect,
+};
 use sqlparser::parser::Parser;
 use std::collections::VecDeque;
 
@@ -551,9 +554,36 @@ where
 }
 
 /// Expands DataX-compatible `@table` placeholders in `pre_sql` / `post_sql` to `qualified_table`
-/// while ignoring `@table` occurrences inside single/double string literals or longer identifiers
-/// such as `@table_name`.
+/// while ignoring `@table` occurrences inside SQL comments (`--`, `/* */`), single/double string
+/// literals, or longer identifiers such as `@table_name`.
 pub fn expand_table_placeholder(sql: &str, qualified_table: &str) -> String {
+    expand_table_placeholder_inner(sql, qualified_table, true, false)
+}
+
+/// Dialect-aware variant of [`expand_table_placeholder`]: ANSI SQL engines (PostgreSQL, Kingbase,
+/// SQL Server) treat `\` as a literal character inside standard `'...'` strings (with PostgreSQL
+/// `E'...'` escape strings honored explicitly), preventing trailing backslashes like `'C:\'` from
+/// breaking subsequent `@table` expansion.
+pub fn expand_table_placeholder_for_engine(
+    sql: &str,
+    qualified_table: &str,
+    engine: EngineType,
+) -> String {
+    match engine {
+        EngineType::Postgres | EngineType::Kingbase => {
+            expand_table_placeholder_inner(sql, qualified_table, false, true)
+        }
+        EngineType::Sqlserver => expand_table_placeholder_inner(sql, qualified_table, false, false),
+        _ => expand_table_placeholder_inner(sql, qualified_table, true, false),
+    }
+}
+
+fn expand_table_placeholder_inner(
+    sql: &str,
+    qualified_table: &str,
+    default_backslash_escapes: bool,
+    allow_pg_escape_string: bool,
+) -> String {
     let bytes = sql.as_bytes();
     if !bytes
         .windows(6)
@@ -564,12 +594,41 @@ pub fn expand_table_placeholder(sql: &str, qualified_table: &str) -> String {
     let mut out = String::with_capacity(sql.len() + 32);
     let mut i = 0usize;
     let mut in_single = false;
+    let mut in_single_backslash = false;
     let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
     while i < bytes.len() {
         let ch = bytes[i];
+        if in_line_comment {
+            let c = sql[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+            if c == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+        if in_block_comment {
+            if ch == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                out.push_str("*/");
+                i += 2;
+                in_block_comment = false;
+                continue;
+            }
+            let c = sql[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
         if in_single || in_double {
             let quote = if in_single { b'\'' } else { b'"' };
-            if ch == b'\\' {
+            let allow_bs = if in_single {
+                in_single_backslash
+            } else {
+                default_backslash_escapes
+            };
+            if allow_bs && ch == b'\\' {
                 out.push('\\');
                 i += 1;
                 if i < bytes.len() {
@@ -588,6 +647,7 @@ pub fn expand_table_placeholder(sql: &str, qualified_table: &str) -> String {
                 }
                 if in_single {
                     in_single = false;
+                    in_single_backslash = false;
                 } else {
                     in_double = false;
                 }
@@ -599,8 +659,26 @@ pub fn expand_table_placeholder(sql: &str, qualified_table: &str) -> String {
             i += c.len_utf8();
             continue;
         }
+        if ch == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 2;
+            continue;
+        }
+        if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
+            continue;
+        }
         if ch == b'\'' {
+            let is_pg_e_prefix = allow_pg_escape_string
+                && i > 0
+                && matches!(bytes[i - 1], b'e' | b'E')
+                && (i == 1
+                    || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
             in_single = true;
+            in_single_backslash = default_backslash_escapes || is_pg_e_prefix;
             out.push('\'');
             i += 1;
             continue;
@@ -641,7 +719,7 @@ pub fn validate_hook_sql_ast(sql: &str, engine: EngineType, label: &str) -> Resu
     if trimmed.is_empty() {
         return Ok(0);
     }
-    let normalized = expand_table_placeholder(trimmed, "__rcdc_target_table__");
+    let normalized = expand_table_placeholder_for_engine(trimmed, "__rcdc_target_table__", engine);
     let stmts = match engine {
         EngineType::Mysql | EngineType::Oceanbase | EngineType::Doris => {
             Parser::parse_sql(&MySqlDialect {}, &normalized)
@@ -650,6 +728,8 @@ pub fn validate_hook_sql_ast(sql: &str, engine: EngineType, label: &str) -> Resu
             Parser::parse_sql(&PostgreSqlDialect {}, &normalized)
         }
         EngineType::Sqlserver => Parser::parse_sql(&MsSqlDialect {}, &normalized),
+        EngineType::Clickhouse => Parser::parse_sql(&ClickHouseDialect {}, &normalized),
+        EngineType::Snowflake => Parser::parse_sql(&SnowflakeDialect {}, &normalized),
         _ => Parser::parse_sql(&GenericDialect {}, &normalized),
     }
     .map_err(|e| anyhow!("{} SQL 语法校验失败: {}", label, e))?;
@@ -944,6 +1024,46 @@ mod tests {
         assert_eq!(
             expand_table_placeholder("SELECT * FROM @Table WHERE x = 'abc\\", "`t`"),
             "SELECT * FROM `t` WHERE x = 'abc\\"
+        );
+
+        // SQL line/block comments with apostrophes or @table must not corrupt expansion
+        let commented = "-- don't expand @table here\n/* also @table 'quote */\nDELETE FROM @table WHERE id > 0";
+        assert_eq!(
+            expand_table_placeholder_for_engine(commented, "\"public\".\"t\"", EngineType::Postgres),
+            "-- don't expand @table here\n/* also @table 'quote */\nDELETE FROM \"public\".\"t\" WHERE id > 0"
+        );
+
+        // ANSI SQL engines (PG/MSSQL): trailing backslash in standard `'C:\'` ends literal instead of escaping quote
+        let ansi_sql = r#"SELECT 'C:\' AS p; DELETE FROM @table WHERE dir = 'D:\'"#;
+        assert_eq!(
+            expand_table_placeholder_for_engine(ansi_sql, "[dbo].[t]", EngineType::Sqlserver),
+            r#"SELECT 'C:\' AS p; DELETE FROM [dbo].[t] WHERE dir = 'D:\'"#
+        );
+        // PostgreSQL E'...' escape string still respects \'
+        let pg_e_sql = r#"SELECT E'it\'s @table' FROM @table"#;
+        assert_eq!(
+            expand_table_placeholder_for_engine(pg_e_sql, "\"public\".\"t\"", EngineType::Postgres),
+            r#"SELECT E'it\'s @table' FROM "public"."t""#
+        );
+
+        // ClickHouse & Snowflake dialects validate dialect-specific hook SQL cleanly
+        assert_eq!(
+            validate_hook_sql_ast(
+                "OPTIMIZE TABLE @table FINAL;",
+                EngineType::Clickhouse,
+                "post_sql"
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            validate_hook_sql_ast(
+                "DELETE FROM @table WHERE meta:env::VARCHAR = 'prod';",
+                EngineType::Snowflake,
+                "pre_sql"
+            )
+            .unwrap(),
+            1
         );
     }
 
