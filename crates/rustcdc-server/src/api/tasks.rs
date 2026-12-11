@@ -119,124 +119,129 @@ struct ListTaskQuery {
     keyword: Option<String>,
 }
 
-async fn enrich_task_json(
+async fn enrich_tasks_batch(
     db: &crate::db::MetaDb,
-    r: &DbRow,
-    obj: &mut Value,
+    rows: &[DbRow],
+    objs: &mut [Value],
 ) -> ApiResult<()> {
-    let tid = r.get_i64("id")?;
-    let status = r.get_str("status").unwrap_or_default();
-    let current_ver = r.get_i64("current_version").unwrap_or(1);
-    let published_ver = r.get_opt_i64("published_version").ok().flatten();
-    let has_unpublished = published_ver.is_some_and(|pv| current_ver > pv);
-    let cfg = r.get_json("config_json");
-    let lag_threshold_secs = cfg
-        .get("runtime")
-        .and_then(|rt| rt.get("lag_alert_threshold_secs"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(600);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    use std::collections::{HashMap, HashSet};
 
-    obj["has_unpublished_changes"] = json!(has_unpublished);
-    obj["lag_alert_threshold_secs"] = json!(lag_threshold_secs);
+    let task_ids: Vec<i64> = rows
+        .iter()
+        .map(|r| r.get_i64("id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let node_ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.get_opt_i64("assigned_node_id").ok().flatten())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
 
-    let mut node_reachable = false;
-    if let Some(nid) = r.get_opt_i64("assigned_node_id").ok().flatten() {
-        if let Some(nrow) = db
-            .fetch_optional(
-                "SELECT name, status, last_heartbeat_at FROM agent_nodes WHERE id = ?",
-                vec![nid.into()],
-            )
-            .await?
-        {
-            obj["assigned_node_name"] = json!(nrow.get_str("name").unwrap_or_default());
-            let nst = nrow.get_str("status").unwrap_or_default();
-            let hb = nrow.get_opt_str("last_heartbeat_at").ok().flatten();
-            node_reachable = is_node_reachable_row(&nst, hb.as_deref());
+    // 1. Batch-load assigned agent nodes
+    let mut node_map: HashMap<i64, DbRow> = HashMap::with_capacity(node_ids.len());
+    for chunk in node_ids.chunks(200) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT id, name, status, last_heartbeat_at FROM agent_nodes WHERE id IN ({})",
+            ph
+        );
+        let params: Vec<crate::db::DbParam> = chunk.iter().copied().map(Into::into).collect();
+        for nrow in db.fetch_all(&sql, params).await? {
+            if let Ok(nid) = nrow.get_i64("id") {
+                node_map.insert(nid, nrow);
+            }
         }
     }
 
-    let reset_at: Option<String> = db
-        .fetch_optional(
-            "SELECT checkpoint_json FROM sync_checkpoints WHERE task_id = ?",
-            vec![tid.into()],
-        )
-        .await?
-        .and_then(|cp| {
-            cp.get_json("checkpoint_json")
-                .get("reset_at")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        });
-
-    let mut session_read = 0i64;
-    let mut session_written = 0i64;
-    let mut session_dirty = 0i64;
-
-    let mut auto_restarting = false;
-
-    if let Some(latest_run) = db
-        .fetch_optional(
-            "SELECT id, node_id, fencing_token, status, worker_pid, rows_read, rows_written, bytes_written, dirty_rows, business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb, restart_count, error_summary, config_snapshot_json, telemetry_json, started_at, finished_at, updated_at \
-             FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-            vec![tid.into()],
-        )
-        .await?
-    {
-        auto_restarting = r.get_str("sync_mode").unwrap_or_default() == "realtime"
-            && status == "failed"
-            && node_reachable
-            && is_realtime_in_crash_restart_window(r, &latest_run);
-        session_read = latest_run.get_i64("rows_read").unwrap_or(0);
-        session_written = latest_run.get_i64("rows_written").unwrap_or(0);
-        session_dirty = latest_run.get_i64("dirty_rows").unwrap_or(0);
-        let base_lag_ms = latest_run.get_i64("business_lag_ms").unwrap_or(0);
-        let mut eff_lag_ms = base_lag_ms;
-        let mut lag_extrapolated = false;
-
-        if status == "paused" || status == "recovering" {
-            let ref_ts = latest_run
-                .get_opt_str("finished_at")
-                .ok()
-                .flatten()
-                .or_else(|| latest_run.get_opt_str("updated_at").ok().flatten());
-            if let Some(ts_str) = ref_ts {
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ts_str) {
-                    let delta = (Utc::now() - dt.with_timezone(&Utc)).num_milliseconds();
-                    if delta > 0 {
-                        eff_lag_ms = base_lag_ms.saturating_add(delta);
-                        lag_extrapolated = true;
-                    }
+    // 2. Batch-load checkpoint reset timestamps
+    let mut reset_at_map: HashMap<i64, String> = HashMap::new();
+    for chunk in task_ids.chunks(200) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT task_id, checkpoint_json FROM sync_checkpoints WHERE task_id IN ({})",
+            ph
+        );
+        let params: Vec<crate::db::DbParam> = chunk.iter().copied().map(Into::into).collect();
+        for cp in db.fetch_all(&sql, params).await? {
+            if let Ok(tid) = cp.get_i64("task_id") {
+                if let Some(ra) = cp
+                    .get_json("checkpoint_json")
+                    .get("reset_at")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    reset_at_map.insert(tid, ra);
                 }
             }
         }
-
-        obj["latest_run"] = json!({
-            "id": latest_run.get_i64("id").unwrap_or(0),
-            "status": latest_run.get_str("status").unwrap_or_default(),
-            "worker_pid": latest_run.get_opt_i64("worker_pid").ok().flatten(),
-            "rows_read": session_read,
-            "rows_written": session_written,
-            "bytes_written": latest_run.get_i64("bytes_written").unwrap_or(0),
-            "dirty_rows": session_dirty,
-            "business_lag_ms": base_lag_ms,
-            "effective_business_lag_ms": eff_lag_ms,
-            "lag_extrapolated": lag_extrapolated,
-            "transport_lag_ms": latest_run.get_i64("transport_lag_ms").unwrap_or(0),
-            "backpressure_pct": latest_run.get_f64("backpressure_pct").unwrap_or(0.0),
-            "rss_mb": latest_run.get_f64("rss_mb").unwrap_or(0.0),
-            "restart_count": latest_run.get_i64("restart_count").unwrap_or(0),
-            "telemetry": latest_run.get_json("telemetry_json"),
-            "started_at": latest_run.get_opt_str("started_at").ok().flatten(),
-            "finished_at": latest_run.get_opt_str("finished_at").ok().flatten(),
-        });
     }
-    obj["auto_restarting"] = json!(auto_restarting);
 
+    // 3. Batch-load latest sync_run per task
+    let mut latest_run_map: HashMap<i64, DbRow> = HashMap::with_capacity(task_ids.len());
+    for chunk in task_ids.chunks(200) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT r.id, r.task_id, r.node_id, r.fencing_token, r.status, r.worker_pid, \
+             r.rows_read, r.rows_written, r.bytes_written, r.dirty_rows, r.business_lag_ms, \
+             r.transport_lag_ms, r.backpressure_pct, r.rss_mb, r.restart_count, r.error_summary, \
+             r.config_snapshot_json, r.telemetry_json, r.started_at, r.finished_at, r.updated_at \
+             FROM sync_runs r \
+             INNER JOIN (SELECT task_id, MAX(id) AS max_id FROM sync_runs WHERE task_id IN ({}) GROUP BY task_id) latest \
+             ON r.id = latest.max_id",
+            ph
+        );
+        let params: Vec<crate::db::DbParam> = chunk.iter().copied().map(Into::into).collect();
+        for lr in db.fetch_all(&sql, params).await? {
+            if let Ok(tid) = lr.get_i64("task_id") {
+                latest_run_map.insert(tid, lr);
+            }
+        }
+    }
+
+    // 4. Batch-load cumulative metrics for all tasks without a checkpoint reset_at,
+    // and query only the rare reset tasks with their specific `created_at >= reset_at` filter.
     let cast_type = match db.dialect() {
         DbDialect::MySql => "SIGNED",
         DbDialect::Sqlite | DbDialect::Postgres => "BIGINT",
     };
-    let agg_row = if let Some(ref ra) = reset_at {
+    let mut agg_map: HashMap<i64, (i64, i64, i64, i64, i64)> = HashMap::with_capacity(task_ids.len());
+    let non_reset_ids: Vec<i64> = task_ids
+        .iter()
+        .copied()
+        .filter(|tid| !reset_at_map.contains_key(tid))
+        .collect();
+    for chunk in non_reset_ids.chunks(200) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT task_id, COUNT(*) AS run_count, \
+             CAST(COALESCE(SUM(rows_read), 0) AS {t}) AS sum_read, \
+             CAST(COALESCE(SUM(rows_written), 0) AS {t}) AS sum_written, \
+             CAST(COALESCE(SUM(bytes_written), 0) AS {t}) AS sum_bytes, \
+             CAST(COALESCE(SUM(dirty_rows), 0) AS {t}) AS sum_dirty \
+             FROM sync_runs WHERE task_id IN ({ph}) GROUP BY task_id",
+            t = cast_type,
+            ph = ph
+        );
+        let params: Vec<crate::db::DbParam> = chunk.iter().copied().map(Into::into).collect();
+        for a in db.fetch_all(&sql, params).await? {
+            if let Ok(tid) = a.get_i64("task_id") {
+                agg_map.insert(
+                    tid,
+                    (
+                        a.get_i64("run_count").unwrap_or(0),
+                        a.get_i64("sum_read").unwrap_or(0),
+                        a.get_i64("sum_written").unwrap_or(0),
+                        a.get_i64("sum_bytes").unwrap_or(0),
+                        a.get_i64("sum_dirty").unwrap_or(0),
+                    ),
+                );
+            }
+        }
+    }
+    for (&tid, ra) in &reset_at_map {
         let sql = format!(
             "SELECT COUNT(*) AS run_count, \
              CAST(COALESCE(SUM(rows_read), 0) AS {t}) AS sum_read, \
@@ -246,50 +251,126 @@ async fn enrich_task_json(
              FROM sync_runs WHERE task_id = ? AND created_at >= ?",
             t = cast_type
         );
-        db.fetch_optional(&sql, vec![tid.into(), ra.clone().into()])
+        if let Some(a) = db
+            .fetch_optional(&sql, vec![tid.into(), ra.clone().into()])
             .await?
-    } else {
-        let sql = format!(
-            "SELECT COUNT(*) AS run_count, \
-             CAST(COALESCE(SUM(rows_read), 0) AS {t}) AS sum_read, \
-             CAST(COALESCE(SUM(rows_written), 0) AS {t}) AS sum_written, \
-             CAST(COALESCE(SUM(bytes_written), 0) AS {t}) AS sum_bytes, \
-             CAST(COALESCE(SUM(dirty_rows), 0) AS {t}) AS sum_dirty \
-             FROM sync_runs WHERE task_id = ?",
-            t = cast_type
-        );
-        db.fetch_optional(&sql, vec![tid.into()]).await?
-    };
+        {
+            agg_map.insert(
+                tid,
+                (
+                    a.get_i64("run_count").unwrap_or(0),
+                    a.get_i64("sum_read").unwrap_or(0),
+                    a.get_i64("sum_written").unwrap_or(0),
+                    a.get_i64("sum_bytes").unwrap_or(0),
+                    a.get_i64("sum_dirty").unwrap_or(0),
+                ),
+            );
+        }
+    }
 
-    let (run_count, sum_read, sum_written, sum_bytes, sum_dirty) = if let Some(a) = agg_row {
-        (
-            a.get_i64("run_count").unwrap_or(0),
-            a.get_i64("sum_read").unwrap_or(0),
-            a.get_i64("sum_written").unwrap_or(0),
-            a.get_i64("sum_bytes").unwrap_or(0),
-            a.get_i64("sum_dirty").unwrap_or(0),
-        )
-    } else {
-        (0, 0, 0, 0, 0)
-    };
+    let now_utc = Utc::now();
+    for (r, obj) in rows.iter().zip(objs.iter_mut()) {
+        let tid = r.get_i64("id")?;
+        let status = r.get_str("status").unwrap_or_default();
+        let current_ver = r.get_i64("current_version").unwrap_or(1);
+        let published_ver = r.get_opt_i64("published_version").ok().flatten();
+        let has_unpublished = published_ver.is_some_and(|pv| current_ver > pv);
+        let cfg = r.get_json("config_json");
+        let lag_threshold_secs = cfg
+            .get("runtime")
+            .and_then(|rt| rt.get("lag_alert_threshold_secs"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(600);
 
-    // After checkpoint reset (before next run starts), session counts also zero out.
-    let (s_read, s_written, s_dirty) = if run_count == 0 && reset_at.is_some() {
-        (0, 0, 0)
-    } else {
-        (session_read, session_written, session_dirty)
-    };
+        obj["has_unpublished_changes"] = json!(has_unpublished);
+        obj["lag_alert_threshold_secs"] = json!(lag_threshold_secs);
 
-    obj["cumulative_metrics"] = json!({
-        "rows_read": sum_read,
-        "rows_written": sum_written,
-        "bytes_written": sum_bytes,
-        "dirty_rows": sum_dirty,
-        "run_count": run_count,
-        "session_rows_read": s_read,
-        "session_rows_written": s_written,
-        "session_dirty_rows": s_dirty,
-    });
+        let mut node_reachable = false;
+        if let Some(nid) = r.get_opt_i64("assigned_node_id").ok().flatten() {
+            if let Some(nrow) = node_map.get(&nid) {
+                obj["assigned_node_name"] = json!(nrow.get_str("name").unwrap_or_default());
+                let nst = nrow.get_str("status").unwrap_or_default();
+                let hb = nrow.get_opt_str("last_heartbeat_at").ok().flatten();
+                node_reachable = is_node_reachable_row(&nst, hb.as_deref());
+            }
+        }
+
+        let mut session_read = 0i64;
+        let mut session_written = 0i64;
+        let mut session_dirty = 0i64;
+        let mut auto_restarting = false;
+
+        if let Some(latest_run) = latest_run_map.get(&tid) {
+            auto_restarting = r.get_str("sync_mode").unwrap_or_default() == "realtime"
+                && status == "failed"
+                && node_reachable
+                && is_realtime_in_crash_restart_window(r, latest_run);
+            session_read = latest_run.get_i64("rows_read").unwrap_or(0);
+            session_written = latest_run.get_i64("rows_written").unwrap_or(0);
+            session_dirty = latest_run.get_i64("dirty_rows").unwrap_or(0);
+            let base_lag_ms = latest_run.get_i64("business_lag_ms").unwrap_or(0);
+            let mut eff_lag_ms = base_lag_ms;
+            let mut lag_extrapolated = false;
+
+            if status == "paused" || status == "recovering" {
+                let ref_ts = latest_run
+                    .get_opt_str("finished_at")
+                    .ok()
+                    .flatten()
+                    .or_else(|| latest_run.get_opt_str("updated_at").ok().flatten());
+                if let Some(ts_str) = ref_ts {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ts_str) {
+                        let delta = (now_utc - dt.with_timezone(&Utc)).num_milliseconds();
+                        if delta > 0 {
+                            eff_lag_ms = base_lag_ms.saturating_add(delta);
+                            lag_extrapolated = true;
+                        }
+                    }
+                }
+            }
+
+            obj["latest_run"] = json!({
+                "id": latest_run.get_i64("id").unwrap_or(0),
+                "status": latest_run.get_str("status").unwrap_or_default(),
+                "worker_pid": latest_run.get_opt_i64("worker_pid").ok().flatten(),
+                "rows_read": session_read,
+                "rows_written": session_written,
+                "bytes_written": latest_run.get_i64("bytes_written").unwrap_or(0),
+                "dirty_rows": session_dirty,
+                "business_lag_ms": base_lag_ms,
+                "effective_business_lag_ms": eff_lag_ms,
+                "lag_extrapolated": lag_extrapolated,
+                "transport_lag_ms": latest_run.get_i64("transport_lag_ms").unwrap_or(0),
+                "backpressure_pct": latest_run.get_f64("backpressure_pct").unwrap_or(0.0),
+                "rss_mb": latest_run.get_f64("rss_mb").unwrap_or(0.0),
+                "restart_count": latest_run.get_i64("restart_count").unwrap_or(0),
+                "telemetry": latest_run.get_json("telemetry_json"),
+                "started_at": latest_run.get_opt_str("started_at").ok().flatten(),
+                "finished_at": latest_run.get_opt_str("finished_at").ok().flatten(),
+            });
+        }
+        obj["auto_restarting"] = json!(auto_restarting);
+
+        let (run_count, sum_read, sum_written, sum_bytes, sum_dirty) =
+            agg_map.get(&tid).copied().unwrap_or((0, 0, 0, 0, 0));
+        let (s_read, s_written, s_dirty) =
+            if run_count == 0 && reset_at_map.contains_key(&tid) {
+                (0, 0, 0)
+            } else {
+                (session_read, session_written, session_dirty)
+            };
+
+        obj["cumulative_metrics"] = json!({
+            "rows_read": sum_read,
+            "rows_written": sum_written,
+            "bytes_written": sum_bytes,
+            "dirty_rows": sum_dirty,
+            "run_count": run_count,
+            "session_rows_read": s_read,
+            "session_rows_written": s_written,
+            "session_dirty_rows": s_dirty,
+        });
+    }
     Ok(())
 }
 
@@ -311,7 +392,8 @@ async fn list_tasks(
         )
         .await?;
 
-    let mut items = Vec::new();
+    let mut filtered_rows = Vec::with_capacity(rows.len());
+    let mut items = Vec::with_capacity(rows.len());
     for r in rows {
         if denied_tasks.contains(&r.get_i64("id").unwrap_or(0)) {
             continue;
@@ -343,10 +425,10 @@ async fn list_tasks(
                 continue;
             }
         }
-        let mut obj = serialize_task(&r);
-        enrich_task_json(&state.db, &r, &mut obj).await?;
-        items.push(obj);
+        items.push(serialize_task(&r));
+        filtered_rows.push(r);
     }
+    enrich_tasks_batch(&state.db, &filtered_rows, &mut items).await?;
     Ok(Json(json!({ "items": items })))
 }
 
@@ -364,9 +446,9 @@ async fn get_task(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("任务不存在"))?;
-    let mut obj = serialize_task(&row);
-    enrich_task_json(&state.db, &row, &mut obj).await?;
-    Ok(Json(obj))
+    let mut objs = vec![serialize_task(&row)];
+    enrich_tasks_batch(&state.db, &[row], &mut objs).await?;
+    Ok(Json(objs.into_iter().next().unwrap()))
 }
 
 #[derive(Deserialize)]

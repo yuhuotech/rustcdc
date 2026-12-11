@@ -75,6 +75,37 @@ impl CryptoService {
             .is_ok()
     }
 
+    /// Offloads CPU-intensive Argon2id hashing onto Tokio's blocking pool so async HTTP workers never stall.
+    pub async fn hash_password_async(&self, password: String) -> Result<String> {
+        tokio::task::spawn_blocking(move || {
+            let mut salt_bytes = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut salt_bytes);
+            let salt = SaltString::encode_b64(&salt_bytes)
+                .map_err(|e| anyhow!("failed to encode salt: {}", e))?;
+            let hash = Argon2::default()
+                .hash_password(password.as_bytes(), &salt)
+                .map_err(|e| anyhow!("argon2 hash failed: {}", e))?
+                .to_string();
+            Ok(hash)
+        })
+        .await
+        .map_err(|e| anyhow!("argon2 hash worker panicked: {}", e))?
+    }
+
+    /// Offloads CPU-intensive Argon2id password verification onto Tokio's blocking pool.
+    pub async fn verify_password_async(&self, password: String, hash: String) -> bool {
+        tokio::task::spawn_blocking(move || {
+            let Ok(parsed) = PasswordHash::new(&hash) else {
+                return false;
+            };
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub fn encrypt_secret(&self, plaintext: &str) -> Result<String> {
         if plaintext.is_empty() {
             return Ok(String::new());

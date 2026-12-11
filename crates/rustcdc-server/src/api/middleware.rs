@@ -527,18 +527,22 @@ pub async fn verify_agent_request(
         .is_some_and(|enc| enc.to_ascii_lowercase().contains("gzip"));
 
     let decoded_body = if is_gzip && !raw_body.is_empty() {
-        let decoder = GzDecoder::new(&raw_body[..]);
-        let mut limited = decoder.take(MAX_GZIP_DECOMPRESSED_BYTES + 1);
-        let mut out = Vec::new();
-        limited
-            .read_to_end(&mut out)
-            .map_err(|e| ApiError::bad_request(format!("invalid gzip payload: {}", e)))?;
-        if out.len() as u64 > MAX_GZIP_DECOMPRESSED_BYTES {
-            return Err(ApiError::bad_request(
-                "decompressed gzip payload exceeds 32 MiB limit",
-            ));
-        }
-        out
+        let compressed = raw_body;
+        tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
+            let decoder = GzDecoder::new(&compressed[..]);
+            let mut limited = decoder.take(MAX_GZIP_DECOMPRESSED_BYTES + 1);
+            let mut out = Vec::new();
+            limited
+                .read_to_end(&mut out)
+                .map_err(|e| format!("invalid gzip payload: {}", e))?;
+            if out.len() as u64 > MAX_GZIP_DECOMPRESSED_BYTES {
+                return Err("decompressed gzip payload exceeds 32 MiB limit".to_string());
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("gzip decode worker failed: {}", e)))?
+        .map_err(ApiError::bad_request)?
     } else {
         raw_body.to_vec()
     };

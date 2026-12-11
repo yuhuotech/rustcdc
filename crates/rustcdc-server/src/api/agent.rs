@@ -1769,29 +1769,38 @@ async fn agent_report_logs(
     if batch.run_id <= 0 {
         return Ok(Json(json!({ "ok": true, "skipped": batch.entries.len() })));
     }
-    for entry in batch.entries {
-        let fields_str = if entry.fields.is_empty() {
-            None
-        } else {
-            serde_json::to_string(&entry.fields).ok()
-        };
-        let ts = entry
-            .timestamp
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let _ = state
-            .db
-            .execute(
-                "INSERT INTO sync_run_logs (task_id, run_id, level, message, fields_json, logged_at) VALUES (?, ?, ?, ?, ?, ?)",
-                vec![
-                    batch.task_id.into(),
-                    batch.run_id.into(),
-                    entry.level.into(),
-                    entry.message.into(),
-                    fields_str.into(),
-                    ts.into(),
-                ],
-            )
-            .await;
+    if batch.entries.is_empty() {
+        return Ok(Json(json!({ "ok": true })));
     }
+    const LOG_INSERT_CHUNK_SIZE: usize = 100;
+    let mut statements: Vec<(String, Vec<crate::db::DbParam>)> =
+        Vec::with_capacity(batch.entries.len().div_ceil(LOG_INSERT_CHUNK_SIZE));
+    for chunk in batch.entries.chunks(LOG_INSERT_CHUNK_SIZE) {
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        let mut params: Vec<crate::db::DbParam> = Vec::with_capacity(chunk.len() * 6);
+        for entry in chunk {
+            let fields_str = if entry.fields.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&entry.fields).ok()
+            };
+            let ts = entry
+                .timestamp
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            placeholders.push("(?, ?, ?, ?, ?, ?)");
+            params.push(batch.task_id.into());
+            params.push(batch.run_id.into());
+            params.push(entry.level.clone().into());
+            params.push(entry.message.clone().into());
+            params.push(fields_str.into());
+            params.push(ts.into());
+        }
+        let sql = format!(
+            "INSERT INTO sync_run_logs (task_id, run_id, level, message, fields_json, logged_at) VALUES {}",
+            placeholders.join(", ")
+        );
+        statements.push((sql, params));
+    }
+    let _ = state.db.execute_batch_in_tx(statements).await;
     Ok(Json(json!({ "ok": true })))
 }

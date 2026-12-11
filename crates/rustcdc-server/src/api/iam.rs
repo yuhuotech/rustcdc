@@ -415,7 +415,10 @@ async fn create_user(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(uname);
-    let hash = state.crypto.hash_password(&body.password)?;
+    let hash = state
+        .crypto
+        .hash_password_async(body.password.clone())
+        .await?;
     let now = now_iso();
     let uid = state
         .db
@@ -597,7 +600,10 @@ async fn reset_user_password(
         target.get_bool("is_super_admin")?,
     )
     .await?;
-    let hash = state.crypto.hash_password(&body.new_password)?;
+    let hash = state
+        .crypto
+        .hash_password_async(body.new_password.clone())
+        .await?;
     let now = now_iso();
     let affected = state
         .db

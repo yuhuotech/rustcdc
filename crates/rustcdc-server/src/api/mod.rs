@@ -296,21 +296,38 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
             body.push_str("# HELP rustcdc_task_transport_lag_ms Realtime task transport lag in milliseconds\n# TYPE rustcdc_task_transport_lag_ms gauge\n");
             body.push_str("# HELP rustcdc_task_backpressure_percent Realtime task worker backpressure percentage\n# TYPE rustcdc_task_backpressure_percent gauge\n");
             body.push_str("# HELP rustcdc_task_rss_mb Realtime task worker RSS memory in MB\n# TYPE rustcdc_task_rss_mb gauge\n");
+            let task_ids: Vec<i64> = task_rows
+                .iter()
+                .filter_map(|t| t.get_i64("id").ok())
+                .collect();
+            let mut latest_runs: std::collections::HashMap<i64, crate::db::DbRow> =
+                std::collections::HashMap::with_capacity(task_ids.len());
+            if !task_ids.is_empty() {
+                let ph = vec!["?"; task_ids.len()].join(", ");
+                let sql = format!(
+                    "SELECT r.task_id, r.business_lag_ms, r.transport_lag_ms, r.backpressure_pct, r.rss_mb, r.telemetry_json \
+                     FROM sync_runs r \
+                     INNER JOIN (SELECT task_id, MAX(id) AS max_id FROM sync_runs WHERE task_id IN ({}) GROUP BY task_id) latest \
+                     ON r.id = latest.max_id",
+                    ph
+                );
+                let params: Vec<crate::db::DbParam> =
+                    task_ids.iter().copied().map(Into::into).collect();
+                if let Ok(run_rows) = state.db.fetch_all(&sql, params).await {
+                    for lr in run_rows {
+                        if let Ok(tid) = lr.get_i64("task_id") {
+                            latest_runs.insert(tid, lr);
+                        }
+                    }
+                }
+            }
             for t in task_rows {
                 let tid = t.get_i64("id").unwrap_or(0);
                 let name = prom_escape(&t.get_str("name").unwrap_or_default());
                 let src = prom_escape(&t.get_str("source_engine").unwrap_or_default());
                 let tgt = prom_escape(&t.get_str("target_engine").unwrap_or_default());
                 let st = prom_escape(&t.get_str("status").unwrap_or_default());
-                if let Ok(Some(lr)) = state
-                    .db
-                    .fetch_optional(
-                        "SELECT business_lag_ms, transport_lag_ms, backpressure_pct, rss_mb, telemetry_json \
-                         FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-                        vec![tid.into()],
-                    )
-                    .await
-                {
+                if let Some(lr) = latest_runs.get(&tid) {
                     let telem = lr.get_json("telemetry_json");
                     let rps = telem.get("rows_per_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let bps = telem.get("bytes_per_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);

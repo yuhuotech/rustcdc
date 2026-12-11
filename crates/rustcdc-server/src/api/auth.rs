@@ -85,7 +85,10 @@ async fn initial_setup(
         .filter(|s| !s.is_empty())
         .unwrap_or(username)
         .to_string();
-    let hash = state.crypto.hash_password(&body.password)?;
+    let hash = state
+        .crypto
+        .hash_password_async(body.password.clone())
+        .await?;
     let now = now_iso();
     let uid = state
         .db
@@ -240,7 +243,11 @@ async fn login(
     }
 
     let pw_hash = row.get_str("password_hash")?;
-    if !state.crypto.verify_password(&body.password, &pw_hash) {
+    if !state
+        .crypto
+        .verify_password_async(body.password.clone(), pw_hash)
+        .await
+    {
         let lock_until = iso_after_secs(60 * 15);
         // Evaluate locked_until BEFORE incrementing failed_login_count so SQLite, Postgres,
         // and MySQL (left-to-right SET evaluation) all lock atomically on the 5th failure.
@@ -500,11 +507,15 @@ async fn change_password(
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
     if !state
         .crypto
-        .verify_password(&body.old_password, &row.get_str("password_hash")?)
+        .verify_password_async(body.old_password.clone(), row.get_str("password_hash")?)
+        .await
     {
         return Err(ApiError::bad_request("原密码不正确"));
     }
-    let new_hash = state.crypto.hash_password(&body.new_password)?;
+    let new_hash = state
+        .crypto
+        .hash_password_async(body.new_password.clone())
+        .await?;
     let now = now_iso();
     state
         .db

@@ -327,7 +327,7 @@ async fn setup_complete(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let hash = crypto.hash_password(&admin.password)?;
+        let hash = crypto.hash_password_async(admin.password.clone()).await?;
         let now = now_iso();
         let uid = db
             .insert_returning_id(

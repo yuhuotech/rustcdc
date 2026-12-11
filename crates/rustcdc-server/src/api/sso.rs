@@ -963,7 +963,7 @@ pub(crate) async fn resolve_or_provision_sso_user(
                 .to_string();
 
             let rand_pw = CryptoService::generate_random_token("sso_pw_", 24);
-            let pw_hash = crypto.hash_password(&rand_pw)?;
+            let pw_hash = crypto.hash_password_async(rand_pw).await?;
             let new_uid = db
                 .insert_returning_id(
                     "INSERT INTO users (username, email, display_name, password_hash, status, is_super_admin, created_at, updated_at) \
