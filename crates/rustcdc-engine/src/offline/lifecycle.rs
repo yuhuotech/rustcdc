@@ -132,15 +132,35 @@ pub(crate) fn can_retry_split(
             ))
 }
 
-/// Deterministic Doris Stream Load label per `(task_id, run_id, split_idx, batch_idx)` so
-/// ambiguous-timeout retries on the same split are deduplicated by Doris instead of duplicating rows.
+/// Deterministic Doris Stream Load label per `(task_id, run_id, split_idx, attempt, batch_idx)`.
+/// Initial attempt uses `xsync_off_{task}_{run}_s{split}_b{batch}`; retries include `_a{attempt}`
+/// so live-DB row shifts across a split retry never silently lose rows to `Label Already Exists`
+/// on idempotent Unique tables.
+pub(crate) fn deterministic_offline_doris_label_attempt(
+    task_id: i64,
+    run_id: i64,
+    split_idx: usize,
+    attempt: u32,
+    batch_idx: u64,
+) -> String {
+    if attempt == 0 {
+        format!("xsync_off_{}_{}_s{}_b{}", task_id, run_id, split_idx, batch_idx)
+    } else {
+        format!(
+            "xsync_off_{}_{}_s{}_a{}_b{}",
+            task_id, run_id, split_idx, attempt, batch_idx
+        )
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn deterministic_offline_doris_label(
     task_id: i64,
     run_id: i64,
     split_idx: usize,
     batch_idx: u64,
 ) -> String {
-    format!("xsync_off_{}_{}_s{}_b{}", task_id, run_id, split_idx, batch_idx)
+    deterministic_offline_doris_label_attempt(task_id, run_id, split_idx, 0, batch_idx)
 }
 
 /// Guard that aborts a spawned child task on drop unless disarmed via `into_inner()` before normal
@@ -366,7 +386,7 @@ pub(crate) struct SharedCounters {
 }
 
 impl SharedCounters {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             rows_read: Arc::new(AtomicU64::new(0)),
             rows_written: Arc::new(AtomicU64::new(0)),
@@ -385,6 +405,32 @@ impl SharedCounters {
             throughput: Arc::new(std::sync::Mutex::new(ThroughputWindow::new(60))),
             started_at: std::time::Instant::now(),
         }
+    }
+
+    /// Commits a successful split attempt's local counters into the shared run counters so
+    /// retried/aborted attempts never double-count `rows_read`, `rows_written`, or `dirty_rows`.
+    pub(crate) fn commit_attempt(&self, local: &SharedCounters, task_id: i64, target_table: &str) {
+        self.rows_read
+            .fetch_add(local.rows_read.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.rows_written
+            .fetch_add(local.rows_written.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.rows_filtered
+            .fetch_add(local.rows_filtered.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.bytes_written
+            .fetch_add(local.bytes_written.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.dirty_rows
+            .fetch_add(local.dirty_rows.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.read_ms
+            .fetch_add(local.read_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.transform_ms
+            .fetch_add(local.transform_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.write_ms
+            .fetch_add(local.write_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.wait_reader_ms
+            .fetch_add(local.wait_reader_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.wait_writer_ms
+            .fetch_add(local.wait_writer_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.maybe_log_progress(task_id, target_table);
     }
 
     pub(super) fn build_telemetry(&self, finished: bool) -> RuntimeTelemetry {

@@ -307,6 +307,7 @@ pub(super) async fn write_fast_path_prepared_batch(
     run_id: i64,
     fencing_token: i64,
     split_idx: usize,
+    attempt: u32,
     batch_idx: u64,
     prepared: PreparedOfflineBatch,
     config: &OfflineTaskConfig,
@@ -338,7 +339,9 @@ pub(super) async fn write_fast_path_prepared_batch(
 
     match sink {
         TargetSinkClient::Doris(loader) => {
-            let label = deterministic_offline_doris_label(task_id, run_id, split_idx, batch_idx);
+            let label = deterministic_offline_doris_label_attempt(
+                task_id, run_id, split_idx, attempt, batch_idx,
+            );
             let doris_rows: Vec<DorisBatchRow> = mapped_rows
                 .into_iter()
                 .map(|r| DorisBatchRow {

@@ -186,8 +186,14 @@ pub(super) async fn execute_offline_pipeline(
 
     // 3. Doris atomic partition overwrite OR atomic swap staging table OR in-place truncate + pre_sql
     check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
+    let qual_live_tgt = format_qualified_table(
+        target_ds.engine_type,
+        &config.target.database,
+        &config.target.table,
+    );
     let pre_sql_is_self_truncate = rendered_pre_sql.is_some_and(|pre| {
-        is_single_target_truncate_sql(pre, &config.target.database, &config.target.table)
+        let expanded_live = expand_table_placeholder(pre, &qual_live_tgt);
+        is_single_target_truncate_sql(&expanded_live, &config.target.database, &config.target.table)
     });
     let effective_truncate = config.target.truncate_before_write || pre_sql_is_self_truncate;
     let use_doris_partition_overwrite = target_ds.engine_type == EngineType::Doris
@@ -435,6 +441,7 @@ pub(super) async fn execute_offline_pipeline(
                         let _permit = permit;
                         let mut attempt: u32 = 0;
                         loop {
+                            let attempt_counters = SharedCounters::new();
                             let (tx, mut rx) =
                                 tokio::sync::mpsc::channel::<PreparedOfflineBatch>(queue_cap);
                             let batches_written = Arc::new(AtomicU64::new(0));
@@ -444,12 +451,13 @@ pub(super) async fn execute_offline_pipeline(
                             let sink_w = sink_c.clone();
                             let tgt_schema_w = target_schema_c.clone();
                             let cfg_w = cfg_c.clone();
-                            let counters_w = counters_c.clone();
+                            let counters_w = attempt_counters.clone();
                             let limiter_w = limiter_c.clone();
                             let cp_w = cp_c.clone();
                             let mut stop_w = stop_c.clone();
                             let failed_w = failed_c.clone();
                             let fencing_w = fencing_c.clone();
+                            let attempt_w = attempt;
                             let writer_guard = AbortOnDropGuard::new(tokio::spawn(async move {
                                 let mut batch_idx: u64 = 0;
                                 loop {
@@ -475,6 +483,7 @@ pub(super) async fn execute_offline_pipeline(
                                         run_id,
                                         fencing_token,
                                         chunk_idx,
+                                        attempt_w,
                                         batch_idx,
                                         prepared,
                                         &cfg_w,
@@ -512,7 +521,7 @@ pub(super) async fn execute_offline_pipeline(
                                     let tz_b = tz_c.clone();
                                     let rf_b = rf_c.clone();
                                     let enc_b = enc_c.clone();
-                                    let counters_b = counters_c.clone();
+                                    let counters_b = attempt_counters.clone();
                                     let cp_b = cp_c.clone();
                                     let stop_b = stop_c.clone();
                                     let failed_b = failed_c.clone();
@@ -586,7 +595,25 @@ pub(super) async fn execute_offline_pipeline(
                                 (Ok(()), Ok(_)) => Ok(()),
                             };
                             match attempt_res {
-                                Ok(()) => return Ok(()),
+                                Ok(()) => {
+                                    counters_c.commit_attempt(
+                                        &attempt_counters,
+                                        task_id,
+                                        &cfg_c.target.table,
+                                    );
+                                    if cfg_c.channel.dirty_threshold_unit
+                                        == rustcdc_protocol::DirtyThresholdUnit::Rows
+                                        || cfg_c.channel.dirty_threshold <= 0.0
+                                    {
+                                        check_dirty_threshold(
+                                            counters_c.dirty_rows.load(Ordering::Relaxed),
+                                            counters_c.rows_read.load(Ordering::Relaxed),
+                                            cfg_c.channel.dirty_threshold,
+                                            cfg_c.channel.dirty_threshold_unit,
+                                        )?;
+                                    }
+                                    return Ok(());
+                                }
                                 Err(e) => {
                                     let bw = batches_written.load(Ordering::Relaxed);
                                     let retryable = attempt < split_max_retries
@@ -781,16 +808,18 @@ pub(super) async fn execute_offline_pipeline(
                                 tokio::sync::mpsc::channel::<PreparedOfflineBatch>(queue_cap);
                             let batches_written = Arc::new(AtomicU64::new(0));
 
+                            let attempt_counters = SharedCounters::new();
                             let bw_w = batches_written.clone();
                             let sink_w = sink_c.clone();
                             let tgt_schema_w = target_schema_c.clone();
                             let cfg_w = cfg_c.clone();
-                            let counters_w = counters_c.clone();
+                            let counters_w = attempt_counters.clone();
                             let limiter_w = limiter_c.clone();
                             let cp_w = cp_c.clone();
                             let mut stop_w = stop_c.clone();
                             let failed_w = failed_c.clone();
                             let fencing_w = fencing_c.clone();
+                            let attempt_w = attempt;
                             let writer_guard = AbortOnDropGuard::new(tokio::spawn(async move {
                                 let mut batch_idx: u64 = 0;
                                 loop {
@@ -816,6 +845,7 @@ pub(super) async fn execute_offline_pipeline(
                                         run_id,
                                         fencing_token,
                                         chunk_idx,
+                                        attempt_w,
                                         batch_idx,
                                         prepared,
                                         &cfg_w,
@@ -853,7 +883,7 @@ pub(super) async fn execute_offline_pipeline(
                                         let tz_b = tz_c.clone();
                                         let rf_b = rf_c.clone();
                                         let enc_b = enc_c.clone();
-                                        let counters_b = counters_c.clone();
+                                        let counters_b = attempt_counters.clone();
                                         let cp_b = cp_c.clone();
                                         let stop_b = stop_c.clone();
                                         let failed_b = failed_c.clone();
@@ -931,7 +961,25 @@ pub(super) async fn execute_offline_pipeline(
                                 (Ok(()), Ok(_)) => Ok(()),
                             };
                             match attempt_res {
-                                Ok(()) => return Ok(()),
+                                Ok(()) => {
+                                    counters_c.commit_attempt(
+                                        &attempt_counters,
+                                        task_id,
+                                        &cfg_c.target.table,
+                                    );
+                                    if cfg_c.channel.dirty_threshold_unit
+                                        == rustcdc_protocol::DirtyThresholdUnit::Rows
+                                        || cfg_c.channel.dirty_threshold <= 0.0
+                                    {
+                                        check_dirty_threshold(
+                                            counters_c.dirty_rows.load(Ordering::Relaxed),
+                                            counters_c.rows_read.load(Ordering::Relaxed),
+                                            cfg_c.channel.dirty_threshold,
+                                            cfg_c.channel.dirty_threshold_unit,
+                                        )?;
+                                    }
+                                    return Ok(());
+                                }
                                 Err(e) => {
                                     let bw = batches_written.load(Ordering::Relaxed);
                                     let retryable = attempt < split_max_retries

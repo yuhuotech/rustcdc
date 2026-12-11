@@ -77,6 +77,16 @@ pub(crate) async fn run_generic_offline_pipeline(
         is_single_target_truncate_sql(pre, &config.target.database, &config.target.table)
     });
     let effective_truncate = config.target.truncate_before_write || pre_sql_is_self_truncate;
+    if target_ds.engine_type == EngineType::Doris
+        && adv_tgt.doris_auto_partition_overwrite_mode.as_deref() == Some("atomic")
+        && (effective_truncate || !adv_tgt.doris_overwrite_partitions.is_empty())
+    {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: 通用离线管道暂不支持 Doris autoPartitionOverwriteMode=atomic 原子分区覆写，拒绝静默降级为原地清表 TRUNCATE ({}.{})",
+            config.target.database,
+            config.target.table
+        ));
+    }
     let use_atomic_swap = adv_tgt.atomic_swap && effective_truncate;
     if use_atomic_swap && !tgt_sink.supports_atomic_swap() {
         return Err(anyhow!(
@@ -86,6 +96,24 @@ pub(crate) async fn run_generic_offline_pipeline(
             config.target.table
         ));
     }
+
+    // Validate row_filter & mandatory_encoding BEFORE creating any staging table or mutating target
+    let row_filter_opt: Option<Arc<RowFilterExpr>> = config
+        .source
+        .row_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|rf| RowFilterExpr::parse(rf).map(Arc::new))
+        .transpose()?;
+    let mandatory_encoding: Option<Arc<str>> = config
+        .source
+        .mandatory_encoding
+        .as_deref()
+        .or(adv_src.mandatory_encoding.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Arc::from);
 
     // P1-2: Expand sharded source patterns (`orders_[00-63]` / `db_[0-3], tbl_[00-15]`)
     let expanded_source_pairs: Vec<(String, String)> = if effective_source_ds
@@ -209,23 +237,6 @@ pub(crate) async fn run_generic_offline_pipeline(
         (tgt_res.clone(), None)
     };
 
-    let row_filter_opt: Option<Arc<RowFilterExpr>> = config
-        .source
-        .row_filter
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|rf| RowFilterExpr::parse(rf).map(Arc::new))
-        .transpose()?;
-    let mandatory_encoding: Option<Arc<str>> = config
-        .source
-        .mandatory_encoding
-        .as_deref()
-        .or(adv_src.mandatory_encoding.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(Arc::from);
-
     let read_cols = resolve_offline_read_columns(
         &src_schema,
         &config.field_mappings,
@@ -253,17 +264,30 @@ pub(crate) async fn run_generic_offline_pipeline(
     let mut tagged_splits: Vec<(ResourceId, SplitPlan)> = Vec::new();
     let mut all_raw_splits: Vec<SplitPlan> = Vec::new();
     for res_item in &source_resources {
-        let part_splits = src_batch
+        match src_batch
             .plan_splits(
                 res_item,
                 config.source.split_pk.as_deref(),
                 rendered_where,
                 target_splits_per_table,
             )
-            .await?;
-        for sp in part_splits {
-            all_raw_splits.push(sp.clone());
-            tagged_splits.push((res_item.clone(), sp));
+            .await
+        {
+            Ok(part_splits) => {
+                for sp in part_splits {
+                    all_raw_splits.push(sp.clone());
+                    tagged_splits.push((res_item.clone(), sp));
+                }
+            }
+            Err(e) => {
+                if !all_raw_splits.is_empty() {
+                    let _ = src_batch.finish_splits(&all_raw_splits).await;
+                }
+                if let Some(ref stg) = staging_res {
+                    let _ = tgt_sink.abort_atomic_swap(&tgt_res, stg).await;
+                }
+                return Err(e);
+            }
         }
     }
     // Round-robin interleave across source databases/tables to balance load across shards (P1-2)
@@ -365,6 +389,7 @@ pub(crate) async fn run_generic_offline_pipeline(
                     return Ok::<(), anyhow::Error>(());
                 }
 
+                let attempt_counters = SharedCounters::new();
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<PreparedOfflineBatch>(queue_cap);
                 let batches_written = Arc::new(AtomicU64::new(0));
 
@@ -374,7 +399,7 @@ pub(crate) async fn run_generic_offline_pipeline(
                 let tgt_res_w = tgt_res_c.clone();
                 let cfg_w = cfg_c.clone();
                 let tgt_schema_w = tgt_schema_c.clone();
-                let counters_w = counters_c.clone();
+                let counters_w = attempt_counters.clone();
                 let limiter_w = limiter_c.clone();
                 let mut stop_w = stop_rx_c.clone();
                 let failed_w = failed_c.clone();
@@ -505,7 +530,7 @@ pub(crate) async fn run_generic_offline_pipeline(
                     let tz_r = tz_c.clone();
                     let rf_r = rf_c.clone();
                     let enc_r = enc_c.clone();
-                    let counters_r = counters_c.clone();
+                    let counters_r = attempt_counters.clone();
                     let stop_r = stop_rx_c.clone();
                     let failed_r = failed_c.clone();
                     let fencing_r = fencing_c.clone();
@@ -588,7 +613,21 @@ pub(crate) async fn run_generic_offline_pipeline(
                     (Ok(()), Ok(_)) => Ok(()),
                 };
                 match attempt_res {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        counters_c.commit_attempt(&attempt_counters, task_id, &cfg_c.target.table);
+                        if cfg_c.channel.dirty_threshold_unit
+                            == rustcdc_protocol::DirtyThresholdUnit::Rows
+                            || cfg_c.channel.dirty_threshold <= 0.0
+                        {
+                            check_dirty_threshold(
+                                counters_c.dirty_rows.load(Ordering::Relaxed),
+                                counters_c.rows_read.load(Ordering::Relaxed),
+                                cfg_c.channel.dirty_threshold,
+                                cfg_c.channel.dirty_threshold_unit,
+                            )?;
+                        }
+                        return Ok(());
+                    }
                     Err(e) => {
                         let bw = batches_written.load(Ordering::Relaxed);
                         let retryable = attempt < split_max_retries

@@ -708,3 +708,38 @@ fn eng_24_post_offline_reconcile_combines_row_filter_and_skips_custom_sql_or_sha
         PostOfflineReconcilePlan::Skip(_)
     ));
 }
+
+#[test]
+fn offline_retry_label_attempt_local_counters_and_at_table_truncate_detection() {
+    // 1. Retryable Doris label includes _a{attempt} on retries so shifted batches don't lose rows
+    assert_eq!(
+        deterministic_offline_doris_label_attempt(42, 7, 3, 0, 12),
+        "xsync_off_42_7_s3_b12"
+    );
+    assert_eq!(
+        deterministic_offline_doris_label_attempt(42, 7, 3, 1, 12),
+        "xsync_off_42_7_s3_a1_b12"
+    );
+
+    // 2. Per-attempt local counters commit only on split success (aborted attempt discarded)
+    let global = SharedCounters::new();
+    let failed_attempt = SharedCounters::new();
+    failed_attempt.rows_read.fetch_add(100, Ordering::Relaxed);
+    failed_attempt.dirty_rows.fetch_add(5, Ordering::Relaxed);
+    // Discarded on retry -> global unchanged
+    assert_eq!(global.dirty_rows.load(Ordering::Relaxed), 0);
+
+    let ok_attempt = SharedCounters::new();
+    ok_attempt.rows_read.fetch_add(100, Ordering::Relaxed);
+    ok_attempt.rows_written.fetch_add(95, Ordering::Relaxed);
+    ok_attempt.dirty_rows.fetch_add(5, Ordering::Relaxed);
+    global.commit_attempt(&ok_attempt, 42, "orders");
+    assert_eq!(global.rows_read.load(Ordering::Relaxed), 100);
+    assert_eq!(global.rows_written.load(Ordering::Relaxed), 95);
+    assert_eq!(global.dirty_rows.load(Ordering::Relaxed), 5);
+
+    // 3. Expanding @table BEFORE is_single_target_truncate_sql recognizes TRUNCATE TABLE @table
+    let qual = format_qualified_table(EngineType::Doris, "dw", "orders");
+    let expanded = expand_table_placeholder("TRUNCATE TABLE @table;", &qual);
+    assert!(is_single_target_truncate_sql(&expanded, "dw", "orders"));
+}
