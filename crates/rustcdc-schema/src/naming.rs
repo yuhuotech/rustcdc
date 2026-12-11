@@ -134,6 +134,9 @@ fn resolve_db_name(source_db: &str, target: &RealtimeTargetConfig) -> String {
                 .unwrap_or(source_db);
             tpl.replace("${source_db}", source_db)
                 .replace("${db}", source_db)
+                .replace("${db_name}", source_db)
+                .replace("${dbName}", source_db)
+                .replace("${DB_NAME}", source_db)
         }
     };
     let cased = apply_case(&raw, target.case_strategy);
@@ -158,6 +161,12 @@ fn resolve_table_name(
                 .replace("${source_table}", source_table)
                 .replace("${db}", source_db)
                 .replace("${table}", source_table)
+                .replace("${db_name}", source_db)
+                .replace("${dbName}", source_db)
+                .replace("${DB_NAME}", source_db)
+                .replace("${table_name}", source_table)
+                .replace("${tableName}", source_table)
+                .replace("${TABLE_NAME}", source_table)
         }
     };
     let cased = apply_case(&raw, target.case_strategy);
@@ -588,5 +597,13 @@ mod tests {
             exclude_table_regex: None,
         };
         assert!(matches_db_rule("any_db", "any_tbl", &padded_wildcard));
+
+        // Cloud-migration placeholder aliases (${table_name}, ${tableName}, ${TABLE_NAME}, ${dbName}, ...)
+        let mut alias_cfg = mk_cfg(EngineType::Doris);
+        alias_cfg.custom_db_name = Some("dw_${dbName}".to_string());
+        alias_cfg.custom_table_template = Some("ods_${table_name}_${TABLE_NAME}".to_string());
+        let (adb, atbl) = resolve_target_names("shop", "orders", &alias_cfg);
+        assert_eq!(adb, "dw_shop");
+        assert_eq!(atbl, "ods_orders_orders");
     }
 }

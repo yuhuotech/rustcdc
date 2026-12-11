@@ -400,10 +400,7 @@ fn split_db_and_table_expr<'a>(entry: &'a str, fallback_db: &'a str) -> (&'a str
 }
 
 fn contains_regex_metachar(s: &str) -> bool {
-    s.contains("(?!")
-        || s.contains(".*")
-        || s.chars()
-            .any(|c| matches!(c, '^' | '$' | '[' | '(' | '|' | '+' | '?' | '\\' | '*'))
+    super::contains_regex_metachar_common(s)
 }
 
 fn is_opaque_schema_id(s: &str) -> bool {
@@ -1229,18 +1226,37 @@ pub fn convert_wedata_task_detail(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
+            let db_has_regex = dbs.iter().any(|d| contains_regex_metachar(d));
             if tbl_raw.trim().is_empty()
                 || tbl_raw.trim() == "*"
                 || contains_regex_metachar(tbl_raw)
+                || db_has_regex
             {
-                let (inc, exc, mut w) = split_table_regex_safe(tbl_raw);
-                warnings.append(&mut w);
-                if has_top_level_pipe(&inc) {
-                    warnings.push(format!(
-                        "源表正则 `{}` 含未加最外层括号的 `|`，导入后请通过「映射预览」核对匹配表数量",
-                        tbl_raw
-                    ));
-                }
+                let (inc, exc) = if tbl_raw.trim().is_empty()
+                    || tbl_raw.trim() == "*"
+                    || contains_regex_metachar(tbl_raw)
+                {
+                    let (inc, exc, mut w) = split_table_regex_safe(tbl_raw);
+                    warnings.append(&mut w);
+                    if has_top_level_pipe(&inc) {
+                        warnings.push(format!(
+                            "源表正则 `{}` 含未加最外层括号的 `|`，导入后请通过「映射预览」核对匹配表数量",
+                            tbl_raw
+                        ));
+                    }
+                    (inc, exc)
+                } else {
+                    let tbls = split_top_level_commas(tbl_raw);
+                    let escaped: Vec<String> = tbls.iter().map(|t| regex::escape(t)).collect();
+                    let inc = if escaped.is_empty() {
+                        ".*".to_string()
+                    } else if escaped.len() == 1 {
+                        format!("^{}$", escaped[0])
+                    } else {
+                        format!("^(?:{})$", escaped.join("|"))
+                    };
+                    (inc, None)
+                };
                 for db in dbs {
                     database_rules.push(DatabaseTableRule {
                         data_source_id: None,
@@ -1338,7 +1354,12 @@ pub fn convert_wedata_task_detail(
         .filter(|s| !s.is_empty());
 
     let (db_match_strategy, custom_db_name) = if let Some(odb) = out_db {
-        (NameMatchStrategy::Custom, Some(odb))
+        let norm_db = super::normalize_target_name_template(&odb);
+        if norm_db == "${source_db}" || norm_db == "${db}" {
+            (NameMatchStrategy::SameAsSource, None)
+        } else {
+            (NameMatchStrategy::Custom, Some(norm_db))
+        }
     } else if target_dbs_seen.len() == 1 {
         (
             NameMatchStrategy::Custom,
@@ -1348,10 +1369,15 @@ pub fn convert_wedata_task_detail(
         (NameMatchStrategy::SameAsSource, None)
     };
     let (table_match_strategy, custom_table_template) = match out_tbl_tpl {
-        Some(tpl) if tpl != "${table_name}" && tpl != "${TABLE_NAME}" => {
-            (NameMatchStrategy::Custom, Some(tpl))
+        Some(tpl) => {
+            let norm = super::normalize_target_name_template(&tpl);
+            if norm == "${source_table}" || norm == "${table}" {
+                (NameMatchStrategy::SameAsSource, None)
+            } else {
+                (NameMatchStrategy::Custom, Some(norm))
+            }
         }
-        _ => (NameMatchStrategy::SameAsSource, None),
+        None => (NameMatchStrategy::SameAsSource, None),
     };
 
     // Advanced params: parse WeData multiline `Properties` & normalize `multi-table-key-columns` into `src_adv`
@@ -2684,5 +2710,55 @@ mod tests {
         assert!(err2.contains("HTTP 302"), "redirect should not be followed, got: {}", err2);
 
         let _ = server.await;
+    }
+
+    #[test]
+    fn wedata_regex_db_with_quantifier_routes_to_rules_and_normalizes_templates() {
+        let detail = json!({
+            "TaskId": "wd-task-regex-db",
+            "TaskName": "分库正则实时同步",
+            "TaskType": 201,
+            "SyncType": 1,
+            "Nodes": [
+                {
+                    "NodeType": "INPUT",
+                    "DatasourceId": "101",
+                    "DataSourceType": "MYSQL",
+                    "Config": [
+                        { "Name": "databaseName", "Value": "app_\\d{2}" },
+                        { "Name": "tableName", "Value": "orders,order_items" }
+                    ]
+                },
+                {
+                    "NodeType": "OUTPUT",
+                    "DatasourceId": "202",
+                    "DataSourceType": "DORIS",
+                    "Config": [
+                        { "Name": "databaseName", "Value": "ods_${db_name}" },
+                        { "Name": "tableName", "Value": "ods_${TABLE_NAME}" }
+                    ]
+                }
+            ]
+        });
+
+        let preview = convert_wedata_task_detail(&detail, None, None, None, &sample_wedata_opts());
+        assert!(preview.can_import, "errors: {:?}", preview.errors);
+        let parsed: RealtimeTaskConfig = serde_json::from_value(preview.config).unwrap();
+        assert_eq!(parsed.source.scope_mode, TableScopeMode::SelectedDatabases);
+        assert!(parsed.source.selected_tables.is_empty());
+        assert_eq!(parsed.source.database_rules.len(), 1);
+        assert_eq!(parsed.source.database_rules[0].database, r"app_\d{2}");
+        assert_eq!(
+            parsed.source.database_rules[0].table_regex,
+            "^(?:orders|order_items)$"
+        );
+        assert_eq!(
+            parsed.target.custom_db_name.as_deref(),
+            Some("ods_${source_db}")
+        );
+        assert_eq!(
+            parsed.target.custom_table_template.as_deref(),
+            Some("ods_${source_table}")
+        );
     }
 }

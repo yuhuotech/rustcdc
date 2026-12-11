@@ -87,11 +87,56 @@ fn merge_dataworks_datasource(
 
 fn parse_schedule_parameters(raw: &str) -> BTreeMap<String, String> {
     let mut params = BTreeMap::new();
-    for token in raw.split(|c: char| c.is_whitespace() || c == ';') {
-        let t = token.trim();
-        if t.is_empty() {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth: usize = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
             continue;
         }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            cur.push(ch);
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if depth == 0 && (c.is_whitespace() || c == ';') => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    tokens.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        tokens.push(tail.to_string());
+    }
+
+    for t in tokens {
         if let Some((k, v)) = t.split_once('=') {
             let key = k.trim();
             let val = v.trim();
@@ -787,9 +832,7 @@ pub fn convert_dataworks_job_detail(
                         }
                     } else if target_type.eq_ignore_ascii_case("Table") {
                         if let Some(t) = expr_tpl {
-                            let converted = t
-                                .replace("${tableName}", "${table_name}")
-                                .replace("${dbName}", "${source_db}");
+                            let converted = super::normalize_target_name_template(t);
                             if is_bound {
                                 rename_table_by_rule.insert(rname, converted);
                             } else if custom_table_template.is_none() {
@@ -919,7 +962,14 @@ pub fn convert_dataworks_job_detail(
                 first_src_db = inc_dbs[0].clone();
             }
 
-            if !inc_exact_tbls.is_empty() && inc_regex_tbls.is_empty() && exc_tbls.is_empty() {
+            let any_regex_db = inc_dbs
+                .iter()
+                .any(|d| super::contains_regex_metachar_common(d));
+            if !any_regex_db
+                && !inc_exact_tbls.is_empty()
+                && inc_regex_tbls.is_empty()
+                && exc_tbls.is_empty()
+            {
                 for db in &inc_dbs {
                     for tbl in &inc_exact_tbls {
                         if first_src_tbl.is_empty() {
@@ -931,7 +981,8 @@ pub fn convert_dataworks_job_detail(
                             table: tbl.clone(),
                         });
                         let target_table = rule_rename_table.as_ref().map(|tpl| {
-                            tpl.replace("${table_name}", tbl)
+                            tpl.replace("${source_table}", tbl)
+                                .replace("${table_name}", tbl)
                                 .replace("${source_db}", db)
                         });
                         if rule_rename_db.is_some()
@@ -1750,5 +1801,58 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].host.as_deref(), Some("prod.mysql.local"));
         assert_eq!(list[0].env_hint.as_deref(), Some("Prod"));
+    }
+
+    #[test]
+    fn dataworks_schedule_params_preserve_spaces_and_regex_db_routes_to_rules() {
+        let params = parse_schedule_parameters(
+            r#"start_time=$[yyyy-mm-dd HH24:MI:SS] tag="hello world" bizdate=$[yyyymmdd-1];mode='a b'"#,
+        );
+        assert_eq!(
+            params.get("start_time").map(String::as_str),
+            Some("$[yyyy-mm-dd HH24:MI:SS]")
+        );
+        assert_eq!(params.get("tag").map(String::as_str), Some("\"hello world\""));
+        assert_eq!(
+            params.get("bizdate").map(String::as_str),
+            Some("$[yyyymmdd-1]")
+        );
+        assert_eq!(params.get("mode").map(String::as_str), Some("'a b'"));
+
+        let job = json!({
+            "Id": 1005,
+            "JobName": "regex_db_and_tpl_test",
+            "MigrationType": "FullAndRealtimeIncremental",
+            "SourceDataSourceType": "MySQL",
+            "DestinationDataSourceType": "Doris",
+            "SourceDataSourceSettings": [{ "DataSourceName": "rds_orders" }],
+            "DestinationDataSourceSettings": [{ "DataSourceName": "doris_ods" }],
+            "TransformationRules": [
+                {
+                    "RuleName": "global_tbl_tpl",
+                    "RuleActionType": "Rename",
+                    "RuleTargetType": "Table",
+                    "RuleExpression": "{\"expression\":\"ods_${tableName}\"}"
+                }
+            ],
+            "TableMappings": [{
+                "SourceObjectSelectionRules": [
+                    { "ObjectType": "Database", "Action": "Include", "ExpressionType": "Regex", "Expression": "shard_\\d{2}" },
+                    { "ObjectType": "Table", "Action": "Include", "ExpressionType": "Exact", "Expression": "orders" }
+                ]
+            }]
+        });
+
+        let preview = convert_dataworks_job_detail(&job, None, &sample_dw_opts());
+        let parsed: RealtimeTaskConfig = serde_json::from_value(preview.config).unwrap();
+        assert_eq!(parsed.source.scope_mode, TableScopeMode::SelectedDatabases);
+        assert!(parsed.source.selected_tables.is_empty());
+        assert_eq!(parsed.source.database_rules.len(), 1);
+        assert_eq!(parsed.source.database_rules[0].database, r"shard_\d{2}");
+        assert_eq!(parsed.source.database_rules[0].table_regex, "orders");
+        assert_eq!(
+            parsed.target.custom_table_template.as_deref(),
+            Some("ods_${source_table}")
+        );
     }
 }

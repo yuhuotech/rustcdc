@@ -716,15 +716,128 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
 
 fn unwrap_outer_parens(mut s: &str) -> &str {
     loop {
-        if !(s.starts_with('(') && s.ends_with(')')) || s.starts_with("(?") {
+        if !(s.starts_with('(') && s.ends_with(')')) {
             return s;
         }
-        if find_matching_paren(s, 0) == Some(s.len() - 1) {
-            s = &s[1..s.len() - 1];
-        } else {
+        if find_matching_paren(s, 0) != Some(s.len() - 1) {
             return s;
+        }
+        if let Some(rest) = s.strip_prefix("(?:") {
+            s = &rest[..rest.len() - 1];
+        } else if s.starts_with("(?") {
+            return s;
+        } else {
+            s = &s[1..s.len() - 1];
         }
     }
+}
+
+/// Returns `true` if `s` contains regex syntax (including quantifier braces `{}`),
+/// so database/table expressions with quantifiers like `app_\d{2}` are routed as regex rules.
+pub(crate) fn contains_regex_metachar_common(s: &str) -> bool {
+    s.contains("(?!")
+        || s.contains(".*")
+        || s.chars().any(|c| {
+            matches!(
+                c,
+                '^' | '$' | '[' | '(' | '|' | '+' | '?' | '\\' | '*' | '{' | '}'
+            )
+        })
+}
+
+/// Normalizes external cloud migration target-name templates (DataWorks / WeData)
+/// to RustCDC's canonical `${source_db}` / `${source_table}` placeholders.
+pub(crate) fn normalize_target_name_template(raw: &str) -> String {
+    raw.trim()
+        .replace("${tableName}", "${source_table}")
+        .replace("${table_name}", "${source_table}")
+        .replace("${TABLE_NAME}", "${source_table}")
+        .replace("${dbName}", "${source_db}")
+        .replace("${db_name}", "${source_db}")
+        .replace("${DB_NAME}", "${source_db}")
+}
+
+fn split_top_level_regex_branches(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_char_class = false;
+    let mut char_class_start = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_char_class {
+            if b == b']'
+                && i > char_class_start
+                && !(i == char_class_start + 1 && bytes.get(char_class_start) == Some(&b'^'))
+            {
+                in_char_class = false;
+            }
+        } else if b == b'[' {
+            in_char_class = true;
+            char_class_start = i + 1;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = (depth - 1).max(0);
+        } else if b == b'|' && depth == 0 {
+            parts.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn normalize_negative_lookahead_body(inner: &str, outer_end_anchor: bool) -> Option<String> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let branches = split_top_level_regex_branches(trimmed);
+    if branches.len() == 1 {
+        let mut s = trimmed;
+        let mut has_end = outer_end_anchor;
+        if let Some(rest) = s.strip_prefix('^') {
+            s = rest.trim();
+        }
+        if ends_with_unescaped_dollar(s) {
+            has_end = true;
+            s = s[..s.len() - 1].trim();
+        }
+        let unwrapped = unwrap_outer_parens(s);
+        if unwrapped.len() < s.len() {
+            return normalize_negative_lookahead_body(unwrapped, has_end);
+        }
+        if s.is_empty() {
+            return None;
+        }
+        if !has_end && !ends_with_unescaped_dot_star(s) {
+            return Some(format!("(?:{}).*", s));
+        }
+        return Some(s.to_string());
+    }
+
+    let mut normalized = Vec::with_capacity(branches.len());
+    for raw_branch in branches {
+        let b = raw_branch.trim();
+        if b.is_empty() {
+            normalized.push(".*".to_string());
+            continue;
+        }
+        if let Some(norm) = normalize_negative_lookahead_body(b, outer_end_anchor) {
+            normalized.push(norm);
+        } else {
+            normalized.push(".*".to_string());
+        }
+    }
+    Some(normalized.join("|"))
 }
 
 fn count_preceding_backslashes(s: &str, idx: usize) -> usize {
@@ -779,37 +892,24 @@ pub fn split_table_regex_safe(raw: &str) -> (String, Option<String>, Vec<String>
         };
         peeled_any = true;
         let inner = current[start + 3..end].trim();
-        let mut has_end_anchor = ends_with_unescaped_dollar(inner);
-        let mut stripped = inner.trim_start_matches('^');
-        if has_end_anchor {
-            stripped = &stripped[..stripped.len() - 1];
-        }
-        stripped = stripped.trim();
-        let mut body = unwrap_outer_parens(stripped);
-        if ends_with_unescaped_dollar(body) {
-            has_end_anchor = true;
-            body = unwrap_outer_parens(body[..body.len() - 1].trim());
-        }
-        if body.is_empty() {
-            warnings.push(format!(
-                "表过滤负向前瞻正则 '{}' 包含空排除组，已忽略该排除条件，请人工核对",
-                trimmed
-            ));
-        } else {
-            let candidate = if !has_end_anchor && !ends_with_unescaped_dot_star(body) {
-                format!("(?:{}).*", body)
-            } else {
-                body.to_string()
-            };
-            if Regex::new(&candidate).is_ok()
-                && Regex::new(&format!("^(?:{})$", candidate)).is_ok()
-            {
-                excludes.push(candidate);
-            } else {
+        match normalize_negative_lookahead_body(inner, false) {
+            None => {
                 warnings.push(format!(
-                    "表过滤负向前瞻正则 '{}' 中的排除条件 '{}' 无法无损转换，请人工核对排除规则",
-                    trimmed, inner
+                    "表过滤负向前瞻正则 '{}' 包含空排除组，已忽略该排除条件，请人工核对",
+                    trimmed
                 ));
+            }
+            Some(candidate) => {
+                if Regex::new(&candidate).is_ok()
+                    && Regex::new(&format!("^(?:{})$", candidate)).is_ok()
+                {
+                    excludes.push(candidate);
+                } else {
+                    warnings.push(format!(
+                        "表过滤负向前瞻正则 '{}' 中的排除条件 '{}' 无法无损转换，请人工核对排除规则",
+                        trimmed, inner
+                    ));
+                }
             }
         }
         current = format!("{}{}", &current[..start], &current[end + 1..]);
@@ -1533,6 +1633,37 @@ mod tests {
         assert_eq!(inc_bad, ".*");
         assert_eq!(exc_bad.as_deref(), Some("tmp_"));
         assert!(!warns_bad.is_empty());
+
+        // Mixed anchored/unanchored branches inside one negative lookahead:
+        // `tmp_` must remain a prefix exclusion while `bak$` stays an exact exclusion.
+        let (inc_mix, exc_mix, warns_mix) = split_table_regex_safe("^(?!tmp_|bak$).*$");
+        assert_eq!(inc_mix, ".*");
+        assert!(warns_mix.is_empty());
+        let re_mix = Regex::new(&format!("^(?:{})$", exc_mix.unwrap())).unwrap();
+        assert!(re_mix.is_match("tmp_orders"));
+        assert!(re_mix.is_match("tmp_"));
+        assert!(re_mix.is_match("bak"));
+        assert!(!re_mix.is_match("bak_2"));
+        assert!(!re_mix.is_match("orders"));
+
+        // Outer group anchored by trailing `$`: both branches stay exact matches
+        let (inc_grp, exc_grp, warns_grp) = split_table_regex_safe("^(?!(tmp_|bak)$).*$");
+        assert_eq!(inc_grp, ".*");
+        assert!(warns_grp.is_empty());
+        let re_grp = Regex::new(&format!("^(?:{})$", exc_grp.unwrap())).unwrap();
+        assert!(re_grp.is_match("tmp_"));
+        assert!(re_grp.is_match("bak"));
+        assert!(!re_grp.is_match("tmp_orders"));
+
+        // Quantifier braces `{}` detected as regex metacharacters
+        assert!(contains_regex_metachar_common(r"app_\d{2}"));
+        assert!(!contains_regex_metachar_common("app_01"));
+
+        // Template normalization unifies cloud placeholders to canonical RustCDC tokens
+        assert_eq!(
+            normalize_target_name_template("ods_${dbName}_${table_name}_${TABLE_NAME}"),
+            "ods_${source_db}_${source_table}_${source_table}"
+        );
     }
 
     #[test]
