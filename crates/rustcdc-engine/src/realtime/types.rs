@@ -180,15 +180,40 @@ pub(super) fn merge_snapshot_low_watermarks(
 
 /// Safely advances `checkpoint.binlog` to `candidate` clamped against BOTH in-memory
 /// `active_low_watermarks` and persisted `Snapshotting`/`Recovering` watermarks.
+/// Also clears persisted `cp.timestamp_filter_ms` ONLY once `cp.binlog` durably reaches
+/// the position where the stream crossed the timestamp cutoff.
 pub(super) async fn advance_safe_global_binlog_pos(
     checkpoint: &Arc<Mutex<CheckpointState>>,
     buffers: &SharedBuffers,
     candidate: &BinlogPosition,
 ) {
-    let active_wms = buffers.lock().await.active_low_watermarks.clone();
-    let mut cp = checkpoint.lock().await;
-    let safe_wms = merge_snapshot_low_watermarks(&cp, &active_wms);
-    cp.binlog = Some(compute_safe_global_binlog_pos(candidate, &safe_wms));
+    let (active_wms, cutoff_pos) = {
+        let bstate = buffers.lock().await;
+        (
+            bstate.active_low_watermarks.clone(),
+            bstate.timestamp_cutoff_reached_pos.clone(),
+        )
+    };
+    let cleared_ts_filter = {
+        let mut cp = checkpoint.lock().await;
+        let safe_wms = merge_snapshot_low_watermarks(&cp, &active_wms);
+        let new_binlog = compute_safe_global_binlog_pos(candidate, &safe_wms);
+        let cleared = if cp.timestamp_filter_ms.is_some()
+            && cutoff_pos
+                .as_ref()
+                .is_some_and(|cut| new_binlog.has_reached(cut))
+        {
+            cp.timestamp_filter_ms = None;
+            true
+        } else {
+            false
+        };
+        cp.binlog = Some(new_binlog);
+        cleared
+    };
+    if cleared_ts_filter {
+        buffers.lock().await.timestamp_cutoff_reached_pos = None;
+    }
 }
 
 /// Resolves the dynamic snapshot pin watermark: prefers `snap_low_wm` (actual source head at
@@ -951,9 +976,18 @@ pub(super) struct PendingBufferState {
     /// Events & DDLs at or before this position are already covered by the fresh snapshot/catchup
     /// and MUST be skipped before column-count validation and DDL replay (CORE-P0-7).
     pub(super) deferred_cutoff_watermarks: HashMap<String, BinlogPosition>,
+    /// First binlog position observed at or after `CheckpointState::timestamp_filter_ms`.
+    /// Persisted `timestamp_filter_ms` is cleared only once `cp.binlog` durably reaches this pos.
+    pub(super) timestamp_cutoff_reached_pos: Option<BinlogPosition>,
 }
 
 impl PendingBufferState {
+    pub(super) fn record_timestamp_cutoff_reached(&mut self, pos: &BinlogPosition) {
+        if self.timestamp_cutoff_reached_pos.is_none() {
+            self.timestamp_cutoff_reached_pos = Some(pos.clone());
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.total_rows == 0
     }

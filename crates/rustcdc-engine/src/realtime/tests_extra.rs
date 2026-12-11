@@ -1759,3 +1759,60 @@ fn eng_11_eng_17_eng_21_eng_22_eng_23_realtime_helpers() {
     let remapped = remap_synthetic_row(synthetic, &src_schema);
     assert_eq!(remapped.columns, vec!["order_id", "amount"]);
 }
+
+#[tokio::test]
+async fn timestamp_filter_ms_is_cleared_only_after_cp_binlog_reaches_cutoff_pos() {
+    let before_cutoff = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 1000,
+        gtid_set: None,
+    };
+    let cutoff = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 5000,
+        gtid_set: None,
+    };
+    let after_cutoff = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 7500,
+        gtid_set: None,
+    };
+
+    let mut cp = CheckpointState::new(710, 1);
+    cp.binlog = Some(before_cutoff.clone());
+    cp.timestamp_filter_ms = Some(1_700_000_000_000);
+    // Simulate a table still snapshotting at pos=2000 clamping global cp.binlog
+    cp.tables.insert(
+        "app.snap".into(),
+        TableCheckpointState {
+            source_db: "app".into(),
+            source_table: "snap".into(),
+            stage: TableStage::Snapshotting,
+            snapshot_low_watermark: Some(BinlogPosition {
+                file: "mysql-bin.000010".into(),
+                pos: 2000,
+                gtid_set: None,
+            }),
+            ..Default::default()
+        },
+    );
+    let cp_arc = Arc::new(Mutex::new(cp));
+    let buffers: SharedBuffers = Arc::new(Mutex::new(PendingBufferState::default()));
+    buffers.lock().await.record_timestamp_cutoff_reached(&cutoff);
+
+    // 1. Advancing to a position still behind cutoff keeps timestamp_filter_ms intact
+    advance_safe_global_binlog_pos(&cp_arc, &buffers, &before_cutoff).await;
+    assert_eq!(cp_arc.lock().await.timestamp_filter_ms, Some(1_700_000_000_000));
+
+    // 2. Advancing to after_cutoff while clamped at snapshotting low_wm (2000 < 5000) keeps timestamp_filter_ms
+    advance_safe_global_binlog_pos(&cp_arc, &buffers, &after_cutoff).await;
+    assert_eq!(cp_arc.lock().await.binlog.as_ref().unwrap().pos, 2000);
+    assert_eq!(cp_arc.lock().await.timestamp_filter_ms, Some(1_700_000_000_000));
+
+    // 3. Once snapshotting finishes and cp.binlog durably reaches >= cutoff, timestamp_filter_ms clears
+    cp_arc.lock().await.tables.get_mut("app.snap").unwrap().stage = TableStage::Streaming;
+    advance_safe_global_binlog_pos(&cp_arc, &buffers, &after_cutoff).await;
+    assert_eq!(cp_arc.lock().await.binlog.as_ref().unwrap().pos, 7500);
+    assert_eq!(cp_arc.lock().await.timestamp_filter_ms, None);
+    assert!(buffers.lock().await.timestamp_cutoff_reached_pos.is_none());
+}

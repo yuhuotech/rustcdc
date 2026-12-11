@@ -447,7 +447,10 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                             )
                                             .is_ok()
                                     {
-                                        cp_m.lock().await.timestamp_filter_ms = None;
+                                        buffers_m
+                                            .lock()
+                                            .await
+                                            .record_timestamp_cutoff_reached(&tx_pos);
                                         metrics_m.reset_lag_tracker();
                                     }
                                 }
@@ -476,7 +479,10 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                             )
                                             .is_ok()
                                         {
-                                            cp_m.lock().await.timestamp_filter_ms = None;
+                                            buffers_m
+                                                .lock()
+                                                .await
+                                                .record_timestamp_cutoff_reached(&tx_pos);
                                             metrics_m.reset_lag_tracker();
                                         }
                                     }
@@ -1020,7 +1026,10 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         .compare_exchange(min_ts, 0, Ordering::Relaxed, Ordering::Relaxed)
                                         .is_ok()
                                 {
-                                    cp_m.lock().await.timestamp_filter_ms = None;
+                                    buffers_m
+                                        .lock()
+                                        .await
+                                        .record_timestamp_cutoff_reached(&ddl_pos);
                                     metrics_m.reset_lag_tracker();
                                 }
 
@@ -1196,7 +1205,10 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                             .compare_exchange(min_ts, 0, Ordering::Relaxed, Ordering::Relaxed)
                                             .is_ok()
                                     {
-                                        cp_m.lock().await.timestamp_filter_ms = None;
+                                        buffers_m
+                                            .lock()
+                                            .await
+                                            .record_timestamp_cutoff_reached(&pos);
                                         metrics_m.reset_lag_tracker();
                                     }
                                 }
@@ -1300,7 +1312,14 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         .compare_exchange(min_ts, 0, Ordering::Relaxed, Ordering::Relaxed)
                                         .is_ok()
                                 {
-                                    cp_m.lock().await.timestamp_filter_ms = None;
+                                    buffers_m
+                                        .lock()
+                                        .await
+                                        .record_timestamp_cutoff_reached(&pos);
+                                    if buffers_m.lock().await.is_empty() {
+                                        advance_safe_global_binlog_pos(&cp_m, &buffers_m, &pos)
+                                            .await;
+                                    }
                                 }
                                 if buffers_m.lock().await.is_empty() {
                                     metrics_m.transport_lag_ms.store(0, Ordering::Relaxed);
@@ -1319,9 +1338,10 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
         if stream_started.elapsed() >= Duration::from_secs(60) {
             reconnect_backoff_secs = 2;
         }
-        // Sync runtime timestamp filter state back from stream atomic
-        let cur_ts_f = active_ts_filter.load(Ordering::Relaxed);
-        timestamp_filter_ms = if cur_ts_f > 0 { Some(cur_ts_f) } else { None };
+        // Re-read persisted timestamp filter from checkpoint so a disconnect before flush
+        // never drops StartupMode::Timestamp protection on replay from the prior cp.binlog.
+        buffers.lock().await.timestamp_cutoff_reached_pos = None;
+        timestamp_filter_ms = checkpoint.lock().await.timestamp_filter_ms;
 
         if let Some(fatal_err) = bg_fatal_err.lock().await.take() {
             return Err(fatal_err);
