@@ -149,7 +149,17 @@ impl TaskBackpressureTracker {
         };
 
         if guard.len() > 2048 && !guard.contains_key(&task_id) {
-            guard.clear();
+            // Evict expired streaks instead of wiping active trackers across large clusters.
+            guard.retain(|_, v| now_ts - v.last_ts <= BACKPRESSURE_MAX_GAP_SECS);
+            if guard.len() > 4096 {
+                if let Some(oldest_k) = guard
+                    .iter()
+                    .min_by(|a, b| a.1.last_ts.total_cmp(&b.1.last_ts))
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest_k);
+                }
+            }
         }
         guard.insert(
             task_id,
@@ -229,7 +239,7 @@ pub async fn resolve_rule_threshold(
     let all_rules = match project_id {
         Some(pid) => db
             .fetch_all(
-                "SELECT id, enabled, metrics_config_json, cooldown_secs FROM alert_rules \
+                "SELECT id, project_id, enabled, metrics_config_json, cooldown_secs FROM alert_rules \
                  WHERE (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL) \
                  ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END ASC, id ASC",
                 vec![scope.into(), pid.into()],
@@ -238,7 +248,7 @@ pub async fn resolve_rule_threshold(
             .unwrap_or_default(),
         None => db
             .fetch_all(
-                "SELECT id, enabled, metrics_config_json, cooldown_secs FROM alert_rules \
+                "SELECT id, project_id, enabled, metrics_config_json, cooldown_secs FROM alert_rules \
                  WHERE (scope = ? OR scope = 'all') AND project_id IS NULL \
                  ORDER BY id ASC",
                 vec![scope.into()],
@@ -258,7 +268,15 @@ pub async fn resolve_rule_threshold(
     }
     let mut fallback: Option<(f64, i64)> = None;
     let mut explicitly_disabled: Option<(f64, i64)> = None;
+    let mut project_explicitly_disabled: Option<(f64, i64)> = None;
     for row in enabled_rules {
+        let is_project_rule = row.get_opt_i64("project_id").ok().flatten().is_some();
+        // Once project-scoped rules explicitly disabled `code`, do not fall through to global rules.
+        if !is_project_rule {
+            if let Some((val, cd)) = project_explicitly_disabled {
+                return (false, val, cd);
+            }
+        }
         let cooldown = row.get_i64("cooldown_secs").unwrap_or(300);
         if let Ok(items) = serde_json::from_str::<Vec<MetricThresholdItem>>(
             &row.get_str("metrics_config_json").unwrap_or_default(),
@@ -266,6 +284,9 @@ pub async fn resolve_rule_threshold(
             if let Some(m) = items.into_iter().find(|i| i.code == code) {
                 if m.enabled {
                     return (true, m.threshold, cooldown);
+                }
+                if is_project_rule && project_explicitly_disabled.is_none() {
+                    project_explicitly_disabled = Some((m.threshold, cooldown));
                 }
                 if explicitly_disabled.is_none() {
                     explicitly_disabled = Some((m.threshold, cooldown));
@@ -277,7 +298,7 @@ pub async fn resolve_rule_threshold(
             fallback = Some((default_val, cooldown));
         }
     }
-    if let Some((val, cd)) = explicitly_disabled {
+    if let Some((val, cd)) = project_explicitly_disabled.or(explicitly_disabled) {
         return (false, val, cd);
     }
     if let Some((val, cd)) = fallback {
@@ -409,16 +430,45 @@ pub fn alert_group_key_with_payload(
     match event_type {
         "node_cpu_high" | "node_cpu_recovery" => format!("node_cpu:{}", target_id),
         "node_offline" | "node_recovery" => format!("node_offline:{}", target_id),
-        "business_lag" | "transport_lag" | "lag_recovery" => format!("{}:{}:lag", scope, target_id),
+        "business_lag" | "business_lag_recovery" | "lag_recovery" => {
+            format!("{}:{}:business_lag", scope, target_id)
+        }
+        "transport_lag" | "transport_lag_recovery" => {
+            format!("{}:{}:transport_lag", scope, target_id)
+        }
         "backpressure_high" | "backpressure_warn" | "backpressure_recovery" => {
             format!("{}:{}:backpressure", scope, target_id)
         }
         "reconcile_diff" => format!("{}:{}:reconcile", scope, target_id),
         "write_error" | "table_recovery" => format!("{}:{}:write_error", scope, target_id),
-        "dirty_threshold_exceeded" => format!("{}:{}:dirty", scope, target_id),
+        "dirty_threshold_exceeded" | "dirty_recovery" => format!("{}:{}:dirty", scope, target_id),
         "schedule_no_resource" => format!("{}:{}:schedule", scope, target_id),
-        "worker_memory_high" => format!("{}:{}:memory", scope, target_id),
+        "worker_memory_high" | "worker_memory_recovery" => {
+            format!("{}:{}:memory", scope, target_id)
+        }
         _ => format!("{}:{}:task", scope, target_id),
+    }
+}
+
+fn severity_rank(sev: &str) -> u8 {
+    match sev.to_ascii_lowercase().as_str() {
+        "critical" => 3,
+        "warning" => 2,
+        _ => 1,
+    }
+}
+
+fn matching_rule_event_codes(event_type: &str) -> &'static [&'static str] {
+    match event_type {
+        "lag_recovery" | "business_lag_recovery" => &["business_lag"],
+        "transport_lag_recovery" => &["transport_lag"],
+        "backpressure_recovery" => &["backpressure_high", "backpressure_warn"],
+        "worker_memory_recovery" => &["worker_memory_high"],
+        "node_recovery" => &["node_offline"],
+        "node_cpu_recovery" => &["node_cpu_high"],
+        "table_recovery" => &["write_error"],
+        "dirty_recovery" => &["dirty_threshold_exceeded"],
+        _ => &[],
     }
 }
 
@@ -432,7 +482,7 @@ async fn evaluate_alert_rules_enabled(
     let rules = match project_id {
         Some(pid) => {
             db.fetch_all(
-                "SELECT id, enabled, metrics_config_json FROM alert_rules \
+                "SELECT id, project_id, enabled, metrics_config_json FROM alert_rules \
                  WHERE (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL) \
                  ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END ASC, id ASC",
                 vec![scope.into(), pid.into()],
@@ -441,7 +491,7 @@ async fn evaluate_alert_rules_enabled(
         }
         None => {
             db.fetch_all(
-                "SELECT id, enabled, metrics_config_json FROM alert_rules \
+                "SELECT id, project_id, enabled, metrics_config_json FROM alert_rules \
                  WHERE (scope = ? OR scope = 'all') AND project_id IS NULL \
                  ORDER BY id ASC",
                 vec![scope.into()],
@@ -461,13 +511,21 @@ async fn evaluate_alert_rules_enabled(
     }
     let mut fallback_rule_id: Option<i64> = None;
     let mut explicitly_disabled = false;
+    let mut project_explicitly_disabled = false;
     for r in enabled_rules {
+        let is_project_rule = r.get_opt_i64("project_id").ok().flatten().is_some();
+        if !is_project_rule && project_explicitly_disabled {
+            return Ok((false, None));
+        }
         let rid = r.get_i64("id").ok();
         let metrics_raw = r.get_str("metrics_config_json").unwrap_or_default();
         if let Ok(items) = serde_json::from_str::<Vec<MetricThresholdItem>>(&metrics_raw) {
             if let Some(item) = items.into_iter().find(|i| i.code == event_type) {
                 if item.enabled {
                     return Ok((true, rid));
+                }
+                if is_project_rule {
+                    project_explicitly_disabled = true;
                 }
                 explicitly_disabled = true;
                 continue;
@@ -477,7 +535,7 @@ async fn evaluate_alert_rules_enabled(
             fallback_rule_id = rid;
         }
     }
-    if explicitly_disabled {
+    if project_explicitly_disabled || explicitly_disabled {
         return Ok((false, None));
     }
     match fallback_rule_id {
@@ -520,7 +578,7 @@ pub async fn emit_alert(
     // Check active firing or silenced incident with same group_key
     let existing = db
         .fetch_optional(
-            "SELECT id, status, last_notified_at, silenced_until FROM alert_incidents \
+            "SELECT id, status, severity, last_notified_at, silenced_until FROM alert_incidents \
              WHERE group_key = ? AND status IN ('firing', 'silenced') ORDER BY id DESC LIMIT 1",
             vec![group_key.clone().into()],
         )
@@ -529,6 +587,8 @@ pub async fn emit_alert(
     if let Some(row) = existing {
         let inc_id = row.get_i64("id")?;
         let status = row.get_str("status")?;
+        let existing_sev = row.get_str("severity").unwrap_or_default();
+        let is_escalation = severity_rank(&input.severity) > severity_rank(&existing_sev);
         if status == "silenced" {
             if let Some(until) = row.get_opt_str("silenced_until")? {
                 if until > now {
@@ -536,7 +596,9 @@ pub async fn emit_alert(
                 }
             }
         }
-        if input.cooldown_secs > 0 {
+        // Severity escalation (e.g. backpressure_warn -> backpressure_high) bypasses cooldown
+        // so critical alerts are never swallowed by a prior warning's cooldown window.
+        if !is_escalation && input.cooldown_secs > 0 {
             if let Some(last) = row.get_opt_str("last_notified_at")? {
                 let cutoff = iso_before_secs(input.cooldown_secs);
                 if last >= cutoff {
@@ -544,10 +606,11 @@ pub async fn emit_alert(
                 }
             }
         }
-        // Update firing incident message and re-notify after cooldown (resetting expired silence)
+        // Update firing incident (including event_type/severity) and re-notify
         db.execute(
-            "UPDATE alert_incidents SET status = 'firing', silenced_until = NULL, severity = ?, title = ?, message = ?, payload_json = ?, last_notified_at = ? WHERE id = ?",
+            "UPDATE alert_incidents SET status = 'firing', silenced_until = NULL, event_type = ?, severity = ?, title = ?, message = ?, payload_json = ?, last_notified_at = ? WHERE id = ?",
             vec![
+                input.event_type.clone().into(),
                 input.severity.clone().into(),
                 input.title.clone().into(),
                 input.message.clone().into(),
@@ -557,7 +620,18 @@ pub async fn emit_alert(
             ],
         )
         .await?;
-        dispatch_notifications(db, crypto, input.project_id, &input.scope, &input.severity, &input.title, &input.message, false).await;
+        dispatch_notifications(
+            db,
+            crypto,
+            input.project_id,
+            &input.scope,
+            &input.event_type,
+            &input.severity,
+            &input.title,
+            &input.message,
+            false,
+        )
+        .await;
         return Ok(Some(inc_id));
     }
 
@@ -587,6 +661,7 @@ pub async fn emit_alert(
         crypto,
         input.project_id,
         &input.scope,
+        &input.event_type,
         &input.severity,
         &input.title,
         &input.message,
@@ -687,7 +762,7 @@ pub async fn resolve_alert_if_firing_with_payload(
     let group_key = alert_group_key_with_payload(event_type, scope, target_id, payload);
     let existing = db
         .fetch_optional(
-            "SELECT id, project_id FROM alert_incidents WHERE group_key = ? AND status = 'firing' ORDER BY id DESC LIMIT 1",
+            "SELECT id, project_id, status FROM alert_incidents WHERE group_key = ? AND status IN ('firing', 'silenced') ORDER BY id DESC LIMIT 1",
             vec![group_key.clone().into()],
         )
         .await?;
@@ -695,26 +770,30 @@ pub async fn resolve_alert_if_firing_with_payload(
         return Ok(false);
     };
     let inc_id = row.get_i64("id")?;
+    let was_firing = row.get_str("status").unwrap_or_default() == "firing";
     let pid = project_id.or(row.get_opt_i64("project_id")?);
     let now = now_iso();
     db.execute(
-        "UPDATE alert_incidents SET status = 'resolved', resolved_at = ? WHERE group_key = ? AND status = 'firing'",
+        "UPDATE alert_incidents SET status = 'resolved', silenced_until = NULL, resolved_at = ? WHERE group_key = ? AND status IN ('firing', 'silenced')",
         vec![now.into(), group_key.into()],
     )
     .await?;
     tracing::info!("Resolved alert incident #{} ({})", inc_id, recovery_title);
 
-    dispatch_notifications(
-        db,
-        crypto,
-        pid,
-        scope,
-        "info",
-        recovery_title,
-        recovery_message,
-        true,
-    )
-    .await;
+    if was_firing {
+        dispatch_notifications(
+            db,
+            crypto,
+            pid,
+            scope,
+            event_type,
+            "info",
+            recovery_title,
+            recovery_message,
+            true,
+        )
+        .await;
+    }
     Ok(true)
 }
 
@@ -724,16 +803,17 @@ async fn dispatch_notifications(
     crypto: &CryptoService,
     project_id: Option<i64>,
     scope: &str,
+    event_type: &str,
     severity: &str,
     title: &str,
     message: &str,
     is_recovery: bool,
 ) {
-    // Gather channel IDs from enabled rules matching scope + project (plus global rules)
+    // Gather channel IDs from enabled rules matching scope + project + event_type
     let rules = match project_id {
         Some(pid) => db
             .fetch_all(
-                "SELECT channel_ids_json, notify_on_recovery FROM alert_rules \
+                "SELECT channel_ids_json, notify_on_recovery, metrics_config_json FROM alert_rules \
                  WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND (project_id = ? OR project_id IS NULL)",
                 vec![scope.into(), pid.into()],
             )
@@ -741,7 +821,7 @@ async fn dispatch_notifications(
             .unwrap_or_default(),
         None => db
             .fetch_all(
-                "SELECT channel_ids_json, notify_on_recovery FROM alert_rules \
+                "SELECT channel_ids_json, notify_on_recovery, metrics_config_json FROM alert_rules \
                  WHERE enabled = 1 AND (scope = ? OR scope = 'all') AND project_id IS NULL",
                 vec![scope.into()],
             )
@@ -749,10 +829,29 @@ async fn dispatch_notifications(
             .unwrap_or_default(),
     };
 
+    let recovery_targets = matching_rule_event_codes(event_type);
     let mut channel_ids = std::collections::BTreeSet::<i64>::new();
     for r in rules {
         if is_recovery && !r.get_bool("notify_on_recovery").unwrap_or(true) {
             continue;
+        }
+        if let Ok(metrics_raw) = r.get_str("metrics_config_json") {
+            if let Ok(items) = serde_json::from_str::<Vec<MetricThresholdItem>>(&metrics_raw) {
+                if !items.is_empty() {
+                    let rule_allows_event = if !recovery_targets.is_empty() {
+                        recovery_targets.iter().any(|code| {
+                            items.iter().any(|i| i.code == *code && i.enabled)
+                        })
+                    } else if let Some(item) = items.iter().find(|i| i.code == event_type) {
+                        item.enabled
+                    } else {
+                        true
+                    };
+                    if !rule_allows_event {
+                        continue;
+                    }
+                }
+            }
         }
         if let Ok(raw) = r.get_str("channel_ids_json") {
             if let Ok(ids) = serde_json::from_str::<Vec<i64>>(&raw) {
@@ -859,9 +958,13 @@ pub async fn send_channel_notification(
         }
         let email = builder.body(format!("{}\n\n时间: {}\n平台: RustCDC", message, ts))?;
         let mut transport_builder = if smtp_port == 465 {
-            AsyncSmtpTransport::<Tokio1Executor>::relay(smtp_host)?.port(smtp_port)
+            AsyncSmtpTransport::<Tokio1Executor>::relay(smtp_host)?
+                .port(smtp_port)
+                .timeout(Some(Duration::from_secs(15)))
         } else {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(smtp_host)?.port(smtp_port)
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(smtp_host)?
+                .port(smtp_port)
+                .timeout(Some(Duration::from_secs(15)))
         };
         if !username.is_empty() {
             transport_builder =
@@ -1342,5 +1445,187 @@ mod tests {
             .unwrap();
         assert_eq!(st_a, "resolved");
         assert_eq!(st_b, "firing");
+    }
+
+    #[tokio::test]
+    async fn lag_group_keys_isolated_severity_escalation_bypasses_cooldown_and_silenced_resolves() {
+        let db = MetaDb::connect("sqlite::memory:").await.unwrap();
+        db.run_migrations().await.unwrap();
+        let crypto = CryptoService::from_master_key("alert-unit-test-master-key-123456");
+        let now = now_iso();
+        let pid = db
+            .insert_returning_id(
+                "INSERT INTO projects (name, code, created_at, updated_at) VALUES ('p_alert', 'p_alert', ?, ?)",
+                vec![now.clone().into(), now.into()],
+            )
+            .await
+            .unwrap();
+        ensure_default_alert_rules(&db, None).await.unwrap();
+        ensure_default_alert_rules(&db, Some(pid)).await.unwrap();
+
+        // 1. business_lag & transport_lag must use separate group_keys so low business_lag never resolves transport_lag
+        let tr_inc = emit_alert(
+            &db,
+            &crypto,
+            AlertEmitInput {
+                project_id: Some(pid),
+                task_id: Some(201),
+                node_id: Some(1),
+                scope: "realtime".into(),
+                event_type: "transport_lag".into(),
+                severity: "warning".into(),
+                title: "transport lag".into(),
+                message: "tr lag 900s".into(),
+                payload: json!({ "transport_lag_ms": 900_000 }),
+                cooldown_secs: 300,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("transport_lag must fire");
+        let resolved_by_biz = resolve_alert_if_firing(
+            &db,
+            &crypto,
+            Some(pid),
+            "realtime",
+            "lag_recovery",
+            201,
+            "biz lag recovered",
+            "biz lag 0s",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !resolved_by_biz,
+            "business lag recovery must NOT resolve an active transport_lag incident"
+        );
+        let tr_status = db
+            .fetch_optional(
+                "SELECT status FROM alert_incidents WHERE id = ?",
+                vec![tr_inc.into()],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status")
+            .unwrap();
+        assert_eq!(tr_status, "firing");
+
+        // 2. backpressure_warn -> backpressure_high within cooldown MUST immediately escalate severity & event_type
+        let bp_inc = emit_alert(
+            &db,
+            &crypto,
+            AlertEmitInput {
+                project_id: Some(pid),
+                task_id: Some(202),
+                node_id: Some(1),
+                scope: "realtime".into(),
+                event_type: "backpressure_warn".into(),
+                severity: "warning".into(),
+                title: "bp warn".into(),
+                message: "65%".into(),
+                payload: json!({ "backpressure_pct": 65.0 }),
+                cooldown_secs: 300,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let bp_inc2 = emit_alert(
+            &db,
+            &crypto,
+            AlertEmitInput {
+                project_id: Some(pid),
+                task_id: Some(202),
+                node_id: Some(1),
+                scope: "realtime".into(),
+                event_type: "backpressure_high".into(),
+                severity: "critical".into(),
+                title: "bp high".into(),
+                message: "95%".into(),
+                payload: json!({ "backpressure_pct": 95.0 }),
+                cooldown_secs: 300,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(bp_inc, bp_inc2);
+        let bp_row = db
+            .fetch_optional(
+                "SELECT severity, event_type FROM alert_incidents WHERE id = ?",
+                vec![bp_inc.into()],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bp_row.get_str("severity").unwrap(),
+            "critical",
+            "severity escalation from warning to critical must bypass cooldown"
+        );
+        assert_eq!(bp_row.get_str("event_type").unwrap(), "backpressure_high");
+
+        // 3. Silenced incident MUST still resolve automatically when the fault clears
+        db.execute(
+            "UPDATE alert_incidents SET status = 'silenced', silenced_until = '2099-01-01T00:00:00.000Z' WHERE id = ?",
+            vec![bp_inc.into()],
+        )
+        .await
+        .unwrap();
+        let resolved_silenced = resolve_alert_if_firing(
+            &db,
+            &crypto,
+            Some(pid),
+            "realtime",
+            "backpressure_recovery",
+            202,
+            "bp recovered",
+            "bp 10%",
+        )
+        .await
+        .unwrap();
+        assert!(resolved_silenced, "silenced alert must auto-resolve on recovery");
+        let bp_final_st = db
+            .fetch_optional(
+                "SELECT status FROM alert_incidents WHERE id = ?",
+                vec![bp_inc.into()],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("status")
+            .unwrap();
+        assert_eq!(bp_final_st, "resolved");
+
+        // 4. Project-level explicit disable must take precedence over global enabled default rule
+        let proj_rule = db
+            .fetch_optional(
+                "SELECT id, metrics_config_json FROM alert_rules WHERE project_id = ? AND scope = 'realtime' LIMIT 1",
+                vec![pid.into()],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let prid = proj_rule.get_i64("id").unwrap();
+        let mut items: Vec<MetricThresholdItem> =
+            serde_json::from_str(&proj_rule.get_str("metrics_config_json").unwrap()).unwrap();
+        for it in &mut items {
+            if it.code == "business_lag" {
+                it.enabled = false;
+            }
+        }
+        db.execute(
+            "UPDATE alert_rules SET metrics_config_json = ? WHERE id = ?",
+            vec![serde_json::to_string(&items).unwrap().into(), prid.into()],
+        )
+        .await
+        .unwrap();
+        let (biz_en, _, _) =
+            resolve_rule_threshold(&db, Some(pid), "realtime", "business_lag", 600.0).await;
+        assert!(
+            !biz_en,
+            "project-level disabled metric must override global enabled rule"
+        );
     }
 }

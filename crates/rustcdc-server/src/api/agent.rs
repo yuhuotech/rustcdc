@@ -1577,6 +1577,17 @@ async fn agent_report_status(
             &format!("任务 {} 当前状态为 {}。", task_name, norm_status),
         )
         .await;
+        let _ = resolve_alert_if_firing(
+            &state.db,
+            &state.crypto,
+            Some(project_id),
+            &sync_mode,
+            "dirty_recovery",
+            report.task_id,
+            &format!("同步任务脏数据告警已恢复: {}", task_name),
+            &format!("任务 {} 已恢复正常运行 ({})。", task_name, norm_status),
+        )
+        .await;
     }
 
     if sync_mode == "realtime" && norm_status == "running_incremental" {
@@ -1624,7 +1635,7 @@ async fn agent_report_status(
             .await;
         }
 
-        // Transport lag alert
+        // Transport lag alert & independent recovery (isolated group_key from business_lag)
         let (tr_en, tr_thresh, tr_cd) =
             resolve_rule_threshold(&state.db, Some(project_id), "realtime", "transport_lag", 600.0).await;
         if tr_en && tr_thresh > 0.0 && report.transport_lag_ms > (tr_thresh as i64) * 1000 {
@@ -1647,6 +1658,18 @@ async fn agent_report_status(
                     payload: json!({ "transport_lag_ms": report.transport_lag_ms }),
                     cooldown_secs: tr_cd,
                 },
+            )
+            .await;
+        } else if tr_thresh > 0.0 && report.transport_lag_ms <= (tr_thresh as i64) * 500 {
+            let _ = resolve_alert_if_firing(
+                &state.db,
+                &state.crypto,
+                Some(project_id),
+                "realtime",
+                "transport_lag_recovery",
+                report.task_id,
+                &format!("实时任务传输延迟已恢复: {}", task_name),
+                &format!("当前传输延迟已降至 {} 秒。", report.transport_lag_ms / 1000),
             )
             .await;
         }
@@ -1729,8 +1752,12 @@ async fn agent_report_status(
                 .await;
             }
             _ if is_running_rt
-                && report.backpressure_pct < crate::services::alerting::BACKPRESSURE_RECOVERY_PCT =>
+                && report.backpressure_pct
+                    < (bp_warn_thresh - 15.0)
+                        .clamp(10.0, crate::services::alerting::BACKPRESSURE_RECOVERY_PCT) =>
             {
+                let rec_thresh = (bp_warn_thresh - 15.0)
+                    .clamp(10.0, crate::services::alerting::BACKPRESSURE_RECOVERY_PCT);
                 let _ = resolve_alert_if_firing(
                     &state.db,
                     &state.crypto,
@@ -1741,13 +1768,92 @@ async fn agent_report_status(
                     &format!("Worker 背压已恢复正常: {}", task_name),
                     &format!(
                         "当前通道背压已回落至 {:.1}%（< {:.0}%）。",
-                        report.backpressure_pct,
-                        crate::services::alerting::BACKPRESSURE_RECOVERY_PCT
+                        report.backpressure_pct, rec_thresh
                     ),
                 )
                 .await;
             }
+            _ if matches!(norm_status, "paused" | "stopped") => {
+                let _ = resolve_alert_if_firing(
+                    &state.db,
+                    &state.crypto,
+                    Some(project_id),
+                    "realtime",
+                    "backpressure_recovery",
+                    report.task_id,
+                    &format!("Worker 背压告警已关闭（任务已{}）: {}", norm_status, task_name),
+                    &format!("任务 {} 已进入 {} 状态。", task_name, norm_status),
+                )
+                .await;
+            }
             _ => {}
+        }
+
+        // Worker memory usage evaluation (`worker_memory_high` percentage of node total RAM)
+        if is_running_rt && report.rss_mb > 0.0 {
+            let node_mem_total_mb = state
+                .db
+                .fetch_optional(
+                    "SELECT mem_total_mb FROM agent_nodes WHERE id = ?",
+                    vec![node.id.into()],
+                )
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| r.get_i64("mem_total_mb").ok())
+                .unwrap_or(0);
+            if node_mem_total_mb > 0 {
+                let mem_pct = (report.rss_mb / node_mem_total_mb as f64) * 100.0;
+                let (mem_en, mem_thresh, mem_cd) = resolve_rule_threshold(
+                    &state.db,
+                    Some(project_id),
+                    "realtime",
+                    "worker_memory_high",
+                    90.0,
+                )
+                .await;
+                if mem_en && mem_thresh > 0.0 && mem_pct >= mem_thresh {
+                    let _ = emit_alert(
+                        &state.db,
+                        &state.crypto,
+                        AlertEmitInput {
+                            project_id: Some(project_id),
+                            task_id: Some(report.task_id),
+                            node_id: Some(node.id),
+                            scope: "realtime".into(),
+                            event_type: "worker_memory_high".into(),
+                            severity: "warning".into(),
+                            title: format!("Worker 内存占用过高: {}", task_name),
+                            message: format!(
+                                "当前 Worker RSS {:.1} MB（占节点总内存 {:.1}% >= 阈值 {:.0}%）",
+                                report.rss_mb, mem_pct, mem_thresh
+                            ),
+                            payload: json!({
+                                "rss_mb": report.rss_mb,
+                                "node_mem_total_mb": node_mem_total_mb,
+                                "mem_pct": (mem_pct * 10.0).round() / 10.0,
+                            }),
+                            cooldown_secs: mem_cd,
+                        },
+                    )
+                    .await;
+                } else if mem_thresh > 0.0 && mem_pct < mem_thresh * 0.75 {
+                    let _ = resolve_alert_if_firing(
+                        &state.db,
+                        &state.crypto,
+                        Some(project_id),
+                        "realtime",
+                        "worker_memory_recovery",
+                        report.task_id,
+                        &format!("Worker 内存占用已恢复正常: {}", task_name),
+                        &format!(
+                            "当前 Worker RSS {:.1} MB（占节点总内存 {:.1}%）。",
+                            report.rss_mb, mem_pct
+                        ),
+                    )
+                    .await;
+                }
+            }
         }
     }
 
