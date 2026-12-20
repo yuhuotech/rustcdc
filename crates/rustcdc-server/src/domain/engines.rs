@@ -202,7 +202,7 @@ pub fn engine_capabilities() -> Vec<EngineCapabilityInfo> {
             offline_source: true,
             offline_target: true,
             realtime_source: false,
-            realtime_target: true,
+            realtime_target: false,
             supports_ddl: false,
             supports_catalog_discovery: true,
             supports_hard_delete: false,

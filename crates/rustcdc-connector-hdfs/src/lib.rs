@@ -1092,6 +1092,16 @@ impl HdfsConnector {
             visited_dirs += 1;
             let entries = self.list_status(&dir).await?;
             for entry in entries {
+                if entry.path_suffix.is_empty() {
+                    // WebHDFS LISTSTATUS on a single FILE returns one entry with empty pathSuffix.
+                    if entry.entry_type.eq_ignore_ascii_case("FILE") && entry.length > 0 {
+                        let base = dir.rsplit('/').next().unwrap_or("");
+                        if !is_hdfs_marker_file(base) {
+                            files.push((dir.clone(), entry.length));
+                        }
+                    }
+                    continue;
+                }
                 if is_hdfs_marker_file(&entry.path_suffix) {
                     continue;
                 }
@@ -1834,33 +1844,84 @@ impl BatchSink for HdfsConnector {
             ));
         }
         let buf_key = (resource.namespace.clone(), resource.name.clone());
-        let table_buf = {
+        let mut table_buf = {
             let mut guard = self.write_buf.lock().await;
             guard.tables.remove(&buf_key).unwrap_or_default()
         };
-        let target_dir = match table_buf.target_dir {
+        let target_dir = match table_buf.target_dir.clone() {
             Some(dir) => dir,
-            None => self.resolve_write_target_dir_path(resource).await?,
+            None => match self.resolve_write_target_dir_path(resource).await {
+                Ok(dir) => dir,
+                Err(e) => {
+                    if !table_buf.rows.is_empty() || !table_buf.staged_renames.is_empty() {
+                        let mut guard = self.write_buf.lock().await;
+                        guard.tables.insert(buf_key, table_buf);
+                    }
+                    return Err(e);
+                }
+            },
         };
-        let mut renames = table_buf.staged_renames;
-        let mut stg_dirs = table_buf.staging_dirs;
+        table_buf.target_dir = Some(target_dir.clone());
         if !table_buf.rows.is_empty() {
-            let (_, staged) = self
+            match self
                 .flush_hdfs_rows_part(
                     &target_dir,
                     &table_buf.rows,
                     table_buf.target_schema.as_ref(),
                 )
-                .await?;
-            if let Some((stg_dir, stg_path, final_path)) = staged {
-                renames.push((stg_path, final_path));
-                if !stg_dirs.contains(&stg_dir) {
-                    stg_dirs.push(stg_dir);
+                .await
+            {
+                Ok((_, staged)) => {
+                    table_buf.rows.clear();
+                    table_buf.approx_bytes = 0;
+                    if let Some((stg_dir, stg_path, final_path)) = staged {
+                        table_buf.staged_renames.push((stg_path, final_path));
+                        if !table_buf.staging_dirs.contains(&stg_dir) {
+                            table_buf.staging_dirs.push(stg_dir);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mut guard = self.write_buf.lock().await;
+                    let entry = guard.tables.entry(buf_key).or_default();
+                    let newer_rows = std::mem::take(&mut entry.rows);
+                    table_buf.rows.extend(newer_rows);
+                    table_buf.approx_bytes = table_buf
+                        .approx_bytes
+                        .saturating_add(entry.approx_bytes);
+                    table_buf.staged_renames.append(&mut entry.staged_renames);
+                    for d in entry.staging_dirs.drain(..) {
+                        if !table_buf.staging_dirs.contains(&d) {
+                            table_buf.staging_dirs.push(d);
+                        }
+                    }
+                    *entry = table_buf;
+                    return Err(e);
                 }
             }
         }
-        for (src_path, dst_path) in renames {
-            self.rename_path(&src_path, &dst_path).await?;
+        let renames = std::mem::take(&mut table_buf.staged_renames);
+        let stg_dirs = std::mem::take(&mut table_buf.staging_dirs);
+        for (idx, (src_path, dst_path)) in renames.iter().enumerate() {
+            if let Err(e) = self.rename_path(src_path, dst_path).await {
+                let mut guard = self.write_buf.lock().await;
+                let entry = guard.tables.entry(buf_key).or_default();
+                if entry.target_dir.is_none() {
+                    entry.target_dir = Some(target_dir);
+                }
+                if entry.target_schema.is_none() {
+                    entry.target_schema = table_buf.target_schema;
+                }
+                let mut remaining = renames[idx..].to_vec();
+                remaining.append(&mut entry.staged_renames);
+                entry.staged_renames = remaining;
+                for d in stg_dirs {
+                    if !entry.staging_dirs.contains(&d) {
+                        entry.staging_dirs.push(d);
+                    }
+                }
+                return Err(e);
+            }
         }
         for dir in stg_dirs {
             let _ = self.delete_recursive(&dir).await;
@@ -1881,7 +1942,7 @@ impl ConnectorFactory for HdfsConnectorFactory {
             batch_source: true,
             batch_sink: true,
             streaming_source: false,
-            streaming_sink: true,
+            streaming_sink: false,
             supports_ddl: false,
             supports_upsert: false,
             supports_delete: false,
@@ -2808,5 +2869,111 @@ mod tests {
         assert_eq!(schema.column("code").unwrap().data_type, "string");
         assert_eq!(schema.column("opt_id").unwrap().data_type, "bigint");
         assert_eq!(schema.column("amt").unwrap().data_type, "double");
+    }
+
+    #[tokio::test]
+    async fn hdfs_streaming_sink_disabled_single_file_liststatus_and_retryable_finalize() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(
+            !HdfsConnectorFactory.capabilities().streaming_sink,
+            "HDFS buffers and stages files until finalize_target and must NOT advertise streaming_sink=true"
+        );
+
+        let rename_attempts = Arc::new(AtomicUsize::new(0));
+        let rename_srv = rename_attempts.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("op=LISTSTATUS")
+                    && first_line.contains("/warehouse/single.csv")
+                {
+                    (
+                        "200 OK",
+                        r#"{"FileStatuses":{"FileStatus":[{"pathSuffix":"","type":"FILE","length":24}]}}"#,
+                    )
+                } else if first_line.contains("op=MKDIRS") {
+                    ("200 OK", r#"{"boolean":true}"#)
+                } else if first_line.contains("op=CREATE") && first_line.starts_with("PUT ") {
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{}/dn_put\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        port
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    continue;
+                } else if first_line.starts_with("PUT /dn_put") {
+                    ("201 Created", "")
+                } else if first_line.contains("op=RENAME") {
+                    let attempt = rename_srv.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        ("500 Internal Server Error", r#"{"RemoteException":{"message":"transient"}}"#)
+                    } else {
+                        ("200 OK", r#"{"boolean":true}"#)
+                    }
+                } else if first_line.contains("op=DELETE") {
+                    ("200 OK", r#"{"boolean":true}"#)
+                } else {
+                    ("404 Not Found", r#"{"RemoteException":{"message":"not found"}}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("base_path".into(), serde_json::json!("/warehouse"));
+        extra.insert("file_format".into(), serde_json::json!("csv"));
+        extra.insert("staging_commit".into(), serde_json::json!(true));
+        let conn = HdfsConnector::new(
+            &make_hdfs_ds(port, extra),
+            &EffectiveAdvancedParams::default(),
+        )
+        .unwrap();
+
+        let files = conn
+            .collect_data_files_recursive("/warehouse/single.csv")
+            .await
+            .unwrap();
+        assert_eq!(
+            files,
+            vec![("/warehouse/single.csv".to_string(), 24)],
+            "WebHDFS single-file LISTSTATUS (empty pathSuffix) must be collected"
+        );
+
+        let res = ResourceId::new("dw", "orders");
+        let events = vec![(
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int(1)],
+            },
+        )];
+        conn.write_batch(&res, &events, WriteMode::Append, None, false)
+            .await
+            .unwrap();
+        assert!(
+            conn.finalize_target(&res, None).await.is_err(),
+            "first finalize_target must surface transient RENAME 500"
+        );
+        conn.finalize_target(&res, None).await.unwrap();
+        assert_eq!(
+            rename_attempts.load(Ordering::SeqCst),
+            2,
+            "retrying finalize_target must re-attempt preserved staged_renames"
+        );
     }
 }

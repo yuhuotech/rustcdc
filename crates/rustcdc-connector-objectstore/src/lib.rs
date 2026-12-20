@@ -567,6 +567,31 @@ impl ObjectStoreConnector {
         Ok(all)
     }
 
+    /// Paginates `ListObjectsV2` until locating the first non-empty, non-marker data object
+    /// (so >50/100 stale `_rcdc_tmp_*` staging objects can never mask existing data or hide schema).
+    async fn find_first_data_object(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<Option<(String, u64)>> {
+        let mut cont_token: Option<String> = None;
+        loop {
+            let (page, next_tok) = self
+                .list_objects_page(bucket, prefix, Some(1000), cont_token.as_deref())
+                .await?;
+            if let Some((k, sz)) = select_introspect_sample_object(&page) {
+                return Ok(Some((k.to_string(), sz)));
+            }
+            let Some(next_tok) = next_tok else {
+                return Ok(None);
+            };
+            if cont_token.as_deref() == Some(next_tok.as_str()) {
+                return Ok(None);
+            }
+            cont_token = Some(next_tok);
+        }
+    }
+
     async fn get_object_bounded(
         &self,
         bucket: &str,
@@ -1213,9 +1238,8 @@ impl CatalogClient for ObjectStoreConnector {
 
     async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
         let (bucket, prefix) = self.resolve_bucket_and_prefix(resource)?;
-        // List up to 50 objects and skip 0-byte / `_SUCCESS` / `.crc` / directory markers
-        let objs = self.list_objects(&bucket, &prefix, 50).await?;
-        let Some((first_key, _first_size)) = select_introspect_sample_object(&objs) else {
+        let Some((first_key, _first_size)) = self.find_first_data_object(&bucket, &prefix).await?
+        else {
             return Ok(TableSchema {
                 database: bucket,
                 table: prefix,
@@ -1226,6 +1250,7 @@ impl CatalogClient for ObjectStoreConnector {
                 table_model: Some("COS".to_string()),
             });
         };
+        let first_key = first_key.as_str();
         let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), first_key);
         let is_compressed =
             FileCompression::detect_from_key_and_magic(first_key, &[]) != FileCompression::None;
@@ -1499,10 +1524,10 @@ impl BatchSink for ObjectStoreConnector {
             format!("{}/", prefix)
         };
         if self.write_conflict_mode == "non_conflict" || self.write_conflict_mode == "nonconflict" {
-            let existing = self.list_objects(&bucket, &list_prefix, 100).await?;
-            let has_data = existing
-                .iter()
-                .any(|(k, sz)| *sz > 0 && !is_objectstore_marker_key(k));
+            let has_data = self
+                .find_first_data_object(&bucket, &list_prefix)
+                .await?
+                .is_some();
             if has_data {
                 return Err(anyhow!(
                     "FATAL_POLICY_ERROR: 对象存储目标路径 '{}/{}' 已存在数据文件，write_conflict_mode=non_conflict 拒绝覆盖写入",
@@ -1629,27 +1654,47 @@ impl BatchSink for ObjectStoreConnector {
         }
         let (bucket, prefix) = self.resolve_bucket_and_prefix(resource)?;
         let buf_key = (bucket.clone(), prefix.clone());
-        let (rem_rows, schema_opt) = {
+        let (rem_rows, rem_approx, schema_opt) = {
             let mut map = self.write_bufs.lock().await;
             if let Some(entry) = map.get_mut(&buf_key) {
-                entry.approx_bytes = 0;
-                (std::mem::take(&mut entry.rows), entry.target_schema.clone())
+                let approx = std::mem::take(&mut entry.approx_bytes);
+                (
+                    std::mem::take(&mut entry.rows),
+                    approx,
+                    entry.target_schema.clone(),
+                )
             } else {
-                (Vec::new(), None)
+                (Vec::new(), 0, None)
             }
         };
         if !rem_rows.is_empty() {
-            let (_, staged) = self
+            match self
                 .flush_rows_as_object(&bucket, &prefix, &rem_rows, schema_opt.as_ref())
-                .await?;
-            if let Some(mv) = staged {
-                self.write_bufs
-                    .lock()
-                    .await
-                    .entry(buf_key.clone())
-                    .or_default()
-                    .staged_moves
-                    .push(mv);
+                .await
+            {
+                Ok((_, staged)) => {
+                    if let Some(mv) = staged {
+                        self.write_bufs
+                            .lock()
+                            .await
+                            .entry(buf_key.clone())
+                            .or_default()
+                            .staged_moves
+                            .push(mv);
+                    }
+                }
+                Err(e) => {
+                    let mut map = self.write_bufs.lock().await;
+                    let entry = map.entry(buf_key).or_default();
+                    let mut restored = rem_rows;
+                    restored.append(&mut entry.rows);
+                    entry.rows = restored;
+                    entry.approx_bytes = entry.approx_bytes.saturating_add(rem_approx);
+                    if entry.target_schema.is_none() {
+                        entry.target_schema = schema_opt;
+                    }
+                    return Err(e);
+                }
             }
         }
         let moves = {
@@ -1658,9 +1703,19 @@ impl BatchSink for ObjectStoreConnector {
                 .map(|entry| entry.staged_moves)
                 .unwrap_or_default()
         };
-        for (bkt, src_key, dst_key) in moves {
-            self.copy_object(&bkt, &src_key, &dst_key).await?;
-            let _ = self.delete_object(&bkt, &src_key).await;
+        for (idx, (bkt, src_key, dst_key)) in moves.iter().enumerate() {
+            if let Err(e) = self.copy_object(bkt, src_key, dst_key).await {
+                let mut map = self.write_bufs.lock().await;
+                let entry = map.entry(buf_key).or_default();
+                let mut remaining = moves[idx..].to_vec();
+                remaining.append(&mut entry.staged_moves);
+                entry.staged_moves = remaining;
+                if entry.target_schema.is_none() {
+                    entry.target_schema = schema_opt;
+                }
+                return Err(e);
+            }
+            let _ = self.delete_object(bkt, src_key).await;
         }
         Ok(())
     }
@@ -3011,6 +3066,130 @@ mod tests {
             0,
             "ObjectStore client must NOT follow redirects (err: {})",
             err
+        );
+    }
+
+    #[tokio::test]
+    async fn objectstore_paginates_past_staging_markers_and_preserves_finalize_on_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let copy_attempts = Arc::new(AtomicUsize::new(0));
+        let copy_srv = copy_attempts.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let is_copy = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("x-amz-copy-source:"));
+                let (status, content_type, body) = if first_line.starts_with("GET ")
+                    && first_line.contains("list-type=2")
+                {
+                    if first_line.contains("continuation-token=page2") {
+                        (
+                            "200 OK",
+                            "application/xml",
+                            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>orders/part_real.csv</Key><Size>18</Size></Contents></ListBucketResult>".to_string(),
+                        )
+                    } else {
+                        let mut xml = String::from("<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>page2</NextContinuationToken>");
+                        for i in 0..120 {
+                            xml.push_str(&format!(
+                                "<Contents><Key>orders/_rcdc_tmp_old/part_{:03}.csv</Key><Size>10</Size></Contents>",
+                                i
+                            ));
+                        }
+                        xml.push_str("</ListBucketResult>");
+                        ("200 OK", "application/xml", xml)
+                    }
+                } else if first_line.starts_with("GET ") && first_line.contains("orders/part_real.csv") {
+                    ("200 OK", "text/csv", "id,name\n1,alice\n".to_string())
+                } else if first_line.starts_with("PUT ") && is_copy {
+                    let att = copy_srv.fetch_add(1, Ordering::SeqCst);
+                    if att == 0 {
+                        ("500 Internal Server Error", "application/xml", "<Error><Code>InternalError</Code></Error>".to_string())
+                    } else {
+                        ("200 OK", "application/xml", "<CopyObjectResult><ETag>\"ok\"</ETag></CopyObjectResult>".to_string())
+                    }
+                } else if first_line.starts_with("PUT ") {
+                    ("200 OK", "text/plain", String::new())
+                } else if first_line.starts_with("DELETE ") {
+                    ("204 No Content", "text/plain", String::new())
+                } else {
+                    ("404 Not Found", "text/plain", String::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    content_type,
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("path_style".into(), serde_json::json!(true));
+        extra.insert("file_format".into(), serde_json::json!("csv"));
+        extra.insert("write_conflict_mode".into(), serde_json::json!("non_conflict"));
+        extra.insert("staging_commit".into(), serde_json::json!(true));
+        extra.insert("max_retries".into(), serde_json::json!(0));
+        let ds = DataSourceSpec {
+            id: 100,
+            name: "os_paginated".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            database: "bucket1".into(),
+            username: "ak".into(),
+            password: "sk".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let res = ResourceId::new("bucket1", "orders");
+
+        let schema = conn.introspect_schema(&res).await.unwrap();
+        assert_eq!(
+            schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["id", "name"],
+            "introspect_schema must paginate past >50 _rcdc_tmp_* markers"
+        );
+
+        let nc_err = conn.prepare_target(&res, false, None).await.unwrap_err();
+        assert!(
+            nc_err.to_string().contains("FATAL_POLICY_ERROR"),
+            "non_conflict must paginate past >100 _rcdc_tmp_* markers, got: {}",
+            nc_err
+        );
+
+        let events = vec![(
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int(1)],
+            },
+        )];
+        conn.write_batch(&res, &events, WriteMode::Append, None, false)
+            .await
+            .unwrap();
+        assert!(conn.finalize_target(&res, None).await.is_err());
+        conn.finalize_target(&res, None).await.unwrap();
+        assert_eq!(
+            copy_attempts.load(Ordering::SeqCst),
+            2,
+            "retrying finalize_target must re-attempt preserved staged_moves"
         );
     }
 }

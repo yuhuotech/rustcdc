@@ -29,8 +29,10 @@ use rustcdc_connector_api::{
 use rustcdc_connector_objectstore::formats::{
     compress_bytes, decompress_bounded, encode_delimited_with_options, encode_jsonl_with_encoding,
     encode_parquet_with_schema_and_compression, estimate_row_record_bytes,
+    introspect_parquet_schema, parse_delimited_headers_and_rows_with_options,
     parse_delimited_with_options, parse_delimiter_escapes, parse_jsonl_with_encoding,
-    parse_parquet, FileCompression, ObjectFileFormat, TextFormatOptions,
+    parse_parquet, truncate_delimited_head_sample_with_delim, FileCompression, ObjectFileFormat,
+    TextFormatOptions,
 };
 use rustcdc_protocol::{
     CellValue, DataSourceSpec, DmlOp, EffectiveAdvancedParams, EngineType, ResourceId, RowRecord,
@@ -39,7 +41,17 @@ use rustcdc_protocol::{
 use rustcdc_schema::{ColumnSchema, TableSchema};
 
 const MAX_TRAVERSE_DIRS: usize = 512;
+const INTROSPECT_SAMPLE_BYTES: usize = 64 * 1024;
 static FILE_PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_ascii_compatible_file_encoding(enc: &str) -> bool {
+    let lower = enc.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "utf-8" | "utf8" | "ascii" | "us-ascii" | "latin1" | "iso-8859-1"
+        )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileProtocol {
@@ -816,6 +828,45 @@ impl FileConnector {
             .with_context(|| format!("failed to read local file '{}'", path))
     }
 
+    async fn read_local_file_head_sample(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, bool)> {
+        use tokio::io::AsyncReadExt;
+
+        let p = Path::new(path);
+        let lmeta = tokio::fs::symlink_metadata(p)
+            .await
+            .with_context(|| format!("failed to stat local file '{}'", path))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 拒绝读取本地符号链接文件 '{}'",
+                path
+            ));
+        }
+        let safe_path = self.ensure_local_path_within_base(p).await?;
+        let meta = tokio::fs::metadata(&safe_path)
+            .await
+            .with_context(|| format!("failed to stat local file '{}'", path))?;
+        let total_len = meta.len() as usize;
+        let to_read = total_len.min(max_bytes);
+        let mut f = tokio::fs::File::open(&safe_path)
+            .await
+            .with_context(|| format!("failed to open local file '{}'", path))?;
+        let mut buf = vec![0u8; to_read];
+        let mut read_so_far = 0usize;
+        while read_so_far < to_read {
+            let n = f.read(&mut buf[read_so_far..]).await?;
+            if n == 0 {
+                break;
+            }
+            read_so_far += n;
+        }
+        buf.truncate(read_so_far);
+        Ok((buf, total_len > read_so_far))
+    }
+
     async fn read_raw_file(&self, path: &str) -> Result<Vec<u8>> {
         match self.protocol {
             FileProtocol::Local => self.read_raw_local_file(path).await,
@@ -936,6 +987,63 @@ fn infer_cell_sql_type(v: &CellValue) -> &'static str {
         CellValue::Array(_) => "array",
         _ => "string",
     }
+}
+
+/// Unidirectional type widening for schema inference across sampled rows (never narrows `string` -> `bigint`).
+fn widen_inferred_sql_type(existing: &str, next: &'static str) -> &'static str {
+    if existing == next {
+        return next;
+    }
+    match (existing, next) {
+        ("bigint", "double") | ("double", "bigint") => "double",
+        ("bigint", "decimal") | ("decimal", "bigint") => "decimal",
+        ("decimal", "double") | ("double", "decimal") => "double",
+        _ => "string",
+    }
+}
+
+fn infer_columns_from_rows_and_headers(
+    headers: Vec<String>,
+    rows: &[RowRecord],
+) -> Vec<ColumnSchema> {
+    let mut cols: Vec<ColumnSchema> = Vec::new();
+    let mut seen_non_null: Vec<bool> = Vec::new();
+    for h in headers {
+        let mut col = ColumnSchema::from_raw_type(h, "string");
+        col.nullable = true;
+        cols.push(col);
+        seen_non_null.push(false);
+    }
+    for r in rows.iter().take(100) {
+        for (c, v) in r.columns.iter().zip(r.values.iter()) {
+            let is_non_null = !v.is_null();
+            if let Some(pos) = cols.iter().position(|x| x.name == *c) {
+                if is_non_null {
+                    let next_ty = infer_cell_sql_type(v);
+                    if !seen_non_null[pos] {
+                        cols[pos].data_type = next_ty.to_string();
+                        cols[pos].raw_column_type = next_ty.to_string();
+                        seen_non_null[pos] = true;
+                    } else {
+                        let widened = widen_inferred_sql_type(&cols[pos].data_type, next_ty);
+                        cols[pos].data_type = widened.to_string();
+                        cols[pos].raw_column_type = widened.to_string();
+                    }
+                }
+            } else {
+                let dt = if is_non_null {
+                    infer_cell_sql_type(v)
+                } else {
+                    "string"
+                };
+                let mut col = ColumnSchema::from_raw_type(c, dt);
+                col.nullable = true;
+                cols.push(col);
+                seen_non_null.push(is_non_null);
+            }
+        }
+    }
+    cols
 }
 
 #[async_trait]
@@ -1059,25 +1167,125 @@ impl CatalogClient for FileConnector {
                 table_model: Some("FILE".to_string()),
             });
         };
-        let raw = self.read_raw_file(first).await?;
-        let rows = self.decode_file_bytes(first, raw)?;
-        let mut cols: Vec<ColumnSchema> = Vec::new();
-        for r in rows.iter().take(100) {
-            for (c, v) in r.columns.iter().zip(r.values.iter()) {
-                if let Some(ex) = cols.iter_mut().find(|x| x.name == *c) {
-                    if ex.data_type == "string" && !matches!(v, CellValue::Null | CellValue::String(_))
-                    {
-                        ex.data_type = infer_cell_sql_type(v).to_string();
-                        ex.raw_column_type = ex.data_type.clone();
-                    }
+        let first = first.clone();
+        let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), &first);
+        let is_compressed =
+            FileCompression::detect_from_key_and_magic(&first, &[]) != FileCompression::None;
+        let utf8_safe = is_ascii_compatible_file_encoding(&self.encoding);
+        let can_head_sample = self.protocol == FileProtocol::Local
+            && !is_compressed
+            && utf8_safe
+            && match fmt {
+                ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
+                    let default_delim = if fmt == ObjectFileFormat::Tsv { "\t" } else { "," };
+                    let opts = self.text_format_options(default_delim);
+                    opts.field_delimiter.len() == 1
+                        && (opts.line_delimiter == "\n" || opts.line_delimiter == "\r\n")
+                }
+                ObjectFileFormat::Jsonl => true,
+                ObjectFileFormat::Parquet => false,
+            };
+
+        let (raw, was_truncated) = if can_head_sample {
+            let (mut sample, truncated) = self
+                .read_local_file_head_sample(&first, INTROSPECT_SAMPLE_BYTES)
+                .await?;
+            if truncated {
+                if FileCompression::detect_from_key_and_magic(&first, &sample)
+                    != FileCompression::None
+                {
+                    (self.read_raw_file(&first).await?, false)
                 } else {
-                    let dt = infer_cell_sql_type(v);
-                    let mut col = ColumnSchema::from_raw_type(c, dt);
-                    col.nullable = true;
-                    cols.push(col);
+                    match fmt {
+                        ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
+                            let default_delim = if fmt == ObjectFileFormat::Tsv {
+                                "\t"
+                            } else {
+                                ","
+                            };
+                            let delim_byte = self
+                                .text_format_options(default_delim)
+                                .field_delimiter
+                                .as_bytes()[0];
+                            if let Some(cut) =
+                                truncate_delimited_head_sample_with_delim(&sample, delim_byte)
+                            {
+                                sample.truncate(cut);
+                                (sample, true)
+                            } else {
+                                (self.read_raw_file(&first).await?, false)
+                            }
+                        }
+                        _ => {
+                            if let Some(last_nl) = sample.iter().rposition(|&b| b == b'\n') {
+                                sample.truncate(last_nl + 1);
+                                (sample, true)
+                            } else {
+                                (self.read_raw_file(&first).await?, false)
+                            }
+                        }
+                    }
+                }
+            } else {
+                (sample, false)
+            }
+        } else {
+            (self.read_raw_file(&first).await?, false)
+        };
+
+        let max_uncompressed = self.max_object_bytes as u64;
+        let encoding = self.encoding.clone();
+        let csv_opts = self.text_format_options(",");
+        let tsv_opts = self.text_format_options("\t");
+        let file_for_decode = first.clone();
+
+        let decode_schema = move |bytes: Vec<u8>| -> Result<(Vec<ColumnSchema>, bool)> {
+            if bytes.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            match fmt {
+                ObjectFileFormat::Parquet => {
+                    let cols = introspect_parquet_schema(bytes)?;
+                    Ok((cols, true))
+                }
+                ObjectFileFormat::Csv => {
+                    let data = decompress_bounded(&file_for_decode, bytes, max_uncompressed)?;
+                    let (headers, rows) =
+                        parse_delimited_headers_and_rows_with_options(&data, &csv_opts)?;
+                    let has_rows = !rows.is_empty();
+                    Ok((infer_columns_from_rows_and_headers(headers, &rows), has_rows))
+                }
+                ObjectFileFormat::Tsv => {
+                    let data = decompress_bounded(&file_for_decode, bytes, max_uncompressed)?;
+                    let (headers, rows) =
+                        parse_delimited_headers_and_rows_with_options(&data, &tsv_opts)?;
+                    let has_rows = !rows.is_empty();
+                    Ok((infer_columns_from_rows_and_headers(headers, &rows), has_rows))
+                }
+                ObjectFileFormat::Jsonl => {
+                    let data = decompress_bounded(&file_for_decode, bytes, max_uncompressed)?;
+                    let rows = parse_jsonl_with_encoding(&data, &encoding)?;
+                    let has_rows = !rows.is_empty();
+                    Ok((infer_columns_from_rows_and_headers(Vec::new(), &rows), has_rows))
                 }
             }
+        };
+
+        let (mut cols, has_rows) = tokio::task::spawn_blocking({
+            let f = decode_schema.clone();
+            move || f(raw)
+        })
+        .await
+        .map_err(|e| anyhow!("file introspect worker panicked: {}", e))??;
+
+        if !has_rows && was_truncated {
+            let full_raw = self.read_raw_file(&first).await?;
+            let (full_cols, _) = tokio::task::spawn_blocking(move || decode_schema(full_raw))
+                .await
+                .map_err(|e| anyhow!("file introspect worker panicked: {}", e))??;
+            cols = full_cols;
         }
+
         Ok(TableSchema {
             database: resource.namespace.clone(),
             table: resource.name.clone(),
@@ -1376,36 +1584,96 @@ impl BatchSink for FileConnector {
             ));
         }
         let target_dir = self.resolve_target_path(resource)?;
-        let table_buf = {
+        let mut table_buf = {
             let mut guard = self.write_buf.lock().await;
             guard.tables.remove(&target_dir).unwrap_or_default()
         };
-        let mut renames = table_buf.staged_renames;
-        let mut stg_dirs = table_buf.staging_dirs;
         if !table_buf.rows.is_empty() {
-            let (_, staged) = self
+            match self
                 .flush_rows_part(
                     &target_dir,
                     &table_buf.rows,
                     table_buf.target_schema.as_ref(),
                 )
-                .await?;
-            if let Some((stg_dir, stg_path, final_path)) = staged {
-                renames.push((stg_path, final_path));
-                if !stg_dirs.contains(&stg_dir) {
-                    stg_dirs.push(stg_dir);
+                .await
+            {
+                Ok((_, staged)) => {
+                    table_buf.rows.clear();
+                    table_buf.approx_bytes = 0;
+                    if let Some((stg_dir, stg_path, final_path)) = staged {
+                        table_buf.staged_renames.push((stg_path, final_path));
+                        if !table_buf.staging_dirs.contains(&stg_dir) {
+                            table_buf.staging_dirs.push(stg_dir);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mut guard = self.write_buf.lock().await;
+                    let entry = guard.tables.entry(target_dir).or_default();
+                    let newer_rows = std::mem::take(&mut entry.rows);
+                    table_buf.rows.extend(newer_rows);
+                    table_buf.approx_bytes = table_buf
+                        .approx_bytes
+                        .saturating_add(entry.approx_bytes);
+                    table_buf.staged_renames.append(&mut entry.staged_renames);
+                    for d in entry.staging_dirs.drain(..) {
+                        if !table_buf.staging_dirs.contains(&d) {
+                            table_buf.staging_dirs.push(d);
+                        }
+                    }
+                    *entry = table_buf;
+                    return Err(e);
                 }
             }
         }
+        let renames = std::mem::take(&mut table_buf.staged_renames);
+        let stg_dirs = std::mem::take(&mut table_buf.staging_dirs);
         if renames.is_empty() && stg_dirs.is_empty() {
             return Ok(());
         }
+        let restore_remaining = |write_buf: &Arc<tokio::sync::Mutex<FileWriteBuffer>>,
+                                 target_dir: String,
+                                 remaining_renames: Vec<(String, String)>,
+                                 stg_dirs: Vec<String>,
+                                 target_schema: Option<TableSchema>| {
+            let wb = write_buf.clone();
+            async move {
+                let mut guard = wb.lock().await;
+                let entry = guard.tables.entry(target_dir).or_default();
+                let mut merged = remaining_renames;
+                merged.append(&mut entry.staged_renames);
+                entry.staged_renames = merged;
+                for d in stg_dirs {
+                    if !entry.staging_dirs.contains(&d) {
+                        entry.staging_dirs.push(d);
+                    }
+                }
+                if entry.target_schema.is_none() {
+                    entry.target_schema = target_schema;
+                }
+            }
+        };
         match self.protocol {
             FileProtocol::Local => {
-                for (src, dst) in renames {
-                    let safe_src = self.ensure_local_path_within_base(Path::new(&src)).await?;
-                    let safe_dst = self.ensure_local_path_within_base(Path::new(&dst)).await?;
-                    tokio::fs::rename(&safe_src, &safe_dst).await?;
+                for (idx, (src, dst)) in renames.iter().enumerate() {
+                    let step = async {
+                        let safe_src = self.ensure_local_path_within_base(Path::new(src)).await?;
+                        let safe_dst = self.ensure_local_path_within_base(Path::new(dst)).await?;
+                        tokio::fs::rename(&safe_src, &safe_dst).await?;
+                        Ok::<(), anyhow::Error>(())
+                    }
+                    .await;
+                    if let Err(e) = step {
+                        restore_remaining(
+                            &self.write_buf,
+                            target_dir,
+                            renames[idx..].to_vec(),
+                            stg_dirs,
+                            table_buf.target_schema,
+                        )
+                        .await;
+                        return Err(e);
+                    }
                 }
                 for dir in stg_dirs {
                     if let Ok(safe_dir) = self.ensure_local_path_within_base(Path::new(&dir)).await {
@@ -1414,34 +1682,82 @@ impl BatchSink for FileConnector {
                 }
             }
             FileProtocol::Ftp | FileProtocol::Ftps => {
-                let mut client = self.connect_ftp().await?;
-                let res = async {
-                    for (src, dst) in renames {
-                        client.rename(&src, &dst).await?;
+                let mut client = match self.connect_ftp().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        restore_remaining(
+                            &self.write_buf,
+                            target_dir,
+                            renames,
+                            stg_dirs,
+                            table_buf.target_schema,
+                        )
+                        .await;
+                        return Err(e);
                     }
-                    for dir in stg_dirs {
-                        let _ = client.remove_dir(&dir).await;
+                };
+                let mut failed_idx: Option<(usize, anyhow::Error)> = None;
+                for (idx, (src, dst)) in renames.iter().enumerate() {
+                    if let Err(e) = client.rename(src, dst).await {
+                        failed_idx = Some((idx, e));
+                        break;
                     }
-                    Ok::<(), anyhow::Error>(())
                 }
-                .await;
+                if let Some((idx, e)) = failed_idx {
+                    client.quit().await;
+                    restore_remaining(
+                        &self.write_buf,
+                        target_dir,
+                        renames[idx..].to_vec(),
+                        stg_dirs,
+                        table_buf.target_schema,
+                    )
+                    .await;
+                    return Err(e);
+                }
+                for dir in stg_dirs {
+                    let _ = client.remove_dir(&dir).await;
+                }
                 client.quit().await;
-                res?;
             }
             FileProtocol::Sftp => {
-                let client = self.connect_sftp().await?;
-                let res = async {
-                    for (src, dst) in renames {
-                        client.rename(&src, &dst).await?;
+                let client = match self.connect_sftp().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        restore_remaining(
+                            &self.write_buf,
+                            target_dir,
+                            renames,
+                            stg_dirs,
+                            table_buf.target_schema,
+                        )
+                        .await;
+                        return Err(e);
                     }
-                    for dir in stg_dirs {
-                        let _ = client.remove_dir(&dir).await;
+                };
+                let mut failed_idx: Option<(usize, anyhow::Error)> = None;
+                for (idx, (src, dst)) in renames.iter().enumerate() {
+                    if let Err(e) = client.rename(src, dst).await {
+                        failed_idx = Some((idx, e));
+                        break;
                     }
-                    Ok::<(), anyhow::Error>(())
                 }
-                .await;
+                if let Some((idx, e)) = failed_idx {
+                    client.close().await;
+                    restore_remaining(
+                        &self.write_buf,
+                        target_dir,
+                        renames[idx..].to_vec(),
+                        stg_dirs,
+                        table_buf.target_schema,
+                    )
+                    .await;
+                    return Err(e);
+                }
+                for dir in stg_dirs {
+                    let _ = client.remove_dir(&dir).await;
+                }
                 client.close().await;
-                res?;
             }
         }
         Ok(())
@@ -2321,5 +2637,120 @@ mod tests {
                 bad_dir
             );
         }
+    }
+
+    #[tokio::test]
+    async fn file_introspect_widening_zero_row_parquet_header_only_csv_and_retryable_finalize() {
+        let base = tempfile::tempdir().unwrap();
+        let make_conn = |fmt: &str| {
+            let mut extra = BTreeMap::new();
+            extra.insert("base_path".into(), serde_json::json!(base.path().to_str().unwrap()));
+            extra.insert("file_format".into(), serde_json::json!(fmt));
+            let ds = DataSourceSpec {
+                id: 95,
+                name: "local_introspect".into(),
+                engine_type: EngineType::File,
+                protocol: Some("local".into()),
+                host: "localhost".into(),
+                port: 0,
+                http_port: None,
+                database: String::new(),
+                username: String::new(),
+                password: String::new(),
+                verify_ssl: false,
+                extra_config: extra,
+            };
+            FileConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap()
+        };
+
+        // 1. Mixed JSONL types: never narrow string -> bigint; widen null -> bigint & bigint -> double
+        let jsonl_dir = base.path().join("mixed_jsonl");
+        std::fs::create_dir_all(&jsonl_dir).unwrap();
+        std::fs::write(
+            jsonl_dir.join("part0.jsonl"),
+            "{\"code\":\"ABC\",\"opt_id\":null,\"amt\":10}\n{\"code\":123,\"opt_id\":42,\"amt\":10.5}\n",
+        )
+        .unwrap();
+        let jsonl_schema = make_conn("jsonl")
+            .introspect_schema(&ResourceId::new("_default", "mixed_jsonl"))
+            .await
+            .unwrap();
+        assert_eq!(jsonl_schema.column("code").unwrap().data_type, "string");
+        assert_eq!(jsonl_schema.column("opt_id").unwrap().data_type, "bigint");
+        assert_eq!(jsonl_schema.column("amt").unwrap().data_type, "double");
+
+        // 2. Header-only (0-row) CSV preserves header columns
+        let csv_dir = base.path().join("header_only_csv");
+        std::fs::create_dir_all(&csv_dir).unwrap();
+        std::fs::write(csv_dir.join("empty.csv"), "id,name,created_at\n").unwrap();
+        let csv_schema = make_conn("csv")
+            .introspect_schema(&ResourceId::new("_default", "header_only_csv"))
+            .await
+            .unwrap();
+        assert_eq!(
+            csv_schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["id", "name", "created_at"]
+        );
+
+        // 3. 0-row Parquet preserves Parquet schema via introspect_parquet_schema
+        let pq_dir = base.path().join("empty_pq");
+        std::fs::create_dir_all(&pq_dir).unwrap();
+        let pq_target_schema = TableSchema {
+            database: "_default".into(),
+            table: "empty_pq".into(),
+            columns: vec![
+                ColumnSchema::from_raw_type("id", "bigint"),
+                ColumnSchema::from_raw_type("title", "varchar(64)"),
+            ],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let empty_pq_bytes = encode_parquet_with_schema_and_compression(
+            &[],
+            Some(&pq_target_schema),
+            FileCompression::None,
+        )
+        .unwrap();
+        std::fs::write(pq_dir.join("zero.parquet"), empty_pq_bytes).unwrap();
+        let pq_schema = make_conn("parquet")
+            .introspect_schema(&ResourceId::new("_default", "empty_pq"))
+            .await
+            .unwrap();
+        assert_eq!(
+            pq_schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["id", "title"]
+        );
+
+        // 4. finalize_target failure preserves staged_renames for retry
+        let conn = make_conn("csv");
+        let res = ResourceId::new("_default", "retry_out");
+        let events = vec![(
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int(7)],
+            },
+        )];
+        conn.write_batch(&res, &events, WriteMode::Append, None, false)
+            .await
+            .unwrap();
+        let final_path = {
+            let guard = conn.write_buf.lock().await;
+            let target_dir = conn.resolve_target_path(&res).unwrap();
+            guard.tables[&target_dir].staged_renames[0].1.clone()
+        };
+        // Block the final_path with a non-empty directory so rename fails on first attempt
+        std::fs::create_dir_all(Path::new(&final_path).join("blocker")).unwrap();
+        assert!(conn.finalize_target(&res, None).await.is_err());
+        // Remove blocker and retry finalize_target: must still rename the staged file!
+        std::fs::remove_dir_all(&final_path).unwrap();
+        conn.finalize_target(&res, None).await.unwrap();
+        assert!(
+            Path::new(&final_path).is_file(),
+            "retried finalize_target must commit preserved staged file at {}",
+            final_path
+        );
     }
 }

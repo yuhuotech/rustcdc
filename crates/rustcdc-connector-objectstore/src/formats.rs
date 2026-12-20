@@ -1051,7 +1051,7 @@ pub fn encode_parquet_with_schema_and_compression(
     target_schema: Option<&TableSchema>,
     compression: FileCompression,
 ) -> Result<Vec<u8>> {
-    if rows.is_empty() {
+    if rows.is_empty() && target_schema.is_none_or(|ts| ts.columns.is_empty()) {
         return Ok(Vec::new());
     }
     let mut col_names: Vec<String> = Vec::new();
@@ -1137,9 +1137,10 @@ pub fn encode_parquet_with_schema_and_compression(
 
     let mut out_buf = Vec::new();
     let mut writer = SerializedFileWriter::new(&mut out_buf, schema, props)?;
-    let mut rg = writer.next_row_group()?;
+    if !rows.is_empty() {
+        let mut rg = writer.next_row_group()?;
 
-    for (col_name, pt) in col_names.iter().zip(col_kinds.iter()) {
+        for (col_name, pt) in col_names.iter().zip(col_kinds.iter()) {
         let Some(mut col_writer) = rg.next_column()? else {
             break;
         };
@@ -1287,8 +1288,9 @@ pub fn encode_parquet_with_schema_and_compression(
             _ => {}
         }
         col_writer.close()?;
+        }
+        rg.close()?;
     }
-    rg.close()?;
     writer.close()?;
     Ok(out_buf)
 }
