@@ -839,9 +839,17 @@ async fn dispatch_notifications(
             if let Ok(items) = serde_json::from_str::<Vec<MetricThresholdItem>>(&metrics_raw) {
                 if !items.is_empty() {
                     let rule_allows_event = if !recovery_targets.is_empty() {
-                        recovery_targets.iter().any(|code| {
-                            items.iter().any(|i| i.code == *code && i.enabled)
-                        })
+                        let any_configured = recovery_targets
+                            .iter()
+                            .any(|code| items.iter().any(|i| i.code == *code));
+                        if any_configured {
+                            recovery_targets
+                                .iter()
+                                .any(|code| items.iter().any(|i| i.code == *code && i.enabled))
+                        } else {
+                            // Symmetric with firing path: metrics absent from metrics_config_json default to enabled.
+                            true
+                        }
                     } else if let Some(item) = items.iter().find(|i| i.code == event_type) {
                         item.enabled
                     } else {
@@ -1627,5 +1635,26 @@ mod tests {
             !biz_en,
             "project-level disabled metric must override global enabled rule"
         );
+
+        // 5. Recovery for metrics absent from default_realtime_thresholds (e.g. dirty_recovery)
+        // must remain allowed symmetrically with firing, while explicitly disabled targets stay suppressed.
+        let default_items = default_realtime_thresholds();
+        assert!(!default_items
+            .iter()
+            .any(|i| i.code == "dirty_threshold_exceeded"));
+        let dirty_targets = matching_rule_event_codes("dirty_recovery");
+        assert_eq!(dirty_targets, &["dirty_threshold_exceeded"]);
+        let any_dirty_cfg = dirty_targets
+            .iter()
+            .any(|code| default_items.iter().any(|i| i.code == *code));
+        assert!(!any_dirty_cfg);
+        // Explicitly disabling business_lag suppresses business_lag_recovery
+        let lag_targets = matching_rule_event_codes("business_lag_recovery");
+        assert!(lag_targets
+            .iter()
+            .any(|code| items.iter().any(|i| i.code == *code)));
+        assert!(!lag_targets
+            .iter()
+            .any(|code| items.iter().any(|i| i.code == *code && i.enabled)));
     }
 }

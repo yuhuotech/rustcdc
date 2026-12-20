@@ -480,7 +480,7 @@ pub async fn verify_agent_request(
         .to_string();
 
     let now_ts = Utc::now().timestamp();
-    if (now_ts - ts).abs() > DEFAULT_MAX_CLOCK_SKEW_SECS {
+    if now_ts.abs_diff(ts) > DEFAULT_MAX_CLOCK_SKEW_SECS as u64 {
         return Err(ApiError::unauthorized(
             "Agent request timestamp outside allowed clock skew window",
         ));
