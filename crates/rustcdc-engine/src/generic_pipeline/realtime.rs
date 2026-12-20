@@ -1,5 +1,79 @@
 use super::*;
 
+/// Cached per-table runtime metadata in the generic realtime pipeline.
+pub(super) type GenericTargetEntry = (
+    String,
+    ResourceId,
+    ResourceId,
+    TableSchema,
+    Option<RowFilterExpr>,
+    Vec<String>,
+    Vec<rustcdc_protocol::FieldMappingItem>,
+);
+
+/// Applies a successfully executed (or idempotently confirmed) online DDL to the in-memory
+/// `target_schemas` map and persisted `CheckpointState` table map so subsequent DML events on
+/// renamed/evolved tables resolve cleanly instead of failing with `FATAL_POLICY_ERROR`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_generic_ddl_to_caches(
+    target_schemas: &mut HashMap<String, GenericTargetEntry>,
+    cp: &mut CheckpointState,
+    old_lookup_key: &str,
+    old_cp_key: &str,
+    kind: &DdlEventKind,
+    new_source_table: Option<&(String, String)>,
+    new_tgt_res: &ResourceId,
+    fresh_tgt_schema: Option<TableSchema>,
+) {
+    match kind {
+        DdlEventKind::DropTable => {
+            target_schemas.remove(old_lookup_key);
+            cp.tables.remove(old_cp_key);
+        }
+        DdlEventKind::RenameTable => {
+            if let Some((new_sdb, new_stbl)) = new_source_table {
+                let new_lookup_key = generic_table_lookup_key(new_sdb, new_stbl);
+                let new_cp_key = CheckpointState::table_key(new_sdb, new_stbl);
+                if let Some(mut entry) = target_schemas.remove(old_lookup_key) {
+                    entry.0 = new_cp_key.clone();
+                    entry.1 = ResourceId::new(new_sdb, new_stbl);
+                    entry.2 = new_tgt_res.clone();
+                    if let Some(ts) = fresh_tgt_schema {
+                        entry.3 = ts;
+                    }
+                    target_schemas.insert(new_lookup_key, entry);
+                }
+                if let Some(mut tcp) = cp.tables.remove(old_cp_key) {
+                    tcp.source_db = new_sdb.clone();
+                    tcp.source_table = new_stbl.clone();
+                    tcp.target_db = new_tgt_res.namespace.clone();
+                    tcp.target_table = new_tgt_res.name.clone();
+                    cp.tables.insert(new_cp_key, tcp);
+                }
+            } else if let Some(entry) = target_schemas.get_mut(old_lookup_key) {
+                entry.2 = new_tgt_res.clone();
+                if let Some(ts) = fresh_tgt_schema {
+                    entry.3 = ts;
+                }
+            }
+        }
+        _ => {
+            if let Some(entry) = target_schemas.get_mut(old_lookup_key) {
+                entry.2 = new_tgt_res.clone();
+                if let Some(ts) = fresh_tgt_schema {
+                    if *kind == DdlEventKind::DropColumn && !entry.6.is_empty() {
+                        entry.6.retain(|m| {
+                            let tc = m.target_column.trim();
+                            tc.is_empty() || ts.column(tc).is_some()
+                        });
+                    }
+                    entry.3 = ts;
+                }
+            }
+        }
+    }
+}
+
 /// Generic Trait-based realtime streaming pipeline supporting any `StreamingSource`
 /// (Kafka/CKafka, Elasticsearch incremental, PostgreSQL, MongoDB Change Streams) into any `BatchSink`.
 #[allow(clippy::too_many_arguments)]
@@ -219,11 +293,13 @@ pub async fn run_generic_realtime_pipeline(
                 .iter()
                 .map(|r| normalize_generic_resource_key(source_ds, &r.namespace, &r.name))
                 .collect();
-            let same_pg_db = source_ds.engine_type != EngineType::Postgres
-                || source_ds
-                    .database
-                    .trim()
-                    .eq_ignore_ascii_case(target_ds.database.trim());
+            let same_pg_db = !matches!(
+                source_ds.engine_type,
+                EngineType::Postgres | EngineType::Kingbase
+            ) || source_ds
+                .database
+                .trim()
+                .eq_ignore_ascii_case(target_ds.database.trim());
             for res in &resources {
                 let (tdb, ttbl) =
                     rustcdc_schema::resolve_target_names(&res.namespace, &res.name, &config.target);
@@ -246,15 +322,6 @@ pub async fn run_generic_realtime_pipeline(
 
     // Prepare target resources and cache schemas + source identity + canonical cp key + table-level overrides
     // Keyed by normalized lowercase `generic_table_lookup_key` so casing mismatches never drop events (EXT-P0-1).
-    type GenericTargetEntry = (
-        String,
-        ResourceId,
-        ResourceId,
-        TableSchema,
-        Option<RowFilterExpr>,
-        Vec<String>,
-        Vec<rustcdc_protocol::FieldMappingItem>,
-    );
     let mut target_schemas: HashMap<String, GenericTargetEntry> = HashMap::new();
     for res in &resources {
         if let Some(fencing_msg) = fencing_abort_reason.lock().await.clone() {
@@ -1001,7 +1068,16 @@ pub async fn run_generic_realtime_pipeline(
                 }
             }
         }
-        if let Ok(batch_src) = src_factory.create_batch_source(source_ds, &adv_src) {
+        let batch_src = src_factory
+            .create_batch_source(&eff_source_ds, &adv_src)
+            .map_err(|e| {
+                anyhow!(
+                    "通用实时管道初始化全量快照 BatchSource 失败 ({:?}): {:#}",
+                    eff_source_ds.engine_type,
+                    e
+                )
+            })?;
+        {
             if let Some(api) = control_plane {
                 api.report_log_line(
                     task_id,
@@ -2142,7 +2218,7 @@ pub async fn run_generic_realtime_pipeline(
                                 })
                         })
                     };
-                    let Some((key, _cp_key, src_res, tgt_res, tgt_schema)) = ddl_entry else {
+                    let Some((key, cp_key_ddl, src_res, tgt_res, tgt_schema)) = ddl_entry else {
                         return Ok(());
                     };
 
@@ -2253,16 +2329,27 @@ pub async fn run_generic_realtime_pipeline(
                                         let new_tgt_res = rename_new_tgt_res
                                             .clone()
                                             .unwrap_or_else(|| tgt_res.clone());
-                                        if executed && op.kind != DdlEventKind::DropTable {
-                                            if let Ok(fresh_ts) =
-                                                tgt_catalog_m.introspect_schema(&new_tgt_res).await
-                                            {
-                                                let mut ts_guard = target_schemas_m.write().await;
-                                                if let Some(entry) = ts_guard.get_mut(&key) {
-                                                    entry.2 = new_tgt_res.clone();
-                                                    entry.3 = fresh_ts;
-                                                }
-                                            }
+                                        if executed {
+                                            let fresh_ts = if op.kind != DdlEventKind::DropTable {
+                                                tgt_catalog_m
+                                                    .introspect_schema(&new_tgt_res)
+                                                    .await
+                                                    .ok()
+                                            } else {
+                                                None
+                                            };
+                                            let mut ts_guard = target_schemas_m.write().await;
+                                            let mut cp_guard = cp_arc_m.lock().await;
+                                            apply_generic_ddl_to_caches(
+                                                &mut ts_guard,
+                                                &mut cp_guard,
+                                                &key,
+                                                &cp_key_ddl,
+                                                &op.kind,
+                                                op.new_source_table.as_ref(),
+                                                &new_tgt_res,
+                                                fresh_ts,
+                                            );
                                         }
                                         if let Some(ref api) = cp_m {
                                             let _ = api
@@ -2308,19 +2395,21 @@ pub async fn run_generic_realtime_pipeline(
                                                 tgt_res.name,
                                                 err_s
                                             );
-                                            if op.kind != DdlEventKind::DropTable {
-                                                if let Some(fresh_ts) = refreshed_ts {
-                                                    let new_tgt_res = rename_new_tgt_res
-                                                        .clone()
-                                                        .unwrap_or_else(|| tgt_res.clone());
-                                                    let mut ts_guard =
-                                                        target_schemas_m.write().await;
-                                                    if let Some(entry) = ts_guard.get_mut(&key) {
-                                                        entry.2 = new_tgt_res;
-                                                        entry.3 = fresh_ts;
-                                                    }
-                                                }
-                                            }
+                                            let new_tgt_res = rename_new_tgt_res
+                                                .clone()
+                                                .unwrap_or_else(|| tgt_res.clone());
+                                            let mut ts_guard = target_schemas_m.write().await;
+                                            let mut cp_guard = cp_arc_m.lock().await;
+                                            apply_generic_ddl_to_caches(
+                                                &mut ts_guard,
+                                                &mut cp_guard,
+                                                &key,
+                                                &cp_key_ddl,
+                                                &op.kind,
+                                                op.new_source_table.as_ref(),
+                                                &new_tgt_res,
+                                                refreshed_ts,
+                                            );
                                             if let Some(ref api) = cp_m {
                                                 let _ = api
                                                     .report_ddl_audit(&DdlAuditReport {

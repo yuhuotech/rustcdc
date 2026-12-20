@@ -734,9 +734,10 @@ impl ControlPlaneClient {
             return Ok(());
         }
         // Only allowlisted active status reports renew the server-side task lease (CORE-P0-08).
+        // Must stay aligned with server-side `agent_report_status` which renews leases for `starting`.
         let is_active = matches!(
             report.status.as_str(),
-            "running" | "running_snapshot" | "running_incremental"
+            "starting" | "running" | "running_snapshot" | "running_incremental"
         );
         // Delta table_statuses optimization: for large multi-table tasks (>10 tables), send only
         // changed tables on active periodic ticks and perform a full reconciliation every 60s
@@ -1382,6 +1383,56 @@ mod tests {
         assert_eq!(
             unique_seen, 5010,
             "all 5010 tables must be reported without starving tail tables"
+        );
+    }
+
+    #[tokio::test]
+    async fn starting_status_report_renews_local_lease() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = ControlPlaneClient::new(format!("http://{}", addr), "k".into(), "s".into())
+            .unwrap();
+        // Simulate time elapsed since creation (> lease_ttl) so only an active status renewal keeps lease valid
+        client
+            .last_ok_mono_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+        let rep = TaskStatusReport {
+            task_id: 21,
+            run_id: 21,
+            fencing_token: 1,
+            worker_pid: None,
+            status: "starting".into(),
+            rows_read: 0,
+            rows_written: 0,
+            bytes_written: 0,
+            dirty_rows: 0,
+            business_lag_ms: 0,
+            transport_lag_ms: 0,
+            backpressure_pct: 0.0,
+            rss_mb: 0.0,
+            error_summary: None,
+            table_statuses: vec![],
+            telemetry: None,
+        };
+        client.report_status(&rep).await.unwrap();
+        server.await.unwrap();
+        assert!(
+            client
+                .last_ok_mono_ms
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0,
+            "HTTP 200 for status='starting' must renew local lease timestamp"
         );
     }
 }

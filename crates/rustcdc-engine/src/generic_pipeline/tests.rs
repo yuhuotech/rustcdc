@@ -450,3 +450,85 @@ fn atomic_swap_staging_pre_sql_skips_truncate_and_expands_other_stmts_to_staging
         res
     );
 }
+
+#[test]
+fn generic_ddl_cache_update_migrates_rename_table_and_removes_drop_table() {
+    use rustcdc_schema::{ColumnSchema, DdlEventKind, TableSchema};
+    use std::collections::HashMap;
+
+    let mut target_schemas: HashMap<String, crate::generic_pipeline::realtime::GenericTargetEntry> =
+        HashMap::new();
+    let old_lookup = generic_table_lookup_key("public", "t1");
+    let old_cp_key = CheckpointState::table_key("public", "t1");
+    let old_schema = TableSchema {
+        database: "ods".into(),
+        table: "t1".into(),
+        columns: vec![ColumnSchema::from_raw_type("id", "bigint")],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    target_schemas.insert(
+        old_lookup.clone(),
+        (
+            old_cp_key.clone(),
+            rustcdc_protocol::ResourceId::new("public", "t1"),
+            rustcdc_protocol::ResourceId::new("ods", "t1"),
+            old_schema.clone(),
+            None,
+            vec![],
+            vec![],
+        ),
+    );
+    let mut cp = CheckpointState::new(1, 1);
+    cp.tables.insert(
+        old_cp_key.clone(),
+        TableCheckpointState {
+            source_db: "public".into(),
+            source_table: "t1".into(),
+            target_db: "ods".into(),
+            target_table: "t1".into(),
+            stage: TableStage::Streaming,
+            ..Default::default()
+        },
+    );
+
+    // 1. RENAME TABLE public.t1 -> public.t2 must migrate both target_schemas and cp.tables keys
+    let new_tgt_res = rustcdc_protocol::ResourceId::new("ods", "t2");
+    let mut new_schema = old_schema.clone();
+    new_schema.table = "t2".into();
+    crate::generic_pipeline::realtime::apply_generic_ddl_to_caches(
+        &mut target_schemas,
+        &mut cp,
+        &old_lookup,
+        &old_cp_key,
+        &DdlEventKind::RenameTable,
+        Some(&("public".to_string(), "t2".to_string())),
+        &new_tgt_res,
+        Some(new_schema),
+    );
+    let new_lookup = generic_table_lookup_key("public", "t2");
+    let new_cp_key = CheckpointState::table_key("public", "t2");
+    assert!(!target_schemas.contains_key(&old_lookup));
+    assert!(target_schemas.contains_key(&new_lookup));
+    assert_eq!(target_schemas[&new_lookup].1.name, "t2");
+    assert_eq!(target_schemas[&new_lookup].2.name, "t2");
+    assert!(!cp.tables.contains_key(&old_cp_key));
+    assert_eq!(cp.tables[&new_cp_key].source_table, "t2");
+    assert_eq!(cp.tables[&new_cp_key].target_table, "t2");
+
+    // 2. DROP TABLE public.t2 removes entries from both caches
+    crate::generic_pipeline::realtime::apply_generic_ddl_to_caches(
+        &mut target_schemas,
+        &mut cp,
+        &new_lookup,
+        &new_cp_key,
+        &DdlEventKind::DropTable,
+        None,
+        &new_tgt_res,
+        None,
+    );
+    assert!(!target_schemas.contains_key(&new_lookup));
+    assert!(!cp.tables.contains_key(&new_cp_key));
+}
