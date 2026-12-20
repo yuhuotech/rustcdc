@@ -315,7 +315,7 @@ impl JsonPath {
                 let effective = match &node {
                     JsonValue::String(s) => match try_parse_embedded_json(s) {
                         Some(parsed) => parsed,
-                        None => continue,
+                        None => node,
                     },
                     _ => node,
                 };
@@ -372,7 +372,14 @@ impl JsonPath {
 
         let mut records = Vec::new();
         for node in nodes {
-            match node {
+            let effective = match node {
+                JsonValue::String(s) => match try_parse_embedded_json(&s) {
+                    Some(parsed) => parsed,
+                    None => JsonValue::String(s),
+                },
+                other => other,
+            };
+            match effective {
                 JsonValue::Null => continue,
                 JsonValue::Object(_) => {
                     if records.len() >= cap {
@@ -382,19 +389,26 @@ impl JsonPath {
                             cap
                         ));
                     }
-                    records.push(node);
+                    records.push(effective);
                 }
                 JsonValue::Array(arr) => {
                     for (idx, item) in arr.into_iter().enumerate() {
-                        if item.is_null() {
+                        let eff_item = match item {
+                            JsonValue::String(s) => match try_parse_embedded_json(&s) {
+                                Some(parsed) => parsed,
+                                None => JsonValue::String(s),
+                            },
+                            other => other,
+                        };
+                        if eff_item.is_null() {
                             continue;
                         }
-                        if !item.is_object() {
+                        if !eff_item.is_object() {
                             return Err(anyhow!(
                                 "records_path '{}' 展开结果第 {} 项不是 JSON 对象 (实际类型: {})",
                                 self.raw,
                                 idx,
-                                json_type_name(&item)
+                                json_type_name(&eff_item)
                             ));
                         }
                         if records.len() >= cap {
@@ -404,7 +418,7 @@ impl JsonPath {
                                 cap
                             ));
                         }
-                        records.push(item);
+                        records.push(eff_item);
                     }
                 }
                 other => {
@@ -769,5 +783,26 @@ mod tests {
             .extract_records(&json!({"data": [{"a":1},{"a":2},{"a":3}]}), 2)
             .unwrap_err();
         assert!(err.to_string().contains("FATAL_POLICY_ERROR"));
+
+        // 6. Non-JSON string under wildcard MUST fail fast (not silently return empty),
+        //    while embedded JSON string at leaf unwraps identically for $.data and $.data[*]
+        assert!(
+            JsonPath::parse("$.data[*]")
+                .unwrap()
+                .extract_records(&json!({"data": "not_json"}), 100)
+                .is_err(),
+            "wildcard over plain non-JSON string must return Err"
+        );
+        let embedded = json!({"data": "[{\"id\":1},{\"id\":2}]"});
+        let r_leaf = JsonPath::parse("$.data")
+            .unwrap()
+            .extract_records(&embedded, 100)
+            .unwrap();
+        let r_wild = JsonPath::parse("$.data[*]")
+            .unwrap()
+            .extract_records(&embedded, 100)
+            .unwrap();
+        assert_eq!(r_leaf.len(), 2);
+        assert_eq!(r_leaf, r_wild);
     }
 }

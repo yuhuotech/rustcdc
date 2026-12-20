@@ -1007,6 +1007,58 @@ fn kafka_task_level_override_arbitrary_json_records_op_event_time_and_fail_fast(
         .expect("wildcard op_path must fail");
     assert!(e3.to_string().contains("FATAL_POLICY_ERROR"));
 
+    // 7. Bool(false) delete marker, us/ns/float-string timestamps, and Canal null tombstone
+    let bool_adv = EffectiveAdvancedParams {
+        kafka_op_path: Some("$.active".into()),
+        kafka_delete_values: Some(vec!["false".into()]),
+        kafka_event_time_path: Some("$.ts".into()),
+        ..Default::default()
+    };
+    let bool_cfg = KafkaDecodeConfig::from_sources(&make_ds(BTreeMap::new()), &bool_adv).unwrap();
+
+    let ev_false = decode_kafka_message_with_config(
+        &bool_cfg,
+        "_default",
+        "t",
+        br#"{"id":1,"active":false,"ts":1700000000123456}"#,
+        0,
+    )
+    .unwrap();
+    assert_eq!(ev_false.len(), 1);
+    assert_eq!(ev_false[0].op, DmlOp::Delete);
+    assert_eq!(ev_false[0].event_ts_ms, 1_700_000_000_123);
+
+    let ev_ns = decode_kafka_message_with_config(
+        &bool_cfg,
+        "_default",
+        "t",
+        br#"{"id":2,"active":true,"ts":1700000000123456789}"#,
+        0,
+    )
+    .unwrap();
+    assert_eq!(ev_ns[0].op, DmlOp::Insert);
+    assert_eq!(ev_ns[0].event_ts_ms, 1_700_000_000_123);
+
+    let ev_fstr = decode_kafka_message_with_config(
+        &bool_cfg,
+        "_default",
+        "t",
+        br#"{"id":3,"active":true,"ts":"1700000000.456"}"#,
+        0,
+    )
+    .unwrap();
+    assert_eq!(ev_fstr[0].event_ts_ms, 1_700_000_000_456);
+
+    let canal_null = decode_kafka_message_with_config(
+        &KafkaDecodeConfig::with_format(crate::codec::KafkaMessageFormat::Canal),
+        "_default",
+        "t",
+        b"null",
+        0,
+    )
+    .unwrap();
+    assert!(canal_null.is_empty(), "Canal null tombstone must be skipped cleanly");
+
     let bad_et = EffectiveAdvancedParams {
         kafka_event_time_path: Some("$.events[*].ts".into()),
         ..Default::default()

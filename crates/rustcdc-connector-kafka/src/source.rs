@@ -290,6 +290,11 @@ impl BatchSource for KafkaConnector {
                         )
                     })?;
                     for ev in evs {
+                        if ev.op == rustcdc_protocol::DmlOp::Delete {
+                            // Offline BatchSource emits untagged RowRecords; skip CDC delete tombstones
+                            // so deleted records are never inserted as live rows.
+                            continue;
+                        }
                         let row = if columns.is_empty() {
                             ev.row
                         } else {

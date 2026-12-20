@@ -199,25 +199,47 @@ fn json_obj_to_row(obj: &Map<String, JsonValue>) -> RowRecord {
     RowRecord { columns, values }
 }
 
+fn normalize_epoch_i64_to_ms(i: i64) -> Option<i64> {
+    if i >= 100_000_000_000_000_000 {
+        // Nanoseconds -> milliseconds
+        Some(i / 1_000_000)
+    } else if i >= 100_000_000_000_000 {
+        // Microseconds -> milliseconds
+        Some(i / 1_000)
+    } else if i >= 100_000_000_000 {
+        // Milliseconds
+        Some(i)
+    } else if i >= 1_000_000_000 {
+        // Seconds -> milliseconds
+        Some(i.saturating_mul(1000))
+    } else {
+        None
+    }
+}
+
+fn normalize_epoch_f64_to_ms(f: f64) -> Option<i64> {
+    if !f.is_finite() || f < 1_000_000_000.0 {
+        return None;
+    }
+    if f >= 1e17 {
+        Some((f / 1_000_000.0).round() as i64)
+    } else if f >= 1e14 {
+        Some((f / 1_000.0).round() as i64)
+    } else if f >= 1e11 {
+        Some(f.round() as i64)
+    } else {
+        Some((f * 1000.0).round() as i64)
+    }
+}
+
 fn parse_json_timestamp_ms(val: &JsonValue) -> Option<i64> {
     match val {
         JsonValue::Number(n) => {
             if let Some(i) = n.as_i64() {
-                if i >= 100_000_000_000 {
-                    return Some(i);
-                }
-                if (1_000_000_000..100_000_000_000).contains(&i) {
-                    return Some(i.saturating_mul(1000));
-                }
-                return None;
+                return normalize_epoch_i64_to_ms(i);
             }
             if let Some(f) = n.as_f64() {
-                if f.is_finite() && f >= 1_000_000_000.0 {
-                    if f >= 100_000_000_000.0 {
-                        return Some(f.round() as i64);
-                    }
-                    return Some((f * 1000.0).round() as i64);
-                }
+                return normalize_epoch_f64_to_ms(f);
             }
             None
         }
@@ -227,11 +249,13 @@ fn parse_json_timestamp_ms(val: &JsonValue) -> Option<i64> {
                 return None;
             }
             if let Ok(i) = trimmed.parse::<i64>() {
-                if i >= 100_000_000_000 {
-                    return Some(i);
+                if let Some(ms) = normalize_epoch_i64_to_ms(i) {
+                    return Some(ms);
                 }
-                if (1_000_000_000..100_000_000_000).contains(&i) {
-                    return Some(i.saturating_mul(1000));
+            }
+            if let Ok(f) = trimmed.parse::<f64>() {
+                if let Some(ms) = normalize_epoch_f64_to_ms(f) {
+                    return Some(ms);
                 }
             }
             if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
@@ -267,8 +291,9 @@ fn resolve_json_record_op(
             .extract_from_json(record_val)
             .or_else(|| op_path.extract_from_json(envelope_val));
         let op = match extracted {
-            Some(JsonValue::Bool(true)) => {
-                if cfg.delete_values.iter().any(|v| v == "true") {
+            Some(JsonValue::Bool(b)) => {
+                let norm = if b { "true" } else { "false" };
+                if cfg.delete_values.iter().any(|v| v == norm) {
                     DmlOp::Delete
                 } else {
                     DmlOp::Insert
@@ -450,6 +475,10 @@ pub fn decode_kafka_message_with_config(
             }])
         }
         KafkaMessageFormat::Canal => {
+            if parsed.is_null() {
+                // Skip JSON null tombstones cleanly (e.g. compacted Kafka topics)
+                return Ok(Vec::new());
+            }
             if parsed.get("isDdl").and_then(|v| v.as_bool()).unwrap_or(false) {
                 return Ok(Vec::new());
             }
