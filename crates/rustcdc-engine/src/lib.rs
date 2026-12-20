@@ -15,5 +15,6 @@ pub use offline::*;
 pub use realtime::*;
 pub use reconcile::*;
 pub use registry::*;
+pub use rustcdc_schema;
 pub use telemetry::*;
 pub use transform::*;

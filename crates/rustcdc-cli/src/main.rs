@@ -5,7 +5,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use rustcdc_agent::{manager, resolve_runtime_worker_threads, worker};
 use rustcdc_engine::ControlPlaneClient;
 use rustcdc_protocol::NodeMaintenanceRequest;
@@ -32,6 +32,26 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum MaintenanceAction {
+    EnterRestart,
+    ExitRestart,
+    Drain,
+    Resume,
+}
+
+impl MaintenanceAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::EnterRestart => "enter_restart",
+            Self::ExitRestart => "exit_restart",
+            Self::Drain => "drain",
+            Self::Resume => "resume",
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Start the RustCDC server (auto-enters visual setup wizard on first launch when unconfigured).
@@ -54,8 +74,15 @@ enum Commands {
         #[arg(long, env = "RUSTCDC_WAL_DIR")]
         wal_dir: Option<PathBuf>,
         /// Also start an embedded local agent daemon for single-binary All-in-One mode.
-        #[arg(long, env = "RUSTCDC_EMBEDDED_AGENT", default_value_t = false)]
-        embedded_agent: bool,
+        /// Explicitly pass `--embedded-agent=false` or `RUSTCDC_EMBEDDED_AGENT=false` to override
+        /// `embedded_agent = true` in a persisted config file.
+        #[arg(
+            long,
+            env = "RUSTCDC_EMBEDDED_AGENT",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        embedded_agent: Option<bool>,
         #[arg(long, env = "RUSTCDC_ADMIN_USER")]
         admin_user: Option<String>,
         #[arg(long, env = "RUSTCDC_ADMIN_PASS")]
@@ -124,8 +151,8 @@ enum Commands {
         node_key: String,
         #[arg(long, env = "RUSTCDC_NODE_SECRET")]
         node_secret: String,
-        #[arg(long)]
-        action: String,
+        #[arg(long, value_enum)]
+        action: MaintenanceAction,
         #[arg(long, default_value_t = 180)]
         ttl_secs: u64,
         #[arg(long)]
@@ -223,8 +250,9 @@ fn main() -> Result<()> {
                         bootstrap_admin_pass: admin_pass,
                         metrics_token,
                     };
-                    let state = init_app_state_with_meta(&cfg, None, embedded_agent).await?;
-                    if embedded_agent {
+                    let effective_embedded = embedded_agent.unwrap_or(false);
+                    let state = init_app_state_with_meta(&cfg, None, effective_embedded).await?;
+                    if effective_embedded {
                         let handle = spawn_embedded_agent(
                             state.clone(),
                             listen.clone(),
@@ -255,7 +283,7 @@ fn main() -> Result<()> {
                         admin_user,
                         admin_pass,
                         metrics_token,
-                    );
+                    )?;
                     let resolved_public_url = cfg.public_api_url.clone();
                     let state =
                         init_app_state_with_meta(&cfg, Some(config), effective_embedded).await?;
@@ -319,7 +347,7 @@ fn main() -> Result<()> {
                         config_path: config,
                         default_public_url: default_public,
                         default_wal_dir: default_wal,
-                        default_embedded_agent: true,
+                        default_embedded_agent: embedded_agent.unwrap_or(true),
                     },
                     shutdown_rx,
                     Some(on_installed),
@@ -353,12 +381,7 @@ fn main() -> Result<()> {
                 dry_run,
             } => {
                 let (db_url, persisted_to_update) = resolve_rotate_target(&config, db)?;
-                if persisted_to_update.is_some() && new_key.trim().len() < 16 {
-                    anyhow::bail!(
-                        "new_key 长度不足 16 字符，持久化配置 {} 拒绝保存弱主密钥",
-                        config.display()
-                    );
-                }
+                validate_master_key_strength(&new_key, "new_key")?;
                 let meta = rustcdc_server::db::MetaDb::connect(&db_url).await?;
                 meta.run_migrations().await?;
                 let report = rustcdc_server::crypto::rotate_master_key_in_db(
@@ -380,12 +403,13 @@ fn main() -> Result<()> {
                     }
                 }
                 println!(
-                    "OK: master key rotation {} (data_sources={}, agent_nodes={}, alert_channels={}, sso_providers={})",
+                    "OK: master key rotation {} (data_sources={}, agent_nodes={}, alert_channels={}, sso_providers={}, migration_profiles={})",
                     if dry_run { "dry-run passed" } else { "completed" },
                     report.data_sources_rotated,
                     report.agent_nodes_rotated,
                     report.alert_channels_rotated,
-                    report.sso_providers_rotated
+                    report.sso_providers_rotated,
+                    report.migration_profiles_rotated
                 );
                 Ok(0)
             }
@@ -438,9 +462,10 @@ fn main() -> Result<()> {
                 rolling_lock,
             } => {
                 let api = ControlPlaneClient::new(api_url, node_key, node_secret)?;
+                let action_str = action.as_str();
                 let resp = api
                     .set_maintenance(&NodeMaintenanceRequest {
-                        action: action.clone(),
+                        action: action_str.to_string(),
                         ttl_secs: Some(ttl_secs),
                         reason,
                         respect_rolling_lock: rolling_lock,
@@ -448,7 +473,7 @@ fn main() -> Result<()> {
                     .await?;
                 println!(
                     "OK: maintenance action={} status={} maintenance_until={} active_workers={}",
-                    action,
+                    action_str,
                     resp.status,
                     resp.maintenance_until.as_deref().unwrap_or("-"),
                     resp.active_workers.unwrap_or(0)
@@ -483,11 +508,23 @@ fn env_flag_enabled(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn validate_master_key_strength(key: &str, label: &str) -> Result<()> {
+    if key.trim().len() < 16 {
+        anyhow::bail!(
+            "{} 长度不足 16 字符（当前 {} 字符），拒绝使用弱主密钥",
+            label,
+            key.trim().len()
+        );
+    }
+    Ok(())
+}
+
 fn resolve_explicit_db_master_key(
     master_key: Option<String>,
     allow_dev_key: bool,
 ) -> Result<String> {
     if let Some(key) = non_empty(master_key) {
+        validate_master_key_strength(&key, "--master-key / RUSTCDC_MASTER_KEY")?;
         return Ok(key);
     }
     if allow_dev_key {
@@ -512,15 +549,20 @@ fn build_server_config_from_persisted(
     master_key: Option<String>,
     public_url: Option<String>,
     wal_dir: Option<PathBuf>,
-    embedded_agent: bool,
+    embedded_agent: Option<bool>,
     admin_user: Option<String>,
     admin_pass: Option<String>,
     metrics_token: Option<String>,
-) -> (ServerConfig, PathBuf, bool) {
+) -> Result<(ServerConfig, PathBuf, bool)> {
     let resolved_public_url = non_empty(public_url).unwrap_or(saved.public_url);
     let resolved_wal = wal_dir.unwrap_or_else(|| PathBuf::from(saved.wal_dir));
-    let resolved_key = non_empty(master_key).unwrap_or(saved.master_key);
-    let effective_embedded = embedded_agent || saved.embedded_agent;
+    let resolved_key = if let Some(explicit_key) = non_empty(master_key) {
+        validate_master_key_strength(&explicit_key, "--master-key / RUSTCDC_MASTER_KEY")?;
+        explicit_key
+    } else {
+        saved.master_key
+    };
+    let effective_embedded = embedded_agent.unwrap_or(saved.embedded_agent);
     let effective_metrics_token = non_empty(metrics_token).or(saved.metrics_token);
     let cfg = ServerConfig {
         listen_addr: listen.to_string(),
@@ -532,7 +574,7 @@ fn build_server_config_from_persisted(
         bootstrap_admin_pass: non_empty(admin_pass),
         metrics_token: effective_metrics_token,
     };
-    (cfg, resolved_wal, effective_embedded)
+    Ok((cfg, resolved_wal, effective_embedded))
 }
 
 fn resolve_rotate_target(
@@ -620,6 +662,8 @@ fn validate_task_json(raw: &str) -> Result<Vec<String>> {
         {
             anyhow::bail!("规则冲突: Doris 2PC (exactly_once) 与 group_commit 不可同时启用");
         }
+        rustcdc_engine::rustcdc_schema::CompiledScopeMatcher::try_from_config(&parsed.source)
+            .map_err(|e| anyhow::anyhow!("源表范围规则 (database_rules) 无效: {}", e))?;
         for ov in &parsed.target.table_overrides {
             if let Some(ref wf) = ov.where_filter {
                 if !wf.trim().is_empty() {
@@ -631,6 +675,51 @@ fn validate_task_json(raw: &str) -> Result<Vec<String>> {
                             e
                         )
                     })?;
+                }
+            }
+            for (col, raw_ty) in &ov.column_type_overrides {
+                rustcdc_engine::rustcdc_schema::validate_sql_type_override(raw_ty).map_err(
+                    |e| {
+                        anyhow::anyhow!(
+                            "表 {}.{} 列 '{}' 的 column_type_overrides 非法: {}",
+                            ov.source_db,
+                            ov.source_table,
+                            col,
+                            e
+                        )
+                    },
+                )?;
+            }
+            for fm in &ov.field_mappings {
+                if let Some(ref tt) = fm.target_type {
+                    if !tt.trim().is_empty() {
+                        rustcdc_engine::rustcdc_schema::validate_sql_type_override(tt).map_err(
+                            |e| {
+                                anyhow::anyhow!(
+                                    "表 {}.{} 字段 '{}' 的 target_type 非法: {}",
+                                    ov.source_db,
+                                    ov.source_table,
+                                    fm.target_column,
+                                    e
+                                )
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+        for fm in &parsed.target.field_mappings {
+            if let Some(ref tt) = fm.target_type {
+                if !tt.trim().is_empty() {
+                    rustcdc_engine::rustcdc_schema::validate_sql_type_override(tt).map_err(
+                        |e| {
+                            anyhow::anyhow!(
+                                "字段 '{}' 的 target_type 非法: {}",
+                                fm.target_column,
+                                e
+                            )
+                        },
+                    )?;
                 }
             }
         }
@@ -645,6 +734,21 @@ fn validate_task_json(raw: &str) -> Result<Vec<String>> {
     } else {
         let parsed: rustcdc_protocol::OfflineTaskConfig = serde_json::from_value(cfg.clone())
             .map_err(|e| anyhow::anyhow!("离线任务配置 Schema 校验失败: {}", e))?;
+        for fm in &parsed.field_mappings {
+            if let Some(ref tt) = fm.target_type {
+                if !tt.trim().is_empty() {
+                    rustcdc_engine::rustcdc_schema::validate_sql_type_override(tt).map_err(
+                        |e| {
+                            anyhow::anyhow!(
+                                "字段 '{}' 的 target_type 非法: {}",
+                                fm.target_column,
+                                e
+                            )
+                        },
+                    )?;
+                }
+            }
+        }
         checks.push(format!(
             "offline schema ok ({}.{} -> {}.{})",
             parsed.source.database,
@@ -846,11 +950,12 @@ mod cli_tests {
             Some("   ".into()),
             Some("".into()),
             None,
-            false,
+            None,
             Some("".into()),
             Some("  ".into()),
             Some("".into()),
-        );
+        )
+        .unwrap();
         assert_eq!(cfg.master_key, saved.master_key);
         assert_eq!(cfg.public_api_url, saved.public_url);
         assert_eq!(cfg.metrics_token, saved.metrics_token);
@@ -858,6 +963,21 @@ mod cli_tests {
         assert!(emb);
         assert!(cfg.bootstrap_admin_user.is_none());
         assert!(cfg.bootstrap_admin_pass.is_none());
+
+        // Explicit embedded_agent=Some(false) MUST override persisted embedded_agent=true
+        let (_, _, emb_disabled) = build_server_config_from_persisted(
+            "0.0.0.0:9090",
+            saved.clone(),
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!emb_disabled);
 
         // --db mode without --master-key MUST fail fast unless dev override is explicitly set
         assert!(resolve_explicit_db_master_key(None, false).is_err());
@@ -1102,5 +1222,82 @@ mod cli_tests {
 
         // Verify docker-compose.yml passes RUSTCDC_DATABASE_URL without being shadowed by CMD
         assert!(compose.contains("RUSTCDC_DATABASE_URL:"));
+    }
+
+    #[test]
+    fn cli_hardening_master_key_min_len_embedded_override_validate_and_maintenance_enum() {
+        // 1. Weak (< 16 chars) master key in --db mode MUST fail fast
+        assert!(
+            resolve_explicit_db_master_key(Some("too-short-123".into()), false).is_err(),
+            "--db mode must reject master keys shorter than 16 chars"
+        );
+
+        // 2. validate_task_json must reject unsafe column_type_overrides and invalid database_rules regex
+        let bad_type_ov = serde_json::json!({
+            "sync_mode": "realtime",
+            "config": {
+                "task_type": "whole_db",
+                "source": { "engine_type": "mysql", "data_source_id": 1 },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": 2,
+                    "table_overrides": [{
+                        "source_db": "app",
+                        "source_table": "orders",
+                        "column_type_overrides": { "id": "BIGINT; DROP TABLE users" }
+                    }]
+                }
+            }
+        });
+        assert!(
+            validate_task_json(&bad_type_ov.to_string()).is_err(),
+            "validate_task_json must reject unsafe column_type_overrides"
+        );
+
+        let bad_regex = serde_json::json!({
+            "sync_mode": "realtime",
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": 1,
+                    "scope_mode": "selected_databases",
+                    "database_rules": [{ "database": "app", "table_regex": "[unclosed" }]
+                },
+                "target": { "engine_type": "doris", "data_source_id": 2 }
+            }
+        });
+        assert!(
+            validate_task_json(&bad_regex.to_string()).is_err(),
+            "validate_task_json must reject invalid database_rules regex"
+        );
+
+        // 3. Maintenance --action must reject unsupported actions at parse time
+        let bad_maint = Cli::try_parse_from([
+            "rustcdc",
+            "maintenance",
+            "--api-url",
+            "http://127.0.0.1:6081",
+            "--node-key",
+            "nk",
+            "--node-secret",
+            "ns",
+            "--action",
+            "start",
+        ]);
+        assert!(
+            bad_maint.is_err(),
+            "maintenance --action must reject unsupported values via ValueEnum"
+        );
+
+        // 4. --embedded-agent=false must override persisted embedded_agent=true
+        let parsed_false =
+            Cli::try_parse_from(["rustcdc", "server", "--embedded-agent=false"]).unwrap();
+        match parsed_false.command {
+            Commands::Server { embedded_agent, .. } => {
+                assert_eq!(embedded_agent, Some(false));
+            }
+            _ => panic!("expected Server"),
+        }
     }
 }
