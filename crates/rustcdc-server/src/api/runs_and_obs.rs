@@ -459,15 +459,25 @@ async fn project_overview_metrics(
     Path(pid): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     require_project_perm(&state.db, &user, pid, "project:read").await?;
-    let rows = state
-        .db
-        .fetch_all(
-            "SELECT m.ts, m.rps, m.bps, m.business_lag_ms, m.transport_lag_ms, m.backpressure_pct \
-             FROM metric_samples m JOIN sync_tasks t ON t.id = m.scope_id \
-             WHERE m.scope_type = 'task' AND t.project_id = ? ORDER BY m.id DESC LIMIT 120",
-            vec![pid.into()],
-        )
-        .await?;
+    let denied_tasks =
+        load_denied_resource_ids(&state.db, &user, pid, "task", "read").await?;
+    let mut sql = String::from(
+        "SELECT m.ts, m.rps, m.bps, m.business_lag_ms, m.transport_lag_ms, m.backpressure_pct \
+         FROM metric_samples m JOIN sync_tasks t ON t.id = m.scope_id \
+         WHERE m.scope_type = 'task' AND t.project_id = ?",
+    );
+    let mut params = vec![pid.into()];
+    if !denied_tasks.is_empty() {
+        let mut denied_ids: Vec<i64> = denied_tasks.into_iter().collect();
+        denied_ids.sort_unstable();
+        let placeholders = vec!["?"; denied_ids.len()].join(", ");
+        sql.push_str(&format!(" AND m.scope_id NOT IN ({})", placeholders));
+        for tid in denied_ids {
+            params.push(tid.into());
+        }
+    }
+    sql.push_str(" ORDER BY m.id DESC LIMIT 120");
+    let rows = state.db.fetch_all(&sql, params).await?;
     let mut items: Vec<Value> = rows
         .into_iter()
         .map(|r| {

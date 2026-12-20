@@ -1154,6 +1154,26 @@ async fn inspect_reconcile_diff_detail(
     let tgt_ds_id = task
         .get_opt_i64("published_target_ds_id")?
         .unwrap_or(task.get_i64("target_ds_id")?);
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        src_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        tgt_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let (src_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
@@ -1168,6 +1188,8 @@ async fn inspect_reconcile_diff_detail(
         Some(pid),
     )
     .await?;
+    crate::api::datasources::validate_loaded_file_spec_access(&state, &user, &src_spec)?;
+    crate::api::datasources::validate_loaded_file_spec_access(&state, &user, &tgt_spec)?;
     let adv = rustcdc_protocol::EffectiveAdvancedParams::default();
     let eff_pks = resolve_effective_reconcile_pks(
         &task,
@@ -1230,6 +1252,26 @@ async fn repair_reconcile_diff(
     let tgt_ds_id = task
         .get_opt_i64("published_target_ds_id")?
         .unwrap_or(task.get_i64("target_ds_id")?);
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        src_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        tgt_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let (src_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
@@ -1244,6 +1286,8 @@ async fn repair_reconcile_diff(
         Some(pid),
     )
     .await?;
+    crate::api::datasources::validate_loaded_file_spec_access(&state, &user, &src_spec)?;
+    crate::api::datasources::validate_loaded_file_spec_access(&state, &user, &tgt_spec)?;
     let adv = rustcdc_protocol::EffectiveAdvancedParams::default();
     let eff_pks = resolve_effective_reconcile_pks(
         &task,
@@ -1301,20 +1345,44 @@ async fn precheck_task(
     require_resource_perm(&state.db, &user, pid, "task", id, "read", "task:read").await?;
     let task = verify_task_in_project(&state, pid, id).await?;
     let sync_mode = task.get_str("sync_mode")?;
+    let src_ds_id = task.get_i64("source_ds_id")?;
+    let tgt_ds_id = task.get_i64("target_ds_id")?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        src_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        tgt_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let (src_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
-        task.get_i64("source_ds_id")?,
+        src_ds_id,
         Some(pid),
     )
     .await?;
     let (tgt_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
-        task.get_i64("target_ds_id")?,
+        tgt_ds_id,
         Some(pid),
     )
     .await?;
+    crate::api::datasources::validate_loaded_file_spec_access(&state, &user, &src_spec)?;
+    crate::api::datasources::validate_loaded_file_spec_access(&state, &user, &tgt_spec)?;
 
     let reg = rustcdc_engine::build_default_registry();
     let adv = rustcdc_protocol::EffectiveAdvancedParams::default();
@@ -1650,6 +1718,16 @@ async fn replay_dirty_record(
     let tgt_ds_id = task
         .get_opt_i64("published_target_ds_id")?
         .unwrap_or(task.get_i64("target_ds_id")?);
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        tgt_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
     let (tgt_spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,
@@ -1657,6 +1735,7 @@ async fn replay_dirty_record(
         Some(pid),
     )
     .await?;
+    crate::api::datasources::validate_loaded_file_spec_access(&state, &user, &tgt_spec)?;
 
     let mut cols = Vec::with_capacity(body.edited_row.len());
     let mut vals = Vec::with_capacity(body.edited_row.len());

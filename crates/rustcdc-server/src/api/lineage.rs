@@ -182,39 +182,66 @@ async fn get_project_lineage(
                         source_ds_ids.push(*extra_id);
                     }
                 }
+                let references_denied_ds = source_ds_ids.iter().any(|id| denied_ds.contains(id))
+                    || rt_cfg
+                        .source
+                        .selected_tables
+                        .iter()
+                        .filter_map(|st| st.data_source_id)
+                        .any(|id| denied_ds.contains(&id))
+                    || rt_cfg
+                        .source
+                        .database_rules
+                        .iter()
+                        .filter_map(|r| r.data_source_id)
+                        .any(|id| denied_ds.contains(&id));
+                if references_denied_ds {
+                    continue;
+                }
                 if !rt_cfg.source.selected_tables.is_empty() {
-                    for s_ds in &source_ds_ids {
-                        for st in &rt_cfg.source.selected_tables {
-                            let (tdb, ttbl) =
-                                resolve_target_names(&st.database, &st.table, &rt_cfg.target);
-                            let ov = rt_cfg
-                                .target
-                                .table_overrides
-                                .iter()
-                                .find(|o| o.source_db == st.database && o.source_table == st.table);
-                            let fms = ov
-                                .map(|o| to_field_edges(&o.field_mappings))
-                                .unwrap_or_default();
+                    let top_fms = to_field_edges(&rt_cfg.target.field_mappings);
+                    for st in &rt_cfg.source.selected_tables {
+                        let (tdb, ttbl) =
+                            resolve_target_names(&st.database, &st.table, &rt_cfg.target);
+                        let ov = rt_cfg
+                            .target
+                            .table_overrides
+                            .iter()
+                            .find(|o| o.source_db == st.database && o.source_table == st.table);
+                        let fms = match ov {
+                            Some(o) if !o.field_mappings.is_empty() => {
+                                to_field_edges(&o.field_mappings)
+                            }
+                            _ => top_fms.clone(),
+                        };
+                        let target_ds_ids: Vec<i64> = match st.data_source_id {
+                            Some(id) if id > 0 => vec![id],
+                            _ => source_ds_ids.clone(),
+                        };
+                        for s_ds in target_ds_ids {
                             raw_links.push(RawLineageLink {
-                                source_ds_id: *s_ds,
+                                source_ds_id: s_ds,
                                 source_db: st.database.clone(),
                                 source_table: Some(st.table.clone()),
-                                target_db: tdb,
-                                target_table: Some(ttbl),
-                                field_mappings: fms,
+                                target_db: tdb.clone(),
+                                target_table: Some(ttbl.clone()),
+                                field_mappings: fms.clone(),
                             });
                         }
                     }
                 } else if !rt_cfg.source.database_rules.is_empty() {
-                    for s_ds in &source_ds_ids {
-                        for rule in &rt_cfg.source.database_rules {
-                            let (tdb, _) =
-                                resolve_target_names(&rule.database, "_", &rt_cfg.target);
+                    for rule in &rt_cfg.source.database_rules {
+                        let (tdb, _) = resolve_target_names(&rule.database, "_", &rt_cfg.target);
+                        let target_ds_ids: Vec<i64> = match rule.data_source_id {
+                            Some(id) if id > 0 => vec![id],
+                            _ => source_ds_ids.clone(),
+                        };
+                        for s_ds in target_ds_ids {
                             raw_links.push(RawLineageLink {
-                                source_ds_id: *s_ds,
+                                source_ds_id: s_ds,
                                 source_db: rule.database.clone(),
                                 source_table: None,
-                                target_db: tdb,
+                                target_db: tdb.clone(),
                                 target_table: None,
                                 field_mappings: vec![],
                             });

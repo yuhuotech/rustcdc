@@ -1988,6 +1988,22 @@ async fn load_merge_inputs(
         "datasource:read",
     )
     .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        state,
+        user,
+        pid,
+        ordered[0].source_ds_id,
+        &src_row.get_str("engine_type").unwrap_or_default(),
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        state,
+        user,
+        pid,
+        ordered[0].target_ds_id,
+        &tgt_row.get_str("engine_type").unwrap_or_default(),
+    )
+    .await?;
 
     if let Some(rg_id) = resource_group_id {
         crate::api::middleware::verify_resource_group_accessible(&state.db, pid, rg_id).await?;

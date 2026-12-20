@@ -6284,3 +6284,508 @@ async fn corrupt_checkpoint_fails_fast_sso_super_admin_reuses_account_and_expire
         Some("keep_me")
     );
 }
+
+#[tokio::test]
+async fn server_acl_local_file_gate_overview_metrics_and_lineage_security() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123!",
+            "display_name": "Admin"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let now = "2026-06-01T00:00:00.000Z";
+
+    // Create a project developer (non-super-admin) in project 1
+    let (st, dev_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "acl_dev",
+            "password": "DevPassword#2026",
+            "display_name": "ACL Dev",
+            "is_super_admin": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create user failed: {:?}", dev_res);
+    let dev_uid = dev_res["id"].as_i64().unwrap();
+    let role_row = state
+        .db
+        .fetch_optional(
+            "SELECT id FROM roles WHERE code = 'project_admin' LIMIT 1",
+            vec![],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let role_id = role_row.get_i64("id").unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO project_members (project_id, user_id, role_id, created_at, updated_at) VALUES (1, ?, ?, ?, ?)",
+            vec![dev_uid.into(), role_id.into(), now.into(), now.into()],
+        )
+        .await
+        .unwrap();
+    let (st, dev_login) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "acl_dev", "password": "DevPassword#2026" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dev_tok = dev_login["access_token"].as_str().unwrap().to_string();
+
+    // Super-admin creates a local File datasource and two MySQL datasources in project 1
+    let (st, file_ds) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "local_file_ds",
+            "engine_type": "file",
+            "protocol": "local",
+            "host": "localhost",
+            "port": 0,
+            "database": "/tmp/rustcdc_files",
+            "extra_config": { "base_path": "/tmp/rustcdc_files" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create local file ds failed: {:?}", file_ds);
+    let file_ds_id = file_ds["id"].as_i64().unwrap();
+
+    let (st, mysql_ds1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "src_mysql_1",
+            "engine_type": "mysql",
+            "host": "127.0.0.1",
+            "port": 3306,
+            "database": "app",
+            "username": "root",
+            "password": "secret"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ds1_id = mysql_ds1["id"].as_i64().unwrap();
+
+    let (st, mysql_ds2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "src_mysql_2",
+            "engine_type": "mysql",
+            "host": "127.0.0.1",
+            "port": 3307,
+            "database": "app2",
+            "username": "root",
+            "password": "secret"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ds2_id = mysql_ds2["id"].as_i64().unwrap();
+
+    // 1. Non-super-admin MUST be blocked from creating an offline task referencing a local File datasource
+    let (st_create_file, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks",
+        Some(&dev_tok),
+        Some(json!({
+            "name": "dev_file_task",
+            "sync_mode": "offline",
+            "source_ds_id": file_ds_id,
+            "target_ds_id": ds1_id,
+            "config": {
+                "source": { "engine_type": "file", "data_source_id": file_ds_id, "database": "/tmp/rustcdc_files", "table": "a.csv" },
+                "target": { "engine_type": "mysql", "data_source_id": ds1_id, "database": "app", "table": "a" },
+                "field_mappings": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_create_file,
+        StatusCode::FORBIDDEN,
+        "non-super-admin must not create task referencing local File datasource"
+    );
+
+    // Super-admin creates the file task; non-super-admin MUST be blocked from copy/precheck/diff-detail/repair/replay
+    let (st, admin_file_task) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "admin_file_task",
+            "sync_mode": "offline",
+            "source_ds_id": file_ds_id,
+            "target_ds_id": ds1_id,
+            "config": {
+                "source": { "engine_type": "file", "data_source_id": file_ds_id, "database": "/tmp/rustcdc_files", "table": "a.csv" },
+                "target": { "engine_type": "mysql", "data_source_id": ds1_id, "database": "app", "table": "a" },
+                "field_mappings": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let file_tid = admin_file_task["id"].as_i64().unwrap();
+
+    let (st_copy, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/copy", file_tid),
+        Some(&dev_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_copy, StatusCode::FORBIDDEN, "copy_task must enforce local file gate");
+
+    let (st_precheck, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/precheck", file_tid),
+        Some(&dev_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_precheck, StatusCode::FORBIDDEN, "precheck_task must enforce local file gate");
+
+    let (st_batch, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks/batch-create-offline",
+        Some(&dev_tok),
+        Some(json!({
+            "batch_name": "dev_batch_file",
+            "source_ds_id": file_ds_id,
+            "target_ds_id": ds1_id,
+            "tables": [{ "source_db": "/tmp/rustcdc_files", "source_table": "a.csv", "target_db": "app", "target_table": "a" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_batch, StatusCode::FORBIDDEN, "batch_create_offline must enforce local file gate");
+
+    // 2. Deny ds2_id via resource_acls for acl_dev and verify precheck/diff-detail/repair/replay/copy/promote/lineage block it
+    let (st, mysql_task) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "offline_mysql_task",
+            "sync_mode": "offline",
+            "source_ds_id": ds1_id,
+            "target_ds_id": ds2_id,
+            "config": {
+                "source": { "engine_type": "mysql", "data_source_id": ds1_id, "database": "app", "table": "orders" },
+                "target": { "engine_type": "mysql", "data_source_id": ds2_id, "database": "ods", "table": "orders" },
+                "field_mappings": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mysql_tid = mysql_task["id"].as_i64().unwrap();
+
+    state
+        .db
+        .execute(
+            "INSERT INTO resource_acls (project_id, resource_type, resource_id, user_id, effect, actions_json, created_at, updated_at) \
+             VALUES (1, 'datasource', ?, ?, 'deny', '[\"read\"]', ?, ?)",
+            vec![ds2_id.into(), dev_uid.into(), now.into(), now.into()],
+        )
+        .await
+        .unwrap();
+
+    let (st_precheck_deny, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/precheck", mysql_tid),
+        Some(&dev_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_precheck_deny, StatusCode::FORBIDDEN, "precheck_task must enforce datasource ACL");
+
+    let (st_promote_deny, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/promote-realtime", mysql_tid),
+        Some(&dev_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_promote_deny, StatusCode::FORBIDDEN, "promote_offline_to_realtime must enforce datasource ACL");
+
+    let dirty_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_dirty_records (task_id, source_db, source_table, reason, raw_sample_json, created_at) VALUES (?, 'app', 'orders', 'err', '{}', ?)",
+            vec![mysql_tid.into(), now.into()],
+        )
+        .await
+        .unwrap();
+    let (st_replay_deny, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/dirty-records/{}/replay", mysql_tid, dirty_id),
+        Some(&dev_tok),
+        Some(json!({ "target_db": "ods", "target_table": "orders", "edited_row": { "id": 1 } })),
+    )
+    .await;
+    assert_eq!(st_replay_deny, StatusCode::FORBIDDEN, "replay_dirty_record must enforce target datasource ACL");
+
+    // 3. node_test_datasource: check user datasource perm BEFORE resource group match (no cross-project oracle)
+    let (st, proj2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(&admin_tok),
+        Some(json!({ "name": "other_proj_acl", "code": "other_proj_acl" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pid2 = proj2["id"].as_i64().unwrap();
+    let (st, p2_ds) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid2),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "p2_mysql",
+            "engine_type": "mysql",
+            "host": "127.0.0.1",
+            "port": 3306,
+            "database": "p2",
+            "username": "root",
+            "password": "secret"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p2_ds_id = p2_ds["id"].as_i64().unwrap();
+    let (st, p1_rg) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/resource-groups",
+        Some(&admin_tok),
+        Some(json!({ "name": "p1_exclusive_rg", "project_id": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p1_rg_id = p1_rg["id"].as_i64().unwrap();
+    let (st, p1_node) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_tok),
+        Some(json!({ "name": "p1_excl_node", "resource_group_id": p1_rg_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p1_node_id = p1_node["id"].as_i64().unwrap();
+
+    // acl_dev is NOT a member of pid2; probing p2_ds_id against p1_node_id must return 403 (datasource perm), NOT reveal RG mismatch!
+    let (st_oracle, oracle_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/nodes/{}/test-datasource", p1_node_id),
+        Some(&dev_tok),
+        Some(json!({ "data_source_id": p2_ds_id })),
+    )
+    .await;
+    assert_eq!(st_oracle, StatusCode::FORBIDDEN);
+    let oracle_msg = oracle_body["message"].as_str().unwrap_or("");
+    assert!(
+        !oracle_msg.contains("资源组"),
+        "node_test_datasource must not leak resource-group ownership before checking datasource permission, got: {}",
+        oracle_msg
+    );
+
+    // 4. project_overview_metrics must exclude metric_samples of tasks explicitly denied to the user
+    state
+        .db
+        .execute(
+            "INSERT INTO resource_acls (project_id, resource_type, resource_id, user_id, effect, actions_json, created_at, updated_at) \
+             VALUES (1, 'task', ?, ?, 'deny', '[\"read\"]', ?, ?)",
+            vec![mysql_tid.into(), dev_uid.into(), now.into(), now.into()],
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO metric_samples (scope_type, scope_id, ts, rps, bps, business_lag_ms, transport_lag_ms, backpressure_pct) \
+             VALUES ('task', ?, ?, 999.0, 12345.0, 50, 10, 0.0)",
+            vec![mysql_tid.into(), now.into()],
+        )
+        .await
+        .unwrap();
+    let (st_ov, ov_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/projects/1/metrics/overview",
+        Some(&dev_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_ov, StatusCode::OK);
+    assert!(
+        ov_body["items"].as_array().unwrap().is_empty(),
+        "project_overview_metrics must exclude denied task samples, got: {:?}",
+        ov_body
+    );
+
+    // 5. Lineage: denied extra_data_source_ids must hide task; per-table data_source_id must NOT Cartesian-multiply;
+    //    and top-level target.field_mappings must be used when table_override has no field_mappings.
+    let (st, mysql_ds3) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "src_mysql_3",
+            "engine_type": "mysql",
+            "host": "127.0.0.1",
+            "port": 3308,
+            "database": "app3",
+            "username": "root",
+            "password": "secret"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ds3_id = mysql_ds3["id"].as_i64().unwrap();
+
+    // Task A: references denied extra_data_source_ids = [ds2_id] -> hidden from acl_dev
+    let (st, rt_denied_extra) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "rt_with_denied_extra",
+            "sync_mode": "realtime",
+            "source_ds_id": ds1_id,
+            "target_ds_id": ds3_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": ds1_id,
+                    "extra_data_source_ids": [ds2_id],
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [{ "data_source_id": ds2_id, "database": "secret_db", "table": "secret_tbl" }]
+                },
+                "target": {
+                    "engine_type": "mysql",
+                    "data_source_id": ds3_id,
+                    "db_match_strategy": "same_as_source",
+                    "table_match_strategy": "same_as_source"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create rt_denied_extra failed: {:?}", rt_denied_extra);
+    let rt_denied_tid = rt_denied_extra["id"].as_i64().unwrap();
+
+    // Task B: multi-source (ds1 + ds3) with explicit per-table data_source_id and top-level target.field_mappings
+    let (st, rt_scoped) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "rt_scoped_lineage",
+            "sync_mode": "realtime",
+            "source_ds_id": ds1_id,
+            "target_ds_id": ds3_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "mysql",
+                    "data_source_id": ds1_id,
+                    "extra_data_source_ids": [ds3_id],
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [
+                        { "data_source_id": ds1_id, "database": "app", "table": "t1" },
+                        { "data_source_id": ds3_id, "database": "app3", "table": "t3" }
+                    ]
+                },
+                "target": {
+                    "engine_type": "mysql",
+                    "data_source_id": ds3_id,
+                    "db_match_strategy": "same_as_source",
+                    "table_match_strategy": "same_as_source",
+                    "field_mappings": [
+                        { "source_column": "src_col", "target_column": "tgt_col" }
+                    ]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create rt_scoped failed: {:?}", rt_scoped);
+    let rt_scoped_tid = rt_scoped["id"].as_i64().unwrap();
+
+    let (st_lin, lin_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/projects/1/lineage?granularity=table",
+        Some(&dev_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_lin, StatusCode::OK);
+    let edges = lin_body["edges"].as_array().unwrap();
+    assert!(
+        !edges.iter().any(|e| e["task_id"].as_i64() == Some(rt_denied_tid)),
+        "lineage must hide tasks referencing denied extra_data_source_ids, got: {:?}",
+        edges
+    );
+    let scoped_edges: Vec<&serde_json::Value> = edges
+        .iter()
+        .filter(|e| e["task_id"].as_i64() == Some(rt_scoped_tid))
+        .collect();
+    assert_eq!(
+        scoped_edges.len(),
+        2,
+        "per-table data_source_id must produce exactly 2 edges (no Cartesian product), got: {:?}",
+        scoped_edges
+    );
+    assert!(
+        scoped_edges.iter().all(|e| {
+            e["field_mappings"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1 && a[0]["source_column"] == "src_col")
+        }),
+        "lineage must fall back to top-level rt_cfg.target.field_mappings, got: {:?}",
+        scoped_edges
+    );
+}

@@ -473,7 +473,6 @@ async fn node_test_datasource(
         .await?
         .ok_or_else(|| ApiError::not_found("数据源不存在"))?;
     let ds_pid = ds_row.get_i64("project_id")?;
-    crate::api::middleware::verify_resource_group_accessible(&state.db, ds_pid, node_rg_id).await?;
     require_resource_perm(
         &state.db,
         &user,
@@ -484,6 +483,7 @@ async fn node_test_datasource(
         "datasource:read",
     )
     .await?;
+    crate::api::middleware::verify_resource_group_accessible(&state.db, ds_pid, node_rg_id).await?;
     let (spec, _) = crate::services::catalog::load_data_source_spec(
         &state.db,
         &state.crypto,

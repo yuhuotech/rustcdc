@@ -664,7 +664,7 @@ fn normalize_opt_description(raw: Option<String>) -> Option<String> {
 }
 
 async fn validate_extra_source_data_sources(
-    db: &crate::db::MetaDb,
+    state: &AppState,
     user: &AuthUser,
     pid: i64,
     config: &Value,
@@ -681,7 +681,8 @@ async fn validate_extra_source_data_sources(
             .as_i64()
             .filter(|&id| id > 0)
             .ok_or_else(|| ApiError::bad_request("extra_data_source_ids 包含无效的数据源 ID"))?;
-        let ds_row = db
+        let ds_row = state
+            .db
             .fetch_optional(
                 "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
                 vec![extra_id.into(), pid.into()],
@@ -691,8 +692,21 @@ async fn validate_extra_source_data_sources(
                 ApiError::bad_request(format!("附加源数据源 #{} 不存在或不属于当前项目", extra_id))
             })?;
         enforce_ds_allowed_role(&ds_row, true)?;
-        require_resource_perm(db, user, pid, "datasource", extra_id, "read", "datasource:read")
-            .await?;
+        require_resource_perm(
+            &state.db,
+            user,
+            pid,
+            "datasource",
+            extra_id,
+            "read",
+            "datasource:read",
+        )
+        .await?;
+        let extra_eng = ds_row.get_str("engine_type")?;
+        crate::api::datasources::validate_file_data_source_access_by_id(
+            state, user, pid, extra_id, &extra_eng,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -768,10 +782,26 @@ async fn create_task(
         "datasource:read",
     )
     .await?;
-    validate_extra_source_data_sources(&state.db, &user, pid, &body.config).await?;
+    validate_extra_source_data_sources(&state, &user, pid, &body.config).await?;
 
     let src_eng = src.get_str("engine_type")?;
     let tgt_eng = tgt.get_str("engine_type")?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        body.source_ds_id,
+        &src_eng,
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        body.target_ds_id,
+        &tgt_eng,
+    )
+    .await?;
     let rg_id = match body.resource_group_id {
         Some(id) => {
             crate::api::middleware::verify_resource_group_accessible(&state.db, pid, id).await?;
@@ -968,6 +998,14 @@ async fn update_task(
     .await?;
     let src_eng = src_row.get_str("engine_type")?;
     let tgt_eng = tgt_row.get_str("engine_type")?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state, &user, pid, new_src_id, &src_eng,
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state, &user, pid, new_tgt_id, &tgt_eng,
+    )
+    .await?;
 
     let prev_cfg_val = existing.get_json("config_json");
     let mut new_cfg_val = match body.config {
@@ -976,7 +1014,7 @@ async fn update_task(
     };
     normalize_task_config_endpoints(&mut new_cfg_val, new_src_id, &src_eng, new_tgt_id, &tgt_eng);
     validate_task_config(&sync_mode, &new_cfg_val)?;
-    validate_extra_source_data_sources(&state.db, &user, pid, &new_cfg_val).await?;
+    validate_extra_source_data_sources(&state, &user, pid, &new_cfg_val).await?;
     let cfg_json = serde_json::to_string(&new_cfg_val)?;
     let next_description = match body.description {
         Some(opt) => normalize_opt_description(opt),
@@ -1147,6 +1185,62 @@ async fn copy_task(
     let src_ds_id = src.get_i64("source_ds_id")?;
     let tgt_ds_id = src.get_i64("target_ds_id")?;
     let cfg_json = src.get_str("config_json")?;
+    let cfg_val: Value = serde_json::from_str(&cfg_json).unwrap_or(json!({}));
+    let src_ds_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![src_ds_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("原任务关联的源数据源不存在或不属于当前项目"))?;
+    let tgt_ds_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![tgt_ds_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("原任务关联的目标数据源不存在或不属于当前项目"))?;
+    enforce_ds_allowed_role(&src_ds_row, true)?;
+    enforce_ds_allowed_role(&tgt_ds_row, false)?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        src_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        tgt_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        src_ds_id,
+        &src_ds_row.get_str("engine_type")?,
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        tgt_ds_id,
+        &tgt_ds_row.get_str("engine_type")?,
+    )
+    .await?;
+    validate_extra_source_data_sources(&state, &user, pid, &cfg_val).await?;
     let sched_json = src.get_opt_str("schedule_json")?;
     let now = now_iso();
     let new_id = state
@@ -1230,11 +1324,11 @@ async fn submit_task(
     let cfg_json = row.get_str("config_json")?;
     let sched_opt = row.get_opt_str("schedule_json")?;
 
-    // Re-verify datasource allowed_role at publish time so role tightenings are enforced
+    // Re-verify datasource allowed_role, ACL, and local-file gate at publish time
     let src_ds_row = state
         .db
         .fetch_optional(
-            "SELECT name, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
             vec![src_ds_id.into(), pid.into()],
         )
         .await?
@@ -1242,13 +1336,51 @@ async fn submit_task(
     let tgt_ds_row = state
         .db
         .fetch_optional(
-            "SELECT name, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
             vec![tgt_ds_id.into(), pid.into()],
         )
         .await?
         .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
     enforce_ds_allowed_role(&src_ds_row, true)?;
     enforce_ds_allowed_role(&tgt_ds_row, false)?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        src_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        tgt_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        src_ds_id,
+        &src_ds_row.get_str("engine_type")?,
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        tgt_ds_id,
+        &tgt_ds_row.get_str("engine_type")?,
+    )
+    .await?;
+    let cfg_val: Value = serde_json::from_str(&cfg_json).unwrap_or(json!({}));
+    validate_extra_source_data_sources(&state, &user, pid, &cfg_val).await?;
 
     let next_run_at = if sync_mode == "offline" {
         if let Some(ref s) = sched_opt {
@@ -1594,10 +1726,26 @@ async fn rollback_version(
     let cfg_json = target_v.get_str("config_json")?;
     let cfg_val: Value = serde_json::from_str(&cfg_json).unwrap_or(json!({}));
     validate_task_config(&sync_mode, &cfg_val)?;
-    validate_extra_source_data_sources(&state.db, &user, pid, &cfg_val).await?;
     let sched_json = target_v.get_opt_str("schedule_json")?;
     let src_eng = src_row.get_str("engine_type")?;
     let tgt_eng = tgt_row.get_str("engine_type")?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        restored_src_id,
+        &src_eng,
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        restored_tgt_id,
+        &tgt_eng,
+    )
+    .await?;
+    validate_extra_source_data_sources(&state, &user, pid, &cfg_val).await?;
     let cur_ver = task.get_i64("current_version")?;
     let next_ver = cur_ver + 1;
     let now = now_iso();
@@ -1743,6 +1891,22 @@ async fn batch_create_offline(
     .await?;
     let src_eng = src_row.get_str("engine_type")?;
     let tgt_eng = tgt_row.get_str("engine_type")?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        body.source_ds_id,
+        &src_eng,
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        body.target_ds_id,
+        &tgt_eng,
+    )
+    .await?;
 
     let prefix = body.name_prefix.unwrap_or_else(|| "offline".into());
     let write_mode = body.write_mode.unwrap_or_else(|| "upsert".into());
@@ -1985,6 +2149,60 @@ async fn promote_offline_to_realtime(
 
     let source_ds_id = existing.get_i64("source_ds_id")?;
     let target_ds_id = existing.get_i64("target_ds_id")?;
+    let src_ds_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![source_ds_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("原任务关联的源数据源不存在或不属于当前项目"))?;
+    let tgt_ds_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, engine_type, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![target_ds_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("原任务关联的目标数据源不存在或不属于当前项目"))?;
+    enforce_ds_allowed_role(&src_ds_row, true)?;
+    enforce_ds_allowed_role(&tgt_ds_row, false)?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        source_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    require_resource_perm(
+        &state.db,
+        &user,
+        pid,
+        "datasource",
+        target_ds_id,
+        "read",
+        "datasource:read",
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        source_ds_id,
+        &src_ds_row.get_str("engine_type")?,
+    )
+    .await?;
+    crate::api::datasources::validate_file_data_source_access_by_id(
+        &state,
+        &user,
+        pid,
+        target_ds_id,
+        &tgt_ds_row.get_str("engine_type")?,
+    )
+    .await?;
     let off_cfg: rustcdc_protocol::OfflineTaskConfig =
         serde_json::from_value(existing.get_json("config_json")).map_err(|e| {
             ApiError::bad_request(format!("解析离线任务配置失败，无法自动转换: {}", e))

@@ -539,6 +539,22 @@ pub(crate) fn validate_loaded_file_spec_access(
     )
 }
 
+/// Validates local-file / SFTP private_key_path access restrictions for a persisted datasource
+/// when its engine type is `file`. Non-file engines return immediately without extra queries.
+pub(crate) async fn validate_file_data_source_access_by_id(
+    state: &AppState,
+    user: &AuthUser,
+    pid: i64,
+    ds_id: i64,
+    engine_type: &str,
+) -> ApiResult<()> {
+    if !engine_type.eq_ignore_ascii_case("file") {
+        return Ok(());
+    }
+    let (spec, _) = load_data_source_spec(&state.db, &state.crypto, ds_id, Some(pid)).await?;
+    validate_loaded_file_spec_access(state, user, &spec)
+}
+
 fn enforce_ds_allowed_role_str(ds_name: &str, allowed_role_raw: &str, is_source: bool) -> ApiResult<()> {
     let role = DataSourceRole::parse_str(allowed_role_raw);
     if is_source && !role.can_be_source() {
