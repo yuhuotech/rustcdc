@@ -905,10 +905,12 @@ pub(crate) async fn resolve_or_provision_sso_user(
     let provider_scoped_username = format!("{}_{}", base_candidate, scoped_hash);
 
     // Safe user lookup:
-    // 1. Deterministic provider+subject scoped username (never collides across providers or local accounts).
+    // 1. Deterministic provider+subject scoped username (bound to provider_id + hash(subject), never
+    //    collides across providers or local accounts; intentionally allows promoted SSO super-admins
+    //    to continue signing into their own bound account).
     let mut existing = db
         .fetch_optional(
-            "SELECT * FROM users WHERE username = ? AND is_super_admin = 0 LIMIT 1",
+            "SELECT * FROM users WHERE username = ? LIMIT 1",
             vec![provider_scoped_username.clone().into()],
         )
         .await?;
@@ -920,7 +922,7 @@ pub(crate) async fn resolve_or_provision_sso_user(
                 .fetch_optional(
                     "SELECT * FROM users WHERE email = ? AND is_super_admin = 0 \
                      AND NOT EXISTS (SELECT 1 FROM user_system_roles WHERE user_id = users.id) \
-                     LIMIT 1",
+                     ORDER BY id ASC LIMIT 1",
                     vec![em.clone().into()],
                 )
                 .await?;

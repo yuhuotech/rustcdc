@@ -479,10 +479,14 @@ pub async fn verify_agent_request(
         .ok_or_else(|| ApiError::unauthorized("Missing agent signature header"))?
         .to_string();
 
-    let raw_body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
-        .await
-        .map_err(|e| ApiError::bad_request(format!("failed to read agent body: {}", e)))?;
+    let now_ts = Utc::now().timestamp();
+    if (now_ts - ts).abs() > DEFAULT_MAX_CLOCK_SKEW_SECS {
+        return Err(ApiError::unauthorized(
+            "Agent request timestamp outside allowed clock skew window",
+        ));
+    }
 
+    // Validate node existence & status BEFORE buffering up to 16 MiB of request body
     let row = state
         .db
         .fetch_optional(
@@ -503,7 +507,10 @@ pub async fn verify_agent_request(
         .decrypt_secret(&secret_enc)
         .map_err(|e| ApiError::internal(format!("failed to decrypt node secret: {}", e)))?;
 
-    let now_ts = Utc::now().timestamp();
+    let raw_body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("failed to read agent body: {}", e)))?;
+
     verify_request(
         &secret,
         &method,

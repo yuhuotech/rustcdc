@@ -656,11 +656,24 @@ pub async fn build_worker_bootstrap_payload(
         .unwrap_or_else(|| task.get_str("config_json").unwrap_or_else(|_| "{}".into()));
 
     let task_project_id = task.get_i64("project_id")?;
-    let src_ds_id = task
-        .get_opt_i64("published_source_ds_id")?
+    let cfg_val_raw: Option<Value> = serde_json::from_str(&cfg_str).ok();
+    let cfg_src_ds_id = cfg_val_raw
+        .as_ref()
+        .and_then(|v| v.get("source"))
+        .and_then(|s| s.get("data_source_id"))
+        .and_then(|v| v.as_i64())
+        .filter(|&id| id > 0);
+    let cfg_tgt_ds_id = cfg_val_raw
+        .as_ref()
+        .and_then(|v| v.get("target"))
+        .and_then(|t| t.get("data_source_id"))
+        .and_then(|v| v.as_i64())
+        .filter(|&id| id > 0);
+    let src_ds_id = cfg_src_ds_id
+        .or(task.get_opt_i64("published_source_ds_id")?)
         .unwrap_or(task.get_i64("source_ds_id")?);
-    let tgt_ds_id = task
-        .get_opt_i64("published_target_ds_id")?
+    let tgt_ds_id = cfg_tgt_ds_id
+        .or(task.get_opt_i64("published_target_ds_id")?)
         .unwrap_or(task.get_i64("target_ds_id")?);
 
     let (source_ds, _) =
@@ -685,9 +698,26 @@ pub async fn build_worker_bootstrap_payload(
                     vec![task_id.into()],
                 )
                 .await?;
-            let initial_checkpoint: Option<CheckpointState> = cp_row
+            let initial_checkpoint: Option<CheckpointState> = match cp_row
                 .and_then(|r| r.get_opt_str("checkpoint_json").ok().flatten())
-                .and_then(|s| serde_json::from_str::<CheckpointState>(&s).ok());
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(raw_cp) => {
+                    let parsed = serde_json::from_str::<CheckpointState>(&raw_cp).map_err(|e| {
+                        tracing::error!(
+                            "Corrupted sync_checkpoints JSON for task #{}: {}",
+                            task_id,
+                            e
+                        );
+                        ApiError::internal(format!(
+                            "任务 #{} 持久化断点 JSON 损坏，已拒绝启动以防止全量重灌或丢数: {}",
+                            task_id, e
+                        ))
+                    })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
             TaskRuntimeSpec::Realtime {
                 config: rt_cfg,
                 initial_checkpoint,

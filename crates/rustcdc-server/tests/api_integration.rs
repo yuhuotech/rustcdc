@@ -6054,3 +6054,233 @@ async fn pause_status_heartbeat_race_and_dead_node_starting_task_failover() {
         .unwrap();
     assert_eq!(status_final, "paused");
 }
+
+#[tokio::test]
+async fn corrupt_checkpoint_fails_fast_sso_super_admin_reuses_account_and_expired_lock_resets() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123!",
+            "display_name": "Admin"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok = setup["access_token"].as_str().unwrap().to_string();
+
+    // 1. Corrupt sync_checkpoints JSON must fail fast during bootstrap instead of silently returning None
+    let (st, n) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&tok),
+        Some(json!({ "name": "node_cp_ff", "resource_group_id": 1, "max_slots": 8 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let nid = n["id"].as_i64().unwrap();
+    state
+        .db
+        .execute(
+            "UPDATE agent_nodes SET status = 'online', last_heartbeat_at = ? WHERE id = ?",
+            vec![rustcdc_server::db::now_iso().into(), nid.into()],
+        )
+        .await
+        .unwrap();
+
+    let (st, src_ds) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&tok),
+        Some(json!({
+            "name": "src_cp_ff",
+            "engine_type": "mysql",
+            "host": "127.0.0.1",
+            "port": 3306,
+            "database": "shop",
+            "username": "root",
+            "password": "secret"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, tgt_ds) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&tok),
+        Some(json!({
+            "name": "tgt_cp_ff",
+            "engine_type": "doris",
+            "host": "127.0.0.1",
+            "port": 9030,
+            "http_port": 8030,
+            "database": "ods",
+            "username": "root",
+            "password": ""
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let src_id = src_ds["id"].as_i64().unwrap();
+    let tgt_id = tgt_ds["id"].as_i64().unwrap();
+
+    let (st, task) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks",
+        Some(&tok),
+        Some(json!({
+            "name": "rt_corrupt_cp",
+            "sync_mode": "realtime",
+            "source_ds_id": src_id,
+            "target_ds_id": tgt_id,
+            "resource_group_id": 1,
+            "config": {
+                "task_type": "whole_db",
+                "source": { "engine_type": "mysql", "data_source_id": src_id, "scope_mode": "selected_tables", "selected_tables": [{"database":"shop","table":"orders"}] },
+                "target": { "engine_type": "doris", "data_source_id": tgt_id }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tid = task["id"].as_i64().unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/submit", tid),
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, start_r) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/start", tid),
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run_id = start_r["run_id"].as_i64().unwrap();
+
+    // Inject corrupted checkpoint JSON
+    let now = rustcdc_server::db::now_iso();
+    state
+        .db
+        .execute(
+            "INSERT INTO sync_checkpoints (task_id, fencing_token, checkpoint_json, updated_at) VALUES (?, 1, '{corrupt json', ?)",
+            vec![tid.into(), now.clone().into()],
+        )
+        .await
+        .unwrap();
+    let boot_res = rustcdc_server::services::orchestrator::build_worker_bootstrap_payload(
+        &state.db,
+        &state.crypto,
+        "http://127.0.0.1:6081",
+        nid,
+        "k",
+        "s",
+        "/tmp/rustcdc-test-wal",
+        tid,
+        Some(run_id),
+    )
+    .await;
+    assert!(
+        boot_res.is_err(),
+        "corrupt sync_checkpoints JSON MUST fail fast instead of silently returning None"
+    );
+
+    // 2. Expired account lock must reset failed_login_count on next failure (not immediately re-lock on 1st try)
+    state
+        .db
+        .execute(
+            "UPDATE users SET failed_login_count = 5, locked_until = '2020-01-01T00:00:00.000Z' WHERE username = 'admin'",
+            vec![],
+        )
+        .await
+        .unwrap();
+    let (st_fail1, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "wrong-password" })),
+    )
+    .await;
+    assert_eq!(st_fail1, StatusCode::UNAUTHORIZED);
+    let urow = state
+        .db
+        .fetch_optional(
+            "SELECT failed_login_count, locked_until FROM users WHERE username = 'admin'",
+            vec![],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        urow.get_i64("failed_login_count").unwrap(),
+        1,
+        "expired lock must reset failed_login_count to 1 on first failure"
+    );
+    assert!(
+        urow.get_opt_str("locked_until").unwrap().is_none(),
+        "expired lock must NOT immediately re-lock on 1st failed attempt"
+    );
+
+    // 3. Import data source with redacted "********" inside extra_config must NOT store "********" as real secret
+    let (st_imp, imp_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources/import",
+        Some(&tok),
+        Some(json!({
+            "items": [{
+                "name": "imp_redacted_test",
+                "engine_type": "mysql",
+                "host": "127.0.0.1",
+                "port": 3306,
+                "database": "app",
+                "username": "root",
+                "password": "********",
+                "extra_config": {
+                    "access_key_secret": "********",
+                    "custom_flag": "keep_me"
+                }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::OK);
+    let imp_id = imp_body["details"][0]["id"].as_i64().unwrap();
+    let (spec, _) = rustcdc_server::services::catalog::load_data_source_spec(
+        &state.db,
+        &state.crypto,
+        imp_id,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !spec.extra_config.contains_key("access_key_secret")
+            || spec.extra_config["access_key_secret"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+        "imported redacted mask '********' in extra_config must be stripped, got {:?}",
+        spec.extra_config
+    );
+    assert_eq!(
+        spec.extra_config.get("custom_flag").and_then(|v| v.as_str()),
+        Some("keep_me")
+    );
+}

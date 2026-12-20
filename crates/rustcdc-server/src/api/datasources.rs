@@ -1381,7 +1381,8 @@ async fn import_data_sources(
                 continue;
             }
         };
-        let extra_val = item.extra_config.unwrap_or(json!({}));
+        let mut extra_val = item.extra_config.unwrap_or(json!({}));
+        strip_redacted_masks(&mut extra_val);
         let db_name = item.database_name.unwrap_or_default();
         if let Err(e) = validate_file_datasource_access(
             &state,
@@ -1465,6 +1466,23 @@ async fn import_data_sources(
         "failed_count": failed_count,
         "details": details,
     })))
+}
+
+fn strip_redacted_masks(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|_, v| !matches!(v, Value::String(s) if s == REDACTED_MASK));
+            for v in map.values_mut() {
+                strip_redacted_masks(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                strip_redacted_masks(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

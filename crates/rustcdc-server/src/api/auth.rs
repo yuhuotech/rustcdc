@@ -249,19 +249,34 @@ async fn login(
         .await
     {
         let lock_until = iso_after_secs(60 * 15);
-        // Evaluate locked_until BEFORE incrementing failed_login_count so SQLite, Postgres,
-        // and MySQL (left-to-right SET evaluation) all lock atomically on the 5th failure.
-        let _ = state
-            .db
-            .execute(
-                "UPDATE users \
-                 SET locked_until = CASE WHEN failed_login_count >= 4 THEN ? ELSE locked_until END, \
-                     failed_login_count = failed_login_count + 1, \
-                     updated_at = ? \
-                 WHERE id = ?",
-                vec![lock_until.into(), now.into(), uid.into()],
-            )
-            .await;
+        // If a previous lock window already expired (`locked_until <= now`), start a fresh failure
+        // count at 1 and clear `locked_until` instead of re-locking on the very first wrong password.
+        let lock_expired = row
+            .get_opt_str("locked_until")?
+            .is_some_and(|lu| lu <= now);
+        if lock_expired {
+            let _ = state
+                .db
+                .execute(
+                    "UPDATE users SET failed_login_count = 1, locked_until = NULL, updated_at = ? WHERE id = ?",
+                    vec![now.into(), uid.into()],
+                )
+                .await;
+        } else {
+            // Evaluate locked_until BEFORE incrementing failed_login_count so SQLite, Postgres,
+            // and MySQL (left-to-right SET evaluation) all lock atomically on the 5th failure.
+            let _ = state
+                .db
+                .execute(
+                    "UPDATE users \
+                     SET locked_until = CASE WHEN failed_login_count >= 4 THEN ? ELSE locked_until END, \
+                         failed_login_count = failed_login_count + 1, \
+                         updated_at = ? \
+                     WHERE id = ?",
+                    vec![lock_until.into(), now.into(), uid.into()],
+                )
+                .await;
+        }
         return Err(ApiError::unauthorized("用户名或密码错误"));
     }
 
