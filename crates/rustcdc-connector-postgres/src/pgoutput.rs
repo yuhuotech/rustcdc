@@ -416,6 +416,12 @@ pub fn pgoutput_text_to_cell(type_oid: u32, text: &str) -> CellValue {
                 .map(CellValue::Int)
                 .unwrap_or_else(|_| CellValue::String(text.to_string()))
         }
+        26 => {
+            // OID (unsigned 32-bit object identifier)
+            text.parse::<u64>()
+                .map(CellValue::UInt)
+                .unwrap_or_else(|_| CellValue::String(text.to_string()))
+        }
         700 | 701 => {
             // FLOAT4 / FLOAT8
             text.parse::<f64>()
@@ -536,6 +542,16 @@ pub fn tuple_to_row_record(
         values.push(cell);
     }
     RowRecord { columns, values }
+}
+
+pub(crate) fn has_unrecoverable_unchanged_toast(
+    new_tuple: &[PgTupleField],
+    fallback_old: Option<&[PgTupleField]>,
+) -> bool {
+    new_tuple.iter().enumerate().any(|(idx, field)| {
+        matches!(field, PgTupleField::UnchangedToast)
+            && !matches!(fallback_old.and_then(|o| o.get(idx)), Some(PgTupleField::Text(_)))
+    })
 }
 
 pub(crate) fn key_columns_changed(
@@ -679,6 +695,15 @@ pub(crate) async fn process_pgoutput_peek_batch(
                         if let Some(old) = old_tuple.as_deref() {
                             let actual_pks = subscribed_pks.get(&key).map(|v| v.as_slice());
                             if key_columns_changed(rel, old, &new_tuple, actual_pks) {
+                                if has_unrecoverable_unchanged_toast(&new_tuple, fallback_old) {
+                                    return Err(anyhow!(
+                                        "FATAL_POLICY_ERROR: PostgreSQL 表 {}.{} 主键发生变更且包含未发送的 TOAST 列 (UnchangedToast)，无法在无完整旧行镜像时安全拆分为 Delete+Insert，请先执行 ALTER TABLE \"{}\".\"{}\" REPLICA IDENTITY FULL",
+                                        rel.namespace,
+                                        rel.name,
+                                        rel.namespace.replace('"', "\"\""),
+                                        rel.name.replace('"', "\"\"")
+                                    ));
+                                }
                                 let old_key_row = tuple_to_row_record(rel, old, None);
                                 pending_tx_messages.push(StreamMessage::Change(ChangeEvent {
                                     source_db: res.namespace.clone(),
@@ -1555,7 +1580,21 @@ mod tests {
         pk_change_upd.extend_from_slice(&3u16.to_be_bytes());
         push_text_col(&mut pk_change_upd, "2");
         push_text_col(&mut pk_change_upd, "moved");
-        pk_change_upd.push(b'u');
+        push_text_col(&mut pk_change_upd, "body_moved");
+
+        // Build Update(b'K') changing PK 1->2 with unrecoverable UnchangedToast (must fail fast!)
+        let mut pk_change_toast_upd = vec![b'U'];
+        pk_change_toast_upd.extend_from_slice(&10u32.to_be_bytes());
+        pk_change_toast_upd.push(b'K');
+        pk_change_toast_upd.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut pk_change_toast_upd, "1");
+        pk_change_toast_upd.push(b'n');
+        pk_change_toast_upd.push(b'n');
+        pk_change_toast_upd.push(b'N');
+        pk_change_toast_upd.extend_from_slice(&3u16.to_be_bytes());
+        push_text_col(&mut pk_change_toast_upd, "2");
+        push_text_col(&mut pk_change_toast_upd, "moved");
+        pk_change_toast_upd.push(b'u');
 
         // Build Update(b'O') keeping PK=2 with full old tuple
         let mut full_old_upd = vec![b'U'];
@@ -1621,7 +1660,7 @@ mod tests {
         {
             let msgs = collected.lock().unwrap();
             assert_eq!(msgs.len(), 3);
-            // 1 & 2: PK-change update split into Delete(1) + Insert(2, without TOAST col)
+            // 1 & 2: PK-change update split into Delete(1) + Insert(2, preserving all cols)
             match &msgs[0] {
                 StreamMessage::Change(ev) => {
                     assert_eq!(ev.op, DmlOp::Delete);
@@ -1633,8 +1672,9 @@ mod tests {
             match &msgs[1] {
                 StreamMessage::Change(ev) => {
                     assert_eq!(ev.op, DmlOp::Insert);
-                    assert_eq!(ev.row.columns, vec!["id", "title"]);
+                    assert_eq!(ev.row.columns, vec!["id", "title", "body"]);
                     assert_eq!(ev.row.get("id"), Some(&CellValue::Int(2)));
+                    assert_eq!(ev.row.get("body"), Some(&CellValue::String("body_moved".into())));
                 }
                 other => panic!("expected Insert, got {:?}", other),
             }
@@ -1651,6 +1691,31 @@ mod tests {
                 other => panic!("expected Update, got {:?}", other),
             }
         }
+
+        // PK-change update with key-only old tuple + UnchangedToast MUST fail fast (no silent TOAST wipe)
+        let toast_frames = vec![
+            ("0/300".to_string(), build_begin_frame(0x350, 102)),
+            ("0/300".to_string(), rel_frame.clone()),
+            ("0/310".to_string(), pk_change_toast_upd),
+            ("0/360".to_string(), build_commit_frame(0x350, 0x360)),
+        ];
+        let mut noop_cb: StreamCallback<'_> = Box::new(|_| Box::pin(async { Ok(()) }));
+        let toast_err = process_pgoutput_peek_batch(
+            toast_frames,
+            &mut relations,
+            &subscribed,
+            &subscribed_pks,
+            &mut commit_ts,
+            &mut noop_cb,
+            &stop_rx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            toast_err.to_string().contains("FATAL_POLICY_ERROR"),
+            "PK change with unrecoverable UnchangedToast must return FATAL_POLICY_ERROR, got: {}",
+            toast_err
+        );
 
         // Corrupt frame returns Err instead of silently skipping & advancing LSN
         let corrupt_frames = vec![
@@ -1788,6 +1853,7 @@ mod tests {
             pgoutput_text_to_cell(1114, "2026-01-01 12:34:56"),
             CellValue::String("2026-01-01 12:34:56".into())
         );
+        assert_eq!(pgoutput_text_to_cell(26, "16384"), CellValue::UInt(16384));
         assert_eq!(format_pg_lsn(0x0000_0001_00AB_CDEF), "1/ABCDEF");
         assert_eq!(parse_pg_lsn("1/ABCDEF"), Some(0x0000_0001_00AB_CDEF));
     }
@@ -1833,6 +1899,19 @@ mod tests {
         assert!(
             !key_columns_changed(&rel, &old_tuple, &new_pk_update, None),
             "keyless REPLICA IDENTITY FULL table must preserve Update with before_row"
+        );
+        // 3b. Unrecoverable UnchangedToast detection on PK changes
+        let toast_new = vec![
+            PgTupleField::Text("101".into()),
+            PgTupleField::UnchangedToast,
+        ];
+        assert!(
+            has_unrecoverable_unchanged_toast(&toast_new, None),
+            "key-only old tuple cannot recover UnchangedToast on PK change"
+        );
+        assert!(
+            !has_unrecoverable_unchanged_toast(&toast_new, Some(&old_tuple)),
+            "full old tuple with Text value recovers UnchangedToast safely"
         );
 
         // 4. End-to-end process_pgoutput_peek_batch with REPLICA IDENTITY FULL ('f')

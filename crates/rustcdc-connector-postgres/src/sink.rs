@@ -467,8 +467,28 @@ impl BatchSink for PostgresConnector {
             target_schema.filter(|ts| is_pg_compatible_table_model(ts.table_model.as_deref()))
         });
         let pks: Vec<String> = eff_schema
-            .map(|s| s.primary_keys.clone())
+            .map(|s| {
+                if !s.primary_keys.is_empty() {
+                    s.primary_keys.clone()
+                } else {
+                    s.unique_keys.first().cloned().unwrap_or_default()
+                }
+            })
             .unwrap_or_default();
+
+        if mode != WriteMode::Append
+            && pks.is_empty()
+            && events
+                .iter()
+                .any(|(op, _)| matches!(op, DmlOp::Update | DmlOp::Delete))
+        {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: PostgreSQL 目标表 {}.{} 缺少主键或非空唯一键，无法在 {:?} 模式下安全执行 UPDATE/DELETE 事件（请为主表添加主键/唯一键或改用 Append 模式）",
+                schema,
+                resource.name,
+                mode
+            ));
+        }
 
         let mut tx = tokio::time::timeout(self.timeout, client.transaction())
             .await
@@ -910,6 +930,53 @@ impl BatchSink for PostgresConnector {
                 .map_err(|_| anyhow!("PostgreSQL pre_sql timed out"))??;
         }
         let schema = self.resolve_schema(target);
+        // Atomic swap creates a LIKE staging table and drops the old table after RENAME;
+        // refuse if foreign-key constraints or user triggers exist on the live table so we never
+        // silently strip constraints/triggers or fail mid-commit on incoming FKs.
+        let fk_row = tokio::time::timeout(
+            self.timeout,
+            client.query_one(
+                "SELECT COUNT(*) \
+                 FROM pg_constraint con \
+                 JOIN pg_class c ON c.oid = con.conrelid OR c.oid = con.confrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2",
+                &[&schema, &target.name],
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("PostgreSQL atomic swap foreign-key check timed out"))??;
+        let fk_count: i64 = fk_row.get(0);
+        if fk_count > 0 {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: PostgreSQL 表 {}.{} 存在 {} 个外键约束，原子切表 (atomic swap) 会破坏或阻断外键关系，请改用常规覆写模式",
+                schema,
+                target.name,
+                fk_count
+            ));
+        }
+        let trig_row = tokio::time::timeout(
+            self.timeout,
+            client.query_one(
+                "SELECT COUNT(*) \
+                 FROM pg_trigger tg \
+                 JOIN pg_class c ON c.oid = tg.tgrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE NOT tg.tgisinternal AND n.nspname = $1 AND c.relname = $2",
+                &[&schema, &target.name],
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("PostgreSQL atomic swap trigger check timed out"))??;
+        let trig_count: i64 = trig_row.get(0);
+        if trig_count > 0 {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: PostgreSQL 表 {}.{} 存在 {} 个用户触发器，原子切表 (atomic swap) 不会迁移触发器，请改用常规覆写模式",
+                schema,
+                target.name,
+                trig_count
+            ));
+        }
         let staging_res = build_pg_staging_resource(target, run_id);
         let staging_name = &staging_res.name;
         let ddl = build_pg_create_staging_sql(&schema, &target.name, staging_name, true);

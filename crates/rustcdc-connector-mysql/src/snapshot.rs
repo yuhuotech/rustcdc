@@ -390,6 +390,10 @@ async fn sample_keyset_pk_split_points(
     let desired_chunks = (est_rows / 100_000).clamp(4, (MAX_KEYSET_PROBES + 1) as u64) as usize;
     let stride = (est_rows / desired_chunks as u64).max(50_000);
     let pk_refs: Vec<&str> = pk_cols.iter().map(String::as_str).collect();
+    let pk_schemas: Vec<Option<rustcdc_schema::ColumnSchema>> = pk_cols
+        .iter()
+        .map(|c| schema.column(c).cloned())
+        .collect();
     let select_list = pk_cols
         .iter()
         .map(|c| format!("`{}`", c.replace('`', "``")))
@@ -408,9 +412,10 @@ async fn sample_keyset_pk_split_points(
         select_list, db_esc, tbl_esc, order_by, stride
     );
     let gt_pred = if pk_refs.len() == 1 {
-        format!("`{}` > ?", pk_refs[0].replace('`', "``"))
+        let ph = mysql_keyset_placeholder(pk_schemas.first().and_then(|s| s.as_ref()));
+        format!("`{}` > {}", pk_refs[0].replace('`', "``"), ph)
     } else {
-        build_composite_keyset_or_predicate(&pk_refs, None)
+        build_composite_keyset_or_predicate_with_schemas(&pk_refs, &pk_schemas, None)
     };
     let next_sql = format!(
         "SELECT {} FROM `{}`.`{}` WHERE {} ORDER BY {} LIMIT 1 OFFSET {}",
@@ -1081,13 +1086,6 @@ fn mysql_keyset_tuple_eq(a: &[Value], b: &[Value]) -> bool {
 /// On MySQL 5.7, expanded OR predicates consistently unlock full composite `key_len` range scans
 /// (`type=range`, zero filesort) even on partitioned tables and mixed `VARCHAR + BIGINT` PKs where
 /// row constructors `(k1, k2) > (?, ?)` degrade to leading-column-only or `type=index` full scans.
-pub(crate) fn build_composite_keyset_or_predicate(
-    pk_names: &[&str],
-    lead_upper_op: Option<&str>,
-) -> String {
-    build_composite_keyset_or_predicate_with_schemas(pk_names, &[], lead_upper_op)
-}
-
 pub(crate) fn build_composite_keyset_or_predicate_with_schemas(
     pk_names: &[&str],
     pk_schemas: &[Option<rustcdc_schema::ColumnSchema>],
@@ -1198,6 +1196,7 @@ pub(crate) fn build_bounded_keyset_page_sql_and_params(
         pk_schemas: &[],
         lower_excl,
         upper_incl,
+        custom_where: None,
         page_limit,
     })
 }
@@ -1210,6 +1209,7 @@ pub(crate) struct BoundedKeysetPageQuery<'a> {
     pub(crate) pk_schemas: &'a [Option<rustcdc_schema::ColumnSchema>],
     pub(crate) lower_excl: Option<&'a [Value]>,
     pub(crate) upper_incl: Option<&'a [Value]>,
+    pub(crate) custom_where: Option<&'a str>,
     pub(crate) page_limit: usize,
 }
 
@@ -1224,6 +1224,7 @@ pub(crate) fn build_bounded_keyset_page_sql_and_params_with_schemas(
         pk_schemas,
         lower_excl,
         upper_incl,
+        custom_where,
         page_limit,
     } = query;
     let order_by = pk_names
@@ -1233,6 +1234,9 @@ pub(crate) fn build_bounded_keyset_page_sql_and_params_with_schemas(
         .join(", ");
     let mut predicates: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
+    if let Some(w) = custom_where.map(str::trim).filter(|s| !s.is_empty()) {
+        predicates.push(format!("({})", w));
+    }
 
     match (lower_excl, upper_incl) {
         (Some(lo), Some(hi)) => {
@@ -1325,12 +1329,13 @@ pub(crate) fn build_bounded_keyset_page_sql_and_params_with_schemas(
 /// whose active leading column is the integer chunk key (e.g. `PRIMARY KEY (Id, StartTime)`),
 /// with optional constant prefix predicates `prefix_eq`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_intra_chunk_composite_pk_page_sql_with_prefix(
+pub(crate) fn build_intra_chunk_composite_pk_page_sql_with_prefix_and_schemas(
     database: &str,
     table: &str,
     select_list: &str,
     prefix_eq: &[(String, String)],
     pk_names: &[&str],
+    pk_schemas: &[Option<rustcdc_schema::ColumnSchema>],
     upper_inclusive: bool,
     has_cursor: bool,
     page_limit: usize,
@@ -1350,7 +1355,7 @@ pub(crate) fn build_intra_chunk_composite_pk_page_sql_with_prefix(
     let core_pred = if !has_cursor {
         format!("(`{}` >= ? AND `{}` {} ?)", lead_esc, lead_esc, hi_op)
     } else {
-        build_composite_keyset_or_predicate(pk_names, Some(hi_op))
+        build_composite_keyset_or_predicate_with_schemas(pk_names, pk_schemas, Some(hi_op))
     };
     let where_expr = match prefix_sql {
         Some(p) => format!("{} AND {}", p, core_pred),
@@ -1365,6 +1370,30 @@ pub(crate) fn build_intra_chunk_composite_pk_page_sql_with_prefix(
         order_cols.join(", "),
         page_limit.max(1)
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_intra_chunk_composite_pk_page_sql_with_prefix(
+    database: &str,
+    table: &str,
+    select_list: &str,
+    prefix_eq: &[(String, String)],
+    pk_names: &[&str],
+    upper_inclusive: bool,
+    has_cursor: bool,
+    page_limit: usize,
+) -> Result<String> {
+    build_intra_chunk_composite_pk_page_sql_with_prefix_and_schemas(
+        database,
+        table,
+        select_list,
+        prefix_eq,
+        pk_names,
+        &[],
+        upper_inclusive,
+        has_cursor,
+        page_limit,
+    )
 }
 
 #[allow(dead_code)]
@@ -1761,22 +1790,28 @@ async fn read_mysql_chunk_into_tx(
                 .unwrap_or(false);
             let lo_val = i128_to_mysql_value(cur_lo, lead_unsigned);
             let hi_val = i128_to_mysql_value(hi_num, lead_unsigned);
-            let first_page_sql = build_intra_chunk_composite_pk_page_sql_with_prefix(
+            let pk_schemas: Vec<Option<rustcdc_schema::ColumnSchema>> = pk_indices
+                .iter()
+                .map(|&pi| col_schemas[pi].clone())
+                .collect();
+            let first_page_sql = build_intra_chunk_composite_pk_page_sql_with_prefix_and_schemas(
                 &schema.database,
                 &schema.table,
                 &select_list,
                 &plan.prefix_eq,
                 &pk_names,
+                &pk_schemas,
                 plan.upper_inclusive,
                 false,
                 page_limit,
             )?;
-            let next_page_sql = build_intra_chunk_composite_pk_page_sql_with_prefix(
+            let next_page_sql = build_intra_chunk_composite_pk_page_sql_with_prefix_and_schemas(
                 &schema.database,
                 &schema.table,
                 &select_list,
                 &plan.prefix_eq,
                 &pk_names,
+                &pk_schemas,
                 plan.upper_inclusive,
                 true,
                 page_limit,
@@ -1860,37 +1895,61 @@ async fn read_mysql_chunk_into_tx(
     }
 
     // Path 2: Parallel sampled non-integer keyset chunks AND unsplit non-numeric PK chunks
-    // (covers both realtime parallel VARCHAR-PK chunks and offline non-integer PK tables)
-    if !plan.is_numeric_range
-        && !plan.is_null_only
-        && plan
+    // (covers realtime parallel VARCHAR/DECIMAL-PK chunks, optional custom_where, and subsets
+    // where PK columns are omitted from `target_cols` by appending & stripping them transparently)
+    if !plan.is_numeric_range && !plan.is_null_only {
+        let keyset_pks: Option<Vec<String>> = if plan.is_keyset_range() {
+            Some(plan.keyset_pk_columns.clone())
+        } else if plan
             .custom_where
             .as_deref()
             .map(str::trim)
             .is_none_or(str::is_empty)
-    {
-        let keyset_pks: Option<Vec<String>> = if plan.is_keyset_range() {
-            Some(plan.keyset_pk_columns.clone())
-        } else {
+        {
             eligible_keyset_pk_columns(&schema)
+        } else {
+            None
         };
         if let Some(pk_names) = keyset_pks {
-            let pk_indices: Option<Vec<usize>> = pk_names
-                .iter()
-                .map(|pk| target_cols.iter().position(|c| c.eq_ignore_ascii_case(pk)))
-                .collect();
-            if let Some(pk_indices) = pk_indices {
+            let mut query_cols = target_cols.clone();
+            let mut query_col_schemas = col_schemas.clone();
+            let mut pk_indices = Vec::with_capacity(pk_names.len());
+            let mut all_pks_known = true;
+            for pk in &pk_names {
+                if let Some(pos) = query_cols.iter().position(|c| c.eq_ignore_ascii_case(pk)) {
+                    pk_indices.push(pos);
+                } else if let Some(cs) = schema.column(pk).cloned() {
+                    let pos = query_cols.len();
+                    query_cols.push(cs.name.clone());
+                    query_col_schemas.push(Some(cs));
+                    pk_indices.push(pos);
+                } else {
+                    all_pks_known = false;
+                    break;
+                }
+            }
+            if all_pks_known {
+                let extra_pk_count = query_cols.len().saturating_sub(target_cols.len());
+                let query_select_list = if extra_pk_count == 0 {
+                    select_list.clone()
+                } else {
+                    query_cols
+                        .iter()
+                        .map(|c| format!("`{}`", c.replace('`', "``")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 let pk_refs: Vec<&str> = pk_names.iter().map(String::as_str).collect();
                 let pk_schemas: Vec<Option<rustcdc_schema::ColumnSchema>> = pk_indices
                     .iter()
-                    .map(|&pi| col_schemas[pi].clone())
+                    .map(|&pi| query_col_schemas[pi].clone())
                     .collect();
                 let mut cur_lower: Option<Vec<Value>> =
                     plan.keyset_lower_exclusive.as_ref().map(|vals| {
                         vals.iter()
                             .zip(pk_indices.iter())
                             .map(|(s, &pi)| {
-                                keyset_cursor_str_to_mysql_value(s, col_schemas[pi].as_ref())
+                                keyset_cursor_str_to_mysql_value(s, query_col_schemas[pi].as_ref())
                             })
                             .collect()
                     });
@@ -1899,7 +1958,7 @@ async fn read_mysql_chunk_into_tx(
                         vals.iter()
                             .zip(pk_indices.iter())
                             .map(|(s, &pi)| {
-                                keyset_cursor_str_to_mysql_value(s, col_schemas[pi].as_ref())
+                                keyset_cursor_str_to_mysql_value(s, query_col_schemas[pi].as_ref())
                             })
                             .collect()
                     });
@@ -1911,20 +1970,21 @@ async fn read_mysql_chunk_into_tx(
                             BoundedKeysetPageQuery {
                                 database: &schema.database,
                                 table: &schema.table,
-                                select_list: &select_list,
+                                select_list: &query_select_list,
                                 pk_names: &pk_refs,
                                 pk_schemas: &pk_schemas,
                                 lower_excl: cur_lower.as_deref(),
                                 upper_incl: upper_bound.as_deref(),
+                                custom_where: plan.custom_where.as_deref(),
                                 page_limit,
                             },
                         );
-                    let (page_batches, fetched, last_cursor) = {
+                    let (mut page_batches, fetched, last_cursor) = {
                         let mut stream = conn.exec_iter(&page_sql, params).await?;
                         drain_mysql_page(
                             &mut stream,
-                            &target_cols,
-                            &col_schemas,
+                            &query_cols,
+                            &query_col_schemas,
                             &pk_indices,
                             row_fixed_heap_bytes,
                             init_cap,
@@ -1934,6 +1994,15 @@ async fn read_mysql_chunk_into_tx(
                     };
                     if fetched == 0 {
                         break;
+                    }
+                    if extra_pk_count > 0 {
+                        let keep_len = target_cols.len();
+                        for (batch, _) in &mut page_batches {
+                            for rec in batch.iter_mut() {
+                                rec.columns.truncate(keep_len);
+                                rec.values.truncate(keep_len);
+                            }
+                        }
                     }
                     for (b, bytes) in page_batches {
                         if emitter.emit(b, bytes).await.is_err() {
@@ -1975,6 +2044,15 @@ async fn read_mysql_chunk_into_tx(
                 return Ok(total);
             }
         }
+    }
+
+    if plan.is_keyset_range() {
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: MySQL keyset range snapshot chunk {:?} on {}.{} could not resolve PK columns; refusing full-table scan fallback",
+            plan.keyset_pk_columns,
+            schema.database,
+            schema.table
+        ));
     }
 
     // Path 3: Fallback streaming scan (custom WHERE, IS NULL chunk, PK-less table, non-PK split_pk)
@@ -3233,6 +3311,48 @@ mod tests {
         assert!(
             ks_sql.contains("`id` > CAST(? AS DECIMAL(20, 0))"),
             "keyset pagination on DECIMAL PK must emit CAST(? AS DECIMAL(p, s)), got: {ks_sql}"
+        );
+
+        // Bounded keyset query preserves custom_where alongside keyset bounds
+        let (bounded_sql, _) = build_bounded_keyset_page_sql_and_params_with_schemas(
+            BoundedKeysetPageQuery {
+                database: "app",
+                table: "t_dec",
+                select_list: "`val`, `id`",
+                pk_names: &["id"],
+                pk_schemas: &[Some(dec_schema.columns[0].clone())],
+                lower_excl: Some(&[Value::Bytes(b"100000000000000001".to_vec())]),
+                upper_incl: Some(&[Value::Bytes(b"100000000000000099".to_vec())]),
+                custom_where: Some("tenant_id = 7"),
+                page_limit: 500,
+            },
+        );
+        assert!(
+            bounded_sql.contains("(tenant_id = 7)")
+                && bounded_sql.contains("CAST(? AS DECIMAL(20, 0))"),
+            "bounded keyset query must include custom_where and DECIMAL cast, got: {bounded_sql}"
+        );
+
+        // Intra-chunk composite PK with trailing DECIMAL(20,2) must emit CAST(? AS DECIMAL(20, 2))
+        let int_col = rustcdc_schema::ColumnSchema::from_raw_type("tenant_id", "bigint");
+        let mut amt_col = rustcdc_schema::ColumnSchema::from_raw_type("seq_dec", "decimal(20,2)");
+        amt_col.numeric_precision = Some(20);
+        amt_col.numeric_scale = Some(2);
+        let intra_sql = build_intra_chunk_composite_pk_page_sql_with_prefix_and_schemas(
+            "app",
+            "t_comp",
+            "`tenant_id`, `seq_dec`",
+            &[],
+            &["tenant_id", "seq_dec"],
+            &[Some(int_col), Some(amt_col)],
+            true,
+            true,
+            1000,
+        )
+        .unwrap();
+        assert!(
+            intra_sql.contains("CAST(? AS DECIMAL(20, 2))"),
+            "intra-chunk composite PK must cast trailing DECIMAL PKs, got: {intra_sql}"
         );
     }
 }

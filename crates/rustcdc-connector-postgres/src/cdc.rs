@@ -252,24 +252,63 @@ pub(crate) fn build_pg_stream_query_with_floor(
     }
 }
 
+/// Type-aware comparable tie-breaker tuple for `PgLookbackDedup` so integer/numeric PKs
+/// compare numerically (`2 < 10 < 101`, never lexicographically `"10" < "101" < "2"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgTieTuple(Vec<String>);
+
+fn compare_pg_tie_component(a: &str, b: &str) -> std::cmp::Ordering {
+    let at = a.trim();
+    let bt = b.trim();
+    if let (Ok(ai), Ok(bi)) = (at.parse::<i128>(), bt.parse::<i128>()) {
+        return ai.cmp(&bi);
+    }
+    if let (Ok(af), Ok(bf)) = (at.parse::<f64>(), bt.parse::<f64>()) {
+        if af.is_finite() && bf.is_finite() {
+            if let Some(ord) = af.partial_cmp(&bf) {
+                return ord;
+            }
+        }
+    }
+    a.cmp(b)
+}
+
+impl Ord for PgTieTuple {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        for (a, b) in self.0.iter().zip(other.0.iter()) {
+            let c = compare_pg_tie_component(a, b);
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+        }
+        self.0.len().cmp(&other.0.len())
+    }
+}
+
+impl PartialOrd for PgTieTuple {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Time-ordered bounded deduplicator for PostgreSQL temporal lookback polling.
 /// - Prunes entries strictly older than `max_wm - lookback_secs`.
 /// - When capacity is exceeded across multiple timestamps, evicts the ENTIRE oldest timestamp bucket
 ///   so `overflow_floor()` advances strictly past that timestamp (`wm > floor`), preventing partial-
 ///   bucket re-emission storms while retaining any late-arriving timestamps strictly after it.
-/// - When a single timestamp bursts past `max_entries`, evicts lowest `ties` in ascending order and
-///   tracks `single_ts_evicted_tie_floor` so newer rows at the same timestamp still emit without loss
-///   while re-scanning evicted keys is suppressed and the next lookback poll advances strictly past it.
+/// - When a single timestamp bursts past `max_entries`, evicts lowest `ties` in ascending numeric/lex
+///   order and tracks `single_ts_evicted_tie_floor` so newer rows at the same timestamp still emit
+///   without loss while re-scanning evicted keys is suppressed.
 #[derive(Debug)]
 pub(crate) struct PgLookbackDedup {
-    by_ts: BTreeMap<PgTimestampOrder, BTreeSet<Vec<String>>>,
+    by_ts: BTreeMap<PgTimestampOrder, BTreeSet<PgTieTuple>>,
     total_len: usize,
     max_entries: usize,
     evicted_total: u64,
     /// Strict exclusive lower-bound timestamp for fully evicted timestamp buckets.
     max_evicted_ts: Option<PgTimestampOrder>,
     /// Highest evicted tie tuple within a single-timestamp burst overflow.
-    single_ts_evicted_tie_floor: Option<(PgTimestampOrder, Vec<String>)>,
+    single_ts_evicted_tie_floor: Option<(PgTimestampOrder, PgTieTuple)>,
 }
 
 impl PgLookbackDedup {
@@ -286,15 +325,16 @@ impl PgLookbackDedup {
 
     pub(crate) fn insert(&mut self, wm: String, ties: Vec<String>) -> bool {
         let ts_key = parse_pg_timestamp_comparable(&wm).unwrap_or(PgTimestampOrder::NegInfinity);
+        let tie_key = PgTieTuple(ties);
         if self.max_evicted_ts.is_some_and(|ev| ts_key <= ev) {
             return false;
         }
         if let Some((ev_ts, ref ev_ties)) = self.single_ts_evicted_tie_floor {
-            if ts_key < ev_ts || (ts_key == ev_ts && ties <= *ev_ties) {
+            if ts_key < ev_ts || (ts_key == ev_ts && tie_key <= *ev_ties) {
                 return false;
             }
         }
-        let inserted = self.by_ts.entry(ts_key).or_default().insert(ties);
+        let inserted = self.by_ts.entry(ts_key).or_default().insert(tie_key);
         if inserted {
             self.total_len += 1;
             self.evict_excess();

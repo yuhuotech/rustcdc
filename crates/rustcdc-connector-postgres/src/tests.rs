@@ -1389,4 +1389,17 @@ fn review2_pg_split_ddl_lookback_burst_and_fatal_connect_classification() {
     assert!(!is_pg_fatal_connect_error(&anyhow::anyhow!(
         "connection reset by peer"
     )));
+
+    // 5. Single-timestamp burst with numeric PKs must use numeric ordering (2 < 10 < 11 < 101)
+    let mut num_burst = PgLookbackDedup::new(2);
+    assert!(num_burst.insert("2026-12-06 00:00:01+00".into(), vec!["2".into()]));
+    assert!(num_burst.insert("2026-12-06 00:00:01+00".into(), vec!["10".into()]));
+    assert!(num_burst.insert("2026-12-06 00:00:01+00".into(), vec!["11".into()]));
+    // Under buggy lexicographic order, "10" and "11" were evicted while "2" remained, causing "101" <= "11" to be dropped!
+    assert!(
+        num_burst.insert("2026-12-06 00:00:01+00".into(), vec!["101".into()]),
+        "numeric tie 101 > 11 must be accepted after evicting 2 and 10"
+    );
+    assert!(!num_burst.insert("2026-12-06 00:00:01+00".into(), vec!["2".into()]));
+    assert!(!num_burst.insert("2026-12-06 00:00:01+00".into(), vec!["10".into()]));
 }
