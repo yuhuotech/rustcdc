@@ -73,22 +73,34 @@ function inferScopeByKey(
   lookup: Map<string, { item: AdvancedParamDocItem; isAlias: boolean }>,
   defaultScope: "source" | "target" | "runtime",
 ): "source" | "target" | "runtime" {
-  const hit = lookup.get(key.toLowerCase());
+  const lower = key.trim().toLowerCase();
+  const norm = lower.replace(/-/g, "_");
+  const hit = lookup.get(lower) || lookup.get(norm) || lookup.get(lower.replace(/_/g, "-"));
   if (hit) return normalizeScope(hit.item.scope);
-  const k = key.toLowerCase();
   if (
-    k.startsWith("scan.") ||
-    k.startsWith("debezium.") ||
-    k.startsWith("split-key.") ||
-    k.startsWith("connect.") ||
-    k.startsWith("binlog.") ||
-    k === "heartbeat.interval.ms" ||
-    k === "server-id" ||
-    k === "use.default.chunk-strategy"
+    norm.startsWith("scan.") ||
+    norm.startsWith("debezium.") ||
+    norm.startsWith("split_key.") ||
+    norm.startsWith("connect.") ||
+    norm.startsWith("binlog.") ||
+    norm.startsWith("kafka.") ||
+    norm.startsWith("json.") ||
+    norm.startsWith("rustsql.cdc") ||
+    norm.startsWith("rustsql.poll") ||
+    norm.startsWith("rustsql.read") ||
+    norm.startsWith("rustsql.scan") ||
+    norm.startsWith("rustsql.fetch") ||
+    norm.startsWith("rustsql.snapshot") ||
+    norm.startsWith("rustsql.watermark") ||
+    norm.startsWith("rustsql.tie_breaker") ||
+    norm.startsWith("rustsql.consistency") ||
+    norm === "heartbeat.interval.ms" ||
+    norm === "server_id" ||
+    norm === "use.default.chunk_strategy"
   ) {
     return "source";
   }
-  if (k.startsWith("table.exec.") || k.startsWith("rate-limit.") || k.startsWith("execution.")) {
+  if (norm.startsWith("table.exec.") || norm.startsWith("rate_limit.") || norm.startsWith("execution.")) {
     return "runtime";
   }
   return defaultScope;

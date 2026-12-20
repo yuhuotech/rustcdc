@@ -12,6 +12,7 @@ import {
   SearchOutlined,
 } from "@ant-design/icons";
 import { api } from "../api/client";
+import { getFallbackEngineCap } from "../utils/engineCapabilities";
 
 export interface TableRefItem {
   data_source_id?: number | null;
@@ -28,25 +29,6 @@ export interface EngineCapabilityLite {
   namespace_label?: string;
   resource_label?: string;
 }
-
-const DEFAULT_ENGINE_LABELS: Record<
-  string,
-  { label: string; ns: string; res: string; catalog: boolean }
-> = {
-  mysql: { label: "MySQL", ns: "数据库", res: "数据表", catalog: true },
-  doris: { label: "Doris / StarRocks", ns: "数据库", res: "数据表", catalog: true },
-  postgres: { label: "PostgreSQL", ns: "Schema", res: "数据表", catalog: true },
-  clickhouse: { label: "ClickHouse", ns: "数据库", res: "数据表", catalog: true },
-  elasticsearch: { label: "Elasticsearch", ns: "命名空间", res: "索引 (Index)", catalog: true },
-  kafka: { label: "Kafka", ns: "命名空间", res: "Topic", catalog: false },
-  mongodb: { label: "MongoDB", ns: "数据库", res: "集合 (Collection)", catalog: true },
-  oracle: { label: "Oracle", ns: "Schema", res: "数据表", catalog: true },
-  sqlserver: { label: "SQL Server", ns: "Schema", res: "数据表", catalog: true },
-  rustsql: { label: "RustSQL", ns: "数据库", res: "数据表", catalog: true },
-  redis: { label: "Redis", ns: "DB 槽位", res: "Key 前缀", catalog: false },
-  stream: { label: "Stream 压测/黑洞", ns: "命名空间", res: "虚拟流", catalog: true },
-  file: { label: "File / FTP / SFTP", ns: "子目录", res: "文件路径", catalog: true },
-};
 
 const TriStateCheckbox: React.FC<{
   checked: boolean;
@@ -109,16 +91,11 @@ export const SourceTablePicker: React.FC<SourceTablePickerProps> = ({
 }) => {
   const { message } = AntdApp.useApp();
 
-  const fallbackMeta = DEFAULT_ENGINE_LABELS[sourceEngine?.toLowerCase()] || {
-    label: sourceEngine || "数据源",
-    ns: "数据库",
-    res: "数据表",
-    catalog: true,
-  };
+  const fallbackMeta = getFallbackEngineCap(sourceEngine);
   const supportsCatalogDiscovery =
-    engineMeta?.supports_catalog_discovery ?? fallbackMeta.catalog;
-  const namespaceLabel = engineMeta?.namespace_label || fallbackMeta.ns;
-  const resourceLabel = engineMeta?.resource_label || fallbackMeta.res;
+    engineMeta?.supports_catalog_discovery ?? fallbackMeta.supports_catalog_discovery;
+  const namespaceLabel = engineMeta?.namespace_label || fallbackMeta.namespace_label;
+  const resourceLabel = engineMeta?.resource_label || fallbackMeta.resource_label;
   const engineLabel = engineMeta?.label || fallbackMeta.label;
 
   const [srcDbs, setSrcDbs] = useState<string[]>([]);

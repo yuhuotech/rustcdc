@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AutoComplete,
   App as AntdApp,
@@ -44,6 +44,8 @@ import { FieldMapperEditor, type FieldMappingRow } from "../components/FieldMapp
 import {
   KAFKA_DECODE_KEYS,
   KafkaDecodeConfigCard,
+  readKafkaDecodeParams,
+  stripKafkaDecodeAliasKeys,
   type KafkaDecodeKey,
 } from "../components/KafkaDecodeConfigCard";
 import { MigrationAssistantModal } from "../components/MigrationAssistantModal";
@@ -166,6 +168,9 @@ export const OfflinePage: React.FC = () => {
   const [tgtTables, setTgtTables] = useState<string[]>([]);
   const [probingSide, setProbingSide] = useState<"source" | "target" | null>(null);
   const [kafkaDecodeParams, setKafkaDecodeParams] = useState<Record<string, string>>({});
+  const [baseSourceAdv, setBaseSourceAdv] = useState<Record<string, any>>({});
+  const [baseTargetAdv, setBaseTargetAdv] = useState<Record<string, any>>({});
+  const loadSeqRef = useRef(0);
 
   // Backfill Modal
   const [backfillOpen, setBackfillOpen] = useState(false);
@@ -195,6 +200,7 @@ export const OfflinePage: React.FC = () => {
 
   const loadAll = useCallback(async () => {
     if (!currentProjectId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [tRes, dsRes, rgRes] = await Promise.all([
@@ -202,18 +208,40 @@ export const OfflinePage: React.FC = () => {
         api.get(`/api/v1/projects/${currentProjectId}/data-sources`),
         api.get("/api/v1/resource-groups"),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setTasks(tRes.items || []);
       setDataSources(dsRes.items || []);
       setResourceGroups(rgRes.items || []);
     } catch (e: any) {
+      if (seq !== loadSeqRef.current) return;
       message.error(e.message || "加载离线任务失败");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [currentProjectId, message]);
 
   useEffect(() => {
+    loadSeqRef.current += 1;
+    setEditorOpen(false);
+    setEditing(null);
+    setBackfillOpen(false);
+    setBackfillTask(null);
+    setBatchOpen(false);
+    setBatchJobsOpen(false);
+    setVerOpen(false);
+    setVerTask(null);
+    setDiffOpen(false);
+    setMigrationOpen(false);
+    setPrecheckTarget(null);
+  }, [currentProjectId]);
+
+  useEffect(() => {
     loadAll();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadAll, dataRevision.datasources]);
 
   const dsNameById = useMemo(() => {
@@ -268,20 +296,19 @@ export const OfflinePage: React.FC = () => {
     const srcDs = dataSources.find((d) => d.id === v.source_ds_id);
     const tgtDs = dataSources.find((d) => d.id === v.target_ds_id);
     const sourceAdv: Record<string, any> = {
-      ...(editing?.config?.source?.advanced_params || {}),
+      ...baseSourceAdv,
     };
     if (srcDs?.engine_type === "kafka") {
       for (const k of KAFKA_DECODE_KEYS) {
+        stripKafkaDecodeAliasKeys(sourceAdv, k);
         const val = (kafkaDecodeParams[k] || "").trim();
         if (val) {
           sourceAdv[k] = val;
-        } else {
-          delete sourceAdv[k];
         }
       }
     }
     const targetAdv: Record<string, any> = {
-      ...(editing?.config?.target?.advanced_params || {}),
+      ...baseTargetAdv,
     };
     if (v.atomic_swap) {
       targetAdv["sink.atomic-swap"] = "true";
@@ -419,14 +446,9 @@ export const OfflinePage: React.FC = () => {
       setEditorInitialVals(vals);
       form.setFieldsValue(vals);
       setFieldMappings(c.field_mappings || []);
-      const loadedKafkaAdv: Record<string, string> = {};
-      for (const k of KAFKA_DECODE_KEYS) {
-        const rawVal = c.source?.advanced_params?.[k];
-        if (rawVal !== undefined && rawVal !== null && String(rawVal).trim()) {
-          loadedKafkaAdv[k] = String(rawVal).trim();
-        }
-      }
-      setKafkaDecodeParams(loadedKafkaAdv);
+      setBaseSourceAdv({ ...(c.source?.advanced_params || {}) });
+      setBaseTargetAdv({ ...(c.target?.advanced_params || {}) });
+      setKafkaDecodeParams(readKafkaDecodeParams(c.source?.advanced_params));
       const mode = task.config_mode === "script" ? "script" : "form";
       setConfigMode(mode);
       setScriptText(JSON.stringify({ config: c, schedule: s }, null, 2));
@@ -458,6 +480,8 @@ export const OfflinePage: React.FC = () => {
       setEditorInitialVals(defaults);
       form.setFieldsValue(defaults);
       setFieldMappings([]);
+      setBaseSourceAdv({});
+      setBaseTargetAdv({});
       setKafkaDecodeParams({});
       setConfigMode("form");
       setScriptText("{}");
@@ -535,14 +559,9 @@ export const OfflinePage: React.FC = () => {
         if (Array.isArray(c.field_mappings)) {
           setFieldMappings(c.field_mappings);
         }
-        const syncedKafkaAdv: Record<string, string> = {};
-        for (const k of KAFKA_DECODE_KEYS) {
-          const rawVal = c.source?.advanced_params?.[k];
-          if (rawVal !== undefined && rawVal !== null && String(rawVal).trim()) {
-            syncedKafkaAdv[k] = String(rawVal).trim();
-          }
-        }
-        setKafkaDecodeParams(syncedKafkaAdv);
+        setBaseSourceAdv({ ...(c.source?.advanced_params || {}) });
+        setBaseTargetAdv({ ...(c.target?.advanced_params || {}) });
+        setKafkaDecodeParams(readKafkaDecodeParams(c.source?.advanced_params));
         if (enteringFormTab) {
           setConfigMode("form");
         }
@@ -1517,7 +1536,7 @@ export const OfflinePage: React.FC = () => {
                           onChangeKey={(key: KafkaDecodeKey, val: string) => {
                             setKafkaDecodeParams((prev) => {
                               const next = { ...prev };
-                              if (val.trim()) next[key] = val.trim();
+                              if (val !== "") next[key] = val;
                               else delete next[key];
                               return next;
                             });

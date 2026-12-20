@@ -1792,6 +1792,7 @@ export const DataSourcesPage: React.FC = () => {
               <Col span={7}>
                 <Form.Item name="engine_type" label="引擎类型" rules={[{ required: true, message: "请选择引擎" }]}>
                   <Select
+                    disabled={Boolean(editing)}
                     options={ENGINE_OPTIONS}
                     onChange={(val) => {
                       const opt = ENGINE_OPTIONS.find((o) => o.value === val);

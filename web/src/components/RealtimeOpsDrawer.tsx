@@ -21,6 +21,7 @@ import {
 } from "@ant-design/icons";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { FALLBACK_ENGINE_CAPABILITIES } from "../utils/engineCapabilities";
 import { subscribeRunLogsStream } from "../utils/sseLogs";
 import { formatLocalDateTime } from "../utils/time";
 import { MetricsChart } from "./MetricsChart";
@@ -91,107 +92,7 @@ const STAGE_META: Record<string, { label: string; tone: string; order: number }>
   incremental: { label: "实时增量中", tone: "emerald", order: 4 },
 };
 
-const FALLBACK_ENGINE_CAPS: Record<string, EngineCapabilityLite> = {
-  mysql: {
-    engine: "mysql",
-    label: "MySQL / MariaDB / TiDB",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: true,
-    supports_reconcile: true,
-    namespace_label: "数据库",
-    resource_label: "数据表",
-  },
-  doris: {
-    engine: "doris",
-    label: "Apache Doris / StarRocks",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: false,
-    supports_reconcile: true,
-    namespace_label: "数据库",
-    resource_label: "数据表",
-  },
-  postgres: {
-    engine: "postgres",
-    label: "PostgreSQL",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: false,
-    supports_reconcile: true,
-    namespace_label: "Schema",
-    resource_label: "数据表",
-  },
-  kingbase: {
-    engine: "kingbase",
-    label: "人大金仓 KingbaseES",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: false,
-    supports_reconcile: true,
-    namespace_label: "Schema",
-    resource_label: "数据表",
-  },
-  oceanbase: {
-    engine: "oceanbase",
-    label: "OceanBase (MySQL 模式)",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: true,
-    supports_reconcile: true,
-    namespace_label: "数据库",
-    resource_label: "数据表",
-  },
-  sqlserver: {
-    engine: "sqlserver",
-    label: "Microsoft SQL Server",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: false,
-    supports_reconcile: true,
-    namespace_label: "Schema",
-    resource_label: "数据表",
-  },
-  rustsql: {
-    engine: "rustsql",
-    label: "RustSQL",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: false,
-    supports_reconcile: true,
-    namespace_label: "数据库",
-    resource_label: "数据表",
-  },
-  elasticsearch: {
-    engine: "elasticsearch",
-    label: "Elasticsearch / OpenSearch",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: false,
-    supports_reconcile: false,
-    namespace_label: "命名空间",
-    resource_label: "索引 (Index)",
-  },
-  kafka: {
-    engine: "kafka",
-    label: "Kafka / Redpanda",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: false,
-    supports_reconcile: false,
-    namespace_label: "命名空间",
-    resource_label: "Topic",
-  },
-  mongodb: {
-    engine: "mongodb",
-    label: "MongoDB",
-    supports_catalog_discovery: true,
-    supports_dynamic_tables: false,
-    supports_reconcile: false,
-    namespace_label: "数据库",
-    resource_label: "集合 (Collection)",
-  },
-  redis: {
-    engine: "redis",
-    label: "Redis",
-    supports_catalog_discovery: false,
-    supports_dynamic_tables: false,
-    supports_reconcile: false,
-    namespace_label: "DB 槽位",
-    resource_label: "Key 模板",
-  },
-};
+const FALLBACK_ENGINE_CAPS: Record<string, EngineCapabilityLite> = FALLBACK_ENGINE_CAPABILITIES;
 
 let cachedEnginesMap: Record<string, EngineCapabilityLite> | null = null;
 
@@ -355,6 +256,24 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
   useEffect(() => {
     return () => stopLogStream();
   }, [stopLogStream]);
+
+  // Invalidate in-flight requests and close sub-modals whenever the active project changes
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    stopLogStream();
+    setLiveTail(false);
+    setTask(null);
+    setTableStatuses([]);
+    setRunLogs([]);
+    setCheckpoint(null);
+    setAddModalOpen(false);
+    setPrecheckOpen(false);
+    setResetModalOpen(false);
+    setReplayRecord(null);
+    setDiffDetailTarget(null);
+    setRepairTarget(null);
+    setConfirmAction(null);
+  }, [projectId, stopLogStream]);
 
   // Load engine capability matrix once for gating dynamic tables / reconcile / catalog discovery
   useEffect(() => {

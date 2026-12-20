@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckOutlined,
   CopyOutlined,
@@ -257,9 +257,11 @@ export const RealtimePage: React.FC = () => {
   const [diffData, setDiffData] = useState<any | null>(null);
   const [diffFrom, setDiffFrom] = useState<number | undefined>(undefined);
   const [diffTo, setDiffTo] = useState<number | undefined>(undefined);
+  const loadSeqRef = useRef(0);
 
   const loadAll = useCallback(async () => {
     if (!currentProjectId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [tRes, dsRes, rgRes, ruleRes, catRes] = await Promise.all([
@@ -269,20 +271,42 @@ export const RealtimePage: React.FC = () => {
         api.get(`/api/v1/projects/${currentProjectId}/alert-rules`).catch(() => ({ items: [] })),
         api.get("/api/v1/advanced-param-catalog").catch(() => ({ items: [] })),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setTasks(tRes.items || []);
       setDataSources(dsRes.items || []);
       setResourceGroups(rgRes.items || []);
       setAlertRules(ruleRes.items || []);
       setParamCatalog(catRes.items || []);
     } catch (e: any) {
+      if (seq !== loadSeqRef.current) return;
       message.error(e.message || "加载实时任务失败");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [currentProjectId, message]);
 
   useEffect(() => {
+    loadSeqRef.current += 1;
+    setOpsOpen(false);
+    setOpsTaskId(null);
+    setWizardOpen(false);
+    setEditingTask(null);
+    setMergeModalOpen(false);
+    setSelectedMergeIds([]);
+    setDiffOpen(false);
+    setPrecheckTarget(null);
+    setImportOpen(false);
+    setMigrationOpen(false);
+    setExportJson(null);
+  }, [currentProjectId]);
+
+  useEffect(() => {
     loadAll();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadAll, dataRevision.realtime_tasks, dataRevision.datasources]);
 
   const hasActiveTask = useMemo(
@@ -813,9 +837,15 @@ export const RealtimePage: React.FC = () => {
     const sourceAdv: Record<string, string> = {};
     const runtimeAdv: Record<string, string> = {};
     for (const row of advParams) {
-      if (!row.key.trim()) continue;
-      if (row.scope === "source") sourceAdv[row.key.trim()] = row.value;
-      if (row.scope === "runtime") runtimeAdv[row.key.trim()] = row.value;
+      const k = row.key.trim();
+      if (!k) continue;
+      const v = k.startsWith("kafka.") || k.startsWith("json.") ? row.value.trim() : row.value;
+      if (row.scope === "source") {
+        if (v !== "" || !(k.startsWith("kafka.") || k.startsWith("json."))) {
+          sourceAdv[k] = v;
+        }
+      }
+      if (row.scope === "runtime") runtimeAdv[k] = row.value;
     }
 
     const scopeMode =

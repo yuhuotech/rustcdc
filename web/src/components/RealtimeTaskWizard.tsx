@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftOutlined,
   CheckOutlined,
@@ -43,9 +43,19 @@ import { useAuth } from "../context/AuthContext";
 import { useI18n, type MessageKey } from "../i18n";
 import { AdvancedParamEditor } from "./AdvancedParamEditor";
 import { FieldMapperEditor, type FieldMappingRow } from "./FieldMapperEditor";
-import { KafkaDecodeConfigCard, type KafkaDecodeKey } from "./KafkaDecodeConfigCard";
+import {
+  isKafkaDecodeAliasKey,
+  KafkaDecodeConfigCard,
+  readKafkaDecodeParams,
+  type KafkaDecodeKey,
+} from "./KafkaDecodeConfigCard";
 import { DateTimeSecondPicker } from "./DateTimeSecondPicker";
 import { SourceTablePicker } from "./SourceTablePicker";
+import {
+  FALLBACK_ENGINE_CAPABILITIES,
+  REALTIME_SOURCE_ENGINES,
+  REALTIME_TARGET_ENGINES,
+} from "../utils/engineCapabilities";
 
 export interface DatabaseRuleRow {
   data_source_id?: number | null;
@@ -143,53 +153,12 @@ const QUICK_LINKS = [
   { src: "mysql", dst: "kafka", label: "MySQL → Kafka", tag: "CDC 广播" },
 ];
 
-const ENGINE_LABELS: Record<string, string> = {
-  mysql: "MySQL / MariaDB / TiDB",
-  postgres: "PostgreSQL",
-  kingbase: "人大金仓 KingbaseES",
-  oceanbase: "OceanBase (MySQL 模式)",
-  sqlserver: "Microsoft SQL Server",
-  rustsql: "RustSQL",
-  doris: "Apache Doris / StarRocks",
-  clickhouse: "ClickHouse",
-  mongodb: "MongoDB",
-  kafka: "Apache Kafka",
-  elasticsearch: "Elasticsearch",
-  redis: "Redis",
-  cos: "S3 / COS / MinIO",
-  hdfs: "HDFS / Hive",
-  snowflake: "Snowflake",
-};
+const ENGINE_LABELS: Record<string, string> = Object.fromEntries(
+  Object.values(FALLBACK_ENGINE_CAPABILITIES).map((c) => [c.engine, c.label]),
+);
 
-const SOURCE_ENGINE_LIST = [
-  "mysql",
-  "postgres",
-  "kingbase",
-  "oceanbase",
-  "sqlserver",
-  "rustsql",
-  "mongodb",
-  "kafka",
-  "doris",
-  "clickhouse",
-];
-const TARGET_ENGINE_LIST = [
-  "doris",
-  "clickhouse",
-  "mysql",
-  "postgres",
-  "kingbase",
-  "oceanbase",
-  "sqlserver",
-  "rustsql",
-  "elasticsearch",
-  "kafka",
-  "mongodb",
-  "redis",
-  "cos",
-  "hdfs",
-  "snowflake",
-];
+const SOURCE_ENGINE_LIST = REALTIME_SOURCE_ENGINES;
+const TARGET_ENGINE_LIST = REALTIME_TARGET_ENGINES;
 
 const DDL_ITEMS = [
   { key: "create_table", label: "新增表" },
@@ -441,16 +410,30 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
     [sourceAllowedDs, srcDsObj, watchSourceDsId, watchTargetDsId],
   );
 
+  const bizDbSeqRef = useRef(0);
+  const rulePreviewSeqRef = useRef(0);
+
+  useEffect(() => {
+    bizDbSeqRef.current += 1;
+    rulePreviewSeqRef.current += 1;
+    setRulePreviewOpen(false);
+    setRulePreview(null);
+    setMappingAllBizDbs(false);
+    setRulePreviewLoading(false);
+  }, [currentProjectId, watchSourceDsId]);
+
   const handleMapAllBusinessDbs = async () => {
     if (!currentProjectId || !watchSourceDsId) {
       message.warning("请先选择源数据源");
       return;
     }
+    const seq = ++bizDbSeqRef.current;
     setMappingAllBizDbs(true);
     try {
       const res = await api.get(
         `/api/v1/projects/${currentProjectId}/data-sources/${watchSourceDsId}/namespaces?exclude_system=true`,
       );
+      if (seq !== bizDbSeqRef.current) return;
       const bizDbs: string[] = res?.items || [];
       if (bizDbs.length === 0) {
         message.warning("未发现可映射的非系统业务库");
@@ -466,9 +449,12 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
       });
       message.success(`已自动排除系统库并映射 ${bizDbs.length} 个业务库`);
     } catch (e: any) {
+      if (seq !== bizDbSeqRef.current) return;
       message.error(e?.message || "探测业务库列表失败");
     } finally {
-      setMappingAllBizDbs(false);
+      if (seq === bizDbSeqRef.current) {
+        setMappingAllBizDbs(false);
+      }
     }
   };
 
@@ -512,6 +498,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
         }
       });
     }
+    const seq = ++rulePreviewSeqRef.current;
     setRulePreviewLoading(true);
     setRulePreviewOpen(true);
     try {
@@ -532,6 +519,7 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
           sync_ghost_temp_tables: watchSyncGhost,
         },
       );
+      if (seq !== rulePreviewSeqRef.current) return;
       setRulePreview(res);
       setRulePreviewSentRules(normalizedRules);
       setRulePreviewTab("included");
@@ -544,9 +532,12 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
         setRulePreviewDbFilter("ALL");
       }
     } catch (e: any) {
+      if (seq !== rulePreviewSeqRef.current) return;
       message.error(e?.message || "规则映射预览失败");
     } finally {
-      setRulePreviewLoading(false);
+      if (seq === rulePreviewSeqRef.current) {
+        setRulePreviewLoading(false);
+      }
     }
   };
 
@@ -1763,18 +1754,19 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                     <KafkaDecodeConfigCard
                       mode="realtime"
                       dsDefaultFormat={srcDsObj?.extra_config?.format || srcDsObj?.extra_config?.codec || "json"}
-                      params={Object.fromEntries(
-                        advParams
-                          .filter((r) => r.scope === "source" && r.key.trim())
-                          .map((r) => [r.key.trim(), r.value]),
+                      params={readKafkaDecodeParams(
+                        Object.fromEntries(
+                          advParams
+                            .filter((r) => r.scope === "source" && r.key.trim())
+                            .map((r) => [r.key.trim(), r.value]),
+                        ),
                       )}
                       onChangeKey={(key: KafkaDecodeKey, val: string) => {
                         setAdvParams((prev) => {
-                          const trimmed = val.trim();
                           const rest = prev.filter(
-                            (r) => !(r.scope === "source" && r.key.trim() === key),
+                            (r) => !(r.scope === "source" && isKafkaDecodeAliasKey(key, r.key)),
                           );
-                          return trimmed ? [...rest, { scope: "source", key, value: trimmed }] : rest;
+                          return val !== "" ? [...rest, { scope: "source", key, value: val }] : rest;
                         });
                       }}
                     />

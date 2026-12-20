@@ -12,6 +12,81 @@ export const KAFKA_DECODE_KEYS = [
 
 export type KafkaDecodeKey = (typeof KAFKA_DECODE_KEYS)[number];
 
+/** Canonical key + backend-accepted aliases (`json.*` and hyphenated forms). */
+export const KAFKA_DECODE_KEY_ALIASES: Record<KafkaDecodeKey, readonly string[]> = {
+  "kafka.format": ["kafka.format", "kafka.message_format", "kafka.message-format", "kafka.codec"],
+  "kafka.records_path": [
+    "kafka.records_path",
+    "kafka.records-path",
+    "json.records_path",
+    "json.records-path",
+  ],
+  "kafka.op_path": ["kafka.op_path", "kafka.op-path", "json.op_path", "json.op-path"],
+  "kafka.delete_values": [
+    "kafka.delete_values",
+    "kafka.delete-values",
+    "json.delete_values",
+    "json.delete-values",
+  ],
+  "kafka.event_time_path": [
+    "kafka.event_time_path",
+    "kafka.event-time-path",
+    "json.event_time_path",
+    "json.event-time-path",
+  ],
+  "kafka.auto_offset_reset": [
+    "kafka.auto_offset_reset",
+    "kafka.auto-offset-reset",
+    "kafka.offset_reset",
+    "kafka.offset-reset",
+  ],
+};
+
+export function normalizeKafkaFormat(raw?: string | null): string {
+  const v = String(raw || "").trim().toLowerCase();
+  if (!v) return "";
+  if (v === "canal_json" || v === "canal-json") return "canal";
+  if (v === "debezium_json" || v === "debezium-json") return "debezium";
+  return v;
+}
+
+export function isKafkaDecodeAliasKey(key: KafkaDecodeKey, candidate: string): boolean {
+  const lower = candidate.trim().toLowerCase();
+  return KAFKA_DECODE_KEY_ALIASES[key].some((alias) => alias === lower);
+}
+
+export function stripKafkaDecodeAliasKeys(
+  target: Record<string, any>,
+  key: KafkaDecodeKey,
+): void {
+  for (const existingKey of Object.keys(target)) {
+    if (isKafkaDecodeAliasKey(key, existingKey)) {
+      delete target[existingKey];
+    }
+  }
+}
+
+export function readKafkaDecodeParams(
+  adv?: Record<string, any> | null,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!adv || typeof adv !== "object") return out;
+  const lowerEntries = Object.entries(adv).map(([k, v]) => [k.trim().toLowerCase(), v] as const);
+  for (const canonical of KAFKA_DECODE_KEYS) {
+    for (const alias of KAFKA_DECODE_KEY_ALIASES[canonical]) {
+      const hit = lowerEntries.find(([k]) => k === alias);
+      if (hit && hit[1] !== undefined && hit[1] !== null) {
+        const strVal = String(hit[1]);
+        if (strVal !== "") {
+          out[canonical] = canonical === "kafka.format" ? normalizeKafkaFormat(strVal) : strVal;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export interface KafkaDecodeConfigCardProps {
   /** Current source-level advanced_params map */
   params: Record<string, string>;
@@ -29,8 +104,9 @@ export const KafkaDecodeConfigCard: React.FC<KafkaDecodeConfigCardProps> = ({
   dsDefaultFormat,
   mode,
 }) => {
-  const fmt = (params["kafka.format"] || "").trim().toLowerCase();
-  const effectiveFmt = fmt || (dsDefaultFormat || "json").trim().toLowerCase();
+  const resolved = readKafkaDecodeParams(params);
+  const fmt = normalizeKafkaFormat(resolved["kafka.format"]);
+  const effectiveFmt = fmt || normalizeKafkaFormat(dsDefaultFormat) || "json";
   const isJsonMode = effectiveFmt === "json" || effectiveFmt === "";
 
   const applyPreset = (preset: "single_json" | "nested_array" | "top_array" | "canal" | "debezium") => {
@@ -130,7 +206,7 @@ export const KafkaDecodeConfigCard: React.FC<KafkaDecodeConfigCardProps> = ({
             <Select
               size="small"
               style={{ width: "100%" }}
-              value={(params["kafka.auto_offset_reset"] || "").trim().toLowerCase()}
+              value={(resolved["kafka.auto_offset_reset"] || "").trim().toLowerCase()}
               onChange={(val) => onChangeKey("kafka.auto_offset_reset", val)}
               options={[
                 { value: "", label: "继承数据源默认" },
@@ -150,8 +226,12 @@ export const KafkaDecodeConfigCard: React.FC<KafkaDecodeConfigCardProps> = ({
             <Input
               size="small"
               style={{ fontFamily: "var(--rcdc-mono, monospace)", fontSize: 12 }}
-              value={params["kafka.records_path"] || ""}
+              value={resolved["kafka.records_path"] ?? ""}
               onChange={(e) => onChangeKey("kafka.records_path", e.target.value)}
+              onBlur={(e) => {
+                const trimmed = e.target.value.trim();
+                if (trimmed !== e.target.value) onChangeKey("kafka.records_path", trimmed);
+              }}
               placeholder="留空单对象；数组包填 $.data[*] 或 $[*]"
               allowClear
             />
@@ -167,8 +247,12 @@ export const KafkaDecodeConfigCard: React.FC<KafkaDecodeConfigCardProps> = ({
               <Input
                 size="small"
                 style={{ fontFamily: "var(--rcdc-mono, monospace)", fontSize: 12 }}
-                value={params["kafka.op_path"] || ""}
+                value={resolved["kafka.op_path"] ?? ""}
                 onChange={(e) => onChangeKey("kafka.op_path", e.target.value)}
+                onBlur={(e) => {
+                  const trimmed = e.target.value.trim();
+                  if (trimmed !== e.target.value) onChangeKey("kafka.op_path", trimmed);
+                }}
                 placeholder="可选，如 $.meta.op 或 $.is_deleted"
                 allowClear
               />
@@ -180,8 +264,12 @@ export const KafkaDecodeConfigCard: React.FC<KafkaDecodeConfigCardProps> = ({
               <Input
                 size="small"
                 style={{ fontFamily: "var(--rcdc-mono, monospace)", fontSize: 12 }}
-                value={params["kafka.delete_values"] || ""}
+                value={resolved["kafka.delete_values"] ?? ""}
                 onChange={(e) => onChangeKey("kafka.delete_values", e.target.value)}
+                onBlur={(e) => {
+                  const trimmed = e.target.value.trim();
+                  if (trimmed !== e.target.value) onChangeKey("kafka.delete_values", trimmed);
+                }}
                 placeholder="默认 delete,d,true（逗号分隔）"
                 allowClear
               />
@@ -193,8 +281,12 @@ export const KafkaDecodeConfigCard: React.FC<KafkaDecodeConfigCardProps> = ({
               <Input
                 size="small"
                 style={{ fontFamily: "var(--rcdc-mono, monospace)", fontSize: 12 }}
-                value={params["kafka.event_time_path"] || ""}
+                value={resolved["kafka.event_time_path"] ?? ""}
                 onChange={(e) => onChangeKey("kafka.event_time_path", e.target.value)}
+                onBlur={(e) => {
+                  const trimmed = e.target.value.trim();
+                  if (trimmed !== e.target.value) onChangeKey("kafka.event_time_path", trimmed);
+                }}
                 placeholder="可选，如 $.event_time（ms/s/RFC3339）"
                 allowClear
               />

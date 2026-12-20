@@ -77,6 +77,14 @@ export const RunsPage: React.FC = () => {
   }, [currentProjectId, statusFilter, message, t]);
 
   useEffect(() => {
+    stopStream();
+    setLogOpen(false);
+    setCurRun(null);
+    setLogs([]);
+    setLiveTail(false);
+  }, [currentProjectId, stopStream]);
+
+  useEffect(() => {
     load();
     return () => {
       reqSeqRef.current += 1;

@@ -6,6 +6,7 @@ import {
   type EngineCapabilityLite,
   type TableRefItem,
 } from "./SourceTablePicker";
+import { getFallbackEngineCap } from "../utils/engineCapabilities";
 
 export type { EngineCapabilityLite, TableRefItem };
 
@@ -35,9 +36,7 @@ export const DynamicAddTablesDialog: React.FC<DynamicAddTablesDialogProps> = ({
   const srcEngine: string = task?.source_engine || "mysql";
   const supportsCatalogDiscovery =
     srcEngineMeta?.supports_catalog_discovery ??
-    ["mysql", "doris", "postgres", "rustsql", "elasticsearch", "clickhouse", "oracle", "sqlserver", "mongodb"].includes(
-      srcEngine,
-    );
+    getFallbackEngineCap(srcEngine).supports_catalog_discovery;
 
   const [selectedTables, setSelectedTables] = useState<TableRefItem[]>([]);
   const [loadingDbs, setLoadingDbs] = useState(false);

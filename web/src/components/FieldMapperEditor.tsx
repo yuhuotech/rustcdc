@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   App as AntdApp,
@@ -474,6 +474,14 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
   const [srcCols, setSrcCols] = useState<SchemaColumnMeta[]>([]);
   const [tgtCols, setTgtCols] = useState<SchemaColumnMeta[]>([]);
   const [loadingSchema, setLoadingSchema] = useState(false);
+  const schemaReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    schemaReqSeqRef.current += 1;
+    setSrcCols([]);
+    setTgtCols([]);
+    setLoadingSchema(false);
+  }, [projectId, sourceDsId, targetDsId]);
 
   useEffect(() => {
     setSrcCols([]);
@@ -547,12 +555,14 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
       message.warning("请先选择源数据源与源表/索引/集合名称");
       return null;
     }
+    const seq = ++schemaReqSeqRef.current;
     setLoadingSchema(true);
     try {
       const ns = sourceDb?.trim() || "_default";
       const srcRes = await api.get(
         `/api/v1/projects/${projectId}/data-sources/${sourceDsId}/schema?namespace=${encodeURIComponent(ns)}&resource=${encodeURIComponent(sourceTable.trim())}`,
       );
+      if (seq !== schemaReqSeqRef.current) return null;
       const sCols: SchemaColumnMeta[] = srcRes.columns || [];
       setSrcCols(sCols);
 
@@ -563,18 +573,23 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
           const tgtRes = await api.get(
             `/api/v1/projects/${projectId}/data-sources/${targetDsId}/schema?namespace=${encodeURIComponent(tNs)}&resource=${encodeURIComponent(targetTable.trim())}`,
           );
+          if (seq !== schemaReqSeqRef.current) return null;
           tCols = tgtRes.columns || [];
           setTgtCols(tCols);
         } catch {
+          if (seq !== schemaReqSeqRef.current) return null;
           setTgtCols([]);
         }
       }
       return { sCols, tCols };
     } catch (e: any) {
+      if (seq !== schemaReqSeqRef.current) return null;
       message.error(e.message || "拉取表结构失败，非关系型数据源可使用「从 JSON 样本提取字段」");
       return null;
     } finally {
-      setLoadingSchema(false);
+      if (seq === schemaReqSeqRef.current) {
+        setLoadingSchema(false);
+      }
     }
   };
 
