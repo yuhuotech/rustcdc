@@ -1224,6 +1224,7 @@ mod cli_tests {
         assert!(compose.contains("RUSTCDC_DATABASE_URL:"));
 
         // Dockerfile security & deterministic build invariants
+        assert!(dockerfile.contains("WORKDIR /var/lib/rustcdc"), "Dockerfile must set writable WORKDIR for non-root /install SQLite default");
         assert!(dockerfile.contains("USER rustcdc"), "Dockerfile must run as non-root user");
         assert!(dockerfile.contains("HEALTHCHECK "), "Dockerfile must define HEALTHCHECK");
         assert!(

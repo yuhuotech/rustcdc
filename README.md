@@ -47,11 +47,11 @@
 | 引擎 | 类型 | 离线源 / 目标 | 实时源 / 目标 | 实时同步方式 | 自动建表 | 离线原子换表 | 数据对账 | 说明 |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
 | **MySQL / MariaDB / TiDB** | RDBMS | ✅ / ✅ | ✅ / ✅ | Binlog ROW / GTID | ✅ | ✅ | ✅ (行数/MD5/抽样) | 无锁分片全量快照、DDL 同步、`gh-ost` 切表兼容、运行中动态加表 |
-| **OceanBase (MySQL 模式)** | RDBMS | ✅ / ✅ | ✅ / ✅ | OB Binlog CDC | ✅ | ✅ | ✅ (行数/MD5/抽样) | 兼容 MySQL 协议、在线 DDL、运行中动态加表与原子换表 |
+| **OceanBase (MySQL 模式)** | RDBMS | ✅ / ✅ | ✅ / ✅ | OB Binlog CDC | ✅ | ❌ | ✅ (行数/MD5/抽样) | 兼容 MySQL 协议、在线 DDL、运行中动态加表 |
 | **PostgreSQL** | RDBMS | ✅ / ✅ | ✅ / ✅ | `pgoutput` 逻辑复制 / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 全量前先建复制槽记 LSN 防丢数、事务内 `RENAME` 原子换表、在线 DDL |
-| **KingbaseES (V8/V9)** | RDBMS | ✅ / ✅ | ✅ / ✅ | `syslogical_output` / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 人大金仓原生协议兼容、逻辑复制与原子换表 |
-| **Microsoft SQL Server** | RDBMS | ✅ / ✅ | ✅ / ✅ | SQL Server CDC (`cdc.*_CT`) | ✅ | ✅ | ✅ (行数/MD5/抽样) | 纯 Rust TDS 协议、`MERGE` Upsert、`ALTER SCHEMA ... TRANSFER` 原子换表 |
-| **RustSQL** | RDBMS / Lakehouse | ✅ / ✅ | ✅ / ✅ | 原生 CDC 流 / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 纯 Rust 原生协议、集群拓扑感知、TLS/HMAC 与事务保存点批写 |
+| **KingbaseES (V8/V9)** | RDBMS | ✅ / ✅ | ✅ / ✅ | `syslogical_output` / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 人大金仓原生协议兼容、逻辑复制与事务内 `RENAME` 原子换表 |
+| **Microsoft SQL Server** | RDBMS | ✅ / ✅ | ✅ / ✅ | SQL Server CDC (`cdc.*_CT`) | ✅ | ❌ | ✅ (行数/MD5/抽样) | 纯 Rust TDS 协议、`MERGE` Upsert 与高并发主键分片读取 |
+| **RustSQL** | RDBMS / Lakehouse | ✅ / ✅ | ✅ / ✅ | 原生 CDC 流 / 水印轮询 | ✅ | ❌ | ✅ (行数/MD5/抽样) | 纯 Rust 原生协议、集群拓扑感知、TLS/HMAC 与事务保存点批写 |
 | **Apache Doris / StarRocks** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印轮询 / Binlog | ✅ | ✅ | ✅ (行数/CRC32/MD5/抽样) | Stream Load + **2PC Exactly-Once**、Group Commit、Unique MOW 自动建表 |
 | **ClickHouse** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印游标轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | HTTP `JSONEachRow` + GZIP、`ReplacingMergeTree`、软删标记列、`EXCHANGE TABLES` 原子换表 |
 | **Apache HDFS / Hive** | DataLake | ✅ / ✅ | ❌ / ❌ | 仅离线湖仓读写 | ❌ | ❌ | ✅ (行数) | WebHDFS / HttpFS、NameNode HA 自动切主、307 直连 DataNode、Parquet/JSONL/CSV、Hive 分区列解析 |
@@ -91,7 +91,7 @@ flowchart TB
         MGR --> W2
     end
 
-    SRC[("17 种源端引擎<br/>MySQL · OceanBase · PG · Kingbase · SQL Server · RustSQL<br/>Doris · ClickHouse · HDFS · Snowflake · MongoDB · ES · Kafka · COS · File · Stream")]
+    SRC[("16 种源端引擎<br/>MySQL · OceanBase · PG · Kingbase · SQL Server · RustSQL<br/>Doris · ClickHouse · HDFS · Snowflake · MongoDB · ES · Kafka · COS · File · Stream")]
     DST[("17 种目标端引擎<br/>实时入仓 · 离线导数 · 数据湖与对象存储写入")]
 
     MGR <== "出站 HTTP(S) + HMAC-SHA256 签名防重放" ==> API

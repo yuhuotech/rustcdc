@@ -31,6 +31,7 @@ ENV RUSTCDC_LISTEN="0.0.0.0:6081" \
     RUSTCDC_EMBEDDED_AGENT="true" \
     MIMALLOC_PURGE_DELAY="1000" \
     MALLOC_ARENA_MAX="2"
+WORKDIR /var/lib/rustcdc
 USER rustcdc
 EXPOSE 6081
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

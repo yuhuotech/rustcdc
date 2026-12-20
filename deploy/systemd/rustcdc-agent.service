@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=rustcdc
 Group=rustcdc
+WorkingDirectory=/var/lib/rustcdc
 StateDirectory=rustcdc
 StateDirectoryMode=0750
 # Store node credentials (RUSTCDC_API_URL, RUSTCDC_NODE_KEY, RUSTCDC_NODE_SECRET) in

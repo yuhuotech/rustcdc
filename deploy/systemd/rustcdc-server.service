@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=rustcdc
 Group=rustcdc
+WorkingDirectory=/var/lib/rustcdc
 StateDirectory=rustcdc
 StateDirectoryMode=0750
 # Store secrets (RUSTCDC_MASTER_KEY, RUSTCDC_DATABASE_URL, RUSTCDC_METRICS_TOKEN) in
