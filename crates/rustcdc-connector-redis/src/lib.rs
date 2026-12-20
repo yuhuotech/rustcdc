@@ -827,7 +827,10 @@ impl BatchSink for RedisConnector {
         let mut pipe_buf = Vec::with_capacity(REDIS_PIPELINE_MAX_BYTES.min(64 * 1024));
         // (event_idx, cmd_count, optional_ttl_key_on_success)
         let mut dispatched_rows: Vec<(usize, usize, Option<String>)> = Vec::new();
-        let mut seen_keys: HashSet<String> = HashSet::new();
+        // Per-key pending op kind in current pipeline:
+        // 1 = Set SADD (coalescible), 2 = Set SREM (coalescible), 3 = non-coalescible (hash/string/DEL).
+        let mut seen_key_ops: std::collections::HashMap<String, u8> =
+            std::collections::HashMap::new();
         let mut pipe_cmd_cnt: usize = 0;
 
         #[allow(clippy::too_many_arguments)]
@@ -880,6 +883,7 @@ impl BatchSink for RedisConnector {
             *pipe_cmd_cnt = 0;
 
             let mut succeeded_ttl_keys: Vec<String> = Vec::new();
+            let mut seen_ttl_keys: HashSet<String> = HashSet::new();
             for (orig_idx, cmd_cnt, ttl_key) in dispatched_rows.drain(..) {
                 let mut row_err: Option<String> = None;
                 for _ in 0..cmd_cnt {
@@ -906,7 +910,9 @@ impl BatchSink for RedisConnector {
                     *written += 1;
                     if ttl_secs > 0 {
                         if let Some(k) = ttl_key {
-                            succeeded_ttl_keys.push(k);
+                            if seen_ttl_keys.insert(k.clone()) {
+                                succeeded_ttl_keys.push(k);
+                            }
                         }
                     }
                 }
@@ -1080,8 +1086,16 @@ impl BatchSink for RedisConnector {
             if row_cmds == 0 {
                 continue;
             }
+            let row_op_tag: u8 = if structure == "set" {
+                if *op == DmlOp::Delete { 2 } else { 1 }
+            } else {
+                3
+            };
+            let key_conflicts = seen_key_ops
+                .get(&key)
+                .is_some_and(|&prev| prev == 3 || prev != row_op_tag);
             if !dispatched_rows.is_empty()
-                && (seen_keys.contains(&key)
+                && (key_conflicts
                     || pipe_buf.len() + row_buf.len() > REDIS_PIPELINE_MAX_BYTES
                     || pipe_cmd_cnt + row_cmds > REDIS_PIPELINE_MAX_CMDS)
             {
@@ -1102,9 +1116,9 @@ impl BatchSink for RedisConnector {
                     &mut dirty_rows,
                 )
                 .await?;
-                seen_keys.clear();
+                seen_key_ops.clear();
             }
-            seen_keys.insert(key);
+            seen_key_ops.insert(key, row_op_tag);
             pipe_buf.extend_from_slice(&row_buf);
             dispatched_rows.push((orig_idx, row_cmds, row_ttl_key));
             pipe_cmd_cnt += row_cmds;
@@ -2331,6 +2345,117 @@ mod tests {
             hdel_pos < second_hset_pos && first_expire_pos < second_hset_pos,
             "Event 0 HDEL and EXPIRE MUST flush before Event 1 HSET on same key; cmds={:?}",
             *recorded
+        );
+    }
+
+    #[tokio::test]
+    async fn redis_set_coalesces_same_key_sadd_in_pipeline_and_flushes_on_conflict() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cmds_srv = cmds.clone();
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut r = BufReader::new(sock);
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                if !line.starts_with('*') {
+                    break;
+                }
+                let argc: usize = line[1..].trim().parse().unwrap_or(0);
+                let mut args = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    let mut hdr = String::new();
+                    if r.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let blen: usize = hdr[1..].trim().parse().unwrap_or(0);
+                    let mut b = vec![0u8; blen + 2];
+                    if r.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    args.push(String::from_utf8_lossy(&b[..blen]).to_string());
+                }
+                cmds_srv.lock().await.push(args);
+                if r.get_mut().write_all(b":1\r\n").await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let extra = BTreeMap::from([
+            ("data_structure".into(), serde_json::json!("set")),
+            ("key_template".into(), serde_json::json!("grp:${gid}")),
+            ("member_column".into(), serde_json::json!("uid")),
+            ("ttl_secs".into(), serde_json::json!(60)),
+        ]);
+        let ds = DataSourceSpec {
+            id: 54,
+            name: "redis_set_coalesce".into(),
+            engine_type: EngineType::Redis,
+            protocol: Some("redis".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: String::new(),
+            password: String::new(),
+            database: "0".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = RedisConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let res = ResourceId::new("0", "group_members");
+        let events = vec![
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["gid".into(), "uid".into()],
+                    values: vec![CellValue::Int(5), CellValue::String("u1".into())],
+                },
+            ),
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["gid".into(), "uid".into()],
+                    values: vec![CellValue::Int(5), CellValue::String("u2".into())],
+                },
+            ),
+            (
+                DmlOp::Insert,
+                RowRecord {
+                    columns: vec!["gid".into(), "uid".into()],
+                    values: vec![CellValue::Int(5), CellValue::String("u3".into())],
+                },
+            ),
+            (
+                DmlOp::Delete,
+                RowRecord {
+                    columns: vec!["gid".into(), "uid".into()],
+                    values: vec![CellValue::Int(5), CellValue::String("u2".into())],
+                },
+            ),
+        ];
+        conn.write_batch(&res, &events, WriteMode::Upsert, None, false)
+            .await
+            .unwrap();
+        drop(conn);
+        let _ = srv.await;
+
+        let recorded = cmds.lock().await;
+        let ops: Vec<&str> = recorded
+            .iter()
+            .filter_map(|a| a.first().map(String::as_str))
+            .collect();
+        // All 3 SADDs coalesced into a single pipeline flush + single deduplicated EXPIRE, then SREM after flush
+        assert_eq!(
+            ops,
+            vec!["SADD", "SADD", "SADD", "EXPIRE", "SREM"],
+            "expected coalesced SADD batch with single EXPIRE before conflicting SREM, got {:?}",
+            recorded
         );
     }
 }

@@ -247,8 +247,38 @@ pub(crate) fn process_mongo_batch_cmd_reply(
                         item
                     ));
                 };
-                let idx = we_doc.get_i32("index").unwrap_or(-1) as usize;
-                let code = we_doc.get_i32("code").unwrap_or(-1);
+                let raw_idx = we_doc
+                    .get_i32("index")
+                    .map(i64::from)
+                    .or_else(|_| we_doc.get_i64("index"))
+                    .map_err(|_| {
+                        anyhow!(
+                            "MongoDB batch {} returned writeError missing integer index: {}",
+                            cmd_name,
+                            we_doc
+                        )
+                    })?;
+                let idx = usize::try_from(raw_idx).ok().filter(|&i| i < run.len()).ok_or_else(
+                    || {
+                        anyhow!(
+                            "MongoDB batch {} returned out-of-bounds writeError index {} (batch size={}): {}",
+                            cmd_name,
+                            raw_idx,
+                            run.len(),
+                            we_doc
+                        )
+                    },
+                )?;
+                let code = we_doc
+                    .get_i32("code")
+                    .or_else(|_| {
+                        we_doc
+                            .get_i64("code")
+                            .ok()
+                            .and_then(|c| i32::try_from(c).ok())
+                            .ok_or(())
+                    })
+                    .unwrap_or(-1);
                 let msg = we_doc
                     .get_str("errmsg")
                     .unwrap_or("unknown writeError")
@@ -271,13 +301,11 @@ pub(crate) fn process_mongo_batch_cmd_reply(
             }
             let mut failed_set: HashSet<usize> = HashSet::with_capacity(failed_indices.len());
             for (local_idx, code, msg) in failed_indices {
-                if let Some(op) = run.get(local_idx) {
-                    failed_set.insert(local_idx);
-                    dirty_rows.push((
-                        events[op.event_idx()].1.clone(),
-                        format!("code={}: {}", code, msg),
-                    ));
-                }
+                failed_set.insert(local_idx);
+                dirty_rows.push((
+                    events[run[local_idx].event_idx()].1.clone(),
+                    format!("code={}: {}", code, msg),
+                ));
             }
             let mut ok_rows = 0u64;
             let mut ok_bytes = 0u64;

@@ -157,17 +157,32 @@ impl EsSeenTracker {
     }
 
     pub(crate) fn insert(&mut self, doc_id: String, wm_bucket: i64) {
-        let _ = self.insert_protected(doc_id, wm_bucket, None);
+        let _ = self.insert_bounded(doc_id, wm_bucket, None, true);
     }
 
     /// Inserts `(doc_id, wm_bucket)` while protecting entries at or above `protected_wm`
     /// from silent eviction. Returns `true` when the active `protected_wm` bucket itself
     /// overflows `max_entries` (so callers can abort/warn instead of triggering a duplicate storm).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert_protected(
         &mut self,
         doc_id: String,
         wm_bucket: i64,
         protected_wm: Option<i64>,
+    ) -> bool {
+        self.insert_bounded(doc_id, wm_bucket, protected_wm, false)
+    }
+
+    /// Inserts `(doc_id, wm_bucket)` with optional active-bucket protection.
+    /// When `evict_on_overflow` is `true` (e.g. `tie_breaker_field` + lookback mode), still
+    /// enforces `max_entries` by evicting from the oldest bucket so memory remains bounded,
+    /// while returning `true` to signal that the protected bucket overflowed.
+    pub(crate) fn insert_bounded(
+        &mut self,
+        doc_id: String,
+        wm_bucket: i64,
+        protected_wm: Option<i64>,
+        evict_on_overflow: bool,
     ) -> bool {
         if let Some(prev_wm) = self.id_to_wm.insert(doc_id.clone(), wm_bucket) {
             if prev_wm == wm_bucket {
@@ -180,8 +195,11 @@ impl EsSeenTracker {
                 }
             }
         }
-        self.by_wm.entry(wm_bucket).or_default().insert(doc_id);
-        self.evict_excess(protected_wm)
+        self.by_wm
+            .entry(wm_bucket)
+            .or_default()
+            .insert(doc_id.clone());
+        self.evict_excess(protected_wm, evict_on_overflow, &doc_id)
     }
 
     pub(crate) fn prune_before(&mut self, min_wm: i64) {
@@ -201,19 +219,30 @@ impl EsSeenTracker {
         self.id_to_wm.clear();
     }
 
-    fn evict_excess(&mut self, protected_wm: Option<i64>) -> bool {
+    fn evict_excess(
+        &mut self,
+        protected_wm: Option<i64>,
+        evict_on_overflow: bool,
+        newest_id: &str,
+    ) -> bool {
+        let mut overflowed = false;
         while self.id_to_wm.len() > self.max_entries {
             let Some(&oldest_wm) = self.by_wm.keys().next() else {
                 self.id_to_wm.clear();
                 break;
             };
             if protected_wm.is_some_and(|pw| oldest_wm >= pw) {
-                return true;
+                overflowed = true;
+                if !evict_on_overflow {
+                    return true;
+                }
             }
-            let removed_id = self
-                .by_wm
-                .get(&oldest_wm)
-                .and_then(|set| set.iter().next().cloned());
+            let removed_id = self.by_wm.get(&oldest_wm).and_then(|set| {
+                set.iter()
+                    .find(|id| id.as_str() != newest_id)
+                    .or_else(|| set.iter().next())
+                    .cloned()
+            });
             if let Some(ref id) = removed_id {
                 if let Some(set) = self.by_wm.get_mut(&oldest_wm) {
                     set.remove(id);
@@ -228,7 +257,7 @@ impl EsSeenTracker {
                 }
             }
         }
-        false
+        overflowed
     }
 
     pub(crate) fn bucket_len(&self, wm_bucket: i64) -> usize {
@@ -435,6 +464,34 @@ pub(crate) fn handle_es_seen_bucket_overflow(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EsPitOpenFailure {
+    /// Target index/alias does not exist yet (`404 index_not_found_exception`).
+    IndexNotFound,
+    /// Cluster does not support `_pit` (`400`/`405`/`501`, or `404` without `index_not_found_exception`).
+    Unsupported,
+    /// Transient/network/auth failure (`429`, `5xx`, `401`, `403`, transport error) — must retry, not FATAL.
+    TransientOrAuth,
+}
+
+pub(crate) fn classify_es_open_pit_error(
+    status: Option<u16>,
+    err: &anyhow::Error,
+) -> EsPitOpenFailure {
+    let lower = err.to_string().to_ascii_lowercase();
+    match status {
+        Some(404) => {
+            if lower.contains("index_not_found_exception") || lower.contains("no such index") {
+                EsPitOpenFailure::IndexNotFound
+            } else {
+                EsPitOpenFailure::Unsupported
+            }
+        }
+        Some(400 | 405 | 501) => EsPitOpenFailure::Unsupported,
+        _ => EsPitOpenFailure::TransientOrAuth,
+    }
+}
+
 pub(crate) fn is_es_missing_sort_sentinel(val: &JsonValue) -> bool {
     matches!(val.as_i64(), Some(i64::MAX) | Some(i64::MIN))
 }
@@ -593,26 +650,53 @@ impl StreamingSource for ElasticsearchConnector {
                 let mut active_pit: Option<String> = None;
                 let search_url = if let Some(ref tf) = tie_field {
                     sort_spec.push(serde_json::json!({ tf: { "order": "asc" } }));
-                    if let Ok(pid) = self.open_pit(&index, "2m").await {
-                        active_pit = Some(pid);
-                        self.url("/_search")
-                    } else {
-                        self.url(&format!("{}/_search", urlencoding_seg(&index)))
+                    match self.open_pit_detailed(&index, "2m").await {
+                        Ok(pid) => {
+                            active_pit = Some(pid);
+                            self.url("/_search")
+                        }
+                        Err((status, pit_err)) => match classify_es_open_pit_error(status, &pit_err)
+                        {
+                            EsPitOpenFailure::IndexNotFound => {
+                                continue;
+                            }
+                            EsPitOpenFailure::Unsupported => {
+                                self.url(&format!("{}/_search", urlencoding_seg(&index)))
+                            }
+                            EsPitOpenFailure::TransientOrAuth => {
+                                return Err(pit_err.context(format!(
+                                    "ES streaming open_pit failed transiently on '{}'",
+                                    index
+                                )));
+                            }
+                        },
                     }
                 } else {
-                    match self.open_pit(&index, "2m").await {
+                    match self.open_pit_detailed(&index, "2m").await {
                         Ok(pid) => {
                             sort_spec.push(serde_json::json!({ "_shard_doc": "asc" }));
                             active_pit = Some(pid);
                             self.url("/_search")
                         }
-                        Err(pit_err) => {
-                            return Err(anyhow!(
-                                "FATAL_POLICY_ERROR: Elasticsearch cluster does not support PIT (open_pit failed on '{}': {}) and no 'tie_breaker_field' is configured; refusing single-field search_after that silently drops documents sharing the same watermark. Please configure extra_config.tie_breaker_field for ES < 7.12.",
-                                index,
-                                pit_err
-                            ));
-                        }
+                        Err((status, pit_err)) => match classify_es_open_pit_error(status, &pit_err)
+                        {
+                            EsPitOpenFailure::IndexNotFound => {
+                                continue;
+                            }
+                            EsPitOpenFailure::Unsupported => {
+                                return Err(anyhow!(
+                                    "FATAL_POLICY_ERROR: Elasticsearch cluster does not support PIT (open_pit failed on '{}': {}) and no 'tie_breaker_field' is configured; refusing single-field search_after that silently drops documents sharing the same watermark. Please configure extra_config.tie_breaker_field for ES < 7.12.",
+                                    index,
+                                    pit_err
+                                ));
+                            }
+                            EsPitOpenFailure::TransientOrAuth => {
+                                return Err(pit_err.context(format!(
+                                    "ES streaming open_pit failed transiently on '{}'",
+                                    index
+                                )));
+                            }
+                        },
                     }
                 };
                 let mut pit_guard = PitGuard::new(self.clone(), active_pit);
@@ -804,10 +888,11 @@ impl StreamingSource for ElasticsearchConnector {
                                             seen_ids.prune_before(max_wm_i64.saturating_sub(lb_units));
                                         }
                                         if !doc_id.is_empty()
-                                            && seen_ids.insert_protected(
+                                            && seen_ids.insert_bounded(
                                                 doc_id.to_string(),
                                                 wm_i64,
                                                 active_wm,
+                                                tie_field.is_some(),
                                             )
                                             && (!warned_bucket_overflow || tie_field.is_none())
                                         {
@@ -823,10 +908,11 @@ impl StreamingSource for ElasticsearchConnector {
                                             )?;
                                         }
                                     } else if !doc_id.is_empty()
-                                        && seen_ids.insert_protected(
+                                        && seen_ids.insert_bounded(
                                             doc_id.to_string(),
                                             0,
                                             Some(0),
+                                            tie_field.is_some(),
                                         )
                                         && (!warned_bucket_overflow || tie_field.is_none())
                                     {

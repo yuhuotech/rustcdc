@@ -656,3 +656,197 @@ async fn review2_es_detect_version_retries_and_unmapped_type_accurate() {
     assert_eq!(get_root_calls.load(Ordering::SeqCst), 2);
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn es_mapping_non_object_parent_conflicts_and_open_pit_error_classification() {
+    use crate::mapping::build_es_index_properties;
+    use rustcdc_connector_api::{StreamCallback, StreamingSource};
+    use rustcdc_protocol::{
+        CaseStrategy, DataSourceSpec, EffectiveAdvancedParams, EngineType, ResourceId,
+        SystemMetadataConfig,
+    };
+    use rustcdc_schema::{ColumnSchema, CreateTableOptions, TableSchema};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let opts = CreateTableOptions {
+        source_engine: EngineType::Mysql,
+        target_engine: EngineType::Elasticsearch,
+        target_db: "_default".into(),
+        target_table: "users".into(),
+        case_strategy: CaseStrategy::KeepSource,
+        system_metadata: SystemMetadataConfig::default(),
+        doris_buckets: "AUTO".into(),
+        doris_replication_num: None,
+        sync_default_value: false,
+        timestamp_precision_override: None,
+        custom_primary_keys: vec![],
+        column_type_overrides: BTreeMap::from([("items".into(), "nested".into())]),
+        excluded_columns: vec![],
+    };
+
+    // Order A: scalar parent before child; nested parent before child
+    let schema_a = TableSchema {
+        database: "app".into(),
+        table: "users".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("user", "text"),
+            ColumnSchema::from_raw_type("user.name", "varchar(64)"),
+            ColumnSchema::from_raw_type("items", "nested"),
+            ColumnSchema::from_raw_type("items.sku", "varchar(32)"),
+        ],
+        primary_keys: vec![],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let props_a = JsonValue::Object(build_es_index_properties(&schema_a, &opts));
+    assert!(
+        props_a.pointer("/user/type").is_none(),
+        "scalar parent type must not coexist with properties: {}",
+        props_a
+    );
+    assert!(props_a.pointer("/user/properties/name/type").is_some());
+    assert_eq!(
+        props_a.pointer("/items/type").and_then(|v| v.as_str()),
+        Some("nested")
+    );
+    assert!(props_a.pointer("/items/properties/sku/type").is_some());
+
+    // Order B: child before scalar/nested parent
+    let schema_b = TableSchema {
+        database: "app".into(),
+        table: "users".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("user.name", "varchar(64)"),
+            ColumnSchema::from_raw_type("user", "text"),
+            ColumnSchema::from_raw_type("items.sku", "varchar(32)"),
+            ColumnSchema::from_raw_type("items", "nested"),
+        ],
+        primary_keys: vec![],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let props_b = JsonValue::Object(build_es_index_properties(&schema_b, &opts));
+    assert!(
+        props_b.pointer("/user/type").is_none(),
+        "Order B scalar parent must not overwrite child properties: {}",
+        props_b
+    );
+    assert!(
+        props_b.pointer("/user/properties/name/type").is_some(),
+        "Order B child properties must be preserved: {}",
+        props_b
+    );
+    assert_eq!(
+        props_b.pointer("/items/type").and_then(|v| v.as_str()),
+        Some("nested")
+    );
+    assert!(
+        props_b.pointer("/items/properties/sku/type").is_some(),
+        "Order B nested parent must keep child properties: {}",
+        props_b
+    );
+
+    // open_pit 503 transient failure without tie_breaker_field must NOT return FATAL_POLICY_ERROR
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if req.starts_with("GET /orders/_mapping") {
+                (
+                    "200 OK",
+                    r#"{"orders":{"mappings":{"properties":{"@timestamp":{"type":"date"}}}}}"#,
+                )
+            } else {
+                ("503 Service Unavailable", r#"{"error":"overloaded"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let ds = DataSourceSpec {
+        id: 78,
+        name: "es_pit_503".into(),
+        engine_type: EngineType::Elasticsearch,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port,
+        http_port: Some(port),
+        database: "_default".into(),
+        username: String::new(),
+        password: String::new(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let conn = ElasticsearchConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mut cb: StreamCallback<'_> = Box::new(|_| Box::pin(async { Ok(()) }));
+    let err = conn
+        .run_stream(&[ResourceId::new("_default", "orders")], None, &mut cb, rx)
+        .await
+        .unwrap_err();
+    assert!(
+        !err.to_string().contains("FATAL_POLICY_ERROR"),
+        "transient 503 on open_pit must be retryable, not FATAL_POLICY_ERROR: {}",
+        err
+    );
+    srv.await.unwrap();
+
+    // classify_es_open_pit_error distinguishes missing index vs unsupported PIT vs transient errors
+    use crate::stream::{classify_es_open_pit_error, EsPitOpenFailure};
+    assert_eq!(
+        classify_es_open_pit_error(
+            Some(404),
+            &anyhow::anyhow!("HTTP 404: {{\"error\":{{\"type\":\"index_not_found_exception\"}}}}")
+        ),
+        EsPitOpenFailure::IndexNotFound
+    );
+    assert_eq!(
+        classify_es_open_pit_error(Some(404), &anyhow::anyhow!("no handler found for uri")),
+        EsPitOpenFailure::Unsupported
+    );
+    assert_eq!(
+        classify_es_open_pit_error(Some(405), &anyhow::anyhow!("Method Not Allowed")),
+        EsPitOpenFailure::Unsupported
+    );
+    assert_eq!(
+        classify_es_open_pit_error(Some(429), &anyhow::anyhow!("too many requests")),
+        EsPitOpenFailure::TransientOrAuth
+    );
+    assert_eq!(
+        classify_es_open_pit_error(None, &anyhow::anyhow!("connection reset")),
+        EsPitOpenFailure::TransientOrAuth
+    );
+
+    // EsSeenTracker::insert_bounded with evict_on_overflow=true stays strictly capped (no OOM)
+    let mut bounded = EsSeenTracker::new(5);
+    let mut saw_overflow = false;
+    for i in 0..50 {
+        if bounded.insert_bounded(format!("doc-{}", i), 1000, Some(1000), true) {
+            saw_overflow = true;
+        }
+        assert!(
+            bounded.len() <= 5,
+            "bounded tracker must never exceed max_entries, got {}",
+            bounded.len()
+        );
+    }
+    assert!(saw_overflow, "overflow signal must still fire once max_entries is exceeded");
+}

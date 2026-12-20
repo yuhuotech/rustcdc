@@ -241,9 +241,12 @@ fn parse_datetime_string_to_bson(s: &str) -> Option<Bson> {
 /// Schema-guided `CellValue` -> `Bson` conversion:
 /// - Parses RFC3339 and standard date/datetime strings into `Bson::DateTime` for target
 ///   `"date"`/`"datetime"`/`"timestamp"` columns (including parameterized forms like `datetime(3)`).
-/// - Preserves `uuid_subtype` (default `BinarySubtype::Uuid`) when writing 16-byte binaries or canonical
-///   UUID strings into target `"uuid"`/`"binData"`/`"binary"` columns.
-/// - Recurses into `CellValue::Map` using dotted field paths (`prefix.key`) when `target_schema` is provided.
+/// - Preserves `uuid_subtype` (default `BinarySubtype::Uuid`) when writing 16-byte binaries into
+///   target `"uuid"` columns (keeping `BinarySubtype::Generic` for generic `"binData"`/`"binary"`
+///   columns so 16-byte digests/blobs are not mistyped) or canonical hyphenated UUID strings into
+///   target `"uuid"`/`"binData"`/`"binary"` columns.
+/// - Recurses into `CellValue::Map` and `CellValue::Json(Value::Object(_))` using dotted field
+///   paths (`prefix.key`) when `target_schema` is provided.
 pub fn cell_to_bson_with_schema(
     val: &CellValue,
     col_path: &str,
@@ -265,6 +268,22 @@ pub fn cell_to_bson_with_schema(
         }
         return Ok(Bson::Document(d));
     }
+    if let CellValue::Json(serde_json::Value::Object(map)) = val {
+        let mut d = Document::new();
+        for (k, v) in map {
+            let child_path = if col_path.is_empty() {
+                k.clone()
+            } else {
+                format!("{}.{}", col_path, k)
+            };
+            let child_cell = CellValue::from_json_value(v.clone());
+            d.insert(
+                k.clone(),
+                cell_to_bson_with_schema(&child_cell, &child_path, target_schema, uuid_subtype)?,
+            );
+        }
+        return Ok(Bson::Document(d));
+    }
     if let Some(col) = target_schema.and_then(|ts| ts.column(col_path)) {
         if is_datetime_column_type(&col.raw_column_type, &col.data_type) {
             if let CellValue::String(s) = val {
@@ -276,7 +295,7 @@ pub fn cell_to_bson_with_schema(
     }
     if let Some(raw_ty) = target_col_type(target_schema, col_path) {
         let ty = raw_ty.trim().to_ascii_lowercase();
-        if matches!(ty.as_str(), "uuid" | "bindata" | "binary") {
+        if ty == "uuid" {
             match val {
                 CellValue::Bytes(b) if b.len() == 16 => {
                     return Ok(Bson::Binary(Binary {
@@ -293,6 +312,15 @@ pub fn cell_to_bson_with_schema(
                     }
                 }
                 _ => {}
+            }
+        } else if matches!(ty.as_str(), "bindata" | "binary") {
+            if let CellValue::String(s) = val {
+                if let Some(bytes) = parse_canonical_uuid_bytes(s.trim()) {
+                    return Ok(Bson::Binary(Binary {
+                        subtype: uuid_subtype,
+                        bytes,
+                    }));
+                }
             }
         }
     }

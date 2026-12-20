@@ -95,6 +95,18 @@ fn insert_es_mapping_property(
         return;
     }
     if parts.len() == 1 {
+        if let Some(existing) = props.get_mut(parts[0]).and_then(|v| v.as_object_mut()) {
+            if existing.contains_key("properties") {
+                if leaf_def
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("nested"))
+                {
+                    existing.insert("type".to_string(), JsonValue::String("nested".to_string()));
+                }
+                return;
+            }
+        }
         props.insert(parts[0].to_string(), leaf_def);
         return;
     }
@@ -105,6 +117,15 @@ fn insert_es_mapping_property(
         *entry = serde_json::json!({ "properties": {} });
     }
     let obj = entry.as_object_mut().unwrap();
+    // Elasticsearch only allows `properties` under `object` (implicit) or `nested` fields;
+    // remove any conflicting scalar `type` (e.g. `text`/`keyword`) so index creation never fails.
+    if obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.eq_ignore_ascii_case("object") && !t.eq_ignore_ascii_case("nested"))
+    {
+        obj.remove("type");
+    }
     let child_props = obj
         .entry("properties".to_string())
         .or_insert_with(|| JsonValue::Object(Map::new()));
@@ -115,8 +136,8 @@ fn insert_es_mapping_property(
 }
 
 /// Builds nested Elasticsearch `mappings.properties` from a `TableSchema`, expanding dotted
-/// column names (e.g. `user.profile.city`) into nested `properties` objects and skipping flat
-/// parent `"object"` leaves when child paths define their `properties`.
+/// column names (e.g. `user.profile.city`) into nested `properties` objects and resolving
+/// parent/child conflicts (preserving `"nested"` containers while stripping conflicting scalar types).
 pub(crate) fn build_es_index_properties(
     source_schema: &TableSchema,
     opts: &CreateTableOptions,
@@ -148,21 +169,28 @@ pub(crate) fn build_es_index_properties(
         if parts.is_empty() {
             continue;
         }
-        let mapped = map_column_type(
-            opts.source_engine,
-            EngineType::Elasticsearch,
-            col,
-            col.is_primary_key,
-            opts.timestamp_precision_override,
-        );
+        let sql_type = opts
+            .column_type_overrides
+            .get(&col.name)
+            .cloned()
+            .unwrap_or_else(|| {
+                map_column_type(
+                    opts.source_engine,
+                    EngineType::Elasticsearch,
+                    col,
+                    col.is_primary_key,
+                    opts.timestamp_precision_override,
+                )
+                .sql_type
+            });
         let norm_name = parts.join(".");
-        if parent_prefixes.contains(&norm_name) && mapped.sql_type.eq_ignore_ascii_case("object") {
+        if parent_prefixes.contains(&norm_name) && !sql_type.eq_ignore_ascii_case("nested") {
             continue;
         }
         insert_es_mapping_property(
             &mut props,
             &parts,
-            serde_json::json!({ "type": mapped.sql_type }),
+            serde_json::json!({ "type": sql_type }),
         );
     }
     props

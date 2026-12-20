@@ -1111,3 +1111,135 @@ fn review2_mongo_datetime_retryable_reply_and_id_field_override() {
         vec!["tenant_id", "order_id"]
     );
 }
+
+#[test]
+fn mongo_nested_json_schema_16b_generic_binary_and_write_error_index_validation() {
+    use crate::bson_conv::cell_to_bson_with_schema;
+    use mongodb::bson::spec::BinarySubtype;
+    use mongodb::bson::{Binary, Bson, DateTime as BsonDateTime};
+    use rustcdc_schema::{ColumnSchema, TableSchema};
+
+    let uuid_bytes: Vec<u8> = vec![
+        0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00,
+        0x00,
+    ];
+    let uuid_str = "550e8400-e29b-41d4-a716-446655440000";
+
+    let schema = TableSchema {
+        database: "app".into(),
+        table: "events".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("meta.created_at", "date"),
+            ColumnSchema::from_raw_type("meta.trace_id", "uuid"),
+            ColumnSchema::from_raw_type("md5_digest", "binData"),
+            ColumnSchema::from_raw_type("raw16", "binary"),
+            ColumnSchema::from_raw_type("entity_uuid", "uuid"),
+        ],
+        primary_keys: vec![],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("MONGODB".into()),
+    };
+
+    // 1. CellValue::Json(Object) must recurse with dotted schema paths
+    let nested_json = CellValue::Json(serde_json::json!({
+        "created_at": "2023-11-14T22:13:20.123Z",
+        "trace_id": uuid_str,
+    }));
+    let bson_nested =
+        cell_to_bson_with_schema(&nested_json, "meta", Some(&schema), BinarySubtype::Uuid)
+            .unwrap();
+    let nested_doc = bson_nested.as_document().expect("expected BSON document");
+    assert_eq!(
+        nested_doc.get("created_at"),
+        Some(&Bson::DateTime(BsonDateTime::from_millis(1_700_000_000_123)))
+    );
+    assert_eq!(
+        nested_doc.get("trace_id"),
+        Some(&Bson::Binary(Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: uuid_bytes.clone(),
+        }))
+    );
+
+    // 2. 16-byte raw Bytes into binData/binary stays Generic; uuid target uses uuid_subtype
+    let md5_bson = cell_to_bson_with_schema(
+        &CellValue::Bytes(uuid_bytes.clone()),
+        "md5_digest",
+        Some(&schema),
+        BinarySubtype::Uuid,
+    )
+    .unwrap();
+    assert_eq!(
+        md5_bson,
+        Bson::Binary(Binary {
+            subtype: BinarySubtype::Generic,
+            bytes: uuid_bytes.clone(),
+        })
+    );
+    let raw16_bson = cell_to_bson_with_schema(
+        &CellValue::Bytes(uuid_bytes.clone()),
+        "raw16",
+        Some(&schema),
+        BinarySubtype::Uuid,
+    )
+    .unwrap();
+    assert_eq!(
+        raw16_bson,
+        Bson::Binary(Binary {
+            subtype: BinarySubtype::Generic,
+            bytes: uuid_bytes.clone(),
+        })
+    );
+    let uuid_bson = cell_to_bson_with_schema(
+        &CellValue::Bytes(uuid_bytes.clone()),
+        "entity_uuid",
+        Some(&schema),
+        BinarySubtype::Uuid,
+    )
+    .unwrap();
+    assert_eq!(
+        uuid_bson,
+        Bson::Binary(Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: uuid_bytes,
+        })
+    );
+
+    // 3. Invalid / missing / out-of-bounds writeErrors[].index must fail fast (never count as success)
+    let events = vec![(
+        DmlOp::Insert,
+        RowRecord {
+            columns: vec!["_id".into()],
+            values: vec![CellValue::Int(1)],
+        },
+    )];
+    let run = vec![MongoPreparedOp::Insert {
+        event_idx: 0,
+        doc: doc! { "_id": 1i64 },
+        bytes: 16,
+    }];
+
+    for bad_reply in [
+        doc! { "ok": 1, "writeErrors": [{ "code": 11000i32, "errmsg": "missing index" }] },
+        doc! { "ok": 1, "writeErrors": [{ "index": -1i32, "code": 11000i32, "errmsg": "neg index" }] },
+        doc! { "ok": 1, "writeErrors": [{ "index": 5i32, "code": 11000i32, "errmsg": "oob index" }] },
+    ] {
+        let mut dirty = Vec::new();
+        assert!(
+            process_mongo_batch_cmd_reply("insert", &bad_reply, &run, &events, true, &mut dirty)
+                .is_err(),
+            "malformed writeError index must fail fast: {:?}",
+            bad_reply
+        );
+    }
+
+    // Int64 index should work cleanly
+    let mut dirty_i64 = Vec::new();
+    let i64_reply = doc! { "ok": 1, "writeErrors": [{ "index": 0i64, "code": 11000i32, "errmsg": "dup" }] };
+    let (ok_r, ok_b) =
+        process_mongo_batch_cmd_reply("insert", &i64_reply, &run, &events, true, &mut dirty_i64)
+            .unwrap();
+    assert_eq!((ok_r, ok_b), (0, 0));
+    assert_eq!(dirty_i64.len(), 1);
+}
