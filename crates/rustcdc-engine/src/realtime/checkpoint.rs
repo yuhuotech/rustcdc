@@ -391,6 +391,11 @@ pub(super) async fn recover_pending_doris_2pc(
                         .await
                         {
                             let abort_chain = format!("{:#}", abort_err);
+                            if is_doris_2pc_already_aborted_error(&abort_chain)
+                                && !is_doris_2pc_already_committed_error(&abort_chain)
+                            {
+                                continue;
+                            }
                             if is_doris_2pc_already_committed_error(&abort_chain) {
                                 {
                                     let mut cp = checkpoint.lock().await;
@@ -509,63 +514,134 @@ pub(super) async fn recover_snapshot_pending_doris_2pc(
         pending_txns.len(),
         task_id
     );
-    let mut dirty = false;
-    for txn in &pending_txns {
-        ensure_lease_valid(control_plane)?;
-        let deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
-        match finish_doris_2pc_commit_one(
-            loader,
-            &txn.target_db,
-            &txn.target_table,
-            txn.txn_id,
-            &txn.label,
-            deadline,
-        )
-        .await
-        {
-            Ok(()) => {
-                dirty = true;
-                let mut cp = checkpoint.lock().await;
-                if let Some(idx) = cp.snapshot_pending_2pc_txns.iter().position(|p| {
-                    p.target_db == txn.target_db
-                        && p.txn_id == txn.txn_id
-                        && p.label == txn.label
-                }) {
-                    cp.snapshot_pending_2pc_txns.remove(idx);
-                }
+    // Group snapshot 2PC txns belonging to the same (source_key, chunk_id, next_cursor) unit so
+    // chunk completion / keyset cursor promotion happens atomically once all txns in that unit
+    // commit (preventing duplicate full-chunk replays on Append / DUPLICATE KEY tables after crash).
+    #[derive(Clone, PartialEq, Eq)]
+    struct Snapshot2PcUnitKey {
+        source_key: Option<String>,
+        chunk_id: Option<u64>,
+        next_cursor: Option<Vec<String>>,
+    }
+    let mut unit_order: Vec<Snapshot2PcUnitKey> = Vec::new();
+    let mut unit_groups: Vec<Vec<Pending2PcTxn>> = Vec::new();
+    for txn in pending_txns {
+        let has_unit_meta = txn.source_key.is_some()
+            && (txn.snapshot_chunk_id.is_some() || txn.snapshot_next_cursor.is_some());
+        if has_unit_meta {
+            let k = Snapshot2PcUnitKey {
+                source_key: txn.source_key.clone(),
+                chunk_id: txn.snapshot_chunk_id,
+                next_cursor: txn.snapshot_next_cursor.clone(),
+            };
+            if let Some(pos) = unit_order.iter().position(|existing| existing == &k) {
+                unit_groups[pos].push(txn);
+            } else {
+                unit_order.push(k);
+                unit_groups.push(vec![txn]);
             }
-            Err(e) if is_doris_2pc_already_aborted_error(&format!("{:#}", e)) => {
-                dirty = true;
-                warn!(
-                    "Snapshot 2PC txn_id={} (label={}) was already aborted/expired on Doris ({:#}); removing from snapshot_pending_2pc_txns so unfinished snapshot resumes cleanly",
-                    txn.txn_id, txn.label, e
-                );
-                let mut cp = checkpoint.lock().await;
-                if let Some(idx) = cp.snapshot_pending_2pc_txns.iter().position(|p| {
-                    p.target_db == txn.target_db
-                        && p.txn_id == txn.txn_id
-                        && p.label == txn.label
-                }) {
-                    cp.snapshot_pending_2pc_txns.remove(idx);
-                }
-            }
-            Err(e) => {
-                if dirty {
-                    let _ =
-                        persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane)
-                            .await;
-                }
-                return Err(anyhow!(
-                    "Doris snapshot 2PC recovery failed for txn_id={} label={}: {}",
-                    txn.txn_id,
-                    txn.label,
-                    e
-                ));
-            }
+        } else {
+            unit_order.push(Snapshot2PcUnitKey {
+                source_key: None,
+                chunk_id: None,
+                next_cursor: None,
+            });
+            unit_groups.push(vec![txn]);
         }
     }
-    if dirty {
-        persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+
+    for (unit_key, group) in unit_order.into_iter().zip(unit_groups) {
+        let mut any_committed = false;
+        let mut any_aborted = false;
+        let mut resolved_txns: Vec<Pending2PcTxn> = Vec::with_capacity(group.len());
+        let unit_rows = group.iter().filter_map(|t| t.snapshot_rows).max().unwrap_or(0);
+
+        for txn in &group {
+            ensure_lease_valid(control_plane)?;
+            let deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
+            match finish_doris_2pc_commit_one(
+                loader,
+                &txn.target_db,
+                &txn.target_table,
+                txn.txn_id,
+                &txn.label,
+                deadline,
+            )
+            .await
+            {
+                Ok(()) => {
+                    any_committed = true;
+                    resolved_txns.push(txn.clone());
+                }
+                Err(e) if is_doris_2pc_already_aborted_error(&format!("{:#}", e)) => {
+                    any_aborted = true;
+                    warn!(
+                        "Snapshot 2PC txn_id={} (label={}) was already aborted/expired on Doris ({:#}); removing from snapshot_pending_2pc_txns so unfinished snapshot resumes cleanly",
+                        txn.txn_id, txn.label, e
+                    );
+                    resolved_txns.push(txn.clone());
+                }
+                Err(e) => {
+                    // Preserve unresolved txns in WAL (do NOT advance chunk/cursor on partial failure)
+                    if !resolved_txns.is_empty() && !any_committed {
+                        let mut cp = checkpoint.lock().await;
+                        for r in &resolved_txns {
+                            if let Some(idx) = cp.snapshot_pending_2pc_txns.iter().position(|p| {
+                                p.target_db == r.target_db
+                                    && p.txn_id == r.txn_id
+                                    && p.label == r.label
+                            }) {
+                                cp.snapshot_pending_2pc_txns.remove(idx);
+                            }
+                        }
+                        drop(cp);
+                        let _ = persist_checkpoint_strict(
+                            checkpoint,
+                            persist_lock,
+                            wal,
+                            control_plane,
+                        )
+                        .await;
+                    }
+                    return Err(anyhow!(
+                        "Doris snapshot 2PC recovery failed for txn_id={} label={}: {}",
+                        txn.txn_id,
+                        txn.label,
+                        e
+                    ));
+                }
+            }
+        }
+
+        // Atomically remove this unit's WAL entries and promote chunk/cursor progress in one lock.
+        {
+            let mut cp = checkpoint.lock().await;
+            for r in &resolved_txns {
+                if let Some(idx) = cp.snapshot_pending_2pc_txns.iter().position(|p| {
+                    p.target_db == r.target_db && p.txn_id == r.txn_id && p.label == r.label
+                }) {
+                    cp.snapshot_pending_2pc_txns.remove(idx);
+                }
+            }
+            if any_committed && !any_aborted {
+                if let Some(ref sk) = unit_key.source_key {
+                    if let Some(t) = cp.tables.get_mut(sk) {
+                        if let Some(cid) = unit_key.chunk_id {
+                            if !t.completed_chunks.contains(&cid) {
+                                t.completed_chunks.push(cid);
+                                t.snapshot_done_rows = t.snapshot_done_rows.saturating_add(unit_rows);
+                            }
+                        } else if let Some(ref next_cur) = unit_key.next_cursor {
+                            if t.snapshot_keyset_cursor.as_ref() != Some(next_cur) {
+                                t.snapshot_keyset_cursor = Some(next_cur.clone());
+                                t.snapshot_done_rows = t.snapshot_done_rows.saturating_add(unit_rows);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await?;
     }
     Ok(())
 }

@@ -260,8 +260,10 @@ pub(super) fn parse_2pc_response(text: &str, status_code: u16, txn_id: i64, op: 
         }
         if !commit
             && (low.contains("already aborted")
+                || low.contains("is aborted")
                 || low.contains("not found")
-                || low.contains("does not exist"))
+                || low.contains("does not exist")
+                || low.contains("unknown transaction"))
         {
             return Ok(());
         }

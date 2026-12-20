@@ -690,6 +690,7 @@ pub(super) async fn commit_precommitted_2pc_batch(
                 txn_id: *tid,
                 label: lbl.clone(),
                 source_key: Some(sk.clone()),
+                ..Default::default()
             })
         })
         .collect();

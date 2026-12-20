@@ -789,8 +789,9 @@ pub(super) async fn snapshot_single_table(
                                     }
                                     return Err(le);
                                 }
-                                // Persist page snapshot 2PC txns to isolated `snapshot_pending_2pc_txns`
-                                // BEFORE committing so incremental reconnect recovery never races with snapshots.
+                                // Persist page snapshot 2PC txns WITH next_cursor & row count to isolated
+                                // `snapshot_pending_2pc_txns` BEFORE committing so crash recovery promotes
+                                // the keyset cursor atomically after commit and never duplicates a page.
                                 let wal_entries: Vec<Pending2PcTxn> = txns
                                     .iter()
                                     .map(|(tid, lbl)| Pending2PcTxn {
@@ -798,7 +799,10 @@ pub(super) async fn snapshot_single_table(
                                         target_table: meta_b.target_table.clone(),
                                         txn_id: *tid,
                                         label: lbl.clone(),
-                                        source_key: None,
+                                        source_key: Some(key_b.clone()),
+                                        snapshot_chunk_id: None,
+                                        snapshot_next_cursor: Some(next_cursor.clone()),
+                                        snapshot_rows: Some(count),
                                     })
                                     .collect();
                                 {
@@ -870,10 +874,9 @@ pub(super) async fn snapshot_single_table(
                                     .await;
                                     return Err(pe);
                                 }
-                                let mut committed_any_page = false;
                                 let dl = api_b.as_ref().map(|api| api.lease_remaining_secs().max(1));
                                 for (tid, lbl) in &txns {
-                                    match finish_doris_2pc_commit_one(
+                                    finish_doris_2pc_commit_one(
                                         loader,
                                         &meta_b.target_db,
                                         &meta_b.target_table,
@@ -881,37 +884,39 @@ pub(super) async fn snapshot_single_table(
                                         lbl,
                                         dl,
                                     )
-                                    .await
-                                    {
-                                        Ok(()) => {
-                                            committed_any_page = true;
-                                            let mut cp = cp_b.lock().await;
-                                            if let Some(idx) = cp
-                                                .snapshot_pending_2pc_txns
-                                                .iter()
-                                                .position(|p| {
-                                                    p.target_db == meta_b.target_db
-                                                        && p.txn_id == *tid
-                                                        && p.label == *lbl
-                                                })
-                                            {
-                                                cp.snapshot_pending_2pc_txns.remove(idx);
-                                            }
-                                        }
-                                        Err(ce) => {
-                                            if committed_any_page {
-                                                let _ = persist_checkpoint_locked(
-                                                    &cp_b,
-                                                    &pl_b,
-                                                    &wal_b,
-                                                    api_b.as_ref(),
-                                                )
-                                                .await;
-                                            }
-                                            return Err(ce);
+                                    .await?;
+                                }
+                                // All page 2PC txns committed: atomically clear WAL entries and advance cursor.
+                                {
+                                    let mut cp = cp_b.lock().await;
+                                    for w in &wal_entries {
+                                        if let Some(idx) = cp
+                                            .snapshot_pending_2pc_txns
+                                            .iter()
+                                            .position(|p| {
+                                                p.target_db == w.target_db
+                                                    && p.txn_id == w.txn_id
+                                                    && p.label == w.label
+                                            })
+                                        {
+                                            cp.snapshot_pending_2pc_txns.remove(idx);
                                         }
                                     }
+                                    if let Some(t) = cp.tables.get_mut(&key_b) {
+                                        t.snapshot_keyset_cursor = Some(next_cursor);
+                                        t.snapshot_done_rows =
+                                            t.snapshot_done_rows.saturating_add(count);
+                                    }
                                 }
+                                persist_checkpoint_strict(
+                                    &cp_b,
+                                    &pl_b,
+                                    &wal_b,
+                                    api_b.as_ref(),
+                                )
+                                .await?;
+                                table_rows_b.fetch_add(count, Ordering::Relaxed);
+                                return Ok(());
                             }
                             table_rows_b.fetch_add(count, Ordering::Relaxed);
                         } else {
@@ -1315,8 +1320,10 @@ pub(super) async fn snapshot_single_table(
                             }
                             Err(le)
                         } else {
-                            // Persist chunk snapshot 2PC txns to isolated `snapshot_pending_2pc_txns`
-                            // BEFORE committing so incremental reconnect recovery never races with snapshots.
+                            // Persist chunk snapshot 2PC txns WITH chunk_id & written row count to isolated
+                            // `snapshot_pending_2pc_txns` BEFORE committing so crash recovery marks the
+                            // chunk completed atomically after commit and never replays duplicate rows.
+                            let written_in_chunk_now = chunk_written.load(Ordering::Relaxed);
                             let wal_entries: Vec<Pending2PcTxn> = pending
                                 .iter()
                                 .map(|(tid, lbl)| Pending2PcTxn {
@@ -1324,7 +1331,10 @@ pub(super) async fn snapshot_single_table(
                                     target_table: meta_c.target_table.clone(),
                                     txn_id: *tid,
                                     label: lbl.clone(),
-                                    source_key: None,
+                                    source_key: Some(key_c.clone()),
+                                    snapshot_chunk_id: Some(chunk_id),
+                                    snapshot_next_cursor: None,
+                                    snapshot_rows: Some(written_in_chunk_now),
                                 })
                                 .collect();
                             {
@@ -1397,11 +1407,10 @@ pub(super) async fn snapshot_single_table(
                                 Err(pe)
                             } else {
                                 let mut commit_err: Option<anyhow::Error> = None;
-                                let mut committed_any_chunk = false;
                                 let deadline =
                                     api_c.as_ref().map(|api| api.lease_remaining_secs().max(1));
                                 for (tid, lbl) in &pending {
-                                    match finish_doris_2pc_commit_one(
+                                    if let Err(ce) = finish_doris_2pc_commit_one(
                                         loader,
                                         &meta_c.target_db,
                                         &meta_c.target_table,
@@ -1411,41 +1420,47 @@ pub(super) async fn snapshot_single_table(
                                     )
                                     .await
                                     {
-                                        Ok(()) => {
-                                            committed_any_chunk = true;
-                                            let mut cp = cp_c.lock().await;
-                                            if let Some(idx) = cp
-                                                .snapshot_pending_2pc_txns
-                                                .iter()
-                                                .position(|p| {
-                                                    p.target_db == meta_c.target_db
-                                                        && p.txn_id == *tid
-                                                        && p.label == *lbl
-                                                })
-                                            {
-                                                cp.snapshot_pending_2pc_txns.remove(idx);
-                                            }
-                                        }
-                                        Err(ce) => {
-                                            commit_err = Some(ce);
-                                            break;
-                                        }
+                                        commit_err = Some(ce);
+                                        break;
                                     }
                                 }
                                 match commit_err {
-                                    Some(ce) => {
-                                        if committed_any_chunk {
-                                            let _ = persist_checkpoint_locked(
-                                                &cp_c,
-                                                &pl_c,
-                                                &wal_c,
-                                                api_c.as_ref(),
-                                            )
-                                            .await;
+                                    Some(ce) => Err(ce),
+                                    None => {
+                                        // All chunk 2PC txns committed: atomically clear WAL entries & mark chunk done.
+                                        {
+                                            let mut cp = cp_c.lock().await;
+                                            for w in &wal_entries {
+                                                if let Some(idx) = cp
+                                                    .snapshot_pending_2pc_txns
+                                                    .iter()
+                                                    .position(|p| {
+                                                        p.target_db == w.target_db
+                                                            && p.txn_id == w.txn_id
+                                                            && p.label == w.label
+                                                    })
+                                                {
+                                                    cp.snapshot_pending_2pc_txns.remove(idx);
+                                                }
+                                            }
+                                            if let Some(t) = cp.tables.get_mut(&key_c) {
+                                                if !t.completed_chunks.contains(&chunk_id) {
+                                                    t.completed_chunks.push(chunk_id);
+                                                    t.snapshot_done_rows = t
+                                                        .snapshot_done_rows
+                                                        .saturating_add(written_in_chunk_now);
+                                                }
+                                            }
                                         }
-                                        Err(ce)
+                                        persist_checkpoint_strict(
+                                            &cp_c,
+                                            &pl_c,
+                                            &wal_c,
+                                            api_c.as_ref(),
+                                        )
+                                        .await?;
+                                        Ok(n)
                                     }
-                                    None => Ok(n),
                                 }
                             }
                         }

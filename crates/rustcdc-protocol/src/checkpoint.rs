@@ -291,7 +291,7 @@ pub struct SavedColumnSchema {
 
 /// Persisted precommitted Doris 2PC transaction recorded BEFORE commit so crash recovery
 /// can deterministically finish commit instead of duplicating rows under a fresh label.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pending2PcTxn {
     pub target_db: String,
     #[serde(default)]
@@ -299,9 +299,18 @@ pub struct Pending2PcTxn {
     pub txn_id: i64,
     #[serde(default)]
     pub label: String,
-    /// Canonical source table key (`db.table`) so 2PC crash recovery can also advance per-table `committed_pos`.
+    /// Canonical source table key (`db.table`) so 2PC crash recovery can also advance per-table progress.
     #[serde(default)]
     pub source_key: Option<String>,
+    /// Snapshot chunk ID atomically bound to this snapshot 2PC transaction group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_chunk_id: Option<u64>,
+    /// Snapshot keyset cursor atomically bound to this snapshot 2PC transaction group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_next_cursor: Option<Vec<String>>,
+    /// Row count written by the snapshot chunk/page represented by this 2PC transaction group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_rows: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -801,6 +810,7 @@ mod tests {
             txn_id: 555,
             label: "xsync_lbl_1".to_string(),
             source_key: Some("app.orders".to_string()),
+            ..Default::default()
         });
         let raw = serde_json::to_string(&cp).unwrap();
         let rt: CheckpointState = serde_json::from_str(&raw).unwrap();

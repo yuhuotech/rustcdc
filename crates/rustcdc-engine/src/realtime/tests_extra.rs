@@ -269,6 +269,7 @@ async fn doris_2pc_recovery_respects_persisted_committed_any_and_aborts_siblings
         txn_id: 0,
         label: "lbl_slice_1".into(),
         source_key: None,
+        ..Default::default()
     });
     let cp1_arc = Arc::new(Mutex::new(cp1));
     let err1 = recover_pending_doris_2pc(
@@ -295,6 +296,7 @@ async fn doris_2pc_recovery_respects_persisted_committed_any_and_aborts_siblings
         txn_id: 2002,
         label: "lbl_a".into(),
         source_key: None,
+        ..Default::default()
     });
     cp2.pending_2pc_txns.push(Pending2PcTxn {
         target_db: "ods".into(),
@@ -302,6 +304,7 @@ async fn doris_2pc_recovery_respects_persisted_committed_any_and_aborts_siblings
         txn_id: 0,
         label: "lbl_b".into(),
         source_key: None,
+        ..Default::default()
     });
     let cp2_arc = Arc::new(Mutex::new(cp2));
     recover_pending_doris_2pc(502, &sink, &cp2_arc, &persist_lock, &wal, None, None)
@@ -387,6 +390,7 @@ async fn recover_pending_2pc_clamps_binlog_against_snapshotting_table_when_buffe
         txn_id: 777,
         label: "lbl_orders".into(),
         source_key: Some("app.orders".into()),
+        ..Default::default()
     });
     cp.tables.insert(
         "app.orders".into(),
@@ -1509,6 +1513,7 @@ async fn eng_07_doris_2pc_recovery_refuses_clear_if_sibling_committed_and_preser
         txn_id: 3001,
         label: "lbl_1".into(),
         source_key: Some("app.t1".into()),
+        ..Default::default()
     });
     cp.pending_2pc_txns.push(Pending2PcTxn {
         target_db: "ods".into(),
@@ -1516,6 +1521,7 @@ async fn eng_07_doris_2pc_recovery_refuses_clear_if_sibling_committed_and_preser
         txn_id: 3002,
         label: "lbl_2".into(),
         source_key: Some("app.t2".into()),
+        ..Default::default()
     });
     let cp_arc = Arc::new(Mutex::new(cp));
     let err = recover_pending_doris_2pc(701, &sink, &cp_arc, &persist_lock, &wal, None, None)
@@ -1565,6 +1571,7 @@ async fn eng_07_doris_2pc_recovery_refuses_clear_if_sibling_committed_and_preser
         txn_id: -1,
         label: String::new(),
         source_key: Some("app.t1".into()),
+        ..Default::default()
     });
     cp2.pending_2pc_txns.push(Pending2PcTxn {
         target_db: "ods".into(),
@@ -1572,6 +1579,7 @@ async fn eng_07_doris_2pc_recovery_refuses_clear_if_sibling_committed_and_preser
         txn_id: 3003,
         label: "lbl_3".into(),
         source_key: Some("app.t2".into()),
+        ..Default::default()
     });
     let cp2_arc = Arc::new(Mutex::new(cp2));
     recover_pending_doris_2pc(702, &sink, &cp2_arc, &persist_lock, &wal, None, None)
@@ -2262,6 +2270,7 @@ async fn snapshot_2pc_recovery_is_strictly_isolated_from_incremental_2pc() {
         txn_id: 7777,
         label: "snap_lbl_1".into(),
         source_key: None,
+        ..Default::default()
     });
     let cp_arc = Arc::new(Mutex::new(cp));
 
@@ -3583,4 +3592,220 @@ fn shadow_rebuild_naming_fanin_catchup_config_and_restart_recovery() {
     assert_eq!(bad.stage, TableStage::PausedError);
     assert!(bad.rebuild_shadow_table.is_none());
     assert!(bad.last_error.is_some());
+}
+
+#[tokio::test]
+async fn recover_pending_doris_2pc_clears_when_sibling_abort_reports_is_aborted_or_unknown_tx() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let fe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fe_port = fe_listener.local_addr().unwrap().port();
+    let fe_srv = tokio::spawn(async move {
+        // Request 1: commit txn 9001 -> "transaction 9001 is aborted"
+        // Request 2: abort sibling txn 9002 -> "transaction 9002 is aborted"
+        // Request 3: abort sibling txn 9003 -> "unknown transaction 9003"
+        let responses = [
+            r#"{"status":"Fail","msg":"transaction [9001] is aborted"}"#,
+            r#"{"status":"Fail","msg":"transaction [9002] is aborted"}"#,
+            r#"{"status":"Fail","msg":"unknown transaction 9003"}"#,
+        ];
+        for body in responses {
+            let (mut sock, _) = fe_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let doris_ds = DataSourceSpec {
+        id: 1,
+        name: "doris-2pc-aborted".into(),
+        engine_type: EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(fe_port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: String::new(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let adv = EffectiveAdvancedParams::default();
+    let loader = DorisStreamLoader::new(doris_ds.clone(), &adv).unwrap();
+    let sql_client = rustcdc_connector_doris::DorisSqlClient::connect(&doris_ds, &adv).unwrap();
+    let sink = RealtimeSinkClient::Doris {
+        sql: sql_client,
+        loader,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal = LocalCheckpointStore::new(dir.path().join("task_2pc_aborted_siblings.wal.json"));
+    let persist_lock = Arc::new(Mutex::new(()));
+
+    let mut cp = CheckpointState::new(711, 1);
+    for (tid, tbl) in [(9001, "t1"), (9002, "t2"), (9003, "t3")] {
+        cp.pending_2pc_txns.push(Pending2PcTxn {
+            target_db: "ods".into(),
+            target_table: tbl.into(),
+            txn_id: tid,
+            label: format!("lbl_{}", tid),
+            source_key: Some(format!("app.{}", tbl)),
+            ..Default::default()
+        });
+    }
+    let cp_arc = Arc::new(Mutex::new(cp));
+
+    recover_pending_doris_2pc(711, &sink, &cp_arc, &persist_lock, &wal, None, None)
+        .await
+        .expect("expired multi-table 2PC whose siblings all report is aborted / unknown transaction must clear cleanly");
+    fe_srv.abort();
+    assert!(cp_arc.lock().await.pending_2pc_txns.is_empty());
+}
+
+#[tokio::test]
+async fn recover_snapshot_pending_doris_2pc_atomically_promotes_chunk_and_cursor_only_when_committed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let fe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fe_port = fe_listener.local_addr().unwrap().port();
+    let fe_srv = tokio::spawn(async move {
+        // 1 & 2: chunk 3 two-txn group -> both succeed
+        // 3: keyset page cursor ["100"] -> already visible (idempotent commit)
+        // 4: chunk 4 -> already aborted (must NOT mark chunk 4 completed!)
+        let responses = [
+            r#"{"status":"Success","msg":"OK"}"#,
+            r#"{"status":"Success","msg":"OK"}"#,
+            r#"{"status":"Fail","msg":"transaction [8103] is already visible"}"#,
+            r#"{"status":"Fail","msg":"transaction [8104] is aborted"}"#,
+        ];
+        for body in responses {
+            let (mut sock, _) = fe_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let doris_ds = DataSourceSpec {
+        id: 1,
+        name: "doris-snap-2pc-progress".into(),
+        engine_type: EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(fe_port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: String::new(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let adv = EffectiveAdvancedParams::default();
+    let loader = DorisStreamLoader::new(doris_ds.clone(), &adv).unwrap();
+    let sql_client = rustcdc_connector_doris::DorisSqlClient::connect(&doris_ds, &adv).unwrap();
+    let sink = RealtimeSinkClient::Doris {
+        sql: sql_client,
+        loader,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal = LocalCheckpointStore::new(dir.path().join("task_snap_2pc_promote.wal.json"));
+    let persist_lock = Arc::new(Mutex::new(()));
+
+    let mut cp = CheckpointState::new(712, 1);
+    cp.tables.insert(
+        "app.orders".into(),
+        TableCheckpointState {
+            source_db: "app".into(),
+            source_table: "orders".into(),
+            target_db: "ods".into(),
+            target_table: "orders".into(),
+            stage: TableStage::Snapshotting,
+            ..Default::default()
+        },
+    );
+    cp.tables.insert(
+        "app.events".into(),
+        TableCheckpointState {
+            source_db: "app".into(),
+            source_table: "events".into(),
+            target_db: "ods".into(),
+            target_table: "events".into(),
+            stage: TableStage::Snapshotting,
+            ..Default::default()
+        },
+    );
+    // Unit 1: chunk 3 with 2 txns on app.orders (500 rows)
+    cp.snapshot_pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "orders".into(),
+        txn_id: 8101,
+        label: "snap_c3_1".into(),
+        source_key: Some("app.orders".into()),
+        snapshot_chunk_id: Some(3),
+        snapshot_next_cursor: None,
+        snapshot_rows: Some(500),
+    });
+    cp.snapshot_pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "orders".into(),
+        txn_id: 8102,
+        label: "snap_c3_2".into(),
+        source_key: Some("app.orders".into()),
+        snapshot_chunk_id: Some(3),
+        snapshot_next_cursor: None,
+        snapshot_rows: Some(500),
+    });
+    // Unit 2: keyset page cursor ["100"] on app.events (250 rows)
+    cp.snapshot_pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "events".into(),
+        txn_id: 8103,
+        label: "snap_ks_1".into(),
+        source_key: Some("app.events".into()),
+        snapshot_chunk_id: None,
+        snapshot_next_cursor: Some(vec!["100".into()]),
+        snapshot_rows: Some(250),
+    });
+    // Unit 3: chunk 4 on app.orders that expired/aborted on Doris (must NOT mark completed)
+    cp.snapshot_pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "orders".into(),
+        txn_id: 8104,
+        label: "snap_c4_aborted".into(),
+        source_key: Some("app.orders".into()),
+        snapshot_chunk_id: Some(4),
+        snapshot_next_cursor: None,
+        snapshot_rows: Some(300),
+    });
+
+    let cp_arc = Arc::new(Mutex::new(cp));
+    recover_snapshot_pending_doris_2pc(712, &sink, &cp_arc, &persist_lock, &wal, None)
+        .await
+        .unwrap();
+    fe_srv.abort();
+
+    let after = cp_arc.lock().await;
+    assert!(after.snapshot_pending_2pc_txns.is_empty());
+    let orders = &after.tables["app.orders"];
+    assert_eq!(orders.completed_chunks, vec![3], "committed chunk 3 must be recorded, aborted chunk 4 must NOT");
+    assert_eq!(orders.snapshot_done_rows, 500, "rows must be counted once for the 2-txn chunk");
+    let events = &after.tables["app.events"];
+    assert_eq!(events.snapshot_keyset_cursor, Some(vec!["100".into()]));
+    assert_eq!(events.snapshot_done_rows, 250);
 }
