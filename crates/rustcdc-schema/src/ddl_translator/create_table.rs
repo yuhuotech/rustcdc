@@ -393,6 +393,7 @@ fn strip_extra_mysql_column_modifiers(tail: &str) -> String {
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let mut paren_depth: usize = 0;
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
     while i < len {
@@ -421,8 +422,20 @@ fn strip_extra_mysql_column_modifiers(tail: &str) -> String {
             i += 1;
             continue;
         }
+        if b == b'(' {
+            paren_depth += 1;
+            out.push('(');
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            out.push(')');
+            i += 1;
+            continue;
+        }
         let at_word_start = i == 0 || !is_ident(bytes[i - 1]);
-        if at_word_start && (b.is_ascii_alphabetic() || b == b'_') {
+        if paren_depth == 0 && at_word_start && (b.is_ascii_alphabetic() || b == b'_') {
             if let Some((word, w_end)) = read_word_at(tail, i) {
                 let up = word.to_ascii_uppercase();
                 match up.as_str() {

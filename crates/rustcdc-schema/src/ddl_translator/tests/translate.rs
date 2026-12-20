@@ -2271,3 +2271,107 @@ fn rustsql_target_translates_truncate_table_to_delete_from() {
     assert_eq!(ops[0].kind, DdlEventKind::TruncateTable);
     assert_eq!(ops[0].target_sql.as_deref(), Some("DELETE FROM \"ods\".\"orders\""));
 }
+
+#[test]
+fn alter_preserves_on_update_auto_increment_drops_non_mysql_expr_defaults_and_preserves_paren_expr_idents()
+{
+    let policy = DdlPolicyConfig {
+        modify_column_type: DdlAction::AutoApply,
+        rename_column: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    // 1. MODIFY COLUMN preserves ON UPDATE and AUTO_INCREMENT on MySQL target
+    let ops_mod = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` MODIFY COLUMN `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ops_mod.len(), 2);
+    let sql0 = ops_mod[0].target_sql.as_deref().unwrap_or("");
+    assert!(
+        sql0.contains("ON UPDATE CURRENT_TIMESTAMP(3)"),
+        "MODIFY COLUMN must preserve ON UPDATE: {}",
+        sql0
+    );
+    let sql1 = ops_mod[1].target_sql.as_deref().unwrap_or("");
+    assert!(
+        sql1.contains("AUTO_INCREMENT"),
+        "MODIFY COLUMN must preserve AUTO_INCREMENT: {}",
+        sql1
+    );
+
+    // 2. CHANGE COLUMN preserves ON UPDATE and AUTO_INCREMENT on MySQL target
+    let ops_chg = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` CHANGE COLUMN `upd_ts` `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), CHANGE COLUMN `oid` `id` BIGINT NOT NULL AUTO_INCREMENT",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ops_chg.len(), 2);
+    assert!(
+        ops_chg[0]
+            .target_sql
+            .as_deref()
+            .unwrap_or("")
+            .contains("ON UPDATE CURRENT_TIMESTAMP(3)"),
+        "CHANGE COLUMN must preserve ON UPDATE: {:?}",
+        ops_chg[0].target_sql
+    );
+    assert!(
+        ops_chg[1]
+            .target_sql
+            .as_deref()
+            .unwrap_or("")
+            .contains("AUTO_INCREMENT"),
+        "CHANGE COLUMN must preserve AUTO_INCREMENT: {:?}",
+        ops_chg[1].target_sql
+    );
+
+    // 3. RustSQL (SQLite) ADD COLUMN with SQLite expression default drops incompatible expr for MySQL target
+    let ops_rs = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        "ALTER TABLE \"ec\".\"orders\" ADD COLUMN \"ts\" TEXT DEFAULT (strftime('%s','now'))",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(ops_rs.len(), 1);
+    let rs_sql = ops_rs[0].target_sql.as_deref().unwrap_or("");
+    assert!(
+        !rs_sql.contains("strftime"),
+        "SQLite expression default must not leak into MySQL ALTER: {}",
+        rs_sql
+    );
+
+    // 4. Generated/CHECK expressions referencing columns named `visible`/`storage` must not be corrupted
+    let parsed = parse_mysql_create_table_schema(
+        "CREATE TABLE `ec`.`items` (
+            `id` BIGINT NOT NULL PRIMARY KEY,
+            `visible` TINYINT NOT NULL DEFAULT 1,
+            `storage` INT NOT NULL DEFAULT 0,
+            `effective_qty` INT GENERATED ALWAYS AS (CASE WHEN visible = 1 THEN storage ELSE 0 END) STORED
+        )",
+        "ec",
+    )
+    .expect("CREATE TABLE with generated expression referencing visible/storage must parse");
+    assert_eq!(parsed.columns.len(), 4);
+    assert!(parsed.column("effective_qty").unwrap().is_generated);
+}

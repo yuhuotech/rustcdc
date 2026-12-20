@@ -677,8 +677,8 @@ fn sqlserver_to_canonical(
             precision: col
                 .datetime_precision
                 .or_else(|| parsed.args.first().map(sat_u8))
-                .unwrap_or(6)
-                .min(6),
+                .unwrap_or(7)
+                .min(7),
         },
         "smalldatetime" => CanonicalLogicalType::Timestamp {
             precision: 0,
@@ -692,16 +692,16 @@ fn sqlserver_to_canonical(
             precision: col
                 .datetime_precision
                 .or_else(|| parsed.args.first().map(sat_u8))
-                .unwrap_or(6)
-                .min(6),
+                .unwrap_or(7)
+                .min(7),
             with_tz: false,
         },
         "datetimeoffset" => CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
                 .or_else(|| parsed.args.first().map(sat_u8))
-                .unwrap_or(6)
-                .min(6),
+                .unwrap_or(7)
+                .min(7),
             with_tz: true,
         },
         // SQL Server `timestamp` is a synonym for 8-byte binary `rowversion`, NOT a datetime!
@@ -879,15 +879,30 @@ fn canonical_to_doris(
         }
         CanonicalLogicalType::Char { max_chars } => {
             let scaled = max_chars.saturating_mul(DORIS_UTF8MB4_LENGTH_MULTIPLIER);
-            let sql = if scaled <= DORIS_CHAR_MAX_BYTES {
-                format!("CHAR({})", scaled)
+            if scaled <= DORIS_CHAR_MAX_BYTES {
+                MappedType {
+                    sql_type: format!("CHAR({})", scaled),
+                    doris_key_eligible: true,
+                    doris_default_eligible: true,
+                }
+            } else if scaled <= DORIS_VARCHAR_MAX_BYTES {
+                MappedType {
+                    sql_type: format!("VARCHAR({})", scaled),
+                    doris_key_eligible: true,
+                    doris_default_eligible: true,
+                }
+            } else if is_key_col {
+                MappedType {
+                    sql_type: format!("VARCHAR({})", DORIS_VARCHAR_MAX_BYTES),
+                    doris_key_eligible: true,
+                    doris_default_eligible: true,
+                }
             } else {
-                format!("VARCHAR({})", scaled.min(DORIS_VARCHAR_MAX_BYTES))
-            };
-            MappedType {
-                sql_type: sql,
-                doris_key_eligible: true,
-                doris_default_eligible: true,
+                MappedType {
+                    sql_type: "STRING".into(),
+                    doris_key_eligible: false,
+                    doris_default_eligible: false,
+                }
             }
         }
         CanonicalLogicalType::Varchar { max_chars } => {
@@ -980,7 +995,15 @@ fn canonical_to_mysql(
             }
         }
         CanonicalLogicalType::Char { max_chars } => {
-            format!("CHAR({})", (*max_chars).clamp(1, 255))
+            if *max_chars <= 255 {
+                format!("CHAR({})", (*max_chars).max(1))
+            } else if is_key_col {
+                format!("VARCHAR({})", (*max_chars).clamp(1, 512))
+            } else if *max_chars <= MYSQL_SAFE_VARCHAR_CHARS {
+                format!("VARCHAR({})", *max_chars)
+            } else {
+                "MEDIUMTEXT".into()
+            }
         }
         CanonicalLogicalType::Varchar { max_chars } => {
             if is_key_col {
@@ -1322,7 +1345,7 @@ fn rustsql_to_canonical(
     col: &ColumnSchema,
     parsed: &crate::types::ParsedSqlType,
 ) -> CanonicalLogicalType {
-    if raw_lower.is_empty() || dt.is_empty() {
+    if raw_lower.is_empty() && dt.is_empty() {
         return CanonicalLogicalType::String;
     }
     match dt {
@@ -1336,11 +1359,11 @@ fn rustsql_to_canonical(
         "decimal" | "numeric" | "dec" | "fixed" => {
             let p = col
                 .numeric_precision
-                .or_else(|| parsed.args.first().map(|&v| v as u32))
+                .or_else(|| parsed.args.first().map(sat_u32))
                 .unwrap_or(0);
             let s = col
                 .numeric_scale
-                .or_else(|| parsed.args.get(1).map(|&v| v as u32))
+                .or_else(|| parsed.args.get(1).map(sat_u32))
                 .unwrap_or(0);
             if p > 0 {
                 CanonicalLogicalType::Decimal {
@@ -1356,14 +1379,14 @@ fn rustsql_to_canonical(
         "datetime" | "timestamp" => CanonicalLogicalType::Timestamp {
             precision: col
                 .datetime_precision
-                .or_else(|| parsed.args.first().map(|&v| v as u8))
+                .or_else(|| parsed.args.first().map(sat_u8))
                 .unwrap_or(0)
                 .min(6),
             with_tz: false,
         },
         "blob" | "binary" | "varbinary" | "bytea" => CanonicalLogicalType::Binary,
         "json" | "jsonb" => CanonicalLogicalType::Json,
-        "char" | "character" | "nchar" => {
+        "char" | "character" | "nchar" | "native character" => {
             let len = col
                 .char_max_len
                 .or_else(|| parsed.args.first().copied())
@@ -1840,5 +1863,66 @@ mod tests {
             to_canonical(EngineType::Rustsql, &r_untyped),
             CanonicalLogicalType::String
         );
+    }
+
+    #[test]
+    fn cross_dialect_char_promotion_sqlserver_fsp7_rustsql_empty_raw_and_precheck_char_semantics() {
+        // 1. RustSQL with non-empty data_type and empty raw_column_type must NOT collapse to String
+        let mut rs_int = ColumnSchema::from_raw_type("id", "");
+        rs_int.data_type = "integer".into();
+        assert_eq!(
+            to_canonical(EngineType::Rustsql, &rs_int),
+            CanonicalLogicalType::Int64
+        );
+        // SQLite multi-word varying character & native character
+        let rs_vc = ColumnSchema::from_raw_type("name", "VARYING CHARACTER(64)");
+        assert_eq!(
+            to_canonical(EngineType::Rustsql, &rs_vc),
+            CanonicalLogicalType::Varchar { max_chars: 64 }
+        );
+        let rs_nc = ColumnSchema::from_raw_type("code", "NATIVE CHARACTER(16)");
+        assert_eq!(
+            to_canonical(EngineType::Rustsql, &rs_nc),
+            CanonicalLogicalType::Char { max_chars: 16 }
+        );
+
+        // 2. SQL Server 7-digit fractional seconds preserved (0..=7)
+        let ms_dt2 = ColumnSchema::from_raw_type("ts", "datetime2(7)");
+        assert_eq!(
+            to_canonical(EngineType::Sqlserver, &ms_dt2),
+            CanonicalLogicalType::Timestamp {
+                precision: 7,
+                with_tz: false
+            }
+        );
+        assert_eq!(
+            map_column_type(EngineType::Sqlserver, EngineType::Sqlserver, &ms_dt2, false, None)
+                .sql_type,
+            "DATETIME2(7)"
+        );
+        let ms_time = ColumnSchema::from_raw_type("tm", "time");
+        assert_eq!(
+            to_canonical(EngineType::Sqlserver, &ms_time),
+            CanonicalLogicalType::Time { precision: 7 }
+        );
+
+        // 3. Oversized Char promoted cleanly in MySQL (>255) and Doris (>65533 bytes)
+        let pg_char500 = ColumnSchema::from_raw_type("bio", "char(500)");
+        assert_eq!(
+            map_column_type(EngineType::Postgres, EngineType::Mysql, &pg_char500, false, None)
+                .sql_type,
+            "VARCHAR(500)"
+        );
+        let pg_char20k = ColumnSchema::from_raw_type("huge", "char(20000)");
+        assert_eq!(
+            map_column_type(EngineType::Postgres, EngineType::Mysql, &pg_char20k, false, None)
+                .sql_type,
+            "MEDIUMTEXT"
+        );
+        let pg_char30k = ColumnSchema::from_raw_type("huge_d", "char(30000)");
+        let doris_m =
+            map_column_type(EngineType::Postgres, EngineType::Doris, &pg_char30k, false, None);
+        assert_eq!(doris_m.sql_type, "STRING");
+        assert!(!doris_m.doris_key_eligible);
     }
 }

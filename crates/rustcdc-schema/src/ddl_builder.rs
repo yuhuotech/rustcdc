@@ -1405,6 +1405,7 @@ fn format_rustsql_default(
     col: &ColumnSchema,
     effective_nullable: bool,
     sync_default_value: bool,
+    source_engine: EngineType,
 ) -> String {
     if !sync_default_value || col.is_generated {
         return String::new();
@@ -1413,48 +1414,68 @@ fn format_rustsql_default(
         return String::new();
     };
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return if effective_nullable {
-            String::new()
-        } else {
-            " DEFAULT ''".to_string()
-        };
-    }
     let upper = trimmed.to_ascii_uppercase();
-    if upper == "NULL" {
-        return if effective_nullable {
-            " DEFAULT NULL".to_string()
-        } else {
-            String::new()
-        };
-    }
-    if upper == "CURRENT_TIMESTAMP" || upper.starts_with("CURRENT_TIMESTAMP(") {
-        return " DEFAULT CURRENT_TIMESTAMP".to_string();
-    }
     if upper == "CURRENT_DATE" || upper == "CURRENT_DATE()" {
         return " DEFAULT CURRENT_DATE".to_string();
     }
     if upper == "CURRENT_TIME" || upper == "CURRENT_TIME()" {
         return " DEFAULT CURRENT_TIME".to_string();
     }
-    if upper == "TRUE" {
-        return " DEFAULT 1".to_string();
+    let col_dt = col.data_type.trim().to_ascii_lowercase();
+    let is_bool_col = matches!(col_dt.as_str(), "bool" | "boolean");
+    let is_string_col = matches!(
+        col_dt.as_str(),
+        "char"
+            | "character"
+            | "nchar"
+            | "native character"
+            | "varchar"
+            | "nvarchar"
+            | "varying character"
+            | "character varying"
+            | "text"
+            | "tinytext"
+            | "mediumtext"
+            | "longtext"
+            | "clob"
+            | "string"
+            | "enum"
+            | "set"
+    );
+
+    match normalize_column_default(raw, col, source_engine) {
+        NormalizedDefault::SqlNull => {
+            if effective_nullable {
+                " DEFAULT NULL".to_string()
+            } else {
+                String::new()
+            }
+        }
+        NormalizedDefault::CurrentTimestamp { .. } => " DEFAULT CURRENT_TIMESTAMP".to_string(),
+        NormalizedDefault::MysqlExpr(_) | NormalizedDefault::Skip => String::new(),
+        NormalizedDefault::Literal(val) => {
+            // Preserve explicit empty string or whitespace defaults even on nullable columns
+            if val.is_empty() || val.trim().is_empty() {
+                return format!(" DEFAULT '{}'", val.replace('\'', "''"));
+            }
+            let val_trimmed = val.trim();
+            if is_bool_col || !is_string_col {
+                if val_trimmed.eq_ignore_ascii_case("TRUE") {
+                    return " DEFAULT 1".to_string();
+                }
+                if val_trimmed.eq_ignore_ascii_case("FALSE") {
+                    return " DEFAULT 0".to_string();
+                }
+                if let Some(bit_val) = parse_mysql_bit_literal(val_trimmed) {
+                    return format!(" DEFAULT {}", bit_val);
+                }
+                if is_plain_number_literal(val_trimmed) {
+                    return format!(" DEFAULT {}", val_trimmed);
+                }
+            }
+            format!(" DEFAULT '{}'", val.replace('\'', "''"))
+        }
     }
-    if upper == "FALSE" {
-        return " DEFAULT 0".to_string();
-    }
-    if trimmed.parse::<i64>().is_ok() || trimmed.parse::<f64>().is_ok() {
-        return format!(" DEFAULT {}", trimmed);
-    }
-    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        &trimmed[1..trimmed.len() - 1]
-    } else if trimmed.contains('(') {
-        // Avoid forwarding MySQL/PG-specific function expressions to SQLite
-        return String::new();
-    } else {
-        trimmed
-    };
-    format!(" DEFAULT '{}'", unquoted.replace('\'', "''"))
 }
 
 fn build_rustsql_create_table(
@@ -1485,7 +1506,12 @@ fn build_rustsql_create_table(
         ordered_col_names.push(target_col_name.clone());
         let effective_nullable = !is_pk && col.nullable;
         let null_str = if effective_nullable { "NULL" } else { "NOT NULL" };
-        let default_str = format_rustsql_default(col, effective_nullable, opts.sync_default_value);
+        let default_str = format_rustsql_default(
+            col,
+            effective_nullable,
+            opts.sync_default_value,
+            opts.source_engine,
+        );
         col_defs.push(format!(
             "  {} {} {}{}",
             escape_pg_ident(&target_col_name),
@@ -3538,6 +3564,160 @@ mod tests {
             built_rs.ddl.contains("PRIMARY KEY (\"__src_ds_id__\", \"tenant_id\", \"order_id\")"),
             "ddl={}",
             built_rs.ddl
+        );
+    }
+
+    #[test]
+    fn rustsql_default_normalizes_nan_inf_on_update_pg_casts_mssql_parens_and_nullable_empty() {
+        let mut c_nan = ColumnSchema::from_raw_type("nan_tag", "varchar(16)");
+        c_nan.default_value = Some("NaN".into());
+        let mut c_inf = ColumnSchema::from_raw_type("inf_tag", "varchar(16)");
+        c_inf.default_value = Some("inf".into());
+        let mut c_upd = ColumnSchema::from_raw_type("updated_at", "timestamp");
+        c_upd.default_value = Some("CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)".into());
+        let mut c_empty = ColumnSchema::from_raw_type("note", "varchar(32)");
+        c_empty.nullable = true;
+        c_empty.default_value = Some("".into());
+        let mut c_space = ColumnSchema::from_raw_type("pad", "char(1)");
+        c_space.nullable = true;
+        c_space.default_value = Some(" ".into());
+
+        let mysql_schema = TableSchema {
+            database: "app".into(),
+            table: "t".into(),
+            columns: vec![c_nan, c_inf, c_upd, c_empty, c_space],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let built_mysql = build_create_table_ddl(
+            &mysql_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Rustsql,
+                target_db: "app".into(),
+                target_table: "t".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "AUTO".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert!(
+            built_mysql
+                .ddl
+                .contains("\"nan_tag\" VARCHAR(16) NULL DEFAULT 'NaN'"),
+            "NaN must be quoted string, not bare numeric NaN: {}",
+            built_mysql.ddl
+        );
+        assert!(
+            built_mysql
+                .ddl
+                .contains("\"inf_tag\" VARCHAR(16) NULL DEFAULT 'inf'"),
+            "inf must be quoted string, not bare numeric inf: {}",
+            built_mysql.ddl
+        );
+        assert!(
+            built_mysql
+                .ddl
+                .contains("\"updated_at\" DATETIME NULL DEFAULT CURRENT_TIMESTAMP"),
+            "CURRENT_TIMESTAMP ON UPDATE must map to DEFAULT CURRENT_TIMESTAMP: {}",
+            built_mysql.ddl
+        );
+        assert!(
+            built_mysql.ddl.contains("\"note\" VARCHAR(32) NULL DEFAULT ''"),
+            "nullable empty string default must be preserved: {}",
+            built_mysql.ddl
+        );
+        assert!(
+            built_mysql.ddl.contains("\"pad\" VARCHAR(1) NULL DEFAULT ' '"),
+            "single-space default must be preserved: {}",
+            built_mysql.ddl
+        );
+
+        let mut pg_cast = ColumnSchema::from_raw_type("status", "varchar(32)");
+        pg_cast.default_value = Some("'active'::character varying".into());
+        let mut pg_seq = ColumnSchema::from_raw_type("seq_id", "bigint");
+        pg_seq.default_value = Some("nextval('t_seq'::regclass)".into());
+        let pg_schema = TableSchema {
+            database: "public".into(),
+            table: "t_pg".into(),
+            columns: vec![pg_cast, pg_seq],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let built_pg = build_create_table_ddl(
+            &pg_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Postgres,
+                target_engine: EngineType::Rustsql,
+                target_db: "public".into(),
+                target_table: "t_pg".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "AUTO".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert!(
+            built_pg
+                .ddl
+                .contains("\"status\" VARCHAR(32) NULL DEFAULT 'active'"),
+            "PG cast default must be unwrapped cleanly: {}",
+            built_pg.ddl
+        );
+        assert!(
+            !built_pg.ddl.contains("nextval"),
+            "PG nextval expression must be skipped for RustSQL: {}",
+            built_pg.ddl
+        );
+
+        let mut mssql_num = ColumnSchema::from_raw_type("retries", "int");
+        mssql_num.default_value = Some("((0))".into());
+        let mssql_schema = TableSchema {
+            database: "dbo".into(),
+            table: "t_ms".into(),
+            columns: vec![mssql_num],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let built_ms = build_create_table_ddl(
+            &mssql_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Sqlserver,
+                target_engine: EngineType::Rustsql,
+                target_db: "dbo".into(),
+                target_table: "t_ms".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "AUTO".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert!(
+            built_ms.ddl.contains("\"retries\" INTEGER NULL DEFAULT 0"),
+            "SQL Server ((0)) default must be unwrapped cleanly: {}",
+            built_ms.ddl
         );
     }
 }

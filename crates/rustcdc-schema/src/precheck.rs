@@ -47,6 +47,7 @@ fn is_char_semantic_engine(engine: EngineType) -> bool {
             | EngineType::Kingbase
             | EngineType::Sqlserver
             | EngineType::Snowflake
+            | EngineType::Rustsql
     )
 }
 

@@ -136,6 +136,8 @@ pub fn parse_sql_type(raw: &str) -> ParsedSqlType {
     let base_type = match outside_words.as_slice() {
         ["character", "varying", ..] => "character varying".to_string(),
         ["char", "varying", ..] => "char varying".to_string(),
+        ["varying", "character", ..] => "varying character".to_string(),
+        ["native", "character", ..] => "native character".to_string(),
         ["double", "precision", ..] => "double precision".to_string(),
         ["time", "with", "time", "zone", ..] => "time with time zone".to_string(),
         ["time", "without", "time", "zone", ..] => "time without time zone".to_string(),

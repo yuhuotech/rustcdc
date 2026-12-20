@@ -386,41 +386,44 @@ fn pure_formatting_bit_literal_benign_clauses_and_fallback_target_helpers() {
     let mut col = ColumnSchema::from_raw_type("c", "datetime");
     col.nullable = true;
     assert_eq!(
-        format_mysql_alter_default(&col, true, "DATETIME"),
+        format_mysql_alter_default(&col, true, "DATETIME", EngineType::Mysql),
         " DEFAULT NULL"
     );
     col.nullable = false;
-    assert_eq!(format_mysql_alter_default(&col, true, "DATETIME"), "");
+    assert_eq!(
+        format_mysql_alter_default(&col, true, "DATETIME", EngineType::Mysql),
+        ""
+    );
     col.default_value = Some("CURRENT_TIMESTAMP(3)".into());
     assert_eq!(
-        format_mysql_alter_default(&col, false, "DATETIME(3)"),
+        format_mysql_alter_default(&col, false, "DATETIME(3)", EngineType::Mysql),
         " DEFAULT CURRENT_TIMESTAMP(3)"
     );
     assert_eq!(
-        format_mysql_alter_default(&col, false, "DATETIME"),
+        format_mysql_alter_default(&col, false, "DATETIME", EngineType::Mysql),
         " DEFAULT CURRENT_TIMESTAMP"
     );
     col.default_value = Some("0000-00-00 00:00:00".into());
     assert_eq!(
-        format_mysql_alter_default(&col, false, "DATETIME"),
+        format_mysql_alter_default(&col, false, "DATETIME", EngineType::Mysql),
         " DEFAULT '1970-01-01 00:00:00'"
     );
     let mut date_col = ColumnSchema::from_raw_type("d", "date");
     date_col.default_value = Some("0000-00-00".into());
     assert_eq!(
-        format_mysql_alter_default(&date_col, false, "DATE"),
+        format_mysql_alter_default(&date_col, false, "DATE", EngineType::Mysql),
         " DEFAULT '1970-01-01'"
     );
     let mut expr_col = ColumnSchema::from_raw_type("u", "varchar(36)");
     expr_col.default_is_expr = true;
     expr_col.default_value = Some("uuid()".into());
     assert_eq!(
-        format_mysql_alter_default(&expr_col, false, "VARCHAR(36)"),
+        format_mysql_alter_default(&expr_col, false, "VARCHAR(36)", EngineType::Mysql),
         " DEFAULT (uuid())"
     );
     expr_col.default_value = Some("(uuid())".into());
     assert_eq!(
-        format_mysql_alter_default(&expr_col, false, "VARCHAR(36)"),
+        format_mysql_alter_default(&expr_col, false, "VARCHAR(36)", EngineType::Mysql),
         " DEFAULT (uuid())"
     );
 
@@ -629,7 +632,7 @@ fn evolve_returns_false_on_missing_drop_or_rename_column_and_wraps_compound_pare
     expr_col.default_is_expr = true;
     expr_col.default_value = Some("(1) + (2)".into());
     assert_eq!(
-        format_mysql_alter_default(&expr_col, false, "INT"),
+        format_mysql_alter_default(&expr_col, false, "INT", EngineType::Mysql),
         " DEFAULT ((1) + (2))"
     );
 

@@ -162,6 +162,7 @@ pub(super) fn format_mysql_alter_default(
     col: &ColumnSchema,
     default_is_sql_null: bool,
     target_sql_type: &str,
+    source_engine: EngineType,
 ) -> String {
     if default_is_sql_null {
         return if col.nullable {
@@ -233,6 +234,10 @@ pub(super) fn format_mysql_alter_default(
         }
     }
     if col.default_is_expr {
+        // Non-MySQL expression defaults (e.g. SQLite strftime(...), PG nextval(...)) are not valid MySQL syntax.
+        if !source_engine.is_mysql_protocol() {
+            return String::new();
+        }
         if has_enclosing_parens(trimmed) {
             return format!(" DEFAULT {}", trimmed);
         }

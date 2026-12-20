@@ -298,6 +298,7 @@ fn widen_only_doris_modify_type(
 /// Apache Doris forbids changing an existing column's default value via `MODIFY COLUMN`
 /// (`Can not change default value`), so when live `existing_col` metadata is available we MUST
 /// emit Doris's existing default (or omit `DEFAULT` when Doris has none) instead of MySQL's new default.
+#[allow(clippy::too_many_arguments)]
 fn resolve_doris_modify_default(
     existing_col: Option<&ColumnSchema>,
     src_col: &ColumnSchema,
@@ -305,6 +306,7 @@ fn resolve_doris_modify_default(
     effective_nullable: bool,
     default_is_sql_null: bool,
     sync_default_value: DdlAction,
+    source_engine: EngineType,
 ) -> String {
     if !mapped.doris_default_eligible || src_col.is_generated {
         return String::new();
@@ -316,7 +318,7 @@ fn resolve_doris_modify_default(
         if raw_def.trim().eq_ignore_ascii_case("NULL") {
             return String::new();
         }
-        return format_doris_default(existing, mapped, effective_nullable, true, EngineType::Mysql);
+        return format_doris_default(existing, mapped, effective_nullable, true, EngineType::Doris);
     }
     if sync_default_value != DdlAction::AutoApply {
         return String::new();
@@ -328,7 +330,7 @@ fn resolve_doris_modify_default(
             String::new()
         }
     } else {
-        format_doris_default(src_col, mapped, effective_nullable, true, EngineType::Mysql)
+        format_doris_default(src_col, mapped, effective_nullable, true, source_engine)
     }
 }
 
@@ -926,7 +928,7 @@ fn translate_alter_op(
                                             &mapped,
                                             false,
                                             true,
-                                            EngineType::Mysql,
+                                            source_engine,
                                         );
                                         if !col.nullable && !non_null_def.is_empty() {
                                             ("NOT NULL", non_null_def)
@@ -938,7 +940,7 @@ fn translate_alter_op(
                                                     &mapped,
                                                     true,
                                                     true,
-                                                    EngineType::Mysql,
+                                                    source_engine,
                                                 ),
                                             )
                                         }
@@ -955,6 +957,7 @@ fn translate_alter_op(
                                         &col,
                                         default_is_sql_null,
                                         mapped_sql_type,
+                                        source_engine,
                                     )
                                 } else {
                                     String::new()
@@ -1173,6 +1176,7 @@ fn translate_alter_op(
             };
             let mut col = ColumnSchema::from_raw_type(new_c.clone(), data_type.to_string());
             let mut default_is_sql_null = false;
+            let mut on_update_expr: Option<String> = None;
             for o in options {
                 match o {
                     ColumnOption::Null => col.nullable = true,
@@ -1180,6 +1184,16 @@ fn translate_alter_op(
                     ColumnOption::Comment(c) => col.comment = Some(c),
                     ColumnOption::Default(expr) => {
                         default_is_sql_null = apply_default_expr_to_column(&mut col, &expr);
+                    }
+                    ColumnOption::OnUpdate(expr) => {
+                        on_update_expr = Some(expr.to_string());
+                    }
+                    ColumnOption::DialectSpecific(tokens)
+                        if tokens
+                            .iter()
+                            .any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")) =>
+                    {
+                        col.auto_increment = true;
                     }
                     other @ ColumnOption::Generated {
                         generation_expr: Some(_),
@@ -1189,6 +1203,13 @@ fn translate_alter_op(
                         col.is_virtual_generated = is_virtual_generated_option(&other);
                     }
                     _ => {}
+                }
+            }
+            if let Some(ref upd) = on_update_expr {
+                if let Some(ref cur_def) = col.default_value {
+                    if !cur_def.to_ascii_uppercase().contains("ON UPDATE") {
+                        col.default_value = Some(format!("{} ON UPDATE {}", cur_def, upd));
+                    }
                 }
             }
             let existing_target_col = target_schema.and_then(|ts| {
@@ -1246,11 +1267,16 @@ fn translate_alter_op(
             } else {
                 col.nullable
             };
-            let def_clause = match target_engine {
+            let mut def_clause = match target_engine {
                 EngineType::Mysql | EngineType::Oceanbase
                     if policy.sync_default_value == DdlAction::AutoApply && !col.is_generated =>
                 {
-                    format_mysql_alter_default(&col, default_is_sql_null, mapped_sql_type)
+                    format_mysql_alter_default(
+                        &col,
+                        default_is_sql_null,
+                        mapped_sql_type,
+                        source_engine,
+                    )
                 }
                 EngineType::Doris => resolve_doris_modify_default(
                     existing_target_col,
@@ -1259,8 +1285,30 @@ fn translate_alter_op(
                     effective_nullable,
                     default_is_sql_null,
                     policy.sync_default_value,
+                    source_engine,
                 ),
                 _ => String::new(),
+            };
+            if target_engine.is_mysql_protocol()
+                && !col.is_generated
+                && on_update_expr.is_some()
+                && !def_clause.to_ascii_uppercase().contains("ON UPDATE")
+            {
+                let target_parsed = crate::types::parse_sql_type(mapped_sql_type);
+                if matches!(target_parsed.base_type.as_str(), "datetime" | "timestamp") {
+                    let fsp = target_parsed.args.first().copied().unwrap_or(0).min(6);
+                    let ts_expr = if fsp > 0 {
+                        format!("CURRENT_TIMESTAMP({})", fsp)
+                    } else {
+                        "CURRENT_TIMESTAMP".to_string()
+                    };
+                    def_clause.push_str(&format!(" ON UPDATE {}", ts_expr));
+                }
+            }
+            let auto_inc_clause = if target_engine.is_mysql_protocol() && col.auto_increment {
+                " AUTO_INCREMENT"
+            } else {
+                ""
             };
             let cmt = format_alter_comment(col.comment.as_deref(), target_engine);
             let renamed = match target_engine {
@@ -1290,13 +1338,14 @@ fn translate_alter_op(
                         EngineType::Mysql | EngineType::Oceanbase => {
                             match policy.modify_column_type {
                                 DdlAction::AutoApply => Some(format!(
-                                    "ALTER TABLE {} CHANGE COLUMN {} {} {} {}{}{}",
+                                    "ALTER TABLE {} CHANGE COLUMN {} {} {} {}{}{}{}",
                                     target_fq,
                                     escape_ident(&old_c),
                                     escape_ident(&new_c),
                                     mapped_sql_type,
                                     if effective_nullable { "NULL" } else { "NOT NULL" },
                                     def_clause,
+                                    auto_inc_clause,
                                     cmt
                                 )),
                                 DdlAction::Ignore => Some(format!(
@@ -1410,13 +1459,14 @@ fn translate_alter_op(
                             }
                             EngineType::Doris | EngineType::Mysql | EngineType::Oceanbase => {
                                 Some(format!(
-                                    "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}",
+                                    "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}{}",
                                     target_fq,
                                     escape_ident(target_col),
                                     mapped_sql_type,
                                     key_kw,
                                     if effective_nullable { "NULL" } else { "NOT NULL" },
                                     def_clause,
+                                    auto_inc_clause,
                                     cmt
                                 ))
                             }
@@ -1480,6 +1530,7 @@ fn translate_alter_op(
             let tcol = apply_case(&mapped_name, case_strategy);
             let mut col = ColumnSchema::from_raw_type(tcol.clone(), data_type.to_string());
             let mut default_is_sql_null = false;
+            let mut on_update_expr: Option<String> = None;
             for o in options {
                 match o {
                     ColumnOption::Null => col.nullable = true,
@@ -1487,6 +1538,16 @@ fn translate_alter_op(
                     ColumnOption::Comment(c) => col.comment = Some(c),
                     ColumnOption::Default(expr) => {
                         default_is_sql_null = apply_default_expr_to_column(&mut col, &expr);
+                    }
+                    ColumnOption::OnUpdate(expr) => {
+                        on_update_expr = Some(expr.to_string());
+                    }
+                    ColumnOption::DialectSpecific(tokens)
+                        if tokens
+                            .iter()
+                            .any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")) =>
+                    {
+                        col.auto_increment = true;
                     }
                     other @ ColumnOption::Generated {
                         generation_expr: Some(_),
@@ -1496,6 +1557,13 @@ fn translate_alter_op(
                         col.is_virtual_generated = is_virtual_generated_option(&other);
                     }
                     _ => {}
+                }
+            }
+            if let Some(ref upd) = on_update_expr {
+                if let Some(ref cur_def) = col.default_value {
+                    if !cur_def.to_ascii_uppercase().contains("ON UPDATE") {
+                        col.default_value = Some(format!("{} ON UPDATE {}", cur_def, upd));
+                    }
                 }
             }
             let existing_target_col = target_schema
@@ -1550,11 +1618,16 @@ fn translate_alter_op(
             } else {
                 col.nullable
             };
-            let def_clause = match target_engine {
+            let mut def_clause = match target_engine {
                 EngineType::Mysql | EngineType::Oceanbase
                     if policy.sync_default_value == DdlAction::AutoApply && !col.is_generated =>
                 {
-                    format_mysql_alter_default(&col, default_is_sql_null, mapped_sql_type)
+                    format_mysql_alter_default(
+                        &col,
+                        default_is_sql_null,
+                        mapped_sql_type,
+                        source_engine,
+                    )
                 }
                 EngineType::Doris => resolve_doris_modify_default(
                     existing_target_col,
@@ -1563,8 +1636,30 @@ fn translate_alter_op(
                     effective_nullable,
                     default_is_sql_null,
                     policy.sync_default_value,
+                    source_engine,
                 ),
                 _ => String::new(),
+            };
+            if target_engine.is_mysql_protocol()
+                && !col.is_generated
+                && on_update_expr.is_some()
+                && !def_clause.to_ascii_uppercase().contains("ON UPDATE")
+            {
+                let target_parsed = crate::types::parse_sql_type(mapped_sql_type);
+                if matches!(target_parsed.base_type.as_str(), "datetime" | "timestamp") {
+                    let fsp = target_parsed.args.first().copied().unwrap_or(0).min(6);
+                    let ts_expr = if fsp > 0 {
+                        format!("CURRENT_TIMESTAMP({})", fsp)
+                    } else {
+                        "CURRENT_TIMESTAMP".to_string()
+                    };
+                    def_clause.push_str(&format!(" ON UPDATE {}", ts_expr));
+                }
+            }
+            let auto_inc_clause = if target_engine.is_mysql_protocol() && col.auto_increment {
+                " AUTO_INCREMENT"
+            } else {
+                ""
             };
             let cmt = format_alter_comment(col.comment.as_deref(), target_engine);
             let key_kw = if target_engine == EngineType::Doris && is_doris_key_col {
@@ -1625,13 +1720,14 @@ fn translate_alter_op(
                         ))
                     }
                     EngineType::Doris | EngineType::Mysql | EngineType::Oceanbase => Some(format!(
-                        "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}",
+                        "ALTER TABLE {} MODIFY COLUMN {} {} {}{}{}{}{}",
                         target_fq,
                         escape_ident(&tcol),
                         mapped_sql_type,
                         key_kw,
                         if effective_nullable { "NULL" } else { "NOT NULL" },
                         def_clause,
+                        auto_inc_clause,
                         cmt
                     )),
                     _ => None,
