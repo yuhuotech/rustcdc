@@ -544,6 +544,19 @@ fn validate_reconcile_where_clause(
                     side
                 ));
             }
+            sqlparser::tokenizer::Token::Word(w)
+                if w.quote_style.is_none()
+                    && matches!(
+                        w.value.to_ascii_uppercase().as_str(),
+                        "SELECT" | "VALUES" | "WITH"
+                    ) =>
+            {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：禁止在 WHERE 谓词中使用子查询关键字 ({})",
+                    side,
+                    w.value
+                ));
+            }
             _ => {}
         }
     }
@@ -639,6 +652,40 @@ fn reject_subqueries_in_where_expr(expr: &sqlparser::ast::Expr, side: &str) -> R
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
             return Err(anyhow!("非法的{}对账过滤条件：禁止在 WHERE 谓词中使用子查询", side));
         }
+        Expr::Substring {
+            expr: e,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            reject_subqueries_in_where_expr(e, side)?;
+            if let Some(f) = substring_from {
+                reject_subqueries_in_where_expr(f, side)?;
+            }
+            if let Some(f) = substring_for {
+                reject_subqueries_in_where_expr(f, side)?;
+            }
+        }
+        Expr::Trim {
+            expr: e,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            reject_subqueries_in_where_expr(e, side)?;
+            if let Some(w) = trim_what {
+                reject_subqueries_in_where_expr(w, side)?;
+            }
+            if let Some(chars) = trim_characters {
+                for c in chars {
+                    reject_subqueries_in_where_expr(c, side)?;
+                }
+            }
+        }
+        Expr::Position { expr: e, r#in } => {
+            reject_subqueries_in_where_expr(e, side)?;
+            reject_subqueries_in_where_expr(r#in, side)?;
+        }
         Expr::Nested(e)
         | Expr::UnaryOp { expr: e, .. }
         | Expr::Cast { expr: e, .. }
@@ -651,7 +698,6 @@ fn reject_subqueries_in_where_expr(expr: &sqlparser::ast::Expr, side: &str) -> R
         | Expr::IsUnknown(e)
         | Expr::IsNotUnknown(e)
         | Expr::Extract { expr: e, .. }
-        | Expr::Substring { expr: e, .. }
         | Expr::Collate { expr: e, .. } => reject_subqueries_in_where_expr(e, side)?,
         Expr::BinaryOp { left, right, .. }
         | Expr::AnyOp { left, right, .. }
@@ -3149,11 +3195,14 @@ mod tests {
                 pg_bad
             );
         }
-        // Subquery blind-injection in reconcile WHERE clause must be rejected
+        // Subquery blind-injection in reconcile WHERE clause must be rejected (including Trim/Position/Substring/ArraySubquery)
         for subq in [
             "EXISTS (SELECT 1 FROM mysql.user)",
             "id IN (SELECT id FROM secret_table)",
             "id = (SELECT MAX(id) FROM secret_table)",
+            "TRIM((SELECT user FROM mysql.user LIMIT 1)) = 'root'",
+            "POSITION('a' IN (SELECT user FROM mysql.user LIMIT 1)) > 0",
+            "SUBSTRING(col FROM (SELECT 1 FROM mysql.user LIMIT 1)) = 'x'",
         ] {
             assert!(
                 validate_reconcile_where_clause(Some(subq), "目标端", ReconcileDialect::Mysql)
@@ -3162,6 +3211,22 @@ mod tests {
                 subq
             );
         }
+        assert!(
+            validate_reconcile_where_clause(
+                Some("id = ANY(ARRAY(SELECT id FROM secret))"),
+                "目标端",
+                ReconcileDialect::Postgres
+            )
+            .is_err(),
+            "Postgres ArraySubquery must be rejected"
+        );
+        // Quoted column named `select` or literal `'SELECT'` remain allowed
+        assert!(validate_reconcile_where_clause(
+            Some("`select` = 'SELECT'"),
+            "源端",
+            ReconcileDialect::Mysql
+        )
+        .is_ok());
         // AnsiSql dialect (RustSQL / Snowflake) accepts double-quoted isolation predicates
         assert!(validate_reconcile_where_clause(
             Some(r#""__src_ds_id__" = 1 AND "__src_db__" = 'shop_0'"#),

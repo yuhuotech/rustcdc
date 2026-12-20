@@ -420,6 +420,26 @@ impl SftpClient {
     }
 }
 
+fn canonicalize_best_effort(path: &std::path::Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(mut canon) = std::fs::canonicalize(&cur) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
 /// Defense-in-depth local filesystem path validation shared by local `base_path` and SFTP
 /// `private_key_path`: blocks control chars, `..`, `/`, sensitive OS directories, and enforces
 /// `RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS` when configured.
@@ -453,7 +473,7 @@ pub(crate) fn validate_safe_local_fs_path(raw_path: &str, label: &str) -> Result
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(p)
     };
-    let resolved = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+    let resolved = canonicalize_best_effort(&abs);
     if resolved == std::path::Path::new("/") {
         return Err(anyhow!(
             "FATAL_POLICY_ERROR: {} must not point to '/'",
@@ -491,10 +511,7 @@ pub(crate) fn validate_safe_local_fs_path(raw_path: &str, label: &str) -> Result
             .split(sep)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|r| {
-                let rp = std::path::Path::new(r);
-                std::fs::canonicalize(rp).unwrap_or_else(|_| rp.to_path_buf())
-            })
+            .map(|r| canonicalize_best_effort(std::path::Path::new(r)))
             .collect();
         if !allowed_roots.is_empty()
             && !allowed_roots.iter().any(|root| resolved.starts_with(root))
@@ -604,5 +621,31 @@ mod tests {
         assert!(validate_sftp_private_key_path("/root/.ssh/id_rsa").is_err());
         assert!(validate_sftp_private_key_path("/etc/ssh/ssh_host_rsa_key").is_err());
         assert!(validate_sftp_private_key_path("/tmp/rustcdc_valid_sftp_key").is_ok());
+
+        // Non-existent child under a symlinked parent must canonicalize the deepest existing ancestor
+        let td = tempfile::tempdir().unwrap();
+        let real_root = td.path().join("real_root");
+        std::fs::create_dir_all(&real_root).unwrap();
+        #[cfg(unix)]
+        {
+            let link_root = td.path().join("link_root");
+            std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+            let non_existent_child = link_root.join("new_export_dir");
+            let resolved =
+                validate_safe_local_fs_path(non_existent_child.to_str().unwrap(), "test").unwrap();
+            let expected = std::fs::canonicalize(&real_root)
+                .unwrap()
+                .join("new_export_dir");
+            assert_eq!(resolved, expected);
+
+            // Symlink pointing to /etc with a non-existent child must be blocked
+            let evil_link = td.path().join("etc_link");
+            std::os::unix::fs::symlink("/etc", &evil_link).unwrap();
+            let evil_child = evil_link.join("future_subdir");
+            assert!(
+                validate_safe_local_fs_path(evil_child.to_str().unwrap(), "test").is_err(),
+                "symlink ancestor escaping to /etc must be blocked even if leaf does not exist"
+            );
+        }
     }
 }
