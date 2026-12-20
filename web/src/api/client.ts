@@ -12,12 +12,17 @@ export function getRefreshToken(): string | null {
   return localStorage.getItem(REFRESH_KEY);
 }
 
+let sessionEpoch = 0;
+
 export function saveTokens(access: string, refresh?: string) {
+  sessionEpoch += 1;
   localStorage.setItem(ACCESS_KEY, access);
   if (refresh) localStorage.setItem(REFRESH_KEY, refresh);
 }
 
 export function clearTokens() {
+  sessionEpoch += 1;
+  refreshPromise = null;
   localStorage.removeItem(ACCESS_KEY);
   localStorage.removeItem(REFRESH_KEY);
 }
@@ -63,13 +68,19 @@ export async function tryRefreshAccessToken(): Promise<string | null> {
     return null;
   }
   if (!refreshPromise) {
-    refreshPromise = (async () => {
+    const startEpoch = sessionEpoch;
+    let inFlight: Promise<string | null> | null = null;
+    inFlight = (async () => {
       try {
         const resp = await fetch("/api/v1/auth/refresh", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ refresh_token: rt }),
         });
+        // Abort if logout() or a new login occurred while refresh was in flight.
+        if (sessionEpoch !== startEpoch) {
+          return null;
+        }
         if (resp.status === 401 || resp.status === 403) {
           clearTokens();
           onUnauthorizedCallback?.();
@@ -79,12 +90,18 @@ export async function tryRefreshAccessToken(): Promise<string | null> {
           return null;
         }
         const data = await resp.json();
+        if (sessionEpoch !== startEpoch) {
+          return null;
+        }
         saveTokens(data.access_token, data.refresh_token);
         return data.access_token as string;
       } finally {
-        refreshPromise = null;
+        if (refreshPromise === inFlight) {
+          refreshPromise = null;
+        }
       }
     })();
+    refreshPromise = inFlight;
   }
   return refreshPromise;
 }

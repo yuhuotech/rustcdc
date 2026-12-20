@@ -269,33 +269,150 @@ function extractFieldsFromJsonSample(
   return out;
 }
 
+const FORBIDDEN_PATH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_SAMPLE_ARRAY_INDEX = 16;
+
+function parseSamplePathSegments(path: string): Array<string | number> {
+  let s = path.trim();
+  if (s === "$") return [];
+  if (s.startsWith("$")) s = s.slice(1);
+  const segs: Array<string | number> = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === ".") {
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      i += 1;
+      if (i < s.length && (s[i] === "'" || s[i] === '"')) {
+        const quote = s[i];
+        i += 1;
+        let key = "";
+        while (i < s.length) {
+          if (s[i] === "\\" && i + 1 < s.length) {
+            key += s[i + 1];
+            i += 2;
+            continue;
+          }
+          if (s[i] === quote) {
+            i += 1;
+            break;
+          }
+          key += s[i];
+          i += 1;
+        }
+        while (i < s.length && s[i] !== "]") i += 1;
+        if (i < s.length && s[i] === "]") i += 1;
+        if (key) segs.push(key);
+      } else {
+        const close = s.indexOf("]", i);
+        const inner = (close >= 0 ? s.slice(i, close) : s.slice(i)).trim();
+        i = close >= 0 ? close + 1 : s.length;
+        if (inner === "*") {
+          segs.push(0);
+        } else if (/^\d+$/.test(inner)) {
+          segs.push(Math.min(Number(inner), MAX_SAMPLE_ARRAY_INDEX));
+        } else if (inner) {
+          segs.push(inner);
+        }
+      }
+      continue;
+    }
+    const start = i;
+    while (i < s.length && s[i] !== "." && s[i] !== "[") i += 1;
+    const key = s.slice(start, i);
+    if (key) segs.push(key);
+  }
+  return segs;
+}
+
+function formatUnflattenedTargetPath(path: string): string {
+  const segs = parseSamplePathSegments(path);
+  if (segs.length === 0) return path.replace(/^\$\.?/, "") || "col";
+  return segs
+    .map((seg, idx) => (typeof seg === "number" ? `[${seg}]` : idx === 0 ? seg : `.${seg}`))
+    .join("");
+}
+
+function extractEnvelopeRecordSample(parsed: unknown, recordsPath: string): Record<string, any> | null {
+  if (!parsed || typeof parsed !== "object") return null;
+  const segs = parseSamplePathSegments(recordsPath);
+  let cur: any = parsed;
+  for (const seg of segs) {
+    if (cur == null || typeof cur !== "object") return null;
+    if (typeof seg === "string" && FORBIDDEN_PATH_KEYS.has(seg)) return null;
+    if (typeof seg === "number") {
+      if (!Array.isArray(cur)) return null;
+      cur = cur[seg];
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(cur, seg)) return null;
+      cur = cur[seg];
+    }
+  }
+  if (Array.isArray(cur)) {
+    const firstObj = cur.find((item) => item && typeof item === "object" && !Array.isArray(item));
+    return firstObj ? (firstObj as Record<string, any>) : null;
+  }
+  if (cur && typeof cur === "object") {
+    return cur as Record<string, any>;
+  }
+  return null;
+}
+
 function setNestedSample(target: Record<string, any>, path: string, val: any) {
-  const cleaned = path.replace(/^\$\.?/, "");
-  const parts = cleaned.split(".").filter(Boolean);
-  if (parts.length <= 1 && !cleaned.includes("[")) {
-    target[cleaned] = val;
-    return;
+  const segs = parseSamplePathSegments(path);
+  if (segs.length === 0) return;
+  for (const seg of segs) {
+    if (typeof seg === "string" && FORBIDDEN_PATH_KEYS.has(seg)) {
+      return;
+    }
   }
   let cur: any = target;
-  for (let i = 0; i < parts.length; i++) {
-    const seg = parts[i];
-    const isLast = i === parts.length - 1;
-    const arrMatch = seg.match(/^([^\[]+)\[(\d+)\]$/);
-    if (arrMatch) {
-      const key = arrMatch[1];
-      const idx = Number(arrMatch[2]);
-      if (!Array.isArray(cur[key])) cur[key] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const isLast = i === segs.length - 1;
+    if (typeof seg === "number") {
+      if (!Array.isArray(cur)) return;
+      const idx = Math.max(0, Math.min(seg, MAX_SAMPLE_ARRAY_INDEX));
       if (isLast) {
-        cur[key][idx] = val;
+        cur[idx] = val;
       } else {
-        if (!cur[key][idx] || typeof cur[key][idx] !== "object") cur[key][idx] = {};
-        cur = cur[key][idx];
+        const nextIsNum = typeof segs[i + 1] === "number";
+        if (nextIsNum) {
+          if (!Array.isArray(cur[idx])) cur[idx] = [];
+        } else if (!cur[idx] || typeof cur[idx] !== "object" || Array.isArray(cur[idx])) {
+          cur[idx] = {};
+        }
+        cur = cur[idx];
       }
     } else if (isLast) {
-      cur[seg] = val;
+      Object.defineProperty(cur, seg, {
+        value: val,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     } else {
-      if (!cur[seg] || typeof cur[seg] !== "object" || Array.isArray(cur[seg])) {
-        cur[seg] = {};
+      const nextIsNum = typeof segs[i + 1] === "number";
+      const existing = Object.prototype.hasOwnProperty.call(cur, seg) ? cur[seg] : undefined;
+      if (nextIsNum) {
+        if (!Array.isArray(existing)) {
+          Object.defineProperty(cur, seg, {
+            value: [],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+      } else if (!existing || typeof existing !== "object" || Array.isArray(existing)) {
+        Object.defineProperty(cur, seg, {
+          value: {},
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
       cur = cur[seg];
     }
@@ -602,12 +719,14 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
     const newRows: FieldMappingRow[] = [...value];
     for (const path of selectedExtracted) {
       const meta = extractedFields.find((f) => f.path === path);
+      const unflattenedPath = formatUnflattenedTargetPath(path);
+      const plainLower = unflattenedPath.toLowerCase();
       if (!srcColMap.has(path.toLowerCase())) {
         addedSrcCols.push({
           name: path,
           data_type: meta?.inferred_type || "string",
           column_type: meta?.inferred_type || "string",
-          is_primary_key: path === "_id" || path === "id",
+          is_primary_key: plainLower === "_id" || plainLower === "id",
         });
       }
       if (newRows.some((r) => (r.source_column || "").toLowerCase() === path.toLowerCase())) {
@@ -615,13 +734,14 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
       }
       const match =
         tgtExact.get(path.toLowerCase()) ||
+        tgtExact.get(plainLower) ||
         tgtFuzzy.get(normalizeColForFuzzyMatch(path)) ||
-        (path === "_id" ? tgtExact.get("id") || tgtExact.get("doc_id") : undefined);
+        (plainLower === "_id" ? tgtExact.get("id") || tgtExact.get("doc_id") : undefined);
       const targetCol = match
         ? match.name
         : flattenDotOnImport
           ? meta?.suggested_target_column || flattenTargetName(path)
-          : path.replace(/^\$\.?/, "");
+          : unflattenedPath;
       newRows.push({
         source_column: path,
         source_type: meta?.inferred_type || null,
@@ -636,10 +756,30 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
     if (addedSrcCols.length > 0) {
       setSrcCols((prev) => [...prev, ...addedSrcCols]);
     }
-    setLastSampleJson(jsonInputText);
+    // Only persist valid data-record samples for dry-run preview; JSON Schema definitions
+    // and array envelopes are normalized or left empty so openDryRun synthesizes a real record.
+    let syncedSample = "";
+    if (jsonDetectedMode !== "json_schema") {
+      try {
+        const parsed = JSON.parse(jsonInputText);
+        if (jsonRecordsPath.trim()) {
+          const rec = extractEnvelopeRecordSample(parsed, jsonRecordsPath.trim());
+          if (rec) syncedSample = JSON.stringify(rec, null, 2);
+        } else if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          syncedSample = jsonInputText;
+        }
+      } catch {
+        syncedSample = "";
+      }
+    }
+    setLastSampleJson(syncedSample);
     onChange(newRows);
     setJsonModalOpen(false);
-    message.success(`已导入 ${selectedExtracted.length} 个字段，并自动同步至在线试跑样本`);
+    message.success(
+      syncedSample
+        ? `已导入 ${selectedExtracted.length} 个字段，并自动同步至在线试跑样本`
+        : `已导入 ${selectedExtracted.length} 个字段（在线试跑将按映射自动合成样本数据）`,
+    );
   };
 
   const updateRow = (idx: number, patch: Partial<FieldMappingRow>) => {

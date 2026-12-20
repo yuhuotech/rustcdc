@@ -780,6 +780,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
     task?.source_engine === "mysql" || task?.source_engine === "oceanbase";
 
   const openResetModal = async () => {
+    if (!canOperateTask) return;
     if (!supportsBinlogReset && (resetMode === "specific_offset" || resetMode === "gtid")) {
       setResetMode("initial");
     }
@@ -1998,7 +1999,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                           <span className="ddp-ops-item-meta">
                             当前位点（暂停或停止状态下可按模式重置，重置后累计行数将归零）
                           </span>
-                          <Button size="small" disabled={acting} onClick={openResetModal}>
+                          <Button size="small" disabled={acting || !canOperateTask} onClick={openResetModal}>
                             重置位点
                           </Button>
                         </div>
@@ -2491,7 +2492,7 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
         open={precheckOpen}
         onClose={() => setPrecheckOpen(false)}
         onProceedStart={
-          !isRunning && !isStarting && !isDraft && task
+          canOperateTask && isStoppedOrFailed && !isDraft && task
             ? async () => {
                 await doAction("启动", () => postTaskAction(task.id, "start"));
               }
