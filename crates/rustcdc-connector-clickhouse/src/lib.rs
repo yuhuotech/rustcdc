@@ -160,6 +160,141 @@ fn is_ch_numeric_type(raw: &str) -> bool {
     ) || base.starts_with("decimal")
 }
 
+fn is_ch_string_type(raw: &str) -> bool {
+    let base = unwrap_ch_type(raw).to_ascii_lowercase();
+    base == "string" || base.starts_with("fixedstring")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChSplitNonNumericKind {
+    StringLike,
+    Uuid,
+    Temporal,
+}
+
+fn classify_ch_non_numeric_split_type(raw: &str) -> Option<ChSplitNonNumericKind> {
+    let base = unwrap_ch_type(raw).to_ascii_lowercase();
+    if base == "string" || base.starts_with("fixedstring") {
+        Some(ChSplitNonNumericKind::StringLike)
+    } else if base == "uuid" {
+        Some(ChSplitNonNumericKind::Uuid)
+    } else if base == "date" || base == "date32" || base.starts_with("datetime") {
+        Some(ChSplitNonNumericKind::Temporal)
+    } else {
+        None
+    }
+}
+
+fn split_ch_sql_statements(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    while let Some(ch) = chars.next() {
+        if in_single {
+            cur.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            cur.push(ch);
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+        if in_backtick {
+            cur.push(ch);
+            if ch == '`' {
+                if chars.peek() == Some(&'`') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_backtick = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                cur.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                cur.push(ch);
+            }
+            '`' => {
+                in_backtick = true;
+                cur.push(ch);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                cur.push(ch);
+                cur.push(chars.next().unwrap());
+                for c2 in chars.by_ref() {
+                    cur.push(c2);
+                    if c2 == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                cur.push(ch);
+                cur.push(chars.next().unwrap());
+                while let Some(c2) = chars.next() {
+                    cur.push(c2);
+                    if c2 == '*' && chars.peek() == Some(&'/') {
+                        cur.push(chars.next().unwrap());
+                        break;
+                    }
+                }
+            }
+            ';' => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
+    }
+    out
+}
+
+fn cell_to_ch_json(val: &CellValue, target_col_type: Option<&str>) -> JsonValue {
+    let target_is_string = target_col_type.is_some_and(is_ch_string_type);
+    match val {
+        // Deterministic lowercase hex matches `format_ch_literal` in DELETE predicates
+        // (JSONEachRow cannot encode arbitrary non-UTF-8 binary bytes directly).
+        CellValue::Bytes(b) => JsonValue::String(encode_hex_lower(b)),
+        CellValue::Json(v) if target_is_string => JsonValue::String(v.to_string()),
+        CellValue::Array(_) | CellValue::Map(_) if target_is_string => {
+            JsonValue::String(val.to_json_value().to_string())
+        }
+        other => other.to_json_value(),
+    }
+}
+
 fn format_ch_literal(val: &CellValue) -> String {
     match val {
         CellValue::Null => "NULL".to_string(),
@@ -182,7 +317,8 @@ fn format_ch_literal(val: &CellValue) -> String {
             }
         }
         CellValue::String(s) => escape_ch_string(s),
-        CellValue::Bytes(b) => format!("unhex('{}')", encode_hex_lower(b)),
+        // Deterministic hex string matching `cell_to_ch_json` in JSONEachRow INSERT so DELETE matches inserted rows.
+        CellValue::Bytes(b) => escape_ch_string(&encode_hex_lower(b)),
         CellValue::Json(v) => escape_ch_string(&v.to_string()),
         CellValue::Array(arr) => {
             let j = CellValue::Array(arr.clone()).to_json_value();
@@ -247,8 +383,10 @@ impl ClickhouseConnector {
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
             .context("failed to build ClickHouse HTTP client")?;
-        let scheme = match ds.protocol.as_deref().map(str::trim) {
+        let scheme = match ds.protocol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) if p.eq_ignore_ascii_case("https") => "https",
+            Some(p) if p.eq_ignore_ascii_case("http") => "http",
+            None if ds.verify_ssl => "https",
             _ => "http",
         };
         let port = ds.http_port.unwrap_or(if ds.port > 0 {
@@ -411,19 +549,35 @@ impl ClickhouseConnector {
         Ok(out)
     }
 
+    async fn execute_sql_script(&self, script: &str) -> Result<()> {
+        for stmt in split_ch_sql_statements(script) {
+            self.execute_sql(&stmt).await?;
+        }
+        Ok(())
+    }
+
     async fn insert_json_each_row(
         &self,
         res: &ResourceId,
         columns: &[String],
         rows: &[&RowRecord],
+        target_schema: Option<&TableSchema>,
     ) -> Result<u64> {
+        let col_types: Vec<Option<&str>> = columns
+            .iter()
+            .map(|c| {
+                target_schema
+                    .and_then(|s| s.column(c))
+                    .map(|cs| cs.raw_column_type.as_str())
+            })
+            .collect();
         let mut ndjson = Vec::with_capacity(rows.len() * 128);
         for row in rows {
             let mut obj = Map::with_capacity(columns.len());
-            for col in columns {
+            for (col, col_ty) in columns.iter().zip(col_types.iter()) {
                 let val = row
                     .get(col)
-                    .map(CellValue::to_json_value)
+                    .map(|v| cell_to_ch_json(v, *col_ty))
                     .unwrap_or(JsonValue::Null);
                 obj.insert(col.clone(), val);
             }
@@ -445,6 +599,7 @@ impl ClickhouseConnector {
             ("query", &query),
             ("date_time_input_format", "best_effort"),
             ("input_format_skip_unknown_fields", "1"),
+            ("input_format_json_read_objects_as_strings", "1"),
         ]);
         let payload = if self.compress_insert && ndjson.len() >= 1024 {
             let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
@@ -1015,71 +1170,91 @@ impl BatchSource for ClickhouseConnector {
                                 }
                             }
                         } else if cnt > 0 && !is_numeric_col {
-                            // Support ClickHouse String/UUID and Date/DateTime non-integer split keys
-                            let min_s = r.get("min_v").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-                            let max_s = r.get("max_v").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-                            if let (Some(lo_s), Some(hi_s)) = (min_s, max_s) {
-                                let is_temporal = col_raw_ty.to_ascii_lowercase().contains("date");
-                                let ranges_res = if is_temporal {
-                                    rustcdc_connector_api::split_util::split_timestamp_range(
-                                        lo_s,
-                                        hi_s,
-                                        concurrency.clamp(1, 256) as usize,
-                                    )
-                                } else {
-                                    rustcdc_connector_api::split_util::split_ascii_string_range(
-                                        lo_s,
-                                        hi_s,
-                                        concurrency.clamp(1, 256) as usize,
-                                    )
-                                };
-                                if let Ok(ranges) = ranges_res {
-                                    if ranges.len() > 1 {
-                                        let n_parts = ranges.len() as u64;
-                                        let mut splits = Vec::with_capacity(ranges.len() + usize::from(is_nullable));
-                                        for (idx, (r_lo, r_hi, is_last)) in ranges.into_iter().enumerate() {
-                                            let op = if is_last { "<=" } else { "<" };
-                                            let range_pred = format!(
-                                                "{k} >= {lo} AND {k} {op} {hi}",
-                                                k = k_ident,
-                                                lo = escape_ch_string(&r_lo),
-                                                op = op,
-                                                hi = escape_ch_string(&r_hi),
+                            // Whitelist only String/FixedString, UUID (via toString), and Date/DateTime split keys
+                            if let Some(kind) = classify_ch_non_numeric_split_type(&col_raw_ty) {
+                                let min_s = r.get("min_v").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                                let max_s = r.get("max_v").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                                if let (Some(lo_s), Some(hi_s)) = (min_s, max_s) {
+                                    let ranges_res = match kind {
+                                        ChSplitNonNumericKind::Temporal => {
+                                            rustcdc_connector_api::split_util::split_timestamp_range(
+                                                lo_s,
+                                                hi_s,
+                                                concurrency.clamp(1, 256) as usize,
+                                            )
+                                        }
+                                        ChSplitNonNumericKind::StringLike
+                                        | ChSplitNonNumericKind::Uuid => {
+                                            rustcdc_connector_api::split_util::split_ascii_string_range(
+                                                lo_s,
+                                                hi_s,
+                                                concurrency.clamp(1, 256) as usize,
+                                            )
+                                        }
+                                    };
+                                    let pred_lhs = match kind {
+                                        ChSplitNonNumericKind::Uuid => {
+                                            format!("toString({})", k_ident)
+                                        }
+                                        _ => k_ident.clone(),
+                                    };
+                                    if let Ok(ranges) = ranges_res {
+                                        if ranges.len() > 1 {
+                                            let n_parts = ranges.len() as u64;
+                                            let mut splits = Vec::with_capacity(
+                                                ranges.len() + usize::from(is_nullable),
                                             );
-                                            let combined = match base_filter {
-                                                Some(f) => format!("({}) AND ({})", f, range_pred),
-                                                None => range_pred,
-                                            };
-                                            splits.push(SplitPlan {
-                                                split_id: idx as u64,
-                                                description: format!(
-                                                    "ClickHouse {} split {}",
-                                                    key_col, idx
-                                                ),
-                                                spec: serde_json::to_value(ChSplitSpec {
-                                                    where_clause: Some(combined),
-                                                    column_types: col_types.clone(),
-                                                })?,
-                                                estimated_rows: Some((cnt / n_parts).max(1)),
-                                            });
+                                            for (idx, (r_lo, r_hi, is_last)) in
+                                                ranges.into_iter().enumerate()
+                                            {
+                                                let op = if is_last { "<=" } else { "<" };
+                                                let range_pred = format!(
+                                                    "{k} >= {lo} AND {k} {op} {hi}",
+                                                    k = pred_lhs,
+                                                    lo = escape_ch_string(&r_lo),
+                                                    op = op,
+                                                    hi = escape_ch_string(&r_hi),
+                                                );
+                                                let combined = match base_filter {
+                                                    Some(f) => {
+                                                        format!("({}) AND ({})", f, range_pred)
+                                                    }
+                                                    None => range_pred,
+                                                };
+                                                splits.push(SplitPlan {
+                                                    split_id: idx as u64,
+                                                    description: format!(
+                                                        "ClickHouse {} split {}",
+                                                        key_col, idx
+                                                    ),
+                                                    spec: serde_json::to_value(ChSplitSpec {
+                                                        where_clause: Some(combined),
+                                                        column_types: col_types.clone(),
+                                                    })?,
+                                                    estimated_rows: Some((cnt / n_parts).max(1)),
+                                                });
+                                            }
+                                            if is_nullable {
+                                                let np = format!("{} IS NULL", k_ident);
+                                                let combined = match base_filter {
+                                                    Some(f) => format!("({}) AND ({})", f, np),
+                                                    None => np,
+                                                };
+                                                splits.push(SplitPlan {
+                                                    split_id: splits.len() as u64,
+                                                    description: format!(
+                                                        "ClickHouse {} IS NULL",
+                                                        key_col
+                                                    ),
+                                                    spec: serde_json::to_value(ChSplitSpec {
+                                                        where_clause: Some(combined),
+                                                        column_types: col_types.clone(),
+                                                    })?,
+                                                    estimated_rows: None,
+                                                });
+                                            }
+                                            return Ok(splits);
                                         }
-                                        if is_nullable {
-                                            let np = format!("{} IS NULL", k_ident);
-                                            let combined = match base_filter {
-                                                Some(f) => format!("({}) AND ({})", f, np),
-                                                None => np,
-                                            };
-                                            splits.push(SplitPlan {
-                                                split_id: splits.len() as u64,
-                                                description: format!("ClickHouse {} IS NULL", key_col),
-                                                spec: serde_json::to_value(ChSplitSpec {
-                                                    where_clause: Some(combined),
-                                                    column_types: col_types.clone(),
-                                                })?,
-                                                estimated_rows: None,
-                                            });
-                                        }
-                                        return Ok(splits);
                                     }
                                 }
                             }
@@ -1218,7 +1393,7 @@ impl BatchSink for ClickhouseConnector {
         pre_sql: Option<&str>,
     ) -> Result<()> {
         if let Some(sql) = pre_sql.map(str::trim).filter(|s| !s.is_empty()) {
-            self.execute_sql(sql).await?;
+            self.execute_sql_script(sql).await?;
         }
         if truncate_before_write {
             let sql = format!(
@@ -1300,7 +1475,9 @@ impl BatchSink for ClickhouseConnector {
                             t_pos += 1;
                         }
                         let refs: Vec<&RowRecord> = tombstones[t_start..t_pos].iter().collect();
-                        bytes_written += self.insert_json_each_row(resource, run_cols, &refs).await?;
+                        bytes_written += self
+                            .insert_json_each_row(resource, run_cols, &refs, eff_schema)
+                            .await?;
                         written += refs.len() as u64;
                     }
                 } else if !pks.is_empty() {
@@ -1391,7 +1568,7 @@ impl BatchSink for ClickhouseConnector {
                 continue;
             }
             bytes_written += self
-                .insert_json_each_row(resource, &writable_cols, &refs)
+                .insert_json_each_row(resource, &writable_cols, &refs, eff_schema)
                 .await?;
             written += refs.len() as u64;
         }
@@ -1411,7 +1588,7 @@ impl BatchSink for ClickhouseConnector {
         post_sql: Option<&str>,
     ) -> Result<()> {
         if let Some(sql) = post_sql.map(str::trim).filter(|s| !s.is_empty()) {
-            self.execute_sql(sql).await?;
+            self.execute_sql_script(sql).await?;
         }
         Ok(())
     }
@@ -1427,7 +1604,7 @@ impl BatchSink for ClickhouseConnector {
         pre_sql: Option<&str>,
     ) -> Result<ResourceId> {
         if let Some(sql) = pre_sql.map(str::trim).filter(|s| !s.is_empty()) {
-            self.execute_sql(sql).await?;
+            self.execute_sql_script(sql).await?;
         }
         let db = self.resolve_database(target);
         let stg_name = build_ch_staging_table_name(&target.name, run_id);
@@ -1467,7 +1644,7 @@ impl BatchSink for ClickhouseConnector {
             .execute_sql(&format!("DROP TABLE IF EXISTS {}{}", self.fq_table(staging), on_cluster))
             .await;
         if let Some(sql) = post_sql.map(str::trim).filter(|s| !s.is_empty()) {
-            self.execute_sql(sql).await?;
+            self.execute_sql_script(sql).await?;
         }
         Ok(())
     }
@@ -1651,6 +1828,8 @@ impl StreamingSource for ClickhouseConnector {
         }
 
         // Fallback boundary dedup & offset state for tables without a PK tie-breaker
+        // Bounded per table so a giant single-watermark burst can never OOM the worker.
+        const MAX_NO_PK_SEEN_ENTRIES: usize = 50_000;
         let mut no_pk_seen: HashMap<String, (String, HashMap<String, usize>)> = HashMap::new();
         let mut no_pk_same_wm_offset: HashMap<String, usize> = HashMap::new();
 
@@ -1814,19 +1993,31 @@ impl StreamingSource for ClickhouseConnector {
                             Some((prev_wm, prev_counts)) if *prev_wm == b_wm => {
                                 if used_no_pk_offset {
                                     for (fp, cnt) in b_counts {
-                                        *prev_counts.entry(fp).or_insert(0) += cnt;
+                                        if prev_counts.len() < MAX_NO_PK_SEEN_ENTRIES
+                                            || prev_counts.contains_key(&fp)
+                                        {
+                                            *prev_counts.entry(fp).or_insert(0) += cnt;
+                                        }
                                     }
                                 } else {
                                     for (fp, cnt) in b_counts {
-                                        let slot = prev_counts.entry(fp).or_insert(0);
-                                        if cnt > *slot {
-                                            *slot = cnt;
+                                        if prev_counts.len() < MAX_NO_PK_SEEN_ENTRIES
+                                            || prev_counts.contains_key(&fp)
+                                        {
+                                            let slot = prev_counts.entry(fp).or_insert(0);
+                                            if cnt > *slot {
+                                                *slot = cnt;
+                                            }
                                         }
                                     }
                                 }
                             }
                             _ => {
-                                no_pk_seen.insert(key.clone(), (b_wm, b_counts));
+                                let capped: HashMap<String, usize> = b_counts
+                                    .into_iter()
+                                    .take(MAX_NO_PK_SEEN_ENTRIES)
+                                    .collect();
+                                no_pk_seen.insert(key.clone(), (b_wm, capped));
                             }
                         }
                     }
@@ -2194,11 +2385,54 @@ mod tests {
             "'1; DROP TABLE x'"
         );
 
-        // CH-6: lossless Bytes literal via unhex
+        // CH-6: deterministic hex Bytes encoding aligned between JSONEachRow INSERT and DELETE
         assert_eq!(
             format_ch_literal(&CellValue::Bytes(vec![0xff, 0x00, 0xab])),
-            "unhex('ff00ab')"
+            "'ff00ab'"
         );
+        assert_eq!(
+            cell_to_ch_json(&CellValue::Bytes(vec![0xff, 0x00, 0xab]), Some("String")),
+            JsonValue::String("ff00ab".into())
+        );
+        assert_eq!(
+            cell_to_ch_json(
+                &CellValue::Json(serde_json::json!({"a": 1})),
+                Some("Nullable(String)")
+            ),
+            JsonValue::String("{\"a\":1}".into())
+        );
+        assert_eq!(
+            classify_ch_non_numeric_split_type("UUID"),
+            Some(ChSplitNonNumericKind::Uuid)
+        );
+        assert_eq!(classify_ch_non_numeric_split_type("Array(String)"), None);
+        assert_eq!(
+            split_ch_sql_statements("SET x = 'a;b'; OPTIMIZE TABLE t;"),
+            vec!["SET x = 'a;b'".to_string(), "OPTIMIZE TABLE t".to_string()]
+        );
+
+        // verify_ssl=true with protocol=None defaults to https
+        let mut https_ds = DataSourceSpec {
+            id: 2,
+            name: "ch_tls".into(),
+            engine_type: EngineType::Clickhouse,
+            host: "ch.example.com".into(),
+            port: 8443,
+            http_port: None,
+            username: String::new(),
+            password: String::new(),
+            database: "default".into(),
+            protocol: None,
+            verify_ssl: true,
+            extra_config: BTreeMap::new(),
+        };
+        let https_conn =
+            ClickhouseConnector::new(&https_ds, &EffectiveAdvancedParams::default()).unwrap();
+        assert_eq!(https_conn.base_url.scheme(), "https");
+        https_ds.verify_ssl = false;
+        let http_conn =
+            ClickhouseConnector::new(&https_ds, &EffectiveAdvancedParams::default()).unwrap();
+        assert_eq!(http_conn.base_url.scheme(), "http");
 
         // CH-6: URL validation & strict IPv6 bracketing
         let make_ds = |host: &str| DataSourceSpec {

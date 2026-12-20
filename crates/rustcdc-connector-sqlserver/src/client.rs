@@ -9,7 +9,8 @@ use chrono::Utc;
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Query};
 use tokio::net::TcpStream;
@@ -723,6 +724,10 @@ pub struct SqlServerConnector {
     #[allow(dead_code)]
     pub(crate) adv: EffectiveAdvancedParams,
     pub(crate) timeout: Duration,
+    /// Cancel-safe reusable write connection (taken during write_batch and returned only after clean COMMIT).
+    pub(crate) write_conn: Arc<tokio::sync::Mutex<Option<MssqlClient>>>,
+    /// Per-(schema, table) cached target TableSchema avoiding repeated sys.indexes/sys.columns queries per batch.
+    pub(crate) target_schema_cache: Arc<tokio::sync::RwLock<HashMap<(String, String), TableSchema>>>,
 }
 
 impl SqlServerConnector {
@@ -731,6 +736,8 @@ impl SqlServerConnector {
             ds: ds.clone(),
             adv: adv.clone(),
             timeout: Duration::from_secs(adv.query_timeout_secs.clamp(10, 3600)),
+            write_conn: Arc::new(tokio::sync::Mutex::new(None)),
+            target_schema_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         })
     }
 
@@ -1024,12 +1031,60 @@ impl CatalogClient for SqlServerConnector {
             });
         }
 
+        // Introspect non-filtered unique indexes whose key columns are all NOT NULL (safe upsert fallback keys)
+        let mut uk_q = Query::new(
+            "SELECT idx.name, col.name \
+             FROM sys.indexes idx \
+             JOIN sys.index_columns ic ON idx.object_id = ic.object_id AND idx.index_id = ic.index_id \
+             JOIN sys.columns col ON ic.object_id = col.object_id AND ic.column_id = col.column_id \
+             JOIN sys.tables tbl ON idx.object_id = tbl.object_id \
+             JOIN sys.schemas sch ON tbl.schema_id = sch.schema_id \
+             WHERE idx.is_unique = 1 AND idx.is_primary_key = 0 AND idx.has_filter = 0 \
+               AND ic.is_included_column = 0 \
+               AND sch.name = @P1 AND tbl.name = @P2 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM sys.index_columns ic2 \
+                   JOIN sys.columns c2 ON ic2.object_id = c2.object_id AND ic2.column_id = c2.column_id \
+                   WHERE ic2.object_id = idx.object_id AND ic2.index_id = idx.index_id \
+                     AND ic2.is_included_column = 0 AND c2.is_nullable = 1 \
+               ) \
+             ORDER BY idx.index_id, ic.key_ordinal",
+        );
+        uk_q.bind(schema.as_str());
+        uk_q.bind(table);
+        let mut unique_keys: Vec<Vec<String>> = Vec::new();
+        if let Ok(Ok(uk_rows)) = tokio::time::timeout(self.timeout, async {
+            uk_q.query(&mut client).await?.into_first_result().await
+        })
+        .await
+        {
+            let mut cur_idx: Option<String> = None;
+            let mut cur_cols: Vec<String> = Vec::new();
+            for r in uk_rows {
+                let idx_name = r.get::<&str, _>(0).unwrap_or_default().to_string();
+                let col_name = r.get::<&str, _>(1).unwrap_or_default().to_string();
+                if idx_name.is_empty() || col_name.is_empty() {
+                    continue;
+                }
+                if cur_idx.as_deref() != Some(idx_name.as_str()) {
+                    if !cur_cols.is_empty() {
+                        unique_keys.push(std::mem::take(&mut cur_cols));
+                    }
+                    cur_idx = Some(idx_name);
+                }
+                cur_cols.push(col_name);
+            }
+            if !cur_cols.is_empty() {
+                unique_keys.push(cur_cols);
+            }
+        }
+
         Ok(TableSchema {
             database: schema,
             table: table.to_string(),
             columns,
             primary_keys,
-            unique_keys: vec![],
+            unique_keys,
             comment: None,
             table_model: Some("SQLSERVER".to_string()),
         })
@@ -1153,6 +1208,7 @@ impl CatalogClient for SqlServerConnector {
         .await
         .map_err(|_| anyhow!("SQL Server execute_ddl timed out"))?
         .with_context(|| format!("SQL Server execute_ddl failed: {}", trimmed))?;
+        self.target_schema_cache.write().await.clear();
         Ok(true)
     }
 
@@ -1380,8 +1436,16 @@ impl BatchSource for SqlServerConnector {
                 );
                 total += fetched as u64;
                 on_batch(records).await?;
-                if fetched < page_size || cursor.is_none() {
+                if fetched < page_size {
                     break;
+                }
+                if cursor.is_none() {
+                    return Err(anyhow!(
+                        "SQL Server keyset pagination failed to extract PK cursor {:?} on full page ({} rows) for {}",
+                        spec.primary_keys,
+                        fetched,
+                        fq
+                    ));
                 }
             }
             return Ok(total);
@@ -1457,14 +1521,26 @@ impl BatchSink for SqlServerConnector {
         if events.is_empty() {
             return Ok(SinkWriteOutcome::default());
         }
-        let mut client = self.connect().await?;
         let schema = self.resolve_schema(resource);
         let table = resource.name.trim();
         let fq = qualify_mssql_table(&schema, table);
+        let cache_key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
 
         let fetched_schema: Option<TableSchema> =
             if should_reintrospect_mssql_target_schema(target_schema) {
-                self.introspect_schema(resource).await.ok()
+                let cached = self.target_schema_cache.read().await.get(&cache_key).cloned();
+                if let Some(ts) = cached {
+                    Some(ts)
+                } else if let Ok(ts) = self.introspect_schema(resource).await {
+                    let mut cache = self.target_schema_cache.write().await;
+                    if cache.len() >= 256 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key.clone(), ts.clone());
+                    Some(ts)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1472,14 +1548,53 @@ impl BatchSink for SqlServerConnector {
             target_schema.filter(|ts| ts.table_model.as_deref() == Some("SQLSERVER"))
         });
         let pks: Vec<String> = eff_schema
-            .map(|ts| ts.primary_keys.clone())
-            .or_else(|| target_schema.map(|ts| ts.primary_keys.clone()))
+            .map(|ts| {
+                if !ts.primary_keys.is_empty() {
+                    ts.primary_keys.clone()
+                } else {
+                    ts.unique_keys.first().cloned().unwrap_or_default()
+                }
+            })
+            .or_else(|| {
+                target_schema.map(|ts| {
+                    if !ts.primary_keys.is_empty() {
+                        ts.primary_keys.clone()
+                    } else {
+                        ts.unique_keys.first().cloned().unwrap_or_default()
+                    }
+                })
+            })
             .unwrap_or_default();
 
+        if mode != WriteMode::Append
+            && pks.is_empty()
+            && events
+                .iter()
+                .any(|(op, _)| matches!(op, DmlOp::Update | DmlOp::Delete))
+        {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: SQL Server 目标表 {} 缺少主键或非空唯一键，无法在 {:?} 模式下安全执行 UPDATE/DELETE 事件",
+                fq,
+                mode
+            ));
+        }
+
+        let mut conn_guard = self.write_conn.lock().await;
+        let mut client = match conn_guard.take() {
+            Some(c) => c,
+            None => self.connect().await?,
+        };
         let timeout = self.timeout;
-        exec_simple_drain(&mut client, timeout, "BEGIN TRAN;", "SQL Server BEGIN TRAN")
-            .await
-            .map_err(|e| e.into_anyhow("SQL Server BEGIN TRAN failed"))?;
+        if let Err(first_err) =
+            exec_simple_drain(&mut client, timeout, "BEGIN TRAN;", "SQL Server BEGIN TRAN").await
+        {
+            // Cached idle connection may have been closed by server; reconnect once before failing.
+            let _ = first_err;
+            client = self.connect().await?;
+            exec_simple_drain(&mut client, timeout, "BEGIN TRAN;", "SQL Server BEGIN TRAN")
+                .await
+                .map_err(|e| e.into_anyhow("SQL Server BEGIN TRAN failed"))?;
+        }
 
         let body_res: Result<SinkWriteOutcome> = async {
             let mut outcome = SinkWriteOutcome::default();
@@ -1701,6 +1816,7 @@ impl BatchSink for SqlServerConnector {
                     rollback_open_mssql_tx(&mut client).await;
                     return Err(e.into_anyhow("SQL Server COMMIT TRAN failed"));
                 }
+                *conn_guard = Some(client);
                 Ok(outcome)
             }
             Err(e) => {

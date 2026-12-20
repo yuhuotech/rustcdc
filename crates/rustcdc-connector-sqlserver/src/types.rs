@@ -258,6 +258,16 @@ pub fn mssql_typed_param_expr(
                 format!("CONVERT(VARBINARY(MAX), @P{p1})")
             }
         }
+    } else if matches!(dt_lower.as_str(), "varchar" | "char") {
+        if cell.is_null() {
+            "CAST(NULL AS VARCHAR(MAX))".to_string()
+        } else {
+            let p1 = *pidx;
+            *pidx += 1;
+            params.push(cell.to_display_string());
+            // Tiberius binds &str as NVARCHAR; explicit VARCHAR cast prevents implicit-conversion full-table scans on VARCHAR indexes.
+            format!("CONVERT(VARCHAR(MAX), @P{p1})")
+        }
     } else {
         let p1 = *pidx;
         *pidx += 1;

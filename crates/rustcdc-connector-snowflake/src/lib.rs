@@ -100,13 +100,24 @@ fn is_sf_integer_col(col: &ColumnSchema) -> bool {
     false
 }
 
-fn is_sf_variant_col_schema(col: Option<&ColumnSchema>) -> bool {
-    col.is_some_and(|c| {
-        matches!(
-            c.data_type.trim().to_ascii_lowercase().as_str(),
-            "variant" | "object" | "array"
-        )
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SfSemiStructuredKind {
+    None,
+    Variant,
+    Array,
+    Object,
+}
+
+fn sf_semi_structured_kind(col: Option<&ColumnSchema>) -> SfSemiStructuredKind {
+    let Some(c) = col else {
+        return SfSemiStructuredKind::None;
+    };
+    match c.data_type.trim().to_ascii_lowercase().as_str() {
+        "array" => SfSemiStructuredKind::Array,
+        "object" => SfSemiStructuredKind::Object,
+        "variant" => SfSemiStructuredKind::Variant,
+        _ => SfSemiStructuredKind::None,
+    }
 }
 
 fn is_sf_binary_col_schema(col: Option<&ColumnSchema>) -> bool {
@@ -120,21 +131,118 @@ fn is_sf_binary_col_schema(col: Option<&ColumnSchema>) -> bool {
 
 fn format_sf_union_cell(
     val: Option<&CellValue>,
-    is_variant_col: bool,
+    semi_kind: SfSemiStructuredKind,
     is_binary_col: bool,
 ) -> String {
     match val {
-        None | Some(CellValue::Null) => {
-            if is_variant_col {
-                "CAST(NULL AS VARIANT)".to_string()
-            } else if is_binary_col {
-                "CAST(NULL AS BINARY)".to_string()
-            } else {
-                "NULL".to_string()
+        None | Some(CellValue::Null) => match semi_kind {
+            SfSemiStructuredKind::Array => "CAST(NULL AS ARRAY)".to_string(),
+            SfSemiStructuredKind::Object => "CAST(NULL AS OBJECT)".to_string(),
+            SfSemiStructuredKind::Variant => "CAST(NULL AS VARIANT)".to_string(),
+            SfSemiStructuredKind::None if is_binary_col => "CAST(NULL AS BINARY)".to_string(),
+            SfSemiStructuredKind::None => "NULL".to_string(),
+        },
+        Some(v) => {
+            let base = format_sf_literal(v);
+            match semi_kind {
+                SfSemiStructuredKind::Array => match v {
+                    CellValue::Json(_) | CellValue::Array(_) => format!("({})::ARRAY", base),
+                    CellValue::String(s) => format!("PARSE_JSON({})::ARRAY", escape_sf_string(s)),
+                    _ => format!("ARRAY_CONSTRUCT({})", base),
+                },
+                SfSemiStructuredKind::Object => match v {
+                    CellValue::Json(_) | CellValue::Map(_) => format!("({})::OBJECT", base),
+                    CellValue::String(s) => format!("PARSE_JSON({})::OBJECT", escape_sf_string(s)),
+                    _ => format!("({})::OBJECT", base),
+                },
+                SfSemiStructuredKind::Variant => match v {
+                    CellValue::Json(_) | CellValue::Array(_) | CellValue::Map(_) => base,
+                    _ => format!("TO_VARIANT({})", base),
+                },
+                SfSemiStructuredKind::None => base,
             }
         }
-        Some(v) => format_sf_literal(v),
     }
+}
+
+fn split_sf_sql_statements(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(ch) = chars.next() {
+        if in_single {
+            cur.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            cur.push(ch);
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                cur.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                cur.push(ch);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                cur.push(ch);
+                cur.push(chars.next().unwrap());
+                for c2 in chars.by_ref() {
+                    cur.push(c2);
+                    if c2 == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                cur.push(ch);
+                cur.push(chars.next().unwrap());
+                while let Some(c2) = chars.next() {
+                    cur.push(c2);
+                    if c2 == '*' && chars.peek() == Some(&'/') {
+                        cur.push(chars.next().unwrap());
+                        break;
+                    }
+                }
+            }
+            ';' => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
+    }
+    out
 }
 
 fn format_sf_literal(val: &CellValue) -> String {
@@ -548,8 +656,9 @@ impl SnowflakeConnector {
         &self,
         handle: &str,
         partition: usize,
-        deadline: Instant,
+        _initial_deadline: Instant,
     ) -> Result<SfStatementResponse> {
+        let part_deadline = Instant::now() + self.timeout;
         let part_url = format!(
             "{}/api/v2/statements/{}?partition={}",
             self.base_url, handle, partition
@@ -582,7 +691,7 @@ impl SnowflakeConnector {
                 return Ok(parsed);
             }
             if status == StatusCode::ACCEPTED {
-                if Instant::now() >= deadline {
+                if Instant::now() >= part_deadline {
                     self.cancel_statement_best_effort(handle).await;
                     return Err(anyhow!(
                         "Snowflake statement {} partition {} timed out after {}s",
@@ -828,9 +937,15 @@ impl CatalogClient for SnowflakeConnector {
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case("primary key"))
             .unwrap_or(5);
+        let uk_idx = desc
+            .row_types
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case("unique key"))
+            .unwrap_or(6);
 
         let mut columns = Vec::with_capacity(desc.rows.len());
         let mut primary_keys = Vec::new();
+        let mut unique_keys = Vec::new();
         for r in desc.rows {
             let name = r.get(name_idx).and_then(|v| v.clone()).unwrap_or_default();
             if name.is_empty() {
@@ -849,11 +964,17 @@ impl CatalogClient for SnowflakeConnector {
                 .get(pk_idx)
                 .and_then(|v| v.as_deref())
                 .is_some_and(|s| s.eq_ignore_ascii_case("Y"));
+            let is_uk = r
+                .get(uk_idx)
+                .and_then(|v| v.as_deref())
+                .is_some_and(|s| s.eq_ignore_ascii_case("Y"));
             let mut col = ColumnSchema::from_raw_type(&name, &raw_type);
             col.nullable = nullable && !is_pk;
             col.is_primary_key = is_pk;
             if is_pk {
-                primary_keys.push(name);
+                primary_keys.push(name.clone());
+            } else if is_uk {
+                unique_keys.push(vec![name.clone()]);
             }
             columns.push(col);
         }
@@ -863,7 +984,7 @@ impl CatalogClient for SnowflakeConnector {
             table: resource.name.clone(),
             columns,
             primary_keys,
-            unique_keys: Vec::new(),
+            unique_keys,
             comment: None,
             table_model: Some("SNOWFLAKE".to_string()),
         })
@@ -1148,7 +1269,9 @@ impl BatchSink for SnowflakeConnector {
         pre_sql: Option<&str>,
     ) -> Result<()> {
         if let Some(sql) = pre_sql.map(str::trim).filter(|s| !s.is_empty()) {
-            self.execute_statement(sql).await?;
+            for stmt in split_sf_sql_statements(sql) {
+                self.execute_statement(&stmt).await?;
+            }
         }
         if truncate_before_write {
             self.execute_statement(&format!("TRUNCATE TABLE IF EXISTS {}", self.fq_table(resource)))
@@ -1175,7 +1298,13 @@ impl BatchSink for SnowflakeConnector {
         };
         let eff_schema = target_schema.or(fetched.as_ref());
         let pks: Vec<String> = eff_schema
-            .map(|s| s.primary_keys.clone())
+            .map(|s| {
+                if !s.primary_keys.is_empty() {
+                    s.primary_keys.clone()
+                } else {
+                    s.unique_keys.first().cloned().unwrap_or_default()
+                }
+            })
             .unwrap_or_default();
         let fq = self.fq_table(resource);
 
@@ -1212,7 +1341,14 @@ impl BatchSink for SnowflakeConnector {
                         let mut has_null = false;
                         for (_, r) in chunk {
                             match r.get(pk) {
-                                None | Some(CellValue::Null) => has_null = true,
+                                None => {
+                                    return Err(anyhow!(
+                                        "FATAL_POLICY_ERROR: Snowflake DELETE row on {} is missing primary key column '{}'",
+                                        fq,
+                                        pk
+                                    ));
+                                }
+                                Some(CellValue::Null) => has_null = true,
                                 Some(val) => vals.push(format_sf_literal(val)),
                             }
                         }
@@ -1229,25 +1365,32 @@ impl BatchSink for SnowflakeConnector {
                             ),
                         }
                     } else {
-                        let conds: Vec<String> = chunk
-                            .iter()
-                            .map(|(_, r)| {
-                                let parts: Vec<String> = resolved_pks
-                                    .iter()
-                                    .map(|pk| match r.get(pk) {
-                                        None | Some(CellValue::Null) => {
-                                            format!("{} IS NULL", escape_sf_ident(pk))
-                                        }
-                                        Some(val) => format!(
+                        let mut conds: Vec<String> = Vec::with_capacity(chunk.len());
+                        for (_, r) in chunk {
+                            let mut parts: Vec<String> = Vec::with_capacity(resolved_pks.len());
+                            for pk in &resolved_pks {
+                                match r.get(pk) {
+                                    None => {
+                                        return Err(anyhow!(
+                                            "FATAL_POLICY_ERROR: Snowflake DELETE row on {} is missing composite PK column '{}'",
+                                            fq,
+                                            pk
+                                        ));
+                                    }
+                                    Some(CellValue::Null) => {
+                                        parts.push(format!("{} IS NULL", escape_sf_ident(pk)));
+                                    }
+                                    Some(val) => {
+                                        parts.push(format!(
                                             "{} = {}",
                                             escape_sf_ident(pk),
                                             format_sf_literal(val)
-                                        ),
-                                    })
-                                    .collect();
-                                format!("({})", parts.join(" AND "))
-                            })
-                            .collect();
+                                        ));
+                                    }
+                                }
+                            }
+                            conds.push(format!("({})", parts.join(" AND ")));
+                        }
                         conds.join(" OR ")
                     };
                     let sql = format!("DELETE FROM {} WHERE {}", fq, pred);
@@ -1280,6 +1423,17 @@ impl BatchSink for SnowflakeConnector {
                 && resolved_pks
                     .iter()
                     .all(|pk| run_cols.iter().any(|c| c.eq_ignore_ascii_case(pk)));
+
+            if mode != WriteMode::Append
+                && !use_merge
+                && run.iter().any(|(op, _)| *op == DmlOp::Update)
+            {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: Snowflake UPDATE on {} requires primary/unique key columns in {:?} mode",
+                    fq,
+                    mode
+                ));
+            }
 
             if use_merge {
                 let non_pks: Vec<&str> = resolved_cols
@@ -1325,19 +1479,23 @@ impl BatchSink for SnowflakeConnector {
                     for (idx, (_, r)) in chunk.iter().enumerate() {
                         last_idx_by_pk.insert(r.primary_key_tuple(&resolved_pks), idx);
                     }
-                    let col_flags: Vec<(bool, bool)> = resolved_cols
+                    let col_flags: Vec<(SfSemiStructuredKind, bool)> = resolved_cols
                         .iter()
                         .map(|(src, tgt)| {
                             let schema_col = eff_schema.and_then(|s| s.column(tgt));
-                            let is_var = is_sf_variant_col_schema(schema_col)
-                                || chunk
+                            let mut semi_kind = sf_semi_structured_kind(schema_col);
+                            if semi_kind == SfSemiStructuredKind::None
+                                && chunk
                                     .iter()
-                                    .any(|(_, r)| r.get(src).is_some_and(cell_uses_parse_json));
+                                    .any(|(_, r)| r.get(src).is_some_and(cell_uses_parse_json))
+                            {
+                                semi_kind = SfSemiStructuredKind::Variant;
+                            }
                             let is_bin = is_sf_binary_col_schema(schema_col)
                                 || chunk
                                     .iter()
                                     .any(|(_, r)| matches!(r.get(src), Some(CellValue::Bytes(_))));
-                            (is_var, is_bin)
+                            (semi_kind, is_bin)
                         })
                         .collect();
                     let union_rows: Vec<String> = chunk
@@ -1350,8 +1508,8 @@ impl BatchSink for SnowflakeConnector {
                             let exprs: Vec<String> = resolved_cols
                                 .iter()
                                 .zip(col_flags.iter())
-                                .map(|((src, tgt), &(is_var, is_bin))| {
-                                    let lit = format_sf_union_cell(r.get(src), is_var, is_bin);
+                                .map(|((src, tgt), &(semi_kind, is_bin))| {
+                                    let lit = format_sf_union_cell(r.get(src), semi_kind, is_bin);
                                     format!("{} AS {}", lit, escape_sf_ident(tgt))
                                 })
                                 .collect();
@@ -1378,24 +1536,30 @@ impl BatchSink for SnowflakeConnector {
                     .collect::<Vec<_>>()
                     .join(", ");
                 for chunk in run.chunks(SF_INSERT_CHUNK_ROWS) {
-                    let col_flags: Vec<(bool, bool)> = resolved_cols
+                    let col_flags: Vec<(SfSemiStructuredKind, bool)> = resolved_cols
                         .iter()
                         .map(|(src, tgt)| {
                             let schema_col = eff_schema.and_then(|s| s.column(tgt));
-                            let is_var = is_sf_variant_col_schema(schema_col)
-                                || chunk
+                            let mut semi_kind = sf_semi_structured_kind(schema_col);
+                            if semi_kind == SfSemiStructuredKind::None
+                                && chunk
                                     .iter()
-                                    .any(|(_, r)| r.get(src).is_some_and(cell_uses_parse_json));
+                                    .any(|(_, r)| r.get(src).is_some_and(cell_uses_parse_json))
+                            {
+                                semi_kind = SfSemiStructuredKind::Variant;
+                            }
                             let is_bin = is_sf_binary_col_schema(schema_col)
                                 || chunk
                                     .iter()
                                     .any(|(_, r)| matches!(r.get(src), Some(CellValue::Bytes(_))));
-                            (is_var, is_bin)
+                            (semi_kind, is_bin)
                         })
                         .collect();
                     let use_select_insert = col_flags
                         .iter()
-                        .any(|&(is_var, is_bin)| is_var || is_bin);
+                        .any(|&(semi_kind, is_bin)| {
+                            semi_kind != SfSemiStructuredKind::None || is_bin
+                        });
                     let sql = if use_select_insert {
                         let select_rows: Vec<String> = chunk
                             .iter()
@@ -1403,8 +1567,8 @@ impl BatchSink for SnowflakeConnector {
                                 let vals: Vec<String> = resolved_cols
                                     .iter()
                                     .zip(col_flags.iter())
-                                    .map(|((src, _), &(is_var, is_bin))| {
-                                        format_sf_union_cell(r.get(src), is_var, is_bin)
+                                    .map(|((src, _), &(semi_kind, is_bin))| {
+                                        format_sf_union_cell(r.get(src), semi_kind, is_bin)
                                     })
                                     .collect();
                                 format!("SELECT {}", vals.join(", "))
@@ -1455,7 +1619,9 @@ impl BatchSink for SnowflakeConnector {
         post_sql: Option<&str>,
     ) -> Result<()> {
         if let Some(sql) = post_sql.map(str::trim).filter(|s| !s.is_empty()) {
-            self.execute_statement(sql).await?;
+            for stmt in split_sf_sql_statements(sql) {
+                self.execute_statement(&stmt).await?;
+            }
         }
         Ok(())
     }
@@ -2248,14 +2414,52 @@ mod tests {
             "TO_BINARY('deadbeef', 'HEX')"
         );
         assert_eq!(
-            format_sf_union_cell(Some(&CellValue::Null), true, false),
+            format_sf_union_cell(Some(&CellValue::Null), SfSemiStructuredKind::Variant, false),
             "CAST(NULL AS VARIANT)"
         );
         assert_eq!(
-            format_sf_union_cell(None, false, true),
+            format_sf_union_cell(Some(&CellValue::Null), SfSemiStructuredKind::Array, false),
+            "CAST(NULL AS ARRAY)"
+        );
+        assert_eq!(
+            format_sf_union_cell(Some(&CellValue::Null), SfSemiStructuredKind::Object, false),
+            "CAST(NULL AS OBJECT)"
+        );
+        assert_eq!(
+            format_sf_union_cell(
+                Some(&CellValue::Array(vec![CellValue::Int(1)])),
+                SfSemiStructuredKind::Array,
+                false
+            ),
+            "(PARSE_JSON('[1]'))::ARRAY"
+        );
+        assert_eq!(
+            format_sf_union_cell(
+                Some(&CellValue::Json(serde_json::json!({"a": 1}))),
+                SfSemiStructuredKind::Object,
+                false
+            ),
+            "(PARSE_JSON('{\"a\":1}'))::OBJECT"
+        );
+        assert_eq!(
+            format_sf_union_cell(Some(&CellValue::Int(42)), SfSemiStructuredKind::Variant, false),
+            "TO_VARIANT(42)"
+        );
+        assert_eq!(
+            format_sf_union_cell(None, SfSemiStructuredKind::None, true),
             "CAST(NULL AS BINARY)"
         );
-        assert_eq!(format_sf_union_cell(None, false, false), "NULL");
+        assert_eq!(
+            format_sf_union_cell(None, SfSemiStructuredKind::None, false),
+            "NULL"
+        );
+        assert_eq!(
+            split_sf_sql_statements("ALTER SESSION SET TIMEZONE = 'UTC'; CALL sp('a;b');"),
+            vec![
+                "ALTER SESSION SET TIMEZONE = 'UTC'".to_string(),
+                "CALL sp('a;b')".to_string()
+            ]
+        );
 
         let int_num = ColumnSchema::from_raw_type("ID", "NUMBER(38,0)");
         assert!(is_sf_integer_col(&int_num));

@@ -818,5 +818,17 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("FATAL_POLICY_ERROR"));
+
+        // 5. VARCHAR/CHAR parameter cast avoids NVARCHAR implicit conversion full-table scan
+        let mut pidx = 1usize;
+        let mut params = Vec::new();
+        let expr = mssql_typed_param_expr(
+            &CellValue::String("ORD-001".into()),
+            "varchar",
+            &mut pidx,
+            &mut params,
+        );
+        assert_eq!(expr, "CONVERT(VARCHAR(MAX), @P1)");
+        assert_eq!(params, vec![Some("ORD-001".to_string())]);
     }
 }
