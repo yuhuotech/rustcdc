@@ -317,6 +317,83 @@ struct SfSplitSpec {
     where_clause: Option<String>,
 }
 
+/// Resolves strictly `NOT NULL` unique key constraints for Snowflake `introspect_schema`.
+/// Prefers `SHOW UNIQUE KEYS IN TABLE` grouped by `constraint_name` and ordered by `key_sequence`
+/// so composite unique constraints are preserved intact. When falling back to `DESCRIBE TABLE`
+/// alone (no grouping metadata), only emits a single-column unique key when exactly one
+/// non-null column has `unique key = 'Y'`.
+fn extract_snowflake_non_null_unique_keys(
+    show_uk_res: Option<&SfQueryResult>,
+    describe_uk_cols: &[(String, bool)],
+    columns: &[ColumnSchema],
+) -> Vec<Vec<String>> {
+    if let Some(res) = show_uk_res {
+        let col_idx = res
+            .row_types
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case("column_name"));
+        let seq_idx = res
+            .row_types
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case("key_sequence"));
+        let name_idx = res
+            .row_types
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case("constraint_name"));
+        if let (Some(col_idx), Some(name_idx)) = (col_idx, name_idx) {
+            let mut grouped: std::collections::BTreeMap<String, Vec<(u32, String)>> =
+                std::collections::BTreeMap::new();
+            for row in &res.rows {
+                let Some(cname) = row
+                    .get(name_idx)
+                    .and_then(|v| v.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(col_name) = row
+                    .get(col_idx)
+                    .and_then(|v| v.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let seq = seq_idx
+                    .and_then(|i| row.get(i))
+                    .and_then(|v| v.as_deref())
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                grouped
+                    .entry(cname.to_string())
+                    .or_default()
+                    .push((seq, col_name.to_string()));
+            }
+            let mut out = Vec::new();
+            for (_, mut entries) in grouped {
+                entries.sort_by_key(|(seq, _)| *seq);
+                let cols: Vec<String> = entries.into_iter().map(|(_, c)| c).collect();
+                let all_not_null = !cols.is_empty()
+                    && cols.iter().all(|c| {
+                        columns
+                            .iter()
+                            .find(|sc| sc.name.eq_ignore_ascii_case(c))
+                            .is_some_and(|sc| !sc.nullable)
+                    });
+                if all_not_null {
+                    out.push(cols);
+                }
+            }
+            return out;
+        }
+    }
+    if describe_uk_cols.len() == 1 && !describe_uk_cols[0].1 {
+        return vec![vec![describe_uk_cols[0].0.clone()]];
+    }
+    Vec::new()
+}
+
 struct SfQueryResult {
     row_types: Vec<SfRowType>,
     rows: Vec<Vec<Option<String>>>,
@@ -945,7 +1022,7 @@ impl CatalogClient for SnowflakeConnector {
 
         let mut columns = Vec::with_capacity(desc.rows.len());
         let mut primary_keys = Vec::new();
-        let mut unique_keys = Vec::new();
+        let mut describe_uk_cols: Vec<(String, bool)> = Vec::new();
         for r in desc.rows {
             let name = r.get(name_idx).and_then(|v| v.clone()).unwrap_or_default();
             if name.is_empty() {
@@ -974,10 +1051,26 @@ impl CatalogClient for SnowflakeConnector {
             if is_pk {
                 primary_keys.push(name.clone());
             } else if is_uk {
-                unique_keys.push(vec![name.clone()]);
+                describe_uk_cols.push((name.clone(), col.nullable));
             }
             columns.push(col);
         }
+
+        let show_uk_res = if !describe_uk_cols.is_empty() {
+            self.execute_statement(&format!(
+                "SHOW UNIQUE KEYS IN TABLE {}",
+                self.fq_table(resource)
+            ))
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let unique_keys = extract_snowflake_non_null_unique_keys(
+            show_uk_res.as_ref(),
+            &describe_uk_cols,
+            &columns,
+        );
 
         Ok(TableSchema {
             database: self.resolve_schema(resource),
@@ -2519,5 +2612,61 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn snowflake_unique_keys_preserve_composite_constraints_and_exclude_nullable_columns() {
+        let mut c_tenant = ColumnSchema::from_raw_type("tenant_id", "NUMBER");
+        c_tenant.nullable = false;
+        let mut c_order = ColumnSchema::from_raw_type("order_id", "NUMBER");
+        c_order.nullable = false;
+        let mut c_email = ColumnSchema::from_raw_type("email", "VARCHAR");
+        c_email.nullable = true;
+        let cols = vec![c_tenant, c_order, c_email];
+
+        let show_uk = SfQueryResult {
+            row_types: vec![
+                SfRowType { name: "column_name".into(), col_type: "text".into(), scale: None },
+                SfRowType { name: "key_sequence".into(), col_type: "fixed".into(), scale: None },
+                SfRowType { name: "constraint_name".into(), col_type: "text".into(), scale: None },
+            ],
+            rows: vec![
+                vec![Some("order_id".into()), Some("2".into()), Some("UK_TENANT_ORDER".into())],
+                vec![Some("tenant_id".into()), Some("1".into()), Some("UK_TENANT_ORDER".into())],
+                vec![Some("email".into()), Some("1".into()), Some("UK_NULLABLE_EMAIL".into())],
+            ],
+        };
+        let uks = extract_snowflake_non_null_unique_keys(
+            Some(&show_uk),
+            &[
+                ("tenant_id".into(), false),
+                ("order_id".into(), false),
+                ("email".into(), true),
+            ],
+            &cols,
+        );
+        assert_eq!(
+            uks,
+            vec![vec!["tenant_id".to_string(), "order_id".to_string()]],
+            "composite UK must stay grouped in key_sequence order and nullable UK must be dropped"
+        );
+
+        // Fallback without SHOW UNIQUE KEYS: >1 DESCRIBE UK columns must NEVER split into single-column keys
+        let fallback_multi = extract_snowflake_non_null_unique_keys(
+            None,
+            &[("tenant_id".into(), false), ("order_id".into(), false)],
+            &cols,
+        );
+        assert!(fallback_multi.is_empty());
+
+        // Fallback with exactly 1 nullable UK column must also be rejected
+        let fallback_nullable =
+            extract_snowflake_non_null_unique_keys(None, &[("email".into(), true)], &cols);
+        assert!(fallback_nullable.is_empty());
+
+        // Fallback with exactly 1 non-null UK column is unambiguously single-column
+        let fallback_single =
+            extract_snowflake_non_null_unique_keys(None, &[("tenant_id".into(), false)], &cols);
+        assert_eq!(fallback_single, vec![vec!["tenant_id".to_string()]]);
     }
 }
