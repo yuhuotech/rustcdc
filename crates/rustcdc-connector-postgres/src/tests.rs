@@ -1402,4 +1402,69 @@ fn review2_pg_split_ddl_lookback_burst_and_fatal_connect_classification() {
     );
     assert!(!num_burst.insert("2026-12-06 00:00:01+00".into(), vec!["2".into()]));
     assert!(!num_burst.insert("2026-12-06 00:00:01+00".into(), vec!["10".into()]));
+
+    // 6. PgTieTuple Ord must satisfy strict total order + Eq consistency (no cycles, no f64/zero-pad collapse)
+    use crate::cdc::PgTieTuple;
+    let samples = [
+        "-100",
+        "-2.5",
+        "0",
+        "001",
+        "01",
+        "1",
+        "2",
+        "10",
+        "100000000000000000.01",
+        "100000000000000000.02",
+        "1a",
+        "2b",
+    ];
+    for x in samples {
+        let tx = PgTieTuple(vec![x.into()]);
+        assert_eq!(tx.cmp(&tx), std::cmp::Ordering::Equal);
+        for y in samples {
+            let ty = PgTieTuple(vec![y.into()]);
+            assert_eq!(tx.cmp(&ty), ty.cmp(&tx).reverse(), "antisymmetry for {} vs {}", x, y);
+            assert_eq!(
+                tx.cmp(&ty) == std::cmp::Ordering::Equal,
+                tx == ty,
+                "Eq/Ord consistency for {} vs {}",
+                x,
+                y
+            );
+            for z in samples {
+                let tz = PgTieTuple(vec![z.into()]);
+                if tx.cmp(&ty) == std::cmp::Ordering::Less
+                    && ty.cmp(&tz) == std::cmp::Ordering::Less
+                {
+                    assert_eq!(
+                        tx.cmp(&tz),
+                        std::cmp::Ordering::Less,
+                        "transitivity broken for {} < {} < {}",
+                        x,
+                        y,
+                        z
+                    );
+                }
+            }
+        }
+    }
+
+    let mut distinct_dedup = PgLookbackDedup::new(10);
+    assert!(distinct_dedup.insert("2026-12-06 00:00:01+00".into(), vec!["001".into()]));
+    assert!(
+        distinct_dedup.insert("2026-12-06 00:00:01+00".into(), vec!["01".into()]),
+        "zero-padded distinct string PK '01' must not collide with '001'"
+    );
+    assert!(distinct_dedup.insert(
+        "2026-12-06 00:00:01+00".into(),
+        vec!["100000000000000000.01".into()]
+    ));
+    assert!(
+        distinct_dedup.insert(
+            "2026-12-06 00:00:01+00".into(),
+            vec!["100000000000000000.02".into()]
+        ),
+        "high-precision NUMERIC PKs must not collapse via f64"
+    );
 }

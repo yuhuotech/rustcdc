@@ -253,24 +253,87 @@ pub(crate) fn build_pg_stream_query_with_floor(
 }
 
 /// Type-aware comparable tie-breaker tuple for `PgLookbackDedup` so integer/numeric PKs
-/// compare numerically (`2 < 10 < 101`, never lexicographically `"10" < "101" < "2"`).
+/// compare numerically (`2 < 10 < 101`, never lexicographically `"10" < "101" < "2"`)
+/// while maintaining a strict total order consistent with `Eq` (no transitivity cycles,
+/// no lossy `f64` collapsing, and zero-padded distinct strings like `"001"` vs `"01"` never collide).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PgTieTuple(Vec<String>);
+pub(crate) struct PgTieTuple(pub(crate) Vec<String>);
 
-fn compare_pg_tie_component(a: &str, b: &str) -> std::cmp::Ordering {
-    let at = a.trim();
-    let bt = b.trim();
-    if let (Ok(ai), Ok(bi)) = (at.parse::<i128>(), bt.parse::<i128>()) {
-        return ai.cmp(&bi);
+/// Parses an exact signed base-10 integer or decimal literal into `(is_neg, int_digits, frac_digits)`
+/// with leading zeros stripped from `int_digits`, trailing zeros stripped from `frac_digits`,
+/// and negative zero normalized to `(false, "", "")`.
+fn parse_exact_decimal_parts(raw: &str) -> Option<(bool, &str, &str)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
     }
-    if let (Ok(af), Ok(bf)) = (at.parse::<f64>(), bt.parse::<f64>()) {
-        if af.is_finite() && bf.is_finite() {
-            if let Some(ord) = af.partial_cmp(&bf) {
-                return ord;
+    let (is_neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (int_raw, frac_raw) = match rest.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return None;
+            }
+            (i, f)
+        }
+        None => (rest, ""),
+    };
+    if int_raw.is_empty() && frac_raw.is_empty() {
+        return None;
+    }
+    if !int_raw.bytes().all(|b| b.is_ascii_digit())
+        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let int_norm = int_raw.trim_start_matches('0');
+    let frac_norm = frac_raw.trim_end_matches('0');
+    let neg_norm = is_neg && !(int_norm.is_empty() && frac_norm.is_empty());
+    Some((neg_norm, int_norm, frac_norm))
+}
+
+fn cmp_exact_decimal(
+    a: (bool, &str, &str),
+    b: (bool, &str, &str),
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.0, b.0) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (neg, _) => {
+            let mag = a
+                .1
+                .len()
+                .cmp(&b.1.len())
+                .then_with(|| a.1.cmp(b.1))
+                .then_with(|| a.2.cmp(b.2));
+            if neg {
+                mag.reverse()
+            } else {
+                mag
             }
         }
     }
-    a.cmp(b)
+}
+
+pub(crate) fn compare_pg_tie_component(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (parse_exact_decimal_parts(a), parse_exact_decimal_parts(b)) {
+        (Some(da), Some(db)) => cmp_exact_decimal(da, db).then_with(|| a.cmp(b)),
+        // Partition numeric values strictly before non-numeric strings to guarantee transitivity
+        // (eliminating cycles such as "2" < "10" < "1a" < "2").
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
 }
 
 impl Ord for PgTieTuple {
