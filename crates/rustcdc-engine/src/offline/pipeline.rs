@@ -276,6 +276,63 @@ pub(crate) fn filter_atomic_pre_sql_statements(
     (kept, skipped_truncates)
 }
 
+/// Resolves `pre_sql` for an atomic-swap / partition-overwrite staging table WITHOUT touching the
+/// live production table:
+/// 1. Splits the raw (unexpanded) `pre_sql` into statements while `@table` placeholders are intact.
+/// 2. Tests each statement's temporary live-table expansion against `is_single_target_truncate_sql`
+///    and skips redundant self-truncates.
+/// 3. Expands `@table` on every kept statement against the **staging** table identifier.
+pub(crate) fn resolve_atomic_pre_sql_for_staging(
+    raw_pre_sql: &str,
+    target_engine: EngineType,
+    live_db: &str,
+    live_table: &str,
+    write_db: &str,
+    write_table: &str,
+) -> (Option<String>, Vec<String>) {
+    let qual_live = format_qualified_table(target_engine, live_db, live_table);
+    let qual_write = format_qualified_table(target_engine, write_db, write_table);
+    let mut kept_expanded = Vec::new();
+    let mut skipped_truncates = Vec::new();
+    for raw_stmt in split_pre_sql_statements(raw_pre_sql) {
+        let expanded_live =
+            expand_table_placeholder_for_engine(&raw_stmt, &qual_live, target_engine);
+        if is_single_target_truncate_sql(&expanded_live, live_db, live_table) {
+            skipped_truncates.push(expanded_live);
+        } else if !strip_sql_comments(&raw_stmt).trim().is_empty() {
+            kept_expanded.push(expand_table_placeholder_for_engine(
+                &raw_stmt,
+                &qual_write,
+                target_engine,
+            ));
+        }
+    }
+    let kept_script = if kept_expanded.is_empty() {
+        None
+    } else {
+        Some(kept_expanded.join(";\n"))
+    };
+    (kept_script, skipped_truncates)
+}
+
+/// Determines whether a Doris offline run should use atomic partition overwrite (staging table +
+/// `INSERT OVERWRITE`). Case-insensitive on `autoPartitionOverwriteMode=atomic`, and automatically
+/// enabled whenever explicit `doris.overwrite.partitions` are specified so partial-partition runs
+/// never fall back to full-table `TRUNCATE TABLE`.
+pub(crate) fn should_use_doris_partition_overwrite(
+    target_engine: EngineType,
+    adv_tgt: &EffectiveAdvancedParams,
+    effective_truncate: bool,
+) -> bool {
+    target_engine == EngineType::Doris
+        && (!adv_tgt.doris_overwrite_partitions.is_empty()
+            || (effective_truncate
+                && adv_tgt
+                    .doris_auto_partition_overwrite_mode
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("atomic"))))
+}
+
 /// Returns true when `raw_sql` is a single `TRUNCATE [TABLE] [db.]table` statement targeting
 /// the exact offline destination table (ignoring SQL comments, trailing semicolons, quotes, and case).
 /// Used to prevent `swapTable=true` / `autoPartitionOverwriteMode=atomic` from accidentally
@@ -516,9 +573,8 @@ pub(super) async fn execute_offline_pipeline(
         .is_empty()
     });
     let effective_truncate = config.target.truncate_before_write || pre_sql_is_self_truncate;
-    let use_doris_partition_overwrite = target_ds.engine_type == EngineType::Doris
-        && adv_tgt.doris_auto_partition_overwrite_mode.as_deref() == Some("atomic")
-        && (effective_truncate || !adv_tgt.doris_overwrite_partitions.is_empty());
+    let use_doris_partition_overwrite =
+        should_use_doris_partition_overwrite(target_ds.engine_type, adv_tgt, effective_truncate);
     let use_atomic_swap =
         !use_doris_partition_overwrite && adv_tgt.atomic_swap && effective_truncate;
     let staging_table_name = if use_atomic_swap || use_doris_partition_overwrite {
@@ -606,15 +662,13 @@ pub(super) async fn execute_offline_pipeline(
         let write_cfg_ref = &write_config;
         if let Some(pre) = rendered_pre_sql.filter(|s| !s.trim().is_empty()) {
             if use_atomic_swap || use_doris_partition_overwrite {
-                let expanded_live = expand_table_placeholder_for_engine(
+                let (expanded_kept, skipped_truncs) = resolve_atomic_pre_sql_for_staging(
                     pre,
-                    &qual_live_tgt,
                     target_ds.engine_type,
-                );
-                let (kept_stmts, skipped_truncs) = filter_atomic_pre_sql_statements(
-                    &expanded_live,
                     &config.target.database,
                     &config.target.table,
+                    &write_cfg_ref.target.database,
+                    &write_cfg_ref.target.table,
                 );
                 if !skipped_truncs.is_empty() {
                     if let Some(cp) = control_plane {
@@ -632,20 +686,9 @@ pub(super) async fn execute_offline_pipeline(
                         .await;
                     }
                 }
-                if !kept_stmts.is_empty() {
+                if let Some(kept_sql) = expanded_kept {
                     check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
-                    let qual_write = format_qualified_table(
-                        target_ds.engine_type,
-                        &write_cfg_ref.target.database,
-                        &write_cfg_ref.target.table,
-                    );
-                    let kept_script = kept_stmts.join(";\n");
-                    let expanded_kept = expand_table_placeholder_for_engine(
-                        &kept_script,
-                        &qual_write,
-                        target_ds.engine_type,
-                    );
-                    execute_target_statements(target_ds, &expanded_kept, adv_tgt, timezone).await?;
+                    execute_target_statements(target_ds, &kept_sql, adv_tgt, timezone).await?;
                 }
             } else {
                 check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
@@ -789,6 +832,7 @@ pub(super) async fn execute_offline_pipeline(
 
                     join_set.spawn(async move {
                         let _permit = permit;
+                        let mut panic_guard = ChunkPanicFailGuard::new(failed_c.clone());
                         let mut attempt: u32 = 0;
                         loop {
                             let attempt_counters = SharedCounters::new();
@@ -962,6 +1006,7 @@ pub(super) async fn execute_offline_pipeline(
                                             cfg_c.channel.dirty_threshold_unit,
                                         )?;
                                     }
+                                    panic_guard.disarm();
                                     return Ok(());
                                 }
                                 Err(e) => {
@@ -1152,6 +1197,7 @@ pub(super) async fn execute_offline_pipeline(
 
                     join_set.spawn(async move {
                         let _permit = permit;
+                        let mut panic_guard = ChunkPanicFailGuard::new(failed_c.clone());
                         let mut attempt: u32 = 0;
                         loop {
                             let (tx, mut rx) =
@@ -1328,6 +1374,7 @@ pub(super) async fn execute_offline_pipeline(
                                             cfg_c.channel.dirty_threshold_unit,
                                         )?;
                                     }
+                                    panic_guard.disarm();
                                     return Ok(());
                                 }
                                 Err(e) => {

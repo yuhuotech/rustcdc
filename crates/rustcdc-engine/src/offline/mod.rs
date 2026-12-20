@@ -48,8 +48,12 @@ pub(crate) use lifecycle::{
     AbortOnDropGuard, SharedCounters,
 };
 #[cfg(test)]
-pub(crate) use pipeline::filter_atomic_pre_sql_statements;
-pub(crate) use pipeline::{is_single_target_truncate_sql, ChunkPanicFailGuard};
+pub(crate) use pipeline::{
+    filter_atomic_pre_sql_statements, should_use_doris_partition_overwrite,
+};
+pub(crate) use pipeline::{
+    is_single_target_truncate_sql, resolve_atomic_pre_sql_for_staging, ChunkPanicFailGuard,
+};
 pub use sink_helpers::{is_same_physical_instance, normalize_endpoint_host, validate_offline_safety};
 pub(crate) use sink_helpers::{
     build_doris_special_column_exprs, collect_mapping_type_overrides,

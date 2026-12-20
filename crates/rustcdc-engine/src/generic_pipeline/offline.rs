@@ -821,15 +821,13 @@ pub(super) fn resolve_atomic_swap_staging_pre_sql(
     staging: &ResourceId,
 ) -> Option<String> {
     let raw = rendered_pre_sql.map(str::trim).filter(|s| !s.is_empty())?;
-    let qual_tgt = format_qualified_table(target_engine, target_db, target_table);
-    let expanded_live = expand_table_placeholder_for_engine(raw, &qual_tgt, target_engine);
-    if is_single_target_truncate_sql(&expanded_live, target_db, target_table) {
-        return None;
-    }
-    let qual_stg = format_qualified_table(target_engine, &staging.namespace, &staging.name);
-    Some(expand_table_placeholder_for_engine(
+    let (kept_sql, _) = crate::offline::resolve_atomic_pre_sql_for_staging(
         raw,
-        &qual_stg,
         target_engine,
-    ))
+        target_db,
+        target_table,
+        &staging.namespace,
+        &staging.name,
+    );
+    kept_sql
 }

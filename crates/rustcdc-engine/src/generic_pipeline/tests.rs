@@ -422,3 +422,31 @@ fn generic_snapshot_progress_helpers_track_phase_eta_and_mixed_buffer_counts() {
     assert_eq!(snap_counts["app_db.t1"], 2);
     assert!(!buf.has_buffered_rows("app_db.t1"));
 }
+
+#[test]
+fn atomic_swap_staging_pre_sql_skips_truncate_and_expands_other_stmts_to_staging() {
+    let staging = rustcdc_protocol::ResourceId::new("ods", "orders__rcdc_s_99");
+    let res = crate::generic_pipeline::offline::resolve_atomic_swap_staging_pre_sql(
+        Some("TRUNCATE TABLE @table; DELETE FROM @table WHERE dt = '2026-01-01'"),
+        EngineType::Mysql,
+        "ods",
+        "orders",
+        &staging,
+    )
+    .expect("non-truncate statement must be kept");
+    assert!(
+        !res.to_ascii_uppercase().contains("TRUNCATE"),
+        "self-truncate must be stripped: {}",
+        res
+    );
+    assert!(
+        res.contains("`ods`.`orders__rcdc_s_99`"),
+        "kept statement must target staging table, not live table: {}",
+        res
+    );
+    assert!(
+        !res.contains("`ods`.`orders`"),
+        "kept statement must NOT touch live production table: {}",
+        res
+    );
+}

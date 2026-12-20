@@ -891,3 +891,71 @@ fn json_path_read_columns_and_dynamic_source_schema_projection_preserve_exact_ty
     assert!(built.ddl.contains("`tags_json` JSON"), "ddl={}", built.ddl);
     assert!(built.ddl.contains("UNIQUE KEY(`order_id`)"), "ddl={}", built.ddl);
 }
+
+#[test]
+fn resolve_atomic_pre_sql_targets_staging_table_and_doris_partition_overwrite_is_case_insensitive() {
+    let (kept, skipped) = resolve_atomic_pre_sql_for_staging(
+        "TRUNCATE TABLE @table; DELETE FROM @table WHERE dt = '2026-01-01'; ANALYZE TABLE @table",
+        EngineType::Doris,
+        "ods",
+        "orders",
+        "ods",
+        "orders__rcdc_s_42",
+    );
+    assert_eq!(skipped.len(), 1);
+    assert!(skipped[0].contains("`ods`.`orders`"));
+    let kept_sql = kept.expect("non-truncate statements must be preserved");
+    assert!(!kept_sql.to_ascii_uppercase().contains("TRUNCATE"));
+    assert!(
+        kept_sql.contains("DELETE FROM `ods`.`orders__rcdc_s_42` WHERE dt = '2026-01-01'"),
+        "kept_sql={}",
+        kept_sql
+    );
+    assert!(
+        kept_sql.contains("ANALYZE TABLE `ods`.`orders__rcdc_s_42`"),
+        "kept_sql={}",
+        kept_sql
+    );
+    assert!(
+        !kept_sql.contains("`ods`.`orders`"),
+        "live production table must NEVER appear in staging pre_sql: {}",
+        kept_sql
+    );
+
+    // Explicit doris.overwrite.partitions must activate partition overwrite even without autoPartitionOverwriteMode
+    let adv_parts = rustcdc_protocol::EffectiveAdvancedParams {
+        doris_overwrite_partitions: vec!["p20260501".into()],
+        ..Default::default()
+    };
+    assert!(should_use_doris_partition_overwrite(
+        EngineType::Doris,
+        &adv_parts,
+        false
+    ));
+    assert!(should_use_doris_partition_overwrite(
+        EngineType::Doris,
+        &adv_parts,
+        true
+    ));
+    assert!(!should_use_doris_partition_overwrite(
+        EngineType::Mysql,
+        &adv_parts,
+        true
+    ));
+
+    // Uppercase ATOMIC must also activate partition overwrite when truncating
+    let adv_upper = rustcdc_protocol::EffectiveAdvancedParams {
+        doris_auto_partition_overwrite_mode: Some("ATOMIC".into()),
+        ..Default::default()
+    };
+    assert!(should_use_doris_partition_overwrite(
+        EngineType::Doris,
+        &adv_upper,
+        true
+    ));
+    assert!(!should_use_doris_partition_overwrite(
+        EngineType::Doris,
+        &adv_upper,
+        false
+    ));
+}
