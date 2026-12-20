@@ -5,9 +5,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=rustcdc
+Group=rustcdc
+StateDirectory=rustcdc
+StateDirectoryMode=0750
+# Store secrets (RUSTCDC_MASTER_KEY, RUSTCDC_DATABASE_URL, RUSTCDC_METRICS_TOKEN) in
+# /etc/rustcdc/server.env with mode 0600 owned by rustcdc:rustcdc instead of world-readable unit files.
+EnvironmentFile=-/etc/rustcdc/server.env
 Environment="RUSTCDC_LISTEN=0.0.0.0:6081"
-Environment="RUSTCDC_DATABASE_URL=sqlite:///var/lib/rustcdc/meta.db"
-Environment="RUSTCDC_MASTER_KEY=change-me-to-a-strong-random-master-key"
+Environment="RUSTCDC_CONFIG_PATH=/var/lib/rustcdc/rustcdc.config.json"
 Environment="RUSTCDC_PUBLIC_URL=http://127.0.0.1:6081"
 Environment="RUSTCDC_WAL_DIR=/var/lib/rustcdc/wal"
 Environment="MIMALLOC_PURGE_DELAY=1000"
@@ -15,6 +21,7 @@ Environment="MALLOC_ARENA_MAX=2"
 ExecStart=/usr/local/bin/rustcdc server
 Restart=always
 RestartSec=5
+TimeoutStopSec=60
 LimitNOFILE=65536
 
 [Install]

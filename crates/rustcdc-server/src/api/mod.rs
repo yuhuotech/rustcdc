@@ -33,6 +33,10 @@ use tower_http::trace::TraceLayer;
 #[folder = "../../web/dist"]
 struct WebAssets;
 
+fn is_hidden_web_asset(path: &str) -> bool {
+    path.split('/').any(|seg| seg.starts_with('.'))
+}
+
 pub fn build_router(state: AppState) -> Router {
     let api_v1 = Router::new()
         .route("/openapi.json", get(openapi_spec))
@@ -409,6 +413,9 @@ pub(crate) async fn serve_embedded_spa(uri: Uri) -> Response {
     }
 
     let asset_path = if path.is_empty() { "index.html" } else { path };
+    if is_hidden_web_asset(asset_path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if let Some(content) = WebAssets::get(asset_path) {
         let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
         return (
@@ -434,4 +441,17 @@ pub(crate) async fn serve_embedded_spa(uri: Uri) -> Response {
         "RustCDC Web UI bundle not found. Run `npm run build` in web/.",
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod web_asset_tests {
+    use super::is_hidden_web_asset;
+
+    #[test]
+    fn web_assets_blocks_hidden_dotfiles() {
+        assert!(is_hidden_web_asset(".gitkeep"));
+        assert!(is_hidden_web_asset("assets/.DS_Store"));
+        assert!(!is_hidden_web_asset("index.html"));
+        assert!(!is_hidden_web_asset("assets/index.js"));
+    }
 }

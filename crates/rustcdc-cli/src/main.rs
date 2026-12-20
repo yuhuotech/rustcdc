@@ -1222,6 +1222,18 @@ mod cli_tests {
 
         // Verify docker-compose.yml passes RUSTCDC_DATABASE_URL without being shadowed by CMD
         assert!(compose.contains("RUSTCDC_DATABASE_URL:"));
+
+        // Dockerfile security & deterministic build invariants
+        assert!(dockerfile.contains("USER rustcdc"), "Dockerfile must run as non-root user");
+        assert!(dockerfile.contains("HEALTHCHECK "), "Dockerfile must define HEALTHCHECK");
+        assert!(
+            dockerfile.contains("RUN npm ci") && !dockerfile.contains("|| npm install"),
+            "Dockerfile must use strict npm ci without npm install fallback"
+        );
+        assert!(
+            dockerfile.contains("cargo build --release --locked"),
+            "Dockerfile must build with --locked"
+        );
     }
 
     #[test]

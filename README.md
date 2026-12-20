@@ -11,9 +11,9 @@
 **基于 Rust 开发的异构数据集成与实时同步（CDC）平台，高性能、低内存占用、单文件即可运行**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2021_Edition-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B_2021_Edition-orange.svg)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-React_19_Ant_Design_5-1677ff.svg)](./web)
-[![Connectors](https://img.shields.io/badge/Connectors-11_Pure--Rust-2ea44f.svg)](#支持的数据源与目标端)
+[![Connectors](https://img.shields.io/badge/Engines-17_Pure--Rust-2ea44f.svg)](#支持的数据源与目标端)
 [![Runtime](https://img.shields.io/badge/Runtime-Single_Binary-blueviolet.svg)](#快速开始)
 
 [设计特点](#与传统方案对比) · [支持引擎](#支持的数据源与目标端) · [系统架构](#系统架构) · [主要功能](#主要功能) · [快速开始](#快速开始) · [命令行工具](#常用命令行工具) · [本地开发](#本地开发与测试)
@@ -22,7 +22,7 @@
 
 ---
 
-**RustCDC** 是一个独立部署的异构数据同步平台。**服务端、同步引擎、分布式 Agent 以及 11 个连接器全部使用纯 Rust 编写**，前端管理控制台基于 React 19 + Ant Design 5 + ECharts 6 开发，编译后会直接打包进单个可执行文件。
+**RustCDC** 是一个独立部署的异构数据同步平台。**服务端、同步引擎、分布式 Agent 以及 15 个纯 Rust 连接器 Crate（覆盖 17 种数据引擎）全部使用纯 Rust 编写**，前端管理控制台基于 React 19 + Ant Design 5 + ECharts 6 开发，编译后会直接打包进单个可执行文件。
 
 不依赖 JVM、ZooKeeper、Kafka 或外部调度框架，服务端空载内存低于 `60 MB`，即可完成**实时 CDC 同步、离线并发导数、DDL 自动同步、字段转换过滤、数据对账修复，以及账号权限、监控告警和审计日志管理**。
 
@@ -35,28 +35,34 @@
 | **内存与性能** | JVM 堆内存占用大，存在 GC 停顿 | **纯 Rust 实现**，服务端空载 `< 60 MB`，单任务进程约 `15 MB`，无 GC 停顿 |
 | **部署方式** | 通常需要组合部署 ZooKeeper / Kafka / Flink / 前后端服务 | **单文件即可运行**（内置 SQLite、本地 Agent 和 Web 控制台），也支持多节点集群部署 |
 | **任务隔离与安全** | 多任务共用一个 JVM，单个任务 OOM 容易拖垮整个进程 | **每个任务独立 OS 子进程运行**；账号密码通过一次性 `stdin` 管道传入并立即清零内存，不落盘 |
-| **外部驱动依赖** | 依赖 JDBC 驱动包或 C/C++ 动态库（如 librdkafka、libpq） | **11 个连接器均为纯 Rust 协议实现**，无 C 动态库依赖，部署迁移简单 |
+| **外部驱动依赖** | 依赖 JDBC 驱动包或 C/C++ 动态库（如 librdkafka、libpq） | **17 种引擎均为纯 Rust 协议实现**，无 C 动态库依赖，部署迁移简单 |
 | **后台管理功能** | 多偏向同步引擎，需要自行开发用户权限、告警、对账和界面 | **自带完整 Web 控制台**：多项目管理、RBAC / OIDC 登录 / 资源级 ACL、6 种告警渠道、数据对账修复和审计日志 |
 
 ---
 
 ## 支持的数据源与目标端
 
-内置 **11 个纯 Rust 连接器**，通过统一读写接口和跨库类型映射支持异构库表互相同步：
+内置 **15 个纯 Rust 连接器 Crate（支持 17 种数据源/目标端引擎）**，通过统一读写接口和跨库类型映射支持异构库表互相同步：
 
 | 引擎 | 类型 | 离线源 / 目标 | 实时源 / 目标 | 实时同步方式 | 自动建表 | 离线原子换表 | 数据对账 | 说明 |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
 | **MySQL / MariaDB / TiDB** | RDBMS | ✅ / ✅ | ✅ / ✅ | Binlog ROW / GTID | ✅ | ✅ | ✅ (行数/MD5/抽样) | 无锁分片全量快照、DDL 同步、`gh-ost` 切表兼容、运行中动态加表 |
+| **OceanBase (MySQL 模式)** | RDBMS | ✅ / ✅ | ✅ / ✅ | OB Binlog CDC | ✅ | ✅ | ✅ (行数/MD5/抽样) | 兼容 MySQL 协议、在线 DDL、运行中动态加表与原子换表 |
 | **PostgreSQL** | RDBMS | ✅ / ✅ | ✅ / ✅ | `pgoutput` 逻辑复制 / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 全量前先建复制槽记 LSN 防丢数、事务内 `RENAME` 原子换表、在线 DDL |
+| **KingbaseES (V8/V9)** | RDBMS | ✅ / ✅ | ✅ / ✅ | `syslogical_output` / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 人大金仓原生协议兼容、逻辑复制与原子换表 |
+| **Microsoft SQL Server** | RDBMS | ✅ / ✅ | ✅ / ✅ | SQL Server CDC (`cdc.*_CT`) | ✅ | ✅ | ✅ (行数/MD5/抽样) | 纯 Rust TDS 协议、`MERGE` Upsert、`ALTER SCHEMA ... TRANSFER` 原子换表 |
+| **RustSQL** | RDBMS / Lakehouse | ✅ / ✅ | ✅ / ✅ | 原生 CDC 流 / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 纯 Rust 原生协议、集群拓扑感知、TLS/HMAC 与事务保存点批写 |
 | **Apache Doris / StarRocks** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印轮询 / Binlog | ✅ | ✅ | ✅ (行数/CRC32/MD5/抽样) | Stream Load + **2PC Exactly-Once**、Group Commit、Unique MOW 自动建表 |
 | **ClickHouse** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印游标轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | HTTP `JSONEachRow` + GZIP、`ReplacingMergeTree`、软删标记列、`EXCHANGE TABLES` 原子换表 |
-| **Apache HDFS / Hive** | DataLake | ✅ / ✅ | ❌ / ✅ | 仅目标端流式写入 | ❌ | ❌ | ✅ (行数) | WebHDFS / HttpFS、NameNode HA 自动切主、307 直连 DataNode、Parquet/JSONL/CSV、Hive 分区列解析 |
+| **Apache HDFS / Hive** | DataLake | ✅ / ✅ | ❌ / ❌ | 仅离线湖仓读写 | ❌ | ❌ | ✅ (行数) | WebHDFS / HttpFS、NameNode HA 自动切主、307 直连 DataNode、Parquet/JSONL/CSV、Hive 分区列解析 |
 | **Snowflake** | CloudDW | ✅ / ✅ | ❌ / ✅ | 仅目标端流式写入 | ✅ | ❌ | ✅ (行数) | SQL REST API v2、PAT/OAuth/JWT、`202` 异步查询轮询、多 Partition 拉取、`MERGE INTO` Upsert |
 | **Elasticsearch / OpenSearch** | Search | ✅ / ✅ | ✅ / ✅ | PIT + 水印游标 | ❌ | ❌ | ✅ (行数) | 共享 PIT 分片并发读取、Bulk 批写入与脏数据隔离 |
-| **Apache Kafka / Redpanda / CKafka** | MQ | ✅ / ✅ | ✅ / ✅ | 消费组 / 分区流 | ❌ | ❌ | ❌ | 纯 Rust Kafka 协议、SASL SCRAM/PLAIN、Flat / Debezium / Canal JSON、Snappy/LZ4/Zstd |
+| **Apache Kafka / Redpanda / CKafka** | MQ | ✅ / ✅ | ✅ / ✅ | 消费组 / 分区流 | ❌ | ❌ | ❌ | 纯 Rust Kafka 协议、SASL SCRAM/PLAIN、Flat / Debezium / Canal JSON、JSONPath 拆行、Snappy/LZ4/Zstd |
 | **MongoDB** | NoSQL | ✅ / ✅ | ✅ / ✅ | Change Streams | ❌ | ❌ | ✅ (行数) | 全量前先记 `operationTime` 防丢数、`ResumeToken` 断点、ReplicaSet/SRV、批量 Upsert/Delete |
 | **S3 / 腾讯云 COS / MinIO** | ObjectStore | ✅ / ✅ | ❌ / ❌ | 离线对象存储读写 | ❌ | ❌ | ❌ | SigV4 签名、Snappy Parquet / CSV / TSV / JSONL / GZIP 读写 |
-| **Redis** | KV | ❌ / ✅ | ❌ / ✅ | 仅目标端流式写入 | ❌ | ❌ | ❌ | String / Hash / Set 写入、字段占位符 Key 模板、TTL 与 Delete 同步 |
+| **本地文件 / FTP / FTPS / SFTP** | File / Storage | ✅ / ✅ | ❌ / ❌ | 离线文件读写 | ❌ | ❌ | ❌ | 纯 Rust FTP/FTPS/SFTP 与受限根目录本地文件读写（CSV/TSV/JSONL/Parquet/GBK） |
+| **Redis** | KV | ❌ / ✅ | ❌ / ✅ | 仅目标端流式写入 | ❌ | ❌ | ❌ | String / Hash / Set 管线批写、字段占位符 Key 模板、TTL 与 Delete 同步 |
+| **Stream 压测 / 黑洞** | Benchmark / Debug | ✅ / ✅ | ❌ / ❌ | 离线压测造数与黑洞 | ❌ | ❌ | ❌ | 零外部依赖压测造数与吞吐验证 |
 
 ---
 
@@ -69,7 +75,7 @@ flowchart TB
         API["Axum REST API / SSE 实时日志 / OpenAPI 3.1 / Prometheus /metrics"]
         AUTH["账号与权限：JWT / PAT / OIDC SSO / RBAC / 资源级 ACL / 审计日志"]
         SCHED["调度与监控：多实例选主 / Cron 定时 / 补数 / 告警检测 / 定时对账"]
-        META[("元数据库（29 张表）<br/>支持 SQLite · PostgreSQL · MySQL 8.0")]
+        META[("元数据库（32 张表）<br/>支持 SQLite · PostgreSQL · MySQL 8.0")]
         UI --> API
         API --> AUTH
         API --> SCHED
@@ -85,8 +91,8 @@ flowchart TB
         MGR --> W2
     end
 
-    SRC[("11 种源端数据源<br/>MySQL · PG · Doris · ClickHouse<br/>HDFS/Hive · Snowflake · MongoDB<br/>ES · Kafka · S3/COS · Redis")]
-    DST[("11 种目标端存储<br/>实时入仓 · 离线导数 · 数据湖写入")]
+    SRC[("17 种源端引擎<br/>MySQL · OceanBase · PG · Kingbase · SQL Server · RustSQL<br/>Doris · ClickHouse · HDFS · Snowflake · MongoDB · ES · Kafka · COS · File · Stream")]
+    DST[("17 种目标端引擎<br/>实时入仓 · 离线导数 · 数据湖与对象存储写入")]
 
     MGR <== "出站 HTTP(S) + HMAC-SHA256 签名防重放" ==> API
     SRC --> W1 --> DST
@@ -125,23 +131,27 @@ flowchart TB
 
 ### 环境要求
 
-- **源码编译**：Rust `1.82+`，Node.js `20+`（仅编译前端时需要）。
+- **源码编译**：Rust `1.89+`（CI/Docker 使用 `1.91`），Node.js `22+`（仅编译前端时需要）。
 - **Docker 运行**：Docker & Docker Compose。
 
 ### 方式一：单机快速启动（内置 SQLite）
 
 ```bash
 # 1. 构建内嵌 Web 控制台
-cd web && npm install && npm run build && cd ..
+cd web && npm ci && npm run build && cd ..
 
 # 2. 编译单二进制文件（包含服务端、调度器、Agent、Worker 和前端页面）
-cargo build --release -p rustcdc-cli
+cargo build --release --locked -p rustcdc-cli
 
-# 3. 启动服务（内置 SQLite 元数据库 + 本地 Agent + Web 控制台）
+# 3A. 零参数启动（推荐：首次访问 http://127.0.0.1:6081/install 由安装向导自动生成强主密钥并初始化）
+./target/release/rustcdc server --listen 0.0.0.0:6081
+
+# 3B. 或显式指定元数据库与强主密钥（--db 模式要求 RUSTCDC_MASTER_KEY 不少于 16 字节）
+export RUSTCDC_MASTER_KEY="$(openssl rand -hex 24)"
 ./target/release/rustcdc server \
   --listen 0.0.0.0:6081 \
   --db "sqlite://./rustcdc.db?mode=rwc" \
-  --embedded-agent
+  --embedded-agent true
 ```
 
 浏览器访问 **`http://127.0.0.1:6081`**，首次进入按页面引导创建管理员账号即可使用。
@@ -203,8 +213,8 @@ rustcdc rotate-master-key --db "postgres://..." --old-key "$OLD" --new-key "$NEW
 # 检查 Agent 节点与服务端的连通性及 HMAC 签名配置
 rustcdc check --api-url "https://cdc.example.com" --node-key "$KEY" --node-secret "$SECRET"
 
-# 节点重启升级前开启维护排空窗口，避免误报节点失联告警
-rustcdc maintenance --api-url "https://cdc.example.com" --node-key "$KEY" --node-secret "$SECRET" --action enter --ttl-secs 180
+# 节点重启升级前开启维护排空窗口，避免误报节点失联告警（支持 enter_restart / exit_restart / drain / resume）
+rustcdc maintenance --api-url "https://cdc.example.com" --node-key "$KEY" --node-secret "$SECRET" --action enter_restart --ttl-secs 180
 ```
 
 ### 常用环境变量
@@ -212,12 +222,14 @@ rustcdc maintenance --api-url "https://cdc.example.com" --node-key "$KEY" --node
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `RUSTCDC_LISTEN` | `0.0.0.0:6081` | 服务端 HTTP 监听地址 |
-| `RUSTCDC_DATABASE_URL` | `sqlite://./rustcdc.db` | 元数据库连接地址（支持 `sqlite://`、`postgres://`、`mysql://`） |
-| `RUSTCDC_MASTER_KEY` | 开发默认值 | AES-256-GCM 密文加密与 JWT 签名密钥（**生产环境务必替换为强随机串**） |
+| `RUSTCDC_DATABASE_URL` | 未设置（走 `/install` 向导） | 元数据库连接地址（支持 `sqlite://`、`postgres://`、`mysql://`）；显式指定时须配合 `RUSTCDC_MASTER_KEY` |
+| `RUSTCDC_MASTER_KEY` | 未设置（向导自动生成） | AES-256-GCM 密文加密与 JWT 签名主密钥（**长度须 >= 16 字节，生产环境务必使用 32 字节强随机串**） |
+| `RUSTCDC_CONFIG_PATH` | `./rustcdc.config.json` | 服务端安装向导持久化配置文件路径 |
 | `RUSTCDC_PUBLIC_URL` | `http://127.0.0.1:6081` | 供 Agent 回调和 OIDC 登录跳转使用的外部访问地址 |
-| `RUSTCDC_EMBEDDED_AGENT` | `false` | 设为 `true` 时在服务端进程内一并启动本地 Agent |
+| `RUSTCDC_EMBEDDED_AGENT` | `false`（安装向导/Docker 默认 `true`） | 显式设为 `true`/`false` 以控制是否在服务端进程内启动本地 Agent |
 | `RUSTCDC_METRICS_TOKEN` | 未设置 | 可选；设置后拉取 `/metrics` 需携带 `Authorization: Bearer <token>` |
 | `RUSTCDC_WAL_DIR` | `./wal` | 本地断点 WAL 存储目录 |
+| `RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS` | 未设置（默认拦截系统敏感目录） | 可选；逗号分隔的允许本地 File/SFTP 私钥访问的根路径白名单 |
 
 ---
 
@@ -233,13 +245,15 @@ rustcdc maintenance --api-url "https://cdc.example.com" --node-key "$KEY" --node
 
 ```text
 rustcdc/
-├── Cargo.toml                              # 18-Crate Rust Workspace
+├── Cargo.toml                              # 22-Crate Rust Workspace
 ├── crates/
-│   ├── rustcdc-protocol/                   # 任务配置、断点 WAL 与服务端/Agent 通信协议定义
+│   ├── rustcdc-protocol/                   # 任务配置、JSONPath、断点 WAL 与服务端/Agent 通信协议定义
 │   ├── rustcdc-schema/                     # 跨库类型映射、自动建表 DDL 与在线 DDL 翻译
 │   ├── rustcdc-connector-api/              # 统一 Catalog / Batch / Streaming / AtomicSwap 连接器接口
-│   ├── rustcdc-connector-mysql/            # MySQL / MariaDB / TiDB (Binlog/GTID + 无锁快照 + 批写)
-│   ├── rustcdc-connector-postgres/         # PostgreSQL (pgoutput WAL + 水印 + 事务级原子换表)
+│   ├── rustcdc-connector-mysql/            # MySQL / MariaDB / TiDB / OceanBase (Binlog/GTID + 无锁快照 + 批写)
+│   ├── rustcdc-connector-postgres/         # PostgreSQL / KingbaseES (pgoutput WAL + 水印 + 事务级原子换表)
+│   ├── rustcdc-connector-sqlserver/        # Microsoft SQL Server (纯 Rust TDS + CDC + MERGE + 原子换表)
+│   ├── rustcdc-connector-rustsql/          # RustSQL (纯 Rust 原生协议 + CDC + 集群感知)
 │   ├── rustcdc-connector-doris/            # Apache Doris / StarRocks (Stream Load + 2PC + Group Commit)
 │   ├── rustcdc-connector-clickhouse/       # ClickHouse (HTTP JSONEachRow/GZIP + EXCHANGE TABLES)
 │   ├── rustcdc-connector-hdfs/             # Apache HDFS / Hive (WebHDFS/HttpFS + HA + Parquet/CSV/JSONL)
@@ -248,7 +262,9 @@ rustcdc/
 │   ├── rustcdc-connector-kafka/            # Apache Kafka / Redpanda / CKafka (原生协议 + SASL + Codec)
 │   ├── rustcdc-connector-mongodb/          # MongoDB (Change Streams operationTime/ResumeToken + Bulk)
 │   ├── rustcdc-connector-objectstore/      # S3 / COS / MinIO (SigV4 + Snappy Parquet / JSONL / CSV)
+│   ├── rustcdc-connector-file/             # 本地文件 / FTP / FTPS / SFTP (纯 Rust 读写 + 安全路径校验)
 │   ├── rustcdc-connector-redis/            # Redis (Hash / String / Set + Key 模板 + TTL)
+│   ├── rustcdc-connector-stream/           # Stream 压测造数与黑洞连接器
 │   ├── rustcdc-engine/                     # 实时/离线同步核心管道、字段转换、限流与跨库对账
 │   ├── rustcdc-agent/                      # 分布式守护进程与独立子进程 Worker 管理
 │   ├── rustcdc-server/                     # Axum 服务端、三方言数据库迁移、权限认证、调度与告警
@@ -288,7 +304,7 @@ cargo test -p rustcdc-server --test api_integration
 
 ## 参与贡献
 
-欢迎提 Issue 或 Pull Request，一起完善更多数据源连接器（如 Oracle、SQL Server、Apache Iceberg / Paimon）、真实集群测试和控制台体验。
+欢迎提 Issue 或 Pull Request，一起完善更多数据源连接器（如 Oracle、Apache Iceberg / Paimon）、真实集群测试和控制台体验。
 
 ## 开源协议
 
