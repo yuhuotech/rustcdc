@@ -481,11 +481,6 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
     setSrcCols([]);
     setTgtCols([]);
     setLoadingSchema(false);
-  }, [projectId, sourceDsId, targetDsId]);
-
-  useEffect(() => {
-    setSrcCols([]);
-    setTgtCols([]);
   }, [projectId, sourceDsId, sourceDb, sourceTable, targetDsId, targetDb, targetTable]);
   const [searchKw, setSearchKw] = useState("");
 

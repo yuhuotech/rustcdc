@@ -37,6 +37,7 @@ export const RunsPage: React.FC = () => {
   // Log Drawer
   const [logOpen, setLogOpen] = useState(false);
   const [curRun, setCurRun] = useState<any | null>(null);
+  const [curRunProjectId, setCurRunProjectId] = useState<number | null>(null);
   const [logs, setLogs] = useState<StreamLogItem[]>([]);
   const [logLevel, setLogLevel] = useState("");
   const [logKw, setLogKw] = useState("");
@@ -44,6 +45,7 @@ export const RunsPage: React.FC = () => {
   const unsubRef = useRef<(() => void) | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
   const reqSeqRef = useRef(0);
+  const logReqSeqRef = useRef(0);
 
   const stopStream = useCallback(() => {
     if (unsubRef.current) {
@@ -77,9 +79,11 @@ export const RunsPage: React.FC = () => {
   }, [currentProjectId, statusFilter, message, t]);
 
   useEffect(() => {
+    logReqSeqRef.current += 1;
     stopStream();
     setLogOpen(false);
     setCurRun(null);
+    setCurRunProjectId(null);
     setLogs([]);
     setLiveTail(false);
   }, [currentProjectId, stopStream]);
@@ -94,6 +98,7 @@ export const RunsPage: React.FC = () => {
   const loadLogs = useCallback(
     async (run: any, kwOverride?: string): Promise<StreamLogItem[] | null> => {
       if (!currentProjectId || !run) return null;
+      const seq = ++logReqSeqRef.current;
       try {
         const qs = new URLSearchParams({ limit: "500" });
         if (logLevel) qs.set("level", logLevel);
@@ -102,10 +107,12 @@ export const RunsPage: React.FC = () => {
         const res = await api.get(
           `/api/v1/projects/${currentProjectId}/runs/${run.id}/logs?${qs.toString()}`,
         );
+        if (seq !== logReqSeqRef.current) return null;
         const list: StreamLogItem[] = res.items || [];
         setLogs(list);
         return list;
       } catch (e: any) {
+        if (seq !== logReqSeqRef.current) return null;
         message.error(e?.message || "加载运行日志失败");
         return null;
       }
@@ -116,7 +123,14 @@ export const RunsPage: React.FC = () => {
   // Load initial logs and, once finished, start SSE stream from its last log ID (no race with loadLogs)
   useEffect(() => {
     stopStream();
-    if (!logOpen || !curRun || !currentProjectId) return;
+    if (
+      !logOpen ||
+      !curRun ||
+      !currentProjectId ||
+      (curRunProjectId !== null && curRunProjectId !== currentProjectId)
+    ) {
+      return;
+    }
     let cancelled = false;
 
     (async () => {
@@ -158,10 +172,11 @@ export const RunsPage: React.FC = () => {
 
     return () => {
       cancelled = true;
+      logReqSeqRef.current += 1;
       stopStream();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [logOpen, liveTail, curRun?.id, currentProjectId, logLevel, loadLogs, stopStream]);
+  }, [logOpen, liveTail, curRun?.id, curRunProjectId, currentProjectId, logLevel, loadLogs, stopStream]);
 
   const displayedLogs = useMemo(() => {
     const kw = logKw.trim().toLowerCase();
@@ -266,6 +281,7 @@ export const RunsPage: React.FC = () => {
                     onClick={() => {
                       setLiveTail(false);
                       setCurRun(r);
+                      setCurRunProjectId(currentProjectId);
                       setLogOpen(true);
                     }}
                   >
