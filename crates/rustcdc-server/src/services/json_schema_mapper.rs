@@ -464,11 +464,20 @@ fn inferred_to_schema_type(inferred: &str) -> &'static str {
     }
 }
 
+struct NormalizedSchemaNode {
+    node: Map<String, Value>,
+    refs: HashSet<String>,
+    /// Per-property ancestor `$ref` sets for properties contributed by `allOf`/`anyOf`/`oneOf`
+    /// branches, so sibling branches reusing the same `$ref` never false-positive as cycles while
+    /// genuine self-recursion inside a branch still terminates.
+    prop_refs: HashMap<String, HashSet<String>>,
+}
+
 fn normalize_schema_node(
     node: &Map<String, Value>,
     root: &Value,
     visited_refs: &HashSet<String>,
-) -> Result<(Map<String, Value>, HashSet<String>), String> {
+) -> Result<NormalizedSchemaNode, String> {
     if let Some(ref_str) = node.get("$ref").and_then(|v| v.as_str()) {
         if visited_refs.contains(ref_str) {
             let mut m = Map::new();
@@ -479,7 +488,11 @@ fn normalize_schema_node(
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("循环引用 {}", ref_str));
             m.insert("description".into(), Value::String(desc));
-            return Ok((m, visited_refs.clone()));
+            return Ok(NormalizedSchemaNode {
+                node: m,
+                refs: visited_refs.clone(),
+                prop_refs: HashMap::new(),
+            });
         }
         let target = resolve_json_pointer(root, ref_str)
             .ok_or_else(|| format!("无法解析 JSON Schema 本地引用 $ref: '{}'", ref_str))?;
@@ -501,30 +514,43 @@ fn normalize_schema_node(
                 .and_then(|v| v.as_object())
                 .cloned()
                 .unwrap_or_default();
+            let mut prop_refs: HashMap<String, HashSet<String>> = HashMap::new();
+            for k in merged_props.keys() {
+                prop_refs.insert(k.clone(), visited_refs.clone());
+            }
             let mut merged_type = node.get("type").cloned();
             let mut merged_desc = node
                 .get("description")
                 .or_else(|| node.get("title"))
                 .cloned();
-            let mut next_refs = visited_refs.clone();
             for sub in all_of {
                 let Some(sub_obj) = sub.as_object() else {
                     continue;
                 };
-                let (resolved, refs_after) = normalize_schema_node(sub_obj, root, &next_refs)?;
-                next_refs = refs_after;
-                if let Some(sp) = resolved.get("properties").and_then(|v| v.as_object()) {
+                // Evaluate each sibling branch against the parent's visited_refs (NOT prior siblings').
+                let resolved = normalize_schema_node(sub_obj, root, visited_refs)?;
+                if let Some(sp) = resolved.node.get("properties").and_then(|v| v.as_object()) {
                     for (k, v) in sp {
                         merged_props.insert(k.clone(), v.clone());
+                        let child_ancestors = resolved
+                            .prop_refs
+                            .get(k)
+                            .cloned()
+                            .unwrap_or_else(|| resolved.refs.clone());
+                        prop_refs.insert(k.clone(), child_ancestors);
                     }
                 }
                 if merged_type.is_none() {
-                    if let Some(t) = resolved.get("type") {
+                    if let Some(t) = resolved.node.get("type") {
                         merged_type = Some(t.clone());
                     }
                 }
                 if merged_desc.is_none() {
-                    if let Some(d) = resolved.get("description").or_else(|| resolved.get("title")) {
+                    if let Some(d) = resolved
+                        .node
+                        .get("description")
+                        .or_else(|| resolved.node.get("title"))
+                    {
                         merged_desc = Some(d.clone());
                     }
                 }
@@ -541,34 +567,37 @@ fn normalize_schema_node(
             if let Some(d) = merged_desc {
                 out.insert("description".into(), d);
             }
-            return Ok((out, next_refs));
+            return Ok(NormalizedSchemaNode {
+                node: out,
+                refs: visited_refs.clone(),
+                prop_refs,
+            });
         }
     }
 
     for union_key in ["anyOf", "oneOf"] {
         if let Some(branches) = node.get(union_key).and_then(|v| v.as_array()) {
             if !branches.is_empty() {
-                let mut cur_refs = visited_refs.clone();
-                let mut non_null: Vec<Map<String, Value>> = Vec::new();
+                let mut non_null: Vec<NormalizedSchemaNode> = Vec::new();
                 for br in branches {
                     let Some(br_obj) = br.as_object() else {
                         continue;
                     };
-                    let (resolved, refs_after) = normalize_schema_node(br_obj, root, &cur_refs)?;
-                    cur_refs = refs_after;
-                    if resolved.get("type").and_then(|v| v.as_str()) == Some("null") {
+                    // Evaluate each union branch independently against parent's visited_refs.
+                    let resolved = normalize_schema_node(br_obj, root, visited_refs)?;
+                    if resolved.node.get("type").and_then(|v| v.as_str()) == Some("null") {
                         continue;
                     }
                     non_null.push(resolved);
                 }
                 if non_null.len() == 1 {
                     let mut chosen = non_null.remove(0);
-                    if !chosen.contains_key("description") {
+                    if !chosen.node.contains_key("description") {
                         if let Some(d) = node.get("description") {
-                            chosen.insert("description".into(), d.clone());
+                            chosen.node.insert("description".into(), d.clone());
                         }
                     }
-                    return Ok((chosen, cur_refs));
+                    return Ok(chosen);
                 }
                 if non_null.len() > 1 {
                     let mut out = Map::new();
@@ -577,35 +606,54 @@ fn normalize_schema_node(
                     }
                     if non_null
                         .iter()
-                        .all(|b| b.get("properties").is_some_and(|v| v.is_object()))
+                        .all(|b| b.node.get("properties").is_some_and(|v| v.is_object()))
                     {
                         let mut props = Map::new();
+                        let mut prop_refs: HashMap<String, HashSet<String>> = HashMap::new();
                         for b in non_null {
-                            if let Some(p) = b.get("properties").and_then(|v| v.as_object()) {
+                            if let Some(p) = b.node.get("properties").and_then(|v| v.as_object()) {
                                 for (k, v) in p {
                                     props.insert(k.clone(), v.clone());
+                                    let child_ancestors = b
+                                        .prop_refs
+                                        .get(k)
+                                        .cloned()
+                                        .unwrap_or_else(|| b.refs.clone());
+                                    prop_refs.insert(k.clone(), child_ancestors);
                                 }
                             }
                         }
                         out.insert("type".into(), Value::String("object".into()));
                         out.insert("properties".into(), Value::Object(props));
-                        return Ok((out, cur_refs));
+                        return Ok(NormalizedSchemaNode {
+                            node: out,
+                            refs: visited_refs.clone(),
+                            prop_refs,
+                        });
                     }
                     let mut inferred = "null";
                     for b in &non_null {
-                        inferred = merge_inferred_types(inferred, schema_scalar_type(b));
+                        inferred = merge_inferred_types(inferred, schema_scalar_type(&b.node));
                     }
                     out.insert(
                         "type".into(),
                         Value::String(inferred_to_schema_type(inferred).into()),
                     );
-                    return Ok((out, cur_refs));
+                    return Ok(NormalizedSchemaNode {
+                        node: out,
+                        refs: visited_refs.clone(),
+                        prop_refs: HashMap::new(),
+                    });
                 }
             }
         }
     }
 
-    Ok((node.clone(), visited_refs.clone()))
+    Ok(NormalizedSchemaNode {
+        node: node.clone(),
+        refs: visited_refs.clone(),
+        prop_refs: HashMap::new(),
+    })
 }
 
 fn extract_fields_from_json_schema(
@@ -613,12 +661,13 @@ fn extract_fields_from_json_schema(
     max_depth: usize,
     case_strategy: &str,
     target_engine: &str,
-) -> Result<Vec<ParsedJsonField>, String> {
+) -> Result<(Vec<ParsedJsonField>, bool), String> {
     let root_obj = root
         .as_object()
         .ok_or_else(|| "JSON Schema 根节点必须为 JSON 对象".to_string())?;
-    let (norm_root, root_refs) = normalize_schema_node(root_obj, root, &HashSet::new())?;
+    let norm_root = normalize_schema_node(root_obj, root, &HashSet::new())?;
     let props = norm_root
+        .node
         .get("properties")
         .and_then(|v| v.as_object())
         .filter(|p| !p.is_empty())
@@ -626,11 +675,13 @@ fn extract_fields_from_json_schema(
 
     let mut fields = Vec::new();
     let mut used_targets = HashSet::new();
+    let mut truncated = false;
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
         root: &Value,
         node_props: &Map<String, Value>,
+        node_prop_refs: &HashMap<String, HashSet<String>>,
         prefix: &[String],
         depth: usize,
         max_depth: usize,
@@ -639,29 +690,34 @@ fn extract_fields_from_json_schema(
         visited_refs: &HashSet<String>,
         fields: &mut Vec<ParsedJsonField>,
         used_targets: &mut HashSet<String>,
+        truncated: &mut bool,
     ) -> Result<(), String> {
         for (prop_name, raw_child) in node_props {
-            if fields.len() >= MAX_EXPANDED_FIELDS {
-                return Ok(());
-            }
             if prop_name.is_empty() {
                 continue;
             }
             let Some(raw_obj) = raw_child.as_object() else {
                 continue;
             };
-            let (child, child_refs) = normalize_schema_node(raw_obj, root, visited_refs)?;
+            if fields.len() >= MAX_EXPANDED_FIELDS {
+                *truncated = true;
+                return Ok(());
+            }
+            let prop_visited = node_prop_refs.get(prop_name).unwrap_or(visited_refs);
+            let child = normalize_schema_node(raw_obj, root, prop_visited)?;
             let mut cur_parts = prefix.to_vec();
             cur_parts.push(prop_name.clone());
             let path_str = format_json_path(&cur_parts);
             let desc = child
+                .node
                 .get("description")
-                .or_else(|| child.get("title"))
+                .or_else(|| child.node.get("title"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim()
                 .to_string();
             let child_props = child
+                .node
                 .get("properties")
                 .and_then(|v| v.as_object())
                 .filter(|p| !p.is_empty());
@@ -669,7 +725,7 @@ fn extract_fields_from_json_schema(
             let raw_inferred = if has_nested {
                 "json"
             } else {
-                schema_scalar_type(&child)
+                schema_scalar_type(&child.node)
             };
             let inferred = if raw_inferred == "null" {
                 "string"
@@ -696,14 +752,16 @@ fn extract_fields_from_json_schema(
                     walk(
                         root,
                         cp,
+                        &child.prop_refs,
                         &cur_parts,
                         depth + 1,
                         max_depth,
                         case_strategy,
                         target_engine,
-                        &child_refs,
+                        &child.refs,
                         fields,
                         used_targets,
+                        truncated,
                     )?;
                 }
             }
@@ -714,16 +772,18 @@ fn extract_fields_from_json_schema(
     walk(
         root,
         props,
+        &norm_root.prop_refs,
         &[],
         1,
         max_depth,
         case_strategy,
         target_engine,
-        &root_refs,
+        &norm_root.refs,
         &mut fields,
         &mut used_targets,
+        &mut truncated,
     )?;
-    Ok(fields)
+    Ok((fields, truncated))
 }
 
 struct SampleEntry {
@@ -739,9 +799,10 @@ fn extract_fields_from_samples(
     max_depth: usize,
     case_strategy: &str,
     target_engine: &str,
-) -> Vec<ParsedJsonField> {
+) -> (Vec<ParsedJsonField>, bool) {
     let mut order: Vec<String> = Vec::new();
     let mut entries: HashMap<String, SampleEntry> = HashMap::new();
+    let mut truncated = false;
 
     fn walk_obj(
         obj: &Map<String, Value>,
@@ -750,6 +811,7 @@ fn extract_fields_from_samples(
         max_depth: usize,
         order: &mut Vec<String>,
         entries: &mut HashMap<String, SampleEntry>,
+        truncated: &mut bool,
     ) {
         for (k, v) in obj {
             if k.is_empty() {
@@ -759,6 +821,7 @@ fn extract_fields_from_samples(
             cur_parts.push(k.clone());
             let path_str = format_json_path(&cur_parts);
             if !entries.contains_key(&path_str) && order.len() >= MAX_EXPANDED_FIELDS {
+                *truncated = true;
                 continue;
             }
             let nested_obj = v.as_object().filter(|m| !m.is_empty() && depth < max_depth);
@@ -793,13 +856,29 @@ fn extract_fields_from_samples(
             }
 
             if let Some(sub) = nested_obj {
-                walk_obj(sub, &cur_parts, depth + 1, max_depth, order, entries);
+                walk_obj(
+                    sub,
+                    &cur_parts,
+                    depth + 1,
+                    max_depth,
+                    order,
+                    entries,
+                    truncated,
+                );
             }
         }
     }
 
     for sample in samples {
-        walk_obj(sample, &[], 1, max_depth, &mut order, &mut entries);
+        walk_obj(
+            sample,
+            &[],
+            1,
+            max_depth,
+            &mut order,
+            &mut entries,
+            &mut truncated,
+        );
     }
 
     let mut used_targets = HashSet::new();
@@ -830,7 +909,7 @@ fn extract_fields_from_samples(
             description: String::new(),
         });
     }
-    fields
+    (fields, truncated)
 }
 
 /// Parses a sample JSON payload or a JSON Schema document into expandable JSONPath field definitions.
@@ -988,9 +1067,8 @@ pub fn parse_json_or_schema(
     };
 
     if detected_mode == "json_schema" {
-        let fields =
+        let (fields, truncated) =
             extract_fields_from_json_schema(&doc, max_depth, norm_case, target_engine)?;
-        let truncated = fields.len() >= MAX_EXPANDED_FIELDS;
         return Ok(ParseJsonSchemaResponse {
             detected_mode: "json_schema".to_string(),
             sample_count: 1,
@@ -1039,11 +1117,11 @@ pub fn parse_json_or_schema(
         return Err("样例 JSON 根节点必须为 JSON 对象或对象数组".to_string());
     };
 
-    let fields = extract_fields_from_samples(&samples, max_depth, norm_case, target_engine);
+    let (fields, truncated) =
+        extract_fields_from_samples(&samples, max_depth, norm_case, target_engine);
     if fields.is_empty() {
         return Err("样例 JSON 对象为空，未提取到任何字段".to_string());
     }
-    let truncated = fields.len() >= MAX_EXPANDED_FIELDS;
     Ok(ParseJsonSchemaResponse {
         detected_mode: "sample".to_string(),
         sample_count: samples.len(),
@@ -1287,5 +1365,142 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn json_schema_sibling_refs_do_not_false_cycle_and_truncated_is_exact() {
+        // Two sibling allOf branches referencing the same $ref must both resolve their fields
+        let schema = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {
+                "Audit": {
+                    "type": "object",
+                    "properties": {
+                        "created_by": { "type": "string" }
+                    }
+                },
+                "WrapperA": {
+                    "type": "object",
+                    "properties": {
+                        "audit_a": { "$ref": "#/$defs/Audit" }
+                    }
+                },
+                "WrapperB": {
+                    "type": "object",
+                    "properties": {
+                        "audit_b": { "$ref": "#/$defs/Audit" }
+                    }
+                }
+            },
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "first": { "allOf": [{ "$ref": "#/$defs/Audit" }] }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "second": { "$ref": "#/$defs/Audit" }
+                    }
+                },
+                { "$ref": "#/$defs/Audit" },
+                {
+                    "type": "object",
+                    "properties": {
+                        "extra": {
+                            "anyOf": [
+                                { "$ref": "#/$defs/WrapperA" },
+                                { "$ref": "#/$defs/WrapperB" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        // Direct sibling allOf reusing same $ref in a nested branch
+        let sibling_ref_schema = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {
+                "Money": {
+                    "type": "object",
+                    "properties": {
+                        "amount": { "type": "number" },
+                        "currency": { "type": "string" }
+                    }
+                }
+            },
+            "allOf": [
+                { "$ref": "#/$defs/Money" },
+                {
+                    "allOf": [
+                        { "$ref": "#/$defs/Money" }
+                    ],
+                    "properties": {
+                        "tax": { "$ref": "#/$defs/Money" }
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let _ = parse_json_or_schema(&schema, "json_schema", None, 6, "keep_source", "doris").unwrap();
+        let res = parse_json_or_schema(
+            &sibling_ref_schema,
+            "json_schema",
+            None,
+            6,
+            "keep_source",
+            "doris",
+        )
+        .unwrap();
+        let paths: Vec<&str> = res.fields.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            paths.contains(&"$.tax.amount") && paths.contains(&"$.tax.currency"),
+            "sibling allOf branch must NOT falsely treat reused $ref as circular, got paths: {:?}",
+            paths
+        );
+
+        // Exact boundary check for truncated flag (MAX_EXPANDED_FIELDS = 500)
+        let mut exact_props = serde_json::Map::new();
+        for i in 0..MAX_EXPANDED_FIELDS {
+            exact_props.insert(format!("f{:04}", i), serde_json::json!({ "type": "string" }));
+        }
+        let exact_schema = serde_json::json!({
+            "type": "object",
+            "properties": exact_props
+        })
+        .to_string();
+        let exact_res =
+            parse_json_or_schema(&exact_schema, "json_schema", None, 4, "keep_source", "doris")
+                .unwrap();
+        assert_eq!(exact_res.fields.len(), MAX_EXPANDED_FIELDS);
+        assert!(
+            !exact_res.truncated,
+            "exactly MAX_EXPANDED_FIELDS fields must report truncated=false"
+        );
+
+        let mut over_props = serde_json::Map::new();
+        for i in 0..=MAX_EXPANDED_FIELDS {
+            over_props.insert(format!("f{:04}", i), serde_json::json!({ "type": "string" }));
+        }
+        let over_schema = serde_json::json!({
+            "type": "object",
+            "properties": over_props
+        })
+        .to_string();
+        let over_res =
+            parse_json_or_schema(&over_schema, "json_schema", None, 4, "keep_source", "doris")
+                .unwrap();
+        assert_eq!(over_res.fields.len(), MAX_EXPANDED_FIELDS);
+        assert!(
+            over_res.truncated,
+            "MAX_EXPANDED_FIELDS + 1 fields must report truncated=true"
+        );
     }
 }

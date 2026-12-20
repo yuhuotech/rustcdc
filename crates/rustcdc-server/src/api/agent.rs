@@ -1371,90 +1371,137 @@ async fn agent_report_status(
         }
     }
 
-    // Upsert table-level progress and detect per-table isolation / recovery transitions
+    // Batch-upsert table-level progress in one transaction (avoiding N+1 per table) and detect
+    // per-table isolation / recovery transitions.
     let mut newly_paused_tables: Vec<(String, String, Option<String>)> = Vec::new();
     let mut recovered_tables: Vec<(String, String)> = Vec::new();
-    for ts in &report.table_statuses {
-        let last_ev = ts
-            .last_event_at
-            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-        let exists = state
-            .db
-            .fetch_optional(
-                "SELECT id, stage FROM sync_table_statuses WHERE task_id = ? AND source_db = ? AND source_table = ?",
-                vec![
-                    report.task_id.into(),
-                    ts.source_db.clone().into(),
-                    ts.source_table.clone().into(),
-                ],
-            )
-            .await?;
-        let prev_stage = exists
-            .as_ref()
-            .and_then(|row| row.get_str("stage").ok());
-        if let Some(row) = exists {
-            state
-                .db
-                .execute(
-                    "UPDATE sync_table_statuses SET target_db = ?, target_table = ?, stage = ?, snapshot_total_rows = ?, snapshot_done_rows = ?, snapshot_total_bytes = ?, snapshot_done_bytes = ?, snapshot_eta_secs = ?, inc_rows = ?, last_event_at = COALESCE(?, last_event_at), last_error = ?, updated_at = ? WHERE id = ?",
-                    vec![
-                        ts.target_db.clone().into(),
-                        ts.target_table.clone().into(),
-                        ts.stage.clone().into(),
-                        (ts.snapshot_total_rows as i64).into(),
-                        (ts.snapshot_done_rows as i64).into(),
-                        (ts.snapshot_total_bytes as i64).into(),
-                        (ts.snapshot_done_bytes as i64).into(),
-                        ts.snapshot_eta_secs.map(|v| v as i64).into(),
-                        (ts.inc_rows as i64).into(),
-                        last_ev.into(),
-                        ts.last_error.clone().into(),
-                        now.clone().into(),
-                        row.get_i64("id")?.into(),
-                    ],
-                )
-                .await?;
-        } else {
-            state
-                .db
-                .execute(
-                    "INSERT INTO sync_table_statuses (task_id, source_db, source_table, target_db, target_table, stage, snapshot_total_rows, snapshot_done_rows, snapshot_total_bytes, snapshot_done_bytes, snapshot_eta_secs, inc_rows, last_event_at, last_error, updated_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    vec![
-                        report.task_id.into(),
-                        ts.source_db.clone().into(),
-                        ts.source_table.clone().into(),
-                        ts.target_db.clone().into(),
-                        ts.target_table.clone().into(),
-                        ts.stage.clone().into(),
-                        (ts.snapshot_total_rows as i64).into(),
-                        (ts.snapshot_done_rows as i64).into(),
-                        (ts.snapshot_total_bytes as i64).into(),
-                        (ts.snapshot_done_bytes as i64).into(),
-                        ts.snapshot_eta_secs.map(|v| v as i64).into(),
-                        (ts.inc_rows as i64).into(),
-                        last_ev.into(),
-                        ts.last_error.clone().into(),
-                        now.clone().into(),
-                    ],
-                )
-                .await?;
+    if !report.table_statuses.is_empty() {
+        // Deduplicate incoming statuses by (source_db, source_table) keeping the latest entry.
+        let mut dedup_idx: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::with_capacity(report.table_statuses.len());
+        for (idx, ts) in report.table_statuses.iter().enumerate() {
+            dedup_idx.insert((ts.source_db.as_str(), ts.source_table.as_str()), idx);
         }
-        if !ts.source_db.trim().is_empty() && !ts.source_table.trim().is_empty() {
-            if ts.stage == "paused_error" && prev_stage.as_deref() != Some("paused_error") {
-                newly_paused_tables.push((
-                    ts.source_db.clone(),
-                    ts.source_table.clone(),
-                    ts.last_error.clone(),
-                ));
-            } else if ts.stage == "streaming"
-                && matches!(
-                    prev_stage.as_deref(),
-                    Some("paused_error" | "recovering" | "snapshotting")
+        let mut ordered_indices: Vec<usize> = dedup_idx.into_values().collect();
+        ordered_indices.sort_unstable();
+
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            let existing_rows = state
+                .db
+                .fetch_all(
+                    "SELECT id, source_db, source_table, stage FROM sync_table_statuses WHERE task_id = ?",
+                    vec![report.task_id.into()],
                 )
-            {
-                recovered_tables.push((ts.source_db.clone(), ts.source_table.clone()));
+                .await?;
+            let mut existing_map: std::collections::HashMap<(String, String), (i64, String)> =
+                std::collections::HashMap::with_capacity(existing_rows.len());
+            for r in existing_rows {
+                if let (Ok(id), Ok(sdb), Ok(stbl), Ok(stg)) = (
+                    r.get_i64("id"),
+                    r.get_str("source_db"),
+                    r.get_str("source_table"),
+                    r.get_str("stage"),
+                ) {
+                    existing_map.insert((sdb, stbl), (id, stg));
+                }
             }
+
+            let mut stmts: Vec<(String, Vec<crate::db::DbParam>)> =
+                Vec::with_capacity(ordered_indices.len());
+            let mut batch_paused: Vec<(String, String, Option<String>)> = Vec::new();
+            let mut batch_recovered: Vec<(String, String)> = Vec::new();
+
+            for &idx in &ordered_indices {
+                let ts = &report.table_statuses[idx];
+                let last_ev = ts
+                    .last_event_at
+                    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                let existing = existing_map.get(&(ts.source_db.clone(), ts.source_table.clone()));
+                let prev_stage = existing.map(|(_, s)| s.as_str());
+                if let Some((row_id, _)) = existing {
+                    stmts.push((
+                        "UPDATE sync_table_statuses SET target_db = ?, target_table = ?, stage = ?, snapshot_total_rows = ?, snapshot_done_rows = ?, snapshot_total_bytes = ?, snapshot_done_bytes = ?, snapshot_eta_secs = ?, inc_rows = ?, last_event_at = COALESCE(?, last_event_at), last_error = ?, updated_at = ? WHERE id = ?".to_string(),
+                        vec![
+                            ts.target_db.clone().into(),
+                            ts.target_table.clone().into(),
+                            ts.stage.clone().into(),
+                            (ts.snapshot_total_rows as i64).into(),
+                            (ts.snapshot_done_rows as i64).into(),
+                            (ts.snapshot_total_bytes as i64).into(),
+                            (ts.snapshot_done_bytes as i64).into(),
+                            ts.snapshot_eta_secs.map(|v| v as i64).into(),
+                            (ts.inc_rows as i64).into(),
+                            last_ev.into(),
+                            ts.last_error.clone().into(),
+                            now.clone().into(),
+                            (*row_id).into(),
+                        ],
+                    ));
+                } else {
+                    stmts.push((
+                        "INSERT INTO sync_table_statuses (task_id, source_db, source_table, target_db, target_table, stage, snapshot_total_rows, snapshot_done_rows, snapshot_total_bytes, snapshot_done_bytes, snapshot_eta_secs, inc_rows, last_event_at, last_error, updated_at) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)".to_string(),
+                        vec![
+                            report.task_id.into(),
+                            ts.source_db.clone().into(),
+                            ts.source_table.clone().into(),
+                            ts.target_db.clone().into(),
+                            ts.target_table.clone().into(),
+                            ts.stage.clone().into(),
+                            (ts.snapshot_total_rows as i64).into(),
+                            (ts.snapshot_done_rows as i64).into(),
+                            (ts.snapshot_total_bytes as i64).into(),
+                            (ts.snapshot_done_bytes as i64).into(),
+                            ts.snapshot_eta_secs.map(|v| v as i64).into(),
+                            (ts.inc_rows as i64).into(),
+                            last_ev.into(),
+                            ts.last_error.clone().into(),
+                            now.clone().into(),
+                        ],
+                    ));
+                }
+                if !ts.source_db.trim().is_empty() && !ts.source_table.trim().is_empty() {
+                    if ts.stage == "paused_error" && prev_stage != Some("paused_error") {
+                        batch_paused.push((
+                            ts.source_db.clone(),
+                            ts.source_table.clone(),
+                            ts.last_error.clone(),
+                        ));
+                    } else if ts.stage == "streaming"
+                        && matches!(
+                            prev_stage,
+                            Some("paused_error" | "recovering" | "snapshotting")
+                        )
+                    {
+                        batch_recovered.push((ts.source_db.clone(), ts.source_table.clone()));
+                    }
+                }
+            }
+
+            match state.db.execute_batch_in_tx(stmts).await {
+                Ok(()) => {
+                    newly_paused_tables = batch_paused;
+                    recovered_tables = batch_recovered;
+                    last_err = None;
+                    break;
+                }
+                Err(e) if attempt == 0 => {
+                    let msg = e.to_string().to_ascii_lowercase();
+                    if msg.contains("unique") || msg.contains("duplicate") {
+                        // Concurrent status report raced on initial INSERT; re-fetch and retry once.
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    return Err(e.into());
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e.into());
         }
     }
 

@@ -220,6 +220,138 @@ pub struct TableMappingPreviewItem {
     pub columns: Vec<ColumnSchema>,
 }
 
+fn build_target_ddl_schema_and_opts(
+    source_engine: EngineType,
+    target_engine: EngineType,
+    schema: &TableSchema,
+    target_db: &str,
+    target_table: &str,
+    target_cfg: &RealtimeTargetConfig,
+    ov: Option<&rustcdc_protocol::TableMappingOverride>,
+) -> (TableSchema, CreateTableOptions) {
+    let eff_mappings = ov
+        .filter(|o| !o.field_mappings.is_empty())
+        .map(|o| o.field_mappings.as_slice())
+        .unwrap_or(target_cfg.field_mappings.as_slice());
+    let mut merged_type_overrides = ov
+        .map(|o| o.column_type_overrides.clone())
+        .unwrap_or_default();
+    for m in eff_mappings {
+        if let Some(tt) = m
+            .target_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !merged_type_overrides
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(&m.target_column))
+            {
+                merged_type_overrides.insert(m.target_column.clone(), tt.to_string());
+            }
+        }
+    }
+    let ddl_schema = if !eff_mappings.is_empty() {
+        let mut cols = Vec::with_capacity(eff_mappings.len());
+        let mut mapped_pk_pairs: Vec<(usize, String)> = Vec::new();
+        for m in eff_mappings {
+            let explicit_tt = m
+                .target_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_st = m
+                .source_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(sc_name) = m.source_column.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(src_col) = schema.column(sc_name) {
+                    let pk_pos = schema
+                        .primary_keys
+                        .iter()
+                        .position(|pk| pk.eq_ignore_ascii_case(&src_col.name));
+                    let is_pk = src_col.is_primary_key || pk_pos.is_some();
+                    let mut c = if let Some(tt) = explicit_tt {
+                        let mut nc = ColumnSchema::from_raw_type(m.target_column.clone(), tt);
+                        nc.nullable = src_col.nullable;
+                        nc.comment = src_col.comment.clone();
+                        nc
+                    } else {
+                        let mut nc = src_col.clone();
+                        nc.name = m.target_column.clone();
+                        nc
+                    };
+                    c.is_primary_key = is_pk;
+                    c.pk_ordinal = pk_pos.map(|idx| (idx + 1) as u32).or(src_col.pk_ordinal);
+                    if is_pk {
+                        mapped_pk_pairs.push((
+                            pk_pos.unwrap_or(mapped_pk_pairs.len()),
+                            m.target_column.clone(),
+                        ));
+                    }
+                    cols.push(c);
+                    continue;
+                }
+            }
+            let ty = explicit_tt.or(explicit_st).unwrap_or("varchar(512)");
+            let mut c = ColumnSchema::from_raw_type(m.target_column.clone(), ty);
+            c.nullable = true;
+            cols.push(c);
+        }
+        mapped_pk_pairs.sort_by_key(|(idx, _)| *idx);
+        let mut primary_keys = Vec::with_capacity(mapped_pk_pairs.len());
+        for (_, name) in mapped_pk_pairs {
+            if !primary_keys.iter().any(|p: &String| p.eq_ignore_ascii_case(&name)) {
+                primary_keys.push(name);
+            }
+        }
+        TableSchema {
+            database: schema.database.clone(),
+            table: schema.table.clone(),
+            columns: cols,
+            primary_keys,
+            unique_keys: vec![],
+            comment: schema.comment.clone(),
+            table_model: schema.table_model.clone(),
+        }
+    } else {
+        schema.clone()
+    };
+
+    let doris_buckets = ov
+        .and_then(|o| o.buckets.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            target_cfg
+                .advanced_params
+                .get("table.buckets")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "10".to_string());
+
+    let opts = CreateTableOptions {
+        source_engine,
+        target_engine,
+        target_db: target_db.to_string(),
+        target_table: target_table.to_string(),
+        case_strategy: target_cfg.case_strategy,
+        system_metadata: target_cfg.system_metadata.clone(),
+        doris_buckets,
+        doris_replication_num: target_cfg
+            .advanced_params
+            .get("table.replication_num")
+            .and_then(|s| s.parse::<u32>().ok()),
+        sync_default_value: true,
+        timestamp_precision_override: None,
+        custom_primary_keys: ov.map(|o| o.custom_primary_keys.clone()).unwrap_or_default(),
+        column_type_overrides: merged_type_overrides,
+        excluded_columns: ov.map(|o| o.excluded_columns.clone()).unwrap_or_default(),
+    };
+    (ddl_schema, opts)
+}
+
 pub async fn preview_table_mappings(
     source_spec: &DataSourceSpec,
     target_spec: &DataSourceSpec,
@@ -258,97 +390,15 @@ pub async fn preview_table_mappings(
             .iter()
             .find(|o| o.source_db == *src_db && o.source_table == *src_tbl);
 
-        let eff_mappings = ov
-            .filter(|o| !o.field_mappings.is_empty())
-            .map(|o| o.field_mappings.as_slice())
-            .unwrap_or(target_cfg.field_mappings.as_slice());
-        let mut merged_type_overrides = ov
-            .map(|o| o.column_type_overrides.clone())
-            .unwrap_or_default();
-        for m in eff_mappings {
-            if let Some(tt) = m
-                .target_type
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !merged_type_overrides
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case(&m.target_column))
-                {
-                    merged_type_overrides.insert(m.target_column.clone(), tt.to_string());
-                }
-            }
-        }
-        let ddl_schema = if !eff_mappings.is_empty() {
-            let mut cols = Vec::with_capacity(eff_mappings.len());
-            for m in eff_mappings {
-                let explicit_tt = m
-                    .target_type
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let explicit_st = m
-                    .source_type
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(sc_name) = m.source_column.as_deref().filter(|s| !s.is_empty()) {
-                    if let Some(src_col) = schema.column(sc_name) {
-                        let mut c = if let Some(tt) = explicit_tt {
-                            let mut nc = ColumnSchema::from_raw_type(m.target_column.clone(), tt);
-                            nc.nullable = src_col.nullable;
-                            nc.comment = src_col.comment.clone();
-                            nc
-                        } else {
-                            let mut nc = src_col.clone();
-                            nc.name = m.target_column.clone();
-                            nc
-                        };
-                        c.is_primary_key = false;
-                        c.pk_ordinal = None;
-                        cols.push(c);
-                        continue;
-                    }
-                }
-                let ty = explicit_tt.or(explicit_st).unwrap_or("varchar(512)");
-                let mut c = ColumnSchema::from_raw_type(m.target_column.clone(), ty);
-                c.nullable = true;
-                cols.push(c);
-            }
-            TableSchema {
-                database: schema.database.clone(),
-                table: schema.table.clone(),
-                columns: cols,
-                primary_keys: vec![],
-                unique_keys: vec![],
-                comment: schema.comment.clone(),
-                table_model: schema.table_model.clone(),
-            }
-        } else {
-            schema.clone()
-        };
-
-        let opts = CreateTableOptions {
-            source_engine: source_spec.engine_type,
-            target_engine: target_spec.engine_type,
-            target_db: target_db.clone(),
-            target_table: target_table.clone(),
-            case_strategy: target_cfg.case_strategy,
-            system_metadata: target_cfg.system_metadata.clone(),
-            doris_buckets: ov
-                .and_then(|o| o.buckets.clone())
-                .unwrap_or_else(|| "10".to_string()),
-            doris_replication_num: target_cfg
-                .advanced_params
-                .get("table.replication_num")
-                .and_then(|s| s.parse::<u32>().ok()),
-            sync_default_value: true,
-            timestamp_precision_override: None,
-            custom_primary_keys: ov.map(|o| o.custom_primary_keys.clone()).unwrap_or_default(),
-            column_type_overrides: merged_type_overrides,
-            excluded_columns: ov.map(|o| o.excluded_columns.clone()).unwrap_or_default(),
-        };
+        let (ddl_schema, opts) = build_target_ddl_schema_and_opts(
+            source_spec.engine_type,
+            target_spec.engine_type,
+            &schema,
+            &target_db,
+            &target_table,
+            target_cfg,
+            ov,
+        );
 
         let built = build_create_table_ddl(&ddl_schema, &opts);
         let target_exists = tgt_cat
@@ -396,8 +446,26 @@ pub async fn execute_batch_create_tables(
     let mut results = Vec::with_capacity(tables.len());
     for (src_db, src_tbl) in tables {
         let (target_db, target_table) = resolve_target_names(src_db, src_tbl, target_cfg);
+        let ov = target_cfg
+            .table_overrides
+            .iter()
+            .find(|o| o.source_db == *src_db && o.source_table == *src_tbl);
+        let has_explicit_mappings = ov
+            .is_some_and(|o| !o.field_mappings.is_empty())
+            || !target_cfg.field_mappings.is_empty();
         let src_schema = match src_cat.introspect_schema(&ResourceId::new(src_db, src_tbl)).await {
             Ok(s) => s,
+            Err(_) if !source_spec.engine_type.is_relational_sql() && has_explicit_mappings => {
+                TableSchema {
+                    database: src_db.clone(),
+                    table: src_tbl.clone(),
+                    columns: Vec::new(),
+                    primary_keys: Vec::new(),
+                    unique_keys: Vec::new(),
+                    comment: None,
+                    table_model: None,
+                }
+            }
             Err(e) => {
                 results.push(BatchCreateTableResult {
                     source_db: src_db.clone(),
@@ -410,34 +478,17 @@ pub async fn execute_batch_create_tables(
                 continue;
             }
         };
-        let ov = target_cfg
-            .table_overrides
-            .iter()
-            .find(|o| o.source_db == *src_db && o.source_table == *src_tbl);
-        let opts = CreateTableOptions {
-            source_engine: source_spec.engine_type,
-            target_engine: target_spec.engine_type,
-            target_db: target_db.clone(),
-            target_table: target_table.clone(),
-            case_strategy: target_cfg.case_strategy,
-            system_metadata: target_cfg.system_metadata.clone(),
-            doris_buckets: ov
-                .and_then(|o| o.buckets.clone())
-                .unwrap_or_else(|| "10".to_string()),
-            doris_replication_num: target_cfg
-                .advanced_params
-                .get("table.replication_num")
-                .and_then(|s| s.parse::<u32>().ok()),
-            sync_default_value: true,
-            timestamp_precision_override: None,
-            custom_primary_keys: ov.map(|o| o.custom_primary_keys.clone()).unwrap_or_default(),
-            column_type_overrides: ov
-                .map(|o| o.column_type_overrides.clone())
-                .unwrap_or_default(),
-            excluded_columns: ov.map(|o| o.excluded_columns.clone()).unwrap_or_default(),
-        };
+        let (ddl_schema, opts) = build_target_ddl_schema_and_opts(
+            source_spec.engine_type,
+            target_spec.engine_type,
+            &src_schema,
+            &target_db,
+            &target_table,
+            target_cfg,
+            ov,
+        );
         match tgt_cat
-            .ensure_resource(&ResourceId::new(&target_db, &target_table), &src_schema, &opts)
+            .ensure_resource(&ResourceId::new(&target_db, &target_table), &ddl_schema, &opts)
             .await
         {
             Ok(()) => results.push(BatchCreateTableResult {
@@ -1249,4 +1300,96 @@ pub async fn preview_source_scope_rules(
         unmatched_truncated,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustcdc_protocol::{FieldMappingItem, TableMappingOverride};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn build_target_ddl_preserves_mapped_pks_and_honors_table_buckets() {
+        let mut id_col = ColumnSchema::from_raw_type("id", "bigint");
+        id_col.is_primary_key = true;
+        id_col.pk_ordinal = Some(1);
+        id_col.nullable = false;
+        let name_col = ColumnSchema::from_raw_type("name", "varchar(64)");
+        let src_schema = TableSchema {
+            database: "app".into(),
+            table: "users".into(),
+            columns: vec![id_col, name_col],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let mut adv = BTreeMap::new();
+        adv.insert("table.buckets".into(), "16".into());
+        let target_cfg = RealtimeTargetConfig {
+            engine_type: EngineType::Doris,
+            data_source_id: 2,
+            write_mode: rustcdc_protocol::WriteMode::Upsert,
+            db_match_strategy: rustcdc_protocol::NameMatchStrategy::SameAsSource,
+            custom_db_name: None,
+            table_match_strategy: rustcdc_protocol::NameMatchStrategy::SameAsSource,
+            custom_table_template: None,
+            case_strategy: rustcdc_protocol::CaseStrategy::KeepSource,
+            system_metadata: Default::default(),
+            table_overrides: vec![TableMappingOverride {
+                source_db: "app".into(),
+                source_table: "users".into(),
+                target_db: None,
+                target_table: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+                buckets: None,
+                where_filter: None,
+                custom_sql: None,
+                custom_sql_pk_column: None,
+                field_mappings: vec![
+                    FieldMappingItem {
+                        source_column: Some("id".into()),
+                        source_type: None,
+                        constant_expr: None,
+                        target_column: "user_id".into(),
+                        target_type: None,
+                        transform: None,
+                    },
+                    FieldMappingItem {
+                        source_column: Some("name".into()),
+                        source_type: None,
+                        constant_expr: None,
+                        target_column: "user_name".into(),
+                        target_type: Some("varchar(128)".into()),
+                        transform: None,
+                    },
+                ],
+            }],
+            field_mappings: vec![],
+            advanced_params: adv,
+        };
+
+        let (ddl_schema, opts) = build_target_ddl_schema_and_opts(
+            EngineType::Mysql,
+            EngineType::Doris,
+            &src_schema,
+            "ods",
+            "users",
+            &target_cfg,
+            target_cfg.table_overrides.first(),
+        );
+        assert_eq!(
+            ddl_schema.primary_keys,
+            vec!["user_id".to_string()],
+            "mapped source primary keys must be preserved under their target column names"
+        );
+        assert!(ddl_schema.columns[0].is_primary_key);
+        assert_eq!(opts.doris_buckets, "16", "table.buckets from advanced_params must be honored");
+        assert_eq!(
+            opts.column_type_overrides.get("user_name").map(String::as_str),
+            Some("varchar(128)")
+        );
+    }
 }

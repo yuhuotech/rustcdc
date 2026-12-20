@@ -6789,3 +6789,206 @@ async fn server_acl_local_file_gate_overview_metrics_and_lineage_security() {
         scoped_edges
     );
 }
+
+#[tokio::test]
+async fn prometheus_metrics_groups_families_openapi_engines_match_and_table_statuses_batch_upsert() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123!",
+            "display_name": "Admin"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok = setup["access_token"].as_str().unwrap().to_string();
+
+    // 1. OpenAPI /engines summary matches actual supported engine count
+    let (st, oa) = send_json(&app, Method::GET, "/api/v1/openapi.json", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let eng_summary = oa["paths"]["/api/v1/engines"]["get"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    let expected_cnt = rustcdc_server::domain::engines::engine_capabilities().len();
+    assert!(
+        eng_summary.contains(&format!("{} engines", expected_cnt)),
+        "OpenAPI /engines summary should report {} engines, got: {}",
+        expected_cnt,
+        eng_summary
+    );
+
+    // 2. Register 2 nodes so /metrics has multi-node gauges, verify metric families are contiguous (not interleaved)
+    for name in ["prom-node-a", "prom-node-b"] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(&tok),
+            Some(json!({ "name": name, "resource_group_id": 1, "max_slots": 4 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let req = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/metrics")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let text = String::from_utf8(raw.to_vec()).unwrap();
+
+    // Validate OpenMetrics family contiguity: once we leave a metric family, it must not reappear.
+    let mut seen_families = std::collections::HashSet::new();
+    let mut current_family: Option<String> = None;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let family = if let Some(rest) = line.strip_prefix("# HELP ") {
+            rest.split_whitespace().next().unwrap_or("").to_string()
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            rest.split_whitespace().next().unwrap_or("").to_string()
+        } else if !line.starts_with('#') {
+            line.split(['{', ' ']).next().unwrap_or("").to_string()
+        } else {
+            continue;
+        };
+        if current_family.as_deref() != Some(family.as_str()) {
+            assert!(
+                !seen_families.contains(&family),
+                "Prometheus metric family '{}' was interleaved/split in /metrics output:\n{}",
+                family,
+                text
+            );
+            seen_families.insert(family.clone());
+            current_family = Some(family);
+        }
+    }
+    assert!(seen_families.contains("rustcdc_node_cpu_percent"));
+    assert!(seen_families.contains("rustcdc_node_memory_mb"));
+
+    // 3. Batch upsert sync_table_statuses (including duplicate table entries in one report)
+    let (st, node_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&tok),
+        Some(json!({ "name": "batch-ts-node", "resource_group_id": 1, "max_slots": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_id = node_res["id"].as_i64().unwrap();
+    let nk = node_res["node_key"].as_str().unwrap().to_string();
+    let ns = node_res["node_secret"].as_str().unwrap().to_string();
+
+    let (_, ds) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&tok),
+        Some(json!({
+            "name": "batch_ds",
+            "engine_type": "mysql",
+            "host": "127.0.0.1",
+            "port": 3306,
+            "database": "app",
+            "username": "root",
+            "password": "secret"
+        })),
+    )
+    .await;
+    let ds_id = ds["id"].as_i64().unwrap();
+    let (_, task_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks",
+        Some(&tok),
+        Some(json!({
+            "name": "batch_ts_task",
+            "sync_mode": "realtime",
+            "source_ds_id": ds_id,
+            "target_ds_id": ds_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": { "engine_type": "mysql", "data_source_id": ds_id },
+                "target": { "engine_type": "mysql", "data_source_id": ds_id }
+            }
+        })),
+    )
+    .await;
+    let tid = task_res["id"].as_i64().unwrap();
+    let now = "2026-06-01T00:00:00.000Z";
+    state
+        .db
+        .execute(
+            "UPDATE sync_tasks SET status = 'running', assigned_node_id = ?, fencing_token = 7, is_submitted = 1 WHERE id = ?",
+            vec![node_id.into(), tid.into()],
+        )
+        .await
+        .unwrap();
+    let run_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, node_id, run_type, task_version, config_snapshot_json, fencing_token, status, created_at, updated_at) VALUES (?, ?, 'realtime_session', 1, '{}', 7, 'running', ?, ?)",
+            vec![tid.into(), node_id.into(), now.into(), now.into()],
+        )
+        .await
+        .unwrap();
+
+    let payload = serde_json::to_vec(&json!({
+        "task_id": tid,
+        "run_id": run_id,
+        "fencing_token": 7,
+        "worker_pid": 1234,
+        "status": "running",
+        "rows_read": 100,
+        "rows_written": 100,
+        "bytes_written": 4096,
+        "dirty_rows": 0,
+        "business_lag_ms": 10,
+        "transport_lag_ms": 5,
+        "backpressure_pct": 0.0,
+        "rss_mb": 64.0,
+        "table_statuses": [
+            { "source_db": "app", "source_table": "t1", "target_db": "ods", "target_table": "t1", "stage": "snapshotting", "snapshot_total_rows": 100, "snapshot_done_rows": 10, "inc_rows": 0 },
+            { "source_db": "app", "source_table": "t1", "target_db": "ods", "target_table": "t1", "stage": "streaming", "snapshot_total_rows": 100, "snapshot_done_rows": 100, "inc_rows": 5 },
+            { "source_db": "app", "source_table": "t2", "target_db": "ods", "target_table": "t2", "stage": "streaming", "snapshot_total_rows": 50, "snapshot_done_rows": 50, "inc_rows": 2 }
+        ]
+    }))
+    .unwrap();
+    let (st_rep, rep_body) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/status",
+        &nk,
+        &ns,
+        payload,
+        false,
+    )
+    .await;
+    assert_eq!(st_rep, StatusCode::OK, "batch task-status failed: {:?}", rep_body);
+
+    let rows = state
+        .db
+        .fetch_all(
+            "SELECT source_table, stage, inc_rows FROM sync_table_statuses WHERE task_id = ? ORDER BY source_table ASC",
+            vec![tid.into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "duplicate table entry in batch must deduplicate cleanly");
+    assert_eq!(rows[0].get_str("source_table").unwrap(), "t1");
+    assert_eq!(rows[0].get_str("stage").unwrap(), "streaming");
+    assert_eq!(rows[0].get_i64("inc_rows").unwrap(), 5);
+}

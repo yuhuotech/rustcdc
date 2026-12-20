@@ -91,7 +91,7 @@ async fn openapi_spec() -> impl IntoResponse {
         ("/api/v1/auth/sso/{id}/authorize", json!({ "get": { "summary": "Redirect to OIDC/OAuth2 authorization endpoint" } })),
         ("/api/v1/auth/sso/{id}/callback", json!({ "get": { "summary": "OIDC/OAuth2 authorization code callback" } })),
         ("/api/v1/sso-providers", json!({ "get": { "summary": "Admin list SSO providers" }, "post": { "summary": "Create OIDC/OAuth2 SSO provider" } })),
-        ("/api/v1/engines", json!({ "get": { "summary": "Supported connector capabilities matrix (14 engines)" } })),
+        ("/api/v1/engines", json!({ "get": { "summary": format!("Supported connector capabilities matrix ({} engines)", crate::domain::engines::engine_capabilities().len()) } })),
         ("/api/v1/projects/{pid}/data-sources", json!({ "get": { "summary": "List data sources" }, "post": { "summary": "Create data source" } })),
         ("/api/v1/projects/{pid}/data-sources/{id}/clone", json!({ "post": { "summary": "Clone data source with encrypted secrets intact" } })),
         ("/api/v1/projects/{pid}/lineage", json!({ "get": { "summary": "Project-wide cross-task data lineage DAG (database/table/field)" } })),
@@ -249,7 +249,7 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
          rustcdc_alerts_firing {alerts_firing}\n"
     );
 
-    // Per-node granular gauges
+    // Per-node granular gauges (grouped by metric family for OpenMetrics/Prometheus compliance)
     if let Ok(node_rows) = state
         .db
         .fetch_all(
@@ -259,10 +259,10 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
         .await
     {
         if !node_rows.is_empty() {
-            body.push_str("# HELP rustcdc_node_cpu_percent Agent node CPU usage percentage\n# TYPE rustcdc_node_cpu_percent gauge\n");
-            body.push_str("# HELP rustcdc_node_memory_mb Agent node memory usage in MB\n# TYPE rustcdc_node_memory_mb gauge\n");
-            body.push_str("# HELP rustcdc_node_used_slots Agent node occupied worker slots\n# TYPE rustcdc_node_used_slots gauge\n");
-            body.push_str("# HELP rustcdc_node_max_slots Agent node max worker slots\n# TYPE rustcdc_node_max_slots gauge\n");
+            let mut cpu_lines = String::new();
+            let mut mem_lines = String::new();
+            let mut used_lines = String::new();
+            let mut max_lines = String::new();
             for r in node_rows {
                 let id = r.get_i64("id").unwrap_or(0);
                 let name = prom_escape(&r.get_str("name").unwrap_or_default());
@@ -271,17 +271,31 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
                 let mem = r.get_i64("mem_usage_mb").unwrap_or(0);
                 let used = r.get_i64("used_slots").unwrap_or(0);
                 let max_s = r.get_i64("max_slots").unwrap_or(0);
-                body.push_str(&format!(
-                    "rustcdc_node_cpu_percent{{node_id=\"{id}\",name=\"{name}\",status=\"{st}\"}} {cpu:.2}\n\
-                     rustcdc_node_memory_mb{{node_id=\"{id}\",name=\"{name}\"}} {mem}\n\
-                     rustcdc_node_used_slots{{node_id=\"{id}\",name=\"{name}\"}} {used}\n\
-                     rustcdc_node_max_slots{{node_id=\"{id}\",name=\"{name}\"}} {max_s}\n"
+                cpu_lines.push_str(&format!(
+                    "rustcdc_node_cpu_percent{{node_id=\"{id}\",name=\"{name}\",status=\"{st}\"}} {cpu:.2}\n"
+                ));
+                mem_lines.push_str(&format!(
+                    "rustcdc_node_memory_mb{{node_id=\"{id}\",name=\"{name}\"}} {mem}\n"
+                ));
+                used_lines.push_str(&format!(
+                    "rustcdc_node_used_slots{{node_id=\"{id}\",name=\"{name}\"}} {used}\n"
+                ));
+                max_lines.push_str(&format!(
+                    "rustcdc_node_max_slots{{node_id=\"{id}\",name=\"{name}\"}} {max_s}\n"
                 ));
             }
+            body.push_str("# HELP rustcdc_node_cpu_percent Agent node CPU usage percentage\n# TYPE rustcdc_node_cpu_percent gauge\n");
+            body.push_str(&cpu_lines);
+            body.push_str("# HELP rustcdc_node_memory_mb Agent node memory usage in MB\n# TYPE rustcdc_node_memory_mb gauge\n");
+            body.push_str(&mem_lines);
+            body.push_str("# HELP rustcdc_node_used_slots Agent node occupied worker slots\n# TYPE rustcdc_node_used_slots gauge\n");
+            body.push_str(&used_lines);
+            body.push_str("# HELP rustcdc_node_max_slots Agent node max worker slots\n# TYPE rustcdc_node_max_slots gauge\n");
+            body.push_str(&max_lines);
         }
     }
 
-    // Per-task realtime telemetry gauges
+    // Per-task realtime telemetry gauges (grouped by metric family for OpenMetrics/Prometheus compliance)
     if let Ok(task_rows) = state
         .db
         .fetch_all(
@@ -291,12 +305,6 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
         .await
     {
         if !task_rows.is_empty() {
-            body.push_str("# HELP rustcdc_task_rps Realtime task throughput in rows per second\n# TYPE rustcdc_task_rps gauge\n");
-            body.push_str("# HELP rustcdc_task_bps Realtime task throughput in bytes per second\n# TYPE rustcdc_task_bps gauge\n");
-            body.push_str("# HELP rustcdc_task_business_lag_ms Realtime task business lag in milliseconds\n# TYPE rustcdc_task_business_lag_ms gauge\n");
-            body.push_str("# HELP rustcdc_task_transport_lag_ms Realtime task transport lag in milliseconds\n# TYPE rustcdc_task_transport_lag_ms gauge\n");
-            body.push_str("# HELP rustcdc_task_backpressure_percent Realtime task worker backpressure percentage\n# TYPE rustcdc_task_backpressure_percent gauge\n");
-            body.push_str("# HELP rustcdc_task_rss_mb Realtime task worker RSS memory in MB\n# TYPE rustcdc_task_rss_mb gauge\n");
             let task_ids: Vec<i64> = task_rows
                 .iter()
                 .filter_map(|t| t.get_i64("id").ok())
@@ -322,6 +330,12 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
                     }
                 }
             }
+            let mut rps_lines = String::new();
+            let mut bps_lines = String::new();
+            let mut blag_lines = String::new();
+            let mut tlag_lines = String::new();
+            let mut bp_lines = String::new();
+            let mut rss_lines = String::new();
             for t in task_rows {
                 let tid = t.get_i64("id").unwrap_or(0);
                 let name = prom_escape(&t.get_str("name").unwrap_or_default());
@@ -336,15 +350,39 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
                     let tlag = lr.get_i64("transport_lag_ms").unwrap_or(0);
                     let bp = lr.get_f64("backpressure_pct").unwrap_or(0.0);
                     let rss = lr.get_f64("rss_mb").unwrap_or(0.0);
-                    body.push_str(&format!(
-                        "rustcdc_task_rps{{task_id=\"{tid}\",name=\"{name}\",source=\"{src}\",target=\"{tgt}\",status=\"{st}\"}} {rps:.2}\n\
-                         rustcdc_task_bps{{task_id=\"{tid}\",name=\"{name}\"}} {bps:.2}\n\
-                         rustcdc_task_business_lag_ms{{task_id=\"{tid}\",name=\"{name}\"}} {blag}\n\
-                         rustcdc_task_transport_lag_ms{{task_id=\"{tid}\",name=\"{name}\"}} {tlag}\n\
-                         rustcdc_task_backpressure_percent{{task_id=\"{tid}\",name=\"{name}\"}} {bp:.2}\n\
-                         rustcdc_task_rss_mb{{task_id=\"{tid}\",name=\"{name}\"}} {rss:.2}\n"
+                    rps_lines.push_str(&format!(
+                        "rustcdc_task_rps{{task_id=\"{tid}\",name=\"{name}\",source=\"{src}\",target=\"{tgt}\",status=\"{st}\"}} {rps:.2}\n"
+                    ));
+                    bps_lines.push_str(&format!(
+                        "rustcdc_task_bps{{task_id=\"{tid}\",name=\"{name}\"}} {bps:.2}\n"
+                    ));
+                    blag_lines.push_str(&format!(
+                        "rustcdc_task_business_lag_ms{{task_id=\"{tid}\",name=\"{name}\"}} {blag}\n"
+                    ));
+                    tlag_lines.push_str(&format!(
+                        "rustcdc_task_transport_lag_ms{{task_id=\"{tid}\",name=\"{name}\"}} {tlag}\n"
+                    ));
+                    bp_lines.push_str(&format!(
+                        "rustcdc_task_backpressure_percent{{task_id=\"{tid}\",name=\"{name}\"}} {bp:.2}\n"
+                    ));
+                    rss_lines.push_str(&format!(
+                        "rustcdc_task_rss_mb{{task_id=\"{tid}\",name=\"{name}\"}} {rss:.2}\n"
                     ));
                 }
+            }
+            if !rps_lines.is_empty() {
+                body.push_str("# HELP rustcdc_task_rps Realtime task throughput in rows per second\n# TYPE rustcdc_task_rps gauge\n");
+                body.push_str(&rps_lines);
+                body.push_str("# HELP rustcdc_task_bps Realtime task throughput in bytes per second\n# TYPE rustcdc_task_bps gauge\n");
+                body.push_str(&bps_lines);
+                body.push_str("# HELP rustcdc_task_business_lag_ms Realtime task business lag in milliseconds\n# TYPE rustcdc_task_business_lag_ms gauge\n");
+                body.push_str(&blag_lines);
+                body.push_str("# HELP rustcdc_task_transport_lag_ms Realtime task transport lag in milliseconds\n# TYPE rustcdc_task_transport_lag_ms gauge\n");
+                body.push_str(&tlag_lines);
+                body.push_str("# HELP rustcdc_task_backpressure_percent Realtime task worker backpressure percentage\n# TYPE rustcdc_task_backpressure_percent gauge\n");
+                body.push_str(&bp_lines);
+                body.push_str("# HELP rustcdc_task_rss_mb Realtime task worker RSS memory in MB\n# TYPE rustcdc_task_rss_mb gauge\n");
+                body.push_str(&rss_lines);
             }
         }
     }

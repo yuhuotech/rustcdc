@@ -1429,19 +1429,60 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
         }
     }
 
-    // 7. Periodic lightweight retention cleanup (every 120 ticks ~= 10 min)
+    // 7. Periodic bounded retention cleanup (every 120 ticks ~= 10 min; capped per tick so
+    //    large tables never stall the 25s HA leader lease renewal).
     if tick_count.is_multiple_of(120) {
         let log_cutoff = iso_before_secs(60 * 60 * 24 * 14); // 14 days
-        let _ = db
-            .execute("DELETE FROM sync_run_logs WHERE logged_at < ?", vec![log_cutoff.into()])
-            .await;
+        delete_expired_rows_batched(db, "sync_run_logs", "logged_at", &log_cutoff, 2000, 5).await;
         let metric_cutoff = iso_before_secs(60 * 60 * 24 * 7); // 7 days
-        let _ = db
-            .execute("DELETE FROM metric_samples WHERE ts < ?", vec![metric_cutoff.into()])
-            .await;
+        delete_expired_rows_batched(db, "metric_samples", "ts", &metric_cutoff, 2000, 5).await;
     }
 
     Ok(())
+}
+
+/// Deletes expired rows in bounded primary-key range batches so retention cleanup never
+/// locks large tables or outruns the HA leader lease.
+async fn delete_expired_rows_batched(
+    db: &MetaDb,
+    table: &str,
+    ts_col: &str,
+    cutoff: &str,
+    batch_size: i64,
+    max_batches: usize,
+) {
+    let select_sql = format!(
+        "SELECT id FROM {} WHERE {} < ? ORDER BY id ASC LIMIT {}",
+        table, ts_col, batch_size
+    );
+    let delete_sql = format!(
+        "DELETE FROM {} WHERE id >= ? AND id <= ? AND {} < ?",
+        table, ts_col
+    );
+    for _ in 0..max_batches {
+        let Ok(rows) = db.fetch_all(&select_sql, vec![cutoff.into()]).await else {
+            break;
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let Some(min_id) = rows.first().and_then(|r| r.get_i64("id").ok()) else {
+            break;
+        };
+        let Some(max_id) = rows.last().and_then(|r| r.get_i64("id").ok()) else {
+            break;
+        };
+        match db
+            .execute(
+                &delete_sql,
+                vec![min_id.into(), max_id.into(), cutoff.into()],
+            )
+            .await
+        {
+            Ok(deleted) if deleted > 0 && (rows.len() as i64) >= batch_size => continue,
+            _ => break,
+        }
+    }
 }
 
 /// Dispatches queued (`pending`) offline runs with optimistic per-node slot accounting and self-dependency checks.
