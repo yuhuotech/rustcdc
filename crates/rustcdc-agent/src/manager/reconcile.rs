@@ -156,6 +156,8 @@ async fn execute_reconcile_inner(
         details: Vec::new(),
     };
     let mut all_fanin_flags: Vec<bool> = Vec::new();
+    let mut all_target_wheres: Vec<Option<String>> = Vec::new();
+    let mut all_effective_modes: Vec<ReconcileMode> = Vec::new();
     for (src_ds, pairs) in source_groups {
         if pairs.is_empty() {
             continue;
@@ -177,12 +179,15 @@ async fn execute_reconcile_inner(
         .await?;
         combined.total_tables += rep.total_tables;
         all_fanin_flags.extend(pairs.iter().map(|p| p.unisolated_fanin));
+        all_target_wheres.extend(pairs.iter().map(|p| p.target_where_clause.clone()));
+        all_effective_modes.extend(pairs.iter().map(|p| p.mode_override.unwrap_or(mode)));
         combined.details.extend(rep.details);
     }
     let (agg_matched, agg_diff) = rustcdc_engine::finalize_unisolated_fanin_row_counts(
         &mut combined.details,
         &all_fanin_flags,
-        mode,
+        &all_target_wheres,
+        &all_effective_modes,
     );
     combined.matched_tables = agg_matched;
     combined.diff_tables = agg_diff;
@@ -491,11 +496,13 @@ async fn build_reconcile_groups_from_bootstrap(
                     let tkey = (tdb.to_ascii_lowercase(), ttbl.to_ascii_lowercase());
                     let is_merged_target =
                         target_fanin_total.get(&tkey).copied().unwrap_or(1) > 1;
+                    let effective_include_ds_id = config.target.system_metadata.include_source_ds_id
+                        || (is_multi_source && config.target.system_metadata.enabled);
                     let target_where_clause = if config.target.system_metadata.enabled
                         && (is_multi_source || is_merged_target)
                     {
                         let mut preds: Vec<String> = Vec::new();
-                        if config.target.system_metadata.include_source_ds_id {
+                        if effective_include_ds_id {
                             preds.push(format!("{} = {}", quote_tgt_col("__src_ds_id__"), src_ds.id));
                         }
                         if is_merged_target

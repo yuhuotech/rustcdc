@@ -301,6 +301,17 @@ fn validate_readonly_table_factor(tf: &TableFactor) -> Result<()> {
             }
             Ok(())
         }
+        TableFactor::TableFunction { expr, .. } => validate_readonly_expr(expr),
+        TableFactor::Function { args, .. } => {
+            for arg in args {
+                validate_readonly_function_arg(arg)?;
+            }
+            Ok(())
+        }
+        TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
+            validate_readonly_table_factor(table)
+        }
+        TableFactor::JsonTable { json_expr, .. } => validate_readonly_expr(json_expr),
         _ => Ok(()),
     }
 }
@@ -594,6 +605,10 @@ pub async fn hydrate_dql_row_by_pk(
             let client =
                 rustcdc_connector_sqlserver::SqlServerConnector::new(source_ds, adv)?;
             client.query_records(&sql, &[], None).await?
+        }
+        EngineType::Rustsql => {
+            let client = rustcdc_connector_rustsql::RustSqlConnector::new(source_ds, adv)?;
+            client.query_records(&sql).await?
         }
         other => {
             return Err(anyhow!(

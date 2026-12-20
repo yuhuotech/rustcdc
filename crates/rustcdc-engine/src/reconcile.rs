@@ -38,19 +38,31 @@ pub struct ReconcileTablePair {
 
 /// Aggregates row-count results across un-isolated fan-in groups sharing the same target table
 /// (`sum(source_count) == target_count`) and returns `(matched_tables, diff_tables)`.
+/// Groups strictly by `(target_db, target_table, target_where_clause)` and honors each pair's
+/// effective `ReconcileMode` so partially-isolated fan-in tables or mixed modes never mis-aggregate.
 pub fn finalize_unisolated_fanin_row_counts(
     results: &mut [ReconcileTableResult],
     fanin_flags: &[bool],
-    mode: ReconcileMode,
+    target_where_clauses: &[Option<String>],
+    effective_modes: &[ReconcileMode],
 ) -> (usize, usize) {
-    if mode == ReconcileMode::RowCount && results.len() == fanin_flags.len() {
-        let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    if results.len() == fanin_flags.len()
+        && results.len() == target_where_clauses.len()
+        && results.len() == effective_modes.len()
+    {
+        let mut groups: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
         for (idx, res) in results.iter().enumerate() {
-            if fanin_flags[idx] {
+            if fanin_flags[idx] && effective_modes[idx] == ReconcileMode::RowCount {
+                let norm_where = target_where_clauses[idx]
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 groups
                     .entry((
                         res.target_db.to_ascii_lowercase(),
                         res.target_table.to_ascii_lowercase(),
+                        norm_where,
                     ))
                     .or_default()
                     .push(idx);
@@ -118,6 +130,8 @@ enum ReconcileDialect {
     Postgres,
     Clickhouse,
     Sqlserver,
+    /// Standard SQL / SQLite / Snowflake dialect supporting double-quoted identifiers.
+    AnsiSql,
 }
 
 #[derive(Clone)]
@@ -151,6 +165,10 @@ impl ReconcileClient {
             Self::Postgres(_, _) => ReconcileDialect::Postgres,
             Self::Clickhouse(_) => ReconcileDialect::Clickhouse,
             Self::Sqlserver(_) => ReconcileDialect::Sqlserver,
+            Self::Generic {
+                engine: EngineType::Rustsql | EngineType::Snowflake,
+                ..
+            } => ReconcileDialect::AnsiSql,
             _ => ReconcileDialect::Mysql,
         }
     }
@@ -374,11 +392,21 @@ pub async fn run_reconciliation_full_with_tz(
 
     let mut results = Vec::with_capacity(pairs.len());
     let fanin_flags: Vec<bool> = pairs.iter().map(|p| p.unisolated_fanin).collect();
+    let target_wheres: Vec<Option<String>> =
+        pairs.iter().map(|p| p.target_where_clause.clone()).collect();
+    let effective_modes: Vec<ReconcileMode> = pairs
+        .iter()
+        .map(|p| p.mode_override.unwrap_or(mode))
+        .collect();
     for h in handles {
         results.push(h.await?);
     }
-    let (matched_tables, diff_tables) =
-        finalize_unisolated_fanin_row_counts(&mut results, &fanin_flags, mode);
+    let (matched_tables, diff_tables) = finalize_unisolated_fanin_row_counts(
+        &mut results,
+        &fanin_flags,
+        &target_wheres,
+        &effective_modes,
+    );
 
     let status = if diff_tables == 0 {
         "matched".to_string()
@@ -439,6 +467,10 @@ fn validate_reconcile_where_clause(
         }
         ReconcileDialect::Sqlserver => {
             sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::MsSqlDialect {}, s).tokenize()
+        }
+        ReconcileDialect::AnsiSql => {
+            sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::SQLiteDialect {}, s)
+                .tokenize()
         }
     }
     .map_err(|e| anyhow!("非法的{}对账过滤条件词法错误: {}", side, e))?;
@@ -530,22 +562,19 @@ fn validate_reconcile_where_clause(
     // asserting a single plain `SetExpr::Select` whose selection remains a single parenthesized
     // `Expr::Nested` with no UNION, INTO, GROUP BY, HAVING, QUALIFY, ORDER BY, LIMIT/OFFSET, or locks.
     let probe = format!("SELECT 1 FROM _t WHERE ({})", s);
-    let stmts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match dialect {
-            ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse => {
-                sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, &probe)
-            }
-            ReconcileDialect::Postgres => sqlparser::parser::Parser::parse_sql(
-                &sqlparser::dialect::PostgreSqlDialect {},
-                &probe,
-            ),
-            ReconcileDialect::Sqlserver => {
-                sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MsSqlDialect {}, &probe)
-            }
+    let stmts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match dialect {
+        ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse => {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, &probe)
         }
-        .or_else(|_| {
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, &probe)
-        })
+        ReconcileDialect::Postgres => {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &probe)
+        }
+        ReconcileDialect::Sqlserver => {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MsSqlDialect {}, &probe)
+        }
+        ReconcileDialect::AnsiSql => {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, &probe)
+        }
     }))
     .map_err(|_| anyhow!("非法的{}对账过滤条件：表达式解析异常", side))?
     .map_err(|e| anyhow!("非法的{}对账过滤条件 SQL 语法错误: {}", side, e))?;
@@ -592,6 +621,7 @@ fn validate_reconcile_where_clause(
         Some(sqlparser::ast::Expr::Nested(inner)) => {
             crate::custom_sql::validate_readonly_expr(inner)
                 .map_err(|e| anyhow!("非法的{}对账过滤条件：{}", side, e))?;
+            reject_subqueries_in_where_expr(inner, side)?;
         }
         _ => {
             return Err(anyhow!(
@@ -601,6 +631,105 @@ fn validate_reconcile_where_clause(
         }
     }
     Ok(Some(s.to_string()))
+}
+
+fn reject_subqueries_in_where_expr(expr: &sqlparser::ast::Expr, side: &str) -> Result<()> {
+    use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+            return Err(anyhow!("非法的{}对账过滤条件：禁止在 WHERE 谓词中使用子查询", side));
+        }
+        Expr::Nested(e)
+        | Expr::UnaryOp { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotUnknown(e)
+        | Expr::Extract { expr: e, .. }
+        | Expr::Substring { expr: e, .. }
+        | Expr::Collate { expr: e, .. } => reject_subqueries_in_where_expr(e, side)?,
+        Expr::BinaryOp { left, right, .. }
+        | Expr::AnyOp { left, right, .. }
+        | Expr::AllOp { left, right, .. }
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::ILike {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::SimilarTo {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            reject_subqueries_in_where_expr(left, side)?;
+            reject_subqueries_in_where_expr(right, side)?;
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            reject_subqueries_in_where_expr(e, side)?;
+            reject_subqueries_in_where_expr(low, side)?;
+            reject_subqueries_in_where_expr(high, side)?;
+        }
+        Expr::InList { expr: e, list, .. } => {
+            reject_subqueries_in_where_expr(e, side)?;
+            for item in list {
+                reject_subqueries_in_where_expr(item, side)?;
+            }
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                reject_subqueries_in_where_expr(op, side)?;
+            }
+            for c in conditions {
+                reject_subqueries_in_where_expr(c, side)?;
+            }
+            for r in results {
+                reject_subqueries_in_where_expr(r, side)?;
+            }
+            if let Some(el) = else_result {
+                reject_subqueries_in_where_expr(el, side)?;
+            }
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                reject_subqueries_in_where_expr(item, side)?;
+            }
+        }
+        Expr::Function(f) => {
+            if let FunctionArguments::List(arg_list) = &f.args {
+                for arg in &arg_list.args {
+                    match arg {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        } => reject_subqueries_in_where_expr(e, side)?,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn reconcile_single_pair(
@@ -1641,7 +1770,7 @@ fn build_checksum_sql_dialect(
     where_clause: Option<&str>,
 ) -> String {
     match dialect {
-        ReconcileDialect::Postgres => {
+        ReconcileDialect::Postgres | ReconcileDialect::AnsiSql => {
             let col_exprs: Vec<String> = cols
                 .iter()
                 .map(|(c, dt)| normalized_col_expr_pg(c, dt))
@@ -1749,7 +1878,7 @@ fn build_sample_row_digest_sql_dialect(
 ) -> String {
     let dir = if descending { "DESC" } else { "ASC" };
     match dialect {
-        ReconcileDialect::Postgres => {
+        ReconcileDialect::Postgres | ReconcileDialect::AnsiSql => {
             let pk_exprs: Vec<String> = pks
                 .iter()
                 .map(|c| {
@@ -2353,6 +2482,92 @@ fn transform_repaired_source_row(
     )
 }
 
+/// Builds the target `DELETE` row for reconcile diff repair, injecting required fan-in
+/// system-metadata isolation keys (`__src_ds_id__` / `__src_db__` / `__src_table__`) so
+/// reverse deletion on merged multi-source / sharded tables NEVER deletes sibling shards' rows.
+pub(crate) fn build_reverse_delete_row(
+    source_pk_col: &str,
+    pk_value: &str,
+    source_db: &str,
+    source_table: &str,
+    target_schema: Option<&TableSchema>,
+    transform_ctx: Option<&DiffRepairTransformContext>,
+) -> Result<rustcdc_protocol::RowRecord> {
+    let del_pk_col = transform_ctx
+        .map(|ctx| {
+            let mapped_pk = ctx
+                .field_mappings
+                .iter()
+                .find(|m| {
+                    m.source_column
+                        .as_deref()
+                        .is_some_and(|sc| sc.eq_ignore_ascii_case(source_pk_col))
+                })
+                .map(|m| m.target_column.clone())
+                .unwrap_or_else(|| source_pk_col.to_string());
+            rustcdc_schema::apply_case(&mapped_pk, ctx.case_strategy)
+        })
+        .unwrap_or_else(|| source_pk_col.to_string());
+
+    let mut columns = vec![del_pk_col];
+    let mut values = vec![rustcdc_protocol::CellValue::String(pk_value.to_string())];
+
+    let tgt_pk_has = |meta_col: &str| -> bool {
+        target_schema.is_some_and(|ts| {
+            ts.primary_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(meta_col))
+        })
+    };
+    let resolve_tgt_col = |meta_col: &str, cs: rustcdc_protocol::CaseStrategy| -> String {
+        target_schema
+            .and_then(|ts| {
+                ts.columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(meta_col))
+                    .map(|c| c.name.clone())
+            })
+            .unwrap_or_else(|| rustcdc_schema::apply_case(meta_col, cs))
+    };
+
+    let needs_ds = tgt_pk_has("__src_ds_id__")
+        || transform_ctx.is_some_and(|c| {
+            c.system_metadata.enabled && c.system_metadata.include_source_ds_id
+        });
+    let needs_db = tgt_pk_has("__src_db__")
+        || transform_ctx.is_some_and(|c| {
+            c.system_metadata.enabled && c.system_metadata.include_source_db
+        });
+    let needs_tbl = tgt_pk_has("__src_table__")
+        || transform_ctx.is_some_and(|c| {
+            c.system_metadata.enabled && c.system_metadata.include_source_table
+        });
+
+    let cs = transform_ctx
+        .map(|c| c.case_strategy)
+        .unwrap_or(rustcdc_protocol::CaseStrategy::KeepSource);
+
+    if needs_ds {
+        let Some(ds_id) = transform_ctx.and_then(|c| c.source_ds_id) else {
+            return Err(anyhow!(
+                "目标表主键含系统隔离列 __src_ds_id__ 但缺少源数据源 ID 上下文，拒绝反向删除以防误删其他分片数据"
+            ));
+        };
+        columns.push(resolve_tgt_col("__src_ds_id__", cs));
+        values.push(rustcdc_protocol::CellValue::Int(ds_id));
+    }
+    if needs_db {
+        columns.push(resolve_tgt_col("__src_db__", cs));
+        values.push(rustcdc_protocol::CellValue::String(source_db.to_string()));
+    }
+    if needs_tbl {
+        columns.push(resolve_tgt_col("__src_table__", cs));
+        values.push(rustcdc_protocol::CellValue::String(source_table.to_string()));
+    }
+
+    Ok(rustcdc_protocol::RowRecord { columns, values })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_diff_repair_with_options(
     source_ds: &DataSourceSpec,
@@ -2508,25 +2723,21 @@ pub async fn run_diff_repair_with_context(
                 ));
                 continue;
             }
-            let del_pk_col = transform_ctx
-                .map(|ctx| {
-                    let mapped_pk = ctx
-                        .field_mappings
-                        .iter()
-                        .find(|m| {
-                            m.source_column
-                                .as_deref()
-                                .is_some_and(|sc| sc.eq_ignore_ascii_case(&pk_columns[0]))
-                        })
-                        .map(|m| m.target_column.clone())
-                        .unwrap_or_else(|| pk_columns[0].clone());
-                    rustcdc_schema::apply_case(&mapped_pk, ctx.case_strategy)
-                })
-                .unwrap_or_else(|| pk_columns[0].clone());
-            // Row no longer exists on source (or filtered out) -> delete from target
-            let del_row = rustcdc_protocol::RowRecord {
-                columns: vec![del_pk_col],
-                values: vec![rustcdc_protocol::CellValue::String(clean_key.clone())],
+            // Row no longer exists on source (or filtered out) -> delete from target,
+            // preserving fan-in system metadata isolation keys so other shards are never deleted.
+            let del_row = match build_reverse_delete_row(
+                &pk_columns[0],
+                &clean_key,
+                source_db,
+                source_table,
+                tgt_schema.as_ref(),
+                transform_ctx,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    failed_keys.push(format!("{}(delete-guard): {}", clean_key, e));
+                    continue;
+                }
             };
             match tgt_sink
                 .write_batch(
@@ -2938,6 +3149,79 @@ mod tests {
                 pg_bad
             );
         }
+        // Subquery blind-injection in reconcile WHERE clause must be rejected
+        for subq in [
+            "EXISTS (SELECT 1 FROM mysql.user)",
+            "id IN (SELECT id FROM secret_table)",
+            "id = (SELECT MAX(id) FROM secret_table)",
+        ] {
+            assert!(
+                validate_reconcile_where_clause(Some(subq), "目标端", ReconcileDialect::Mysql)
+                    .is_err(),
+                "subquery in reconcile WHERE clause must be rejected: {}",
+                subq
+            );
+        }
+        // AnsiSql dialect (RustSQL / Snowflake) accepts double-quoted isolation predicates
+        assert!(validate_reconcile_where_clause(
+            Some(r#""__src_ds_id__" = 1 AND "__src_db__" = 'shop_0'"#),
+            "目标端",
+            ReconcileDialect::AnsiSql,
+        )
+        .is_ok());
+
+        // Reverse delete on merged fan-in target MUST include system metadata isolation keys
+        let merged_schema = TableSchema {
+            database: "ods".into(),
+            table: "orders_all".into(),
+            columns: vec![
+                rustcdc_schema::ColumnSchema::from_raw_type("__src_ds_id__", "bigint"),
+                rustcdc_schema::ColumnSchema::from_raw_type("__src_db__", "varchar(64)"),
+                rustcdc_schema::ColumnSchema::from_raw_type("id", "bigint"),
+            ],
+            primary_keys: vec!["__src_ds_id__".into(), "__src_db__".into(), "id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let ctx = DiffRepairTransformContext {
+            source_ds_id: Some(7),
+            case_strategy: rustcdc_protocol::CaseStrategy::KeepSource,
+            excluded_columns: vec![],
+            field_mappings: vec![],
+            where_filter: None,
+            system_metadata: rustcdc_protocol::SystemMetadataConfig {
+                enabled: true,
+                include_source_ds_id: true,
+                include_source_db: true,
+                include_source_table: false,
+                ..Default::default()
+            },
+            timezone: "Asia/Shanghai".into(),
+        };
+        let del = build_reverse_delete_row(
+            "id",
+            "42",
+            "shop_0",
+            "orders",
+            Some(&merged_schema),
+            Some(&ctx),
+        )
+        .unwrap();
+        assert_eq!(del.columns, vec!["id", "__src_ds_id__", "__src_db__"]);
+        assert_eq!(
+            del.values,
+            vec![
+                rustcdc_protocol::CellValue::String("42".into()),
+                rustcdc_protocol::CellValue::Int(7),
+                rustcdc_protocol::CellValue::String("shop_0".into()),
+            ]
+        );
+        // Without source_ds_id context on a merged PK table, reverse delete MUST fail fast
+        assert!(
+            build_reverse_delete_row("id", "42", "shop_0", "orders", Some(&merged_schema), None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2987,11 +3271,33 @@ mod tests {
         let (matched, diff) = finalize_unisolated_fanin_row_counts(
             &mut results,
             &[true, true],
-            ReconcileMode::RowCount,
+            &[None, None],
+            &[ReconcileMode::RowCount, ReconcileMode::RowCount],
         );
         assert_eq!((matched, diff), (2, 0));
         assert!(results[0].matched && results[1].matched);
         assert_eq!(results[0].diff_count, 0);
         assert_eq!(results[1].diff_count, 0);
+
+        // Distinct target_where_clause slices must NOT be merged into the same fan-in group
+        let mut partial = results.clone();
+        partial[0].target_count = 500;
+        partial[0].diff_count = 0;
+        partial[0].matched = true;
+        partial[1].target_count = 700;
+        partial[1].diff_count = 0;
+        partial[1].matched = true;
+        let (pm, pd) = finalize_unisolated_fanin_row_counts(
+            &mut partial,
+            &[true, true],
+            &[
+                Some("`__src_db__` = 'shop_0'".into()),
+                Some("`__src_db__` = 'shop_1'".into()),
+            ],
+            &[ReconcileMode::RowCount, ReconcileMode::RowCount],
+        );
+        assert_eq!((pm, pd), (2, 0));
+        assert_eq!(partial[0].diff_count, 0);
+        assert_eq!(partial[1].diff_count, 0);
     }
 }

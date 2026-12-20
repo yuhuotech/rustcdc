@@ -62,6 +62,23 @@ impl RustSqlConnector {
         RustSqlWireClient::connect(&self.cfg, db_override).await
     }
 
+    /// Executes a read-only SQL query against the configured default database and returns rows as `RowRecord`s.
+    pub async fn query_records(&self, sql: &str) -> Result<Vec<rustcdc_protocol::RowRecord>> {
+        let mut client = self.connect_db(None).await?;
+        let eff_sql = apply_consistency_hint(sql, self.cfg.consistency.as_deref());
+        let out = client.query(&eff_sql, &[], self.cfg.engine_hint).await?;
+        let col_names: Vec<String> = out.columns.iter().map(|c| c.name.clone()).collect();
+        let rows = out
+            .rows
+            .into_iter()
+            .map(|r| rustcdc_protocol::RowRecord {
+                columns: col_names.clone(),
+                values: r.iter().map(|v| sql_value_to_cell(v, None)).collect(),
+            })
+            .collect();
+        Ok(rows)
+    }
+
     pub(crate) async fn get_or_connect_cached<'a>(
         &self,
         slot: &'a mut Option<RustSqlWireClient>,
