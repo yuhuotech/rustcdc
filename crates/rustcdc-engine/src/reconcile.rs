@@ -474,7 +474,7 @@ fn validate_reconcile_where_clause(
         }
     }
     .map_err(|e| anyhow!("非法的{}对账过滤条件词法错误: {}", side, e))?;
-    for tok in &lex_tokens {
+    for (idx, tok) in lex_tokens.iter().enumerate() {
         match tok {
             sqlparser::tokenizer::Token::SemiColon
             | sqlparser::tokenizer::Token::Whitespace(
@@ -548,7 +548,7 @@ fn validate_reconcile_where_clause(
                 if w.quote_style.is_none()
                     && matches!(
                         w.value.to_ascii_uppercase().as_str(),
-                        "SELECT" | "VALUES" | "WITH"
+                        "SELECT" | "VALUES" | "TABLE"
                     ) =>
             {
                 return Err(anyhow!(
@@ -556,6 +556,33 @@ fn validate_reconcile_where_clause(
                     side,
                     w.value
                 ));
+            }
+            sqlparser::tokenizer::Token::Word(w)
+                if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("WITH") =>
+            {
+                // Allow ANSI/PostgreSQL `TIMESTAMP/TIME [(p)] WITH TIME ZONE` type modifiers,
+                // while rejecting any other unquoted `WITH` (such as CTE subqueries).
+                let mut next_words = lex_tokens[idx + 1..]
+                    .iter()
+                    .filter(|t| !matches!(t, sqlparser::tokenizer::Token::Whitespace(_)))
+                    .take(2);
+                let is_with_time_zone = matches!(
+                    (next_words.next(), next_words.next()),
+                    (
+                        Some(sqlparser::tokenizer::Token::Word(w1)),
+                        Some(sqlparser::tokenizer::Token::Word(w2))
+                    ) if w1.quote_style.is_none()
+                        && w2.quote_style.is_none()
+                        && w1.value.eq_ignore_ascii_case("TIME")
+                        && w2.value.eq_ignore_ascii_case("ZONE")
+                );
+                if !is_with_time_zone {
+                    return Err(anyhow!(
+                        "非法的{}对账过滤条件：禁止在 WHERE 谓词中使用子查询关键字 ({})",
+                        side,
+                        w.value
+                    ));
+                }
             }
             _ => {}
         }
@@ -3219,6 +3246,43 @@ mod tests {
             )
             .is_err(),
             "Postgres ArraySubquery must be rejected"
+        );
+        assert!(
+            validate_reconcile_where_clause(
+                Some("id = ANY(ARRAY(TABLE secret))"),
+                "目标端",
+                ReconcileDialect::Postgres
+            )
+            .is_err(),
+            "Postgres TABLE shorthand subquery must be rejected"
+        );
+        // Legitimate ANSI/Postgres TIMESTAMP WITH TIME ZONE predicates must NOT be falsely rejected
+        assert!(
+            validate_reconcile_where_clause(
+                Some("updated_at >= TIMESTAMP WITH TIME ZONE '2026-01-01 00:00:00+00'"),
+                "源端",
+                ReconcileDialect::Postgres
+            )
+            .is_ok(),
+            "TIMESTAMP WITH TIME ZONE literal must be allowed"
+        );
+        assert!(
+            validate_reconcile_where_clause(
+                Some("CAST(updated_at AS TIMESTAMP(6) WITH TIME ZONE) >= TIMESTAMP WITH TIME ZONE '2026-01-01 00:00:00+00'"),
+                "源端",
+                ReconcileDialect::Postgres
+            )
+            .is_ok(),
+            "CAST(... AS TIMESTAMP(6) WITH TIME ZONE) must be allowed"
+        );
+        assert!(
+            validate_reconcile_where_clause(
+                Some("id IN (WITH cte AS (SELECT 1) SELECT * FROM cte)"),
+                "目标端",
+                ReconcileDialect::Postgres
+            )
+            .is_err(),
+            "CTE subquery in reconcile WHERE clause must be rejected"
         );
         // Quoted column named `select` or literal `'SELECT'` remain allowed
         assert!(validate_reconcile_where_clause(
