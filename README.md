@@ -24,7 +24,7 @@
 
 **RustCDC** 是一个独立部署的异构数据同步平台。**服务端、同步引擎、分布式 Agent 以及 15 个纯 Rust 连接器 Crate（覆盖 17 种数据引擎）全部使用纯 Rust 编写**，前端管理控制台基于 React 19 + Ant Design 5 + ECharts 6 开发，编译后会直接打包进单个可执行文件。
 
-不依赖 JVM、ZooKeeper、Kafka 或外部调度框架，服务端空载内存低于 `60 MB`，即可完成**实时 CDC 同步、离线并发导数、DDL 自动同步、字段转换过滤、数据对账修复，以及账号权限、监控告警和审计日志管理**。
+不依赖 JVM、ZooKeeper、Kafka 或外部调度框架，服务端空载内存低于 `60 MB`，即可完成**实时 CDC 同步、离线并发导数、DDL 自动同步、字段转换过滤、数据对账修复、全链路血缘与多云任务迁移，以及账号权限、监控告警和审计日志管理**。
 
 ---
 
@@ -36,7 +36,7 @@
 | **部署方式** | 通常需要组合部署 ZooKeeper / Kafka / Flink / 前后端服务 | **单文件即可运行**（内置 SQLite、本地 Agent 和 Web 控制台），也支持多节点集群部署 |
 | **任务隔离与安全** | 多任务共用一个 JVM，单个任务 OOM 容易拖垮整个进程 | **每个任务独立 OS 子进程运行**；账号密码通过一次性 `stdin` 管道传入并立即清零内存，不落盘 |
 | **外部驱动依赖** | 依赖 JDBC 驱动包或 C/C++ 动态库（如 librdkafka、libpq） | **17 种引擎均为纯 Rust 协议实现**，无 C 动态库依赖，部署迁移简单 |
-| **后台管理功能** | 多偏向同步引擎，需要自行开发用户权限、告警、对账和界面 | **自带完整 Web 控制台**：多项目管理、RBAC / OIDC 登录 / 资源级 ACL、6 种告警渠道、数据对账修复和审计日志 |
+| **后台管理功能** | 多偏向同步引擎，需要自行开发用户权限、告警、对账和界面 | **自带完整 Web 控制台**：可视化安装向导、中英双语/深色主题、多项目与资源组隔离、RBAC / OIDC / ACL、血缘 DAG、6 种告警渠道、对账修复与多云迁移助手 |
 
 ---
 
@@ -51,7 +51,7 @@
 | **PostgreSQL** | RDBMS | ✅ / ✅ | ✅ / ✅ | `pgoutput` 逻辑复制 / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 全量前先建复制槽记 LSN 防丢数、事务内 `RENAME` 原子换表、在线 DDL |
 | **KingbaseES (V8/V9)** | RDBMS | ✅ / ✅ | ✅ / ✅ | `syslogical_output` / 水印轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | 人大金仓原生协议兼容、逻辑复制与事务内 `RENAME` 原子换表 |
 | **Microsoft SQL Server** | RDBMS | ✅ / ✅ | ✅ / ✅ | SQL Server CDC (`cdc.*_CT`) | ✅ | ❌ | ✅ (行数/MD5/抽样) | 纯 Rust TDS 协议、`MERGE` Upsert 与高并发主键分片读取 |
-| **RustSQL** | RDBMS / Lakehouse | ✅ / ✅ | ✅ / ✅ | 原生 CDC 流 / 水印轮询 | ✅ | ❌ | ✅ (行数/MD5/抽样) | 纯 Rust 原生协议、集群拓扑感知、TLS/HMAC 与事务保存点批写 |
+| **RustSQL** | RDBMS / Lakehouse | ✅ / ✅ | ✅ / ✅ | 原生 CDC 流 / 水印轮询 | ✅ | ❌ | ✅ (行数) | 纯 Rust 原生协议、集群拓扑感知、TLS/HMAC 与事务保存点批写 |
 | **Apache Doris / StarRocks** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印轮询 / Binlog | ✅ | ✅ | ✅ (行数/CRC32/MD5/抽样) | Stream Load + **2PC Exactly-Once**、Group Commit、Unique MOW 自动建表 |
 | **ClickHouse** | OLAP | ✅ / ✅ | ✅ / ✅ | 水印游标轮询 | ✅ | ✅ | ✅ (行数/MD5/抽样) | HTTP `JSONEachRow` + GZIP、`ReplacingMergeTree`、软删标记列、`EXCHANGE TABLES` 原子换表 |
 | **Apache HDFS / Hive** | DataLake | ✅ / ✅ | ❌ / ❌ | 仅离线湖仓读写 | ❌ | ❌ | ✅ (行数) | WebHDFS / HttpFS、NameNode HA 自动切主、307 直连 DataNode、Parquet/JSONL/CSV、Hive 分区列解析 |
@@ -104,25 +104,27 @@ flowchart TB
 ## 主要功能
 
 ### 1. 实时同步（CDC）
-- **MySQL 实时同步**：无锁主键分片全量快照（支持主键倾斜表和雪花 ID 采样切分）+ Binlog ROW/GTID 增量衔接；支持任务运行中**动态加表**、在线 DDL 转换（加减列、改列、重命名）以及 `gh-ost` 切表识别。
+- **MySQL 实时同步**：无锁主键分片全量快照（支持主键倾斜表和雪花 ID 采样切分）+ Binlog ROW/GTID 增量衔接；支持运行中**动态加表与自动补采历史数据**、秒级时间戳起点选择、在线 DDL 转换（加减列、改列、重命名）以及 `gh-ost` 切表识别。
 - **PostgreSQL & MongoDB 全量转增量不丢数**：全量读取开始前先记录位点（PG 逻辑复制槽 LSN / MongoDB ReplicaSet `operationTime`）并写入本地断点文件，即便全量中途重启也能沿用原位点续跑，期间并发写入通过幂等 Upsert 补齐。
+- **单表隔离与任务合并**：支持单表写入异常独立隔离与按表恢复（不拖垮整任务）；支持将多个同源同目标的实时任务**一键合并**为单条 CDC 通道以节省源库连接和执行槽位；支持多库/多源合表写入（自动注入 `__src_ds_id__` / `__src_db__` / `__src_table__` 系统元数据列）。
 - **稳定性保障**：使用单调递增 `fencing_token` 和心跳租约防止同一个任务被两个节点同时执行；本地断点 WAL 带 SHA-256 校验；Doris 写入支持 Stream Load 2PC 事务恢复。
 
 ### 2. 离线同步与定时调度
-- **并发与限流**：按主键区间自动拆片并行读取，支持按行/秒或 MB/秒令牌桶限流，脏数据超阈值可告警或中止并保留错误样本。
-- **离线原子换表（`sink.atomic-swap=true`）**：支持 **MySQL / Doris / PostgreSQL / ClickHouse** 先写入临时表再原子切表，失败或取消时自动清理临时表，不影响线上业务查询。
+- **并发、自定义源与限流**：按主键区间自动拆片并行读取，支持**自定义只读 SQL 源**、多库/多源合表与按行/秒或 MB/秒令牌桶限流；脏数据超阈值可告警或中止，保留错误样本并支持**脏数据一键重放**。
+- **离线原子换表（`sink.atomic-swap=true`）**：支持 **MySQL / Doris / PostgreSQL / KingbaseES / ClickHouse** 先写入临时表再原子切表，失败或取消时自动清理临时表，不影响线上业务查询。
 - **定时调度与补数**：支持 6 位 Cron 表达式、时区设置、`${biz_date}` 等日期变量、任务自依赖串行、历史区间一键补数，以及任务结束后的 **Webhook 回调通知（支持 HMAC 签名）**。
 
 ### 3. 数据转换、试跑与质量对账
-- **字段转换与过滤**：支持 SQL `WHERE` 行过滤、字段映射、重命名、常量赋值、脱敏、正则替换与模板拼接，内置 **`POST /transform/preview` 接口**与控制台实时试跑功能。
-- **数据对账与差异修复**：支持 `RowCount`（行数核对）、`Checksum`（跨 MySQL/Doris/PG/ClickHouse 一致性 MD5 校验和）、`SampleRowDiff`（首尾抽样行内容比对），发现差异主键后可直接一键重拉修复，也支持按计划定时对账。
+- **可视化字段映射与过滤**：支持 SQL `WHERE` 行过滤、单表级实时字段映射、重命名、常量赋值、脱敏、正则替换、模板拼接，以及半结构化**嵌套 JSONPath 映射**与粘贴 JSON 样本 / JSON Schema 自动提取字段；内置 **`POST /transform/preview` 接口**与控制台实时试跑功能。
+- **数据对账与差异修复**：支持 `RowCount`（行数核对）、`Checksum`（跨 **MySQL / OceanBase / Doris / PostgreSQL / KingbaseES / ClickHouse / SQL Server** 一致性校验和）、`SampleRowDiff`（首尾抽样行内容比对）；合表目标支持按系统元数据隔离列逐源核对，发现差异主键后可直接一键重拉修复，也支持按计划定时对账。
 
-### 4. 权限安全、监控告警与运维诊断
-- **多项目与细粒度权限**：支持多项目隔离、`Owner / Operator / Viewer` 三级角色、**OIDC / OAuth2 单点登录（首次登录自动建号）**、**资源级 ACL 规则（`deny > allow > 角色权限`）**，以及项目级 API Token（`rcdc_pat_*`）。
-- **密文管理与审计**：数据源密码、节点密钥、告警密钥与 SSO 密钥均使用 **AES-256-GCM 加密存储**；提供 `rustcdc rotate-master-key`（支持 `--dry-run` 演练）在线轮换主密钥；所有写操作记录操作审计日志。
+### 4. 权限安全、运维诊断与多云迁移
+- **多项目与细粒度权限**：支持多项目隔离、**项目级资源组隔离**、`Owner / Operator / Viewer` 三级角色、**OIDC / OAuth2 单点登录（首次登录自动建号）**、**资源级 ACL 规则（`deny > allow > 角色权限`）**，以及项目级 API Token（`rcdc_pat_*`）。
+- **密文管理与审计**：数据源密码、节点密钥、告警密钥、SSO 与云迁移凭据均使用 **AES-256-GCM 加密存储**；提供 `rustcdc rotate-master-key`（支持 `--dry-run` 演练）在线轮换主密钥；所有写操作记录操作审计日志。
+- **多云迁移助手**：内置严格只读的云端配置拉取与转换向导，支持从 **腾讯云 WeData**、**阿里云 DataWorks** 与 **阿里云 DTS** 批量解析并预览转换实时/离线任务，一键导入为 RustCDC 草稿任务。
 - **告警与排障工具**：
-  - 告警通知：内置 **飞书 / 钉钉 / 企业微信 / Slack / Webhook / Email (SMTP)** 6 种渠道，支持任务失败、延迟超限、节点离线等告警规则。
-  - 排障辅助：数据源 CDC 环境一键检查、跨 VPC 指定 Agent 节点测通、库表结构浏览器、SSE 实时运行日志、任务配置版本对比与回滚、任务/数据源 JSON 批量导入导出。
+  - 告警通知：内置 **飞书 / 钉钉 / 企业微信 / Slack / Webhook / Email (SMTP)** 6 种渠道，支持任务失败、延迟超限、背压、Worker 内存与节点离线等告警规则及自动恢复通知。
+  - 排障与治理：首次启动可视化安装向导（`/install`）、中英文界面与深色主题切换、**任务级前置体检**、跨 VPC 指定 Agent 节点测通、库表结构浏览器、**全局数据血缘 DAG**、SSE 实时运行日志、任务配置版本对比与回滚、任务/数据源 JSON 批量导入导出。
   - 监控对接：内置 Prometheus `/metrics` 接口（可配置 `RUSTCDC_METRICS_TOKEN` 鉴权），仓库自带 [Grafana 面板模板](./deploy/grafana/rustcdc-dashboard.json)。
 
 ---
@@ -252,7 +254,7 @@ rustcdc/
 │   ├── rustcdc-connector-api/              # 统一 Catalog / Batch / Streaming / AtomicSwap 连接器接口
 │   ├── rustcdc-connector-mysql/            # MySQL / MariaDB / TiDB / OceanBase (Binlog/GTID + 无锁快照 + 批写)
 │   ├── rustcdc-connector-postgres/         # PostgreSQL / KingbaseES (pgoutput WAL + 水印 + 事务级原子换表)
-│   ├── rustcdc-connector-sqlserver/        # Microsoft SQL Server (纯 Rust TDS + CDC + MERGE + 原子换表)
+│   ├── rustcdc-connector-sqlserver/        # Microsoft SQL Server (纯 Rust TDS + CDC + MERGE + 主键分片)
 │   ├── rustcdc-connector-rustsql/          # RustSQL (纯 Rust 原生协议 + CDC + 集群感知)
 │   ├── rustcdc-connector-doris/            # Apache Doris / StarRocks (Stream Load + 2PC + Group Commit)
 │   ├── rustcdc-connector-clickhouse/       # ClickHouse (HTTP JSONEachRow/GZIP + EXCHANGE TABLES)
@@ -282,10 +284,14 @@ rustcdc/
 # 1. 前端类型检查与构建（编译服务端时会通过 rust-embed 打入 web/dist）
 cd web && npm ci && npm run build && cd ..
 
-# 2. 运行全工作区 Rust 单元测试
-cargo test --workspace --lib
+# 2. 全工作区静态检查（Clippy 零警告门禁）
+cargo clippy --workspace --all-targets -- -D warnings
 
-# 3. 运行服务端完整 API 集成测试（涵盖登录权限、OIDC、ACL、数据源、任务、Agent 协议与指标接口）
+# 3. 运行全工作区 Rust 单元测试（库与 CLI 二进制）
+cargo test --workspace --lib
+cargo test --workspace --bins
+
+# 4. 运行服务端完整 API 集成测试（涵盖登录权限、OIDC、ACL、数据源、任务、Agent 协议与指标接口）
 cargo test -p rustcdc-server --test api_integration
 ```
 
@@ -293,7 +299,7 @@ cargo test -p rustcdc-server --test api_integration
 
 ## 更多文档
 
-详细设计文档、表结构与阶段规划见 **[docs/README.md](./docs/README.md)**：
+立项阶段的规划与架构设计文档见 **[docs/README.md](./docs/README.md)**（注：`docs/` 反映早期立项规划，最新支持引擎清单、运行方式与接口能力请以本 README 及当前源码为准）：
 
 - [01 - 产品功能设计](./docs/01-product-design.md)
 - [02 - 系统架构设计](./docs/02-system-architecture.md)
