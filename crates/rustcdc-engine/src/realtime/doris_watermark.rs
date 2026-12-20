@@ -614,6 +614,9 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
 
     let mut initial_reconcile_done = false;
     let mut last_wm_changed_at: HashMap<String, Instant> = HashMap::new();
+    let mut pending_dynamic_cmds: std::collections::VecDeque<DynamicTableCommand> =
+        std::collections::VecDeque::new();
+    let mut dynamic_rx_open = true;
     // Continuous initial + watermark polling loop
     loop {
         if let Some(fe) = fencing_err.lock().await.take() {
@@ -644,7 +647,10 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
         }
 
         // Consume dynamic runtime table commands (AddTables / RecoverTable / ResnapshotTable) on Doris source (F-2)
-        while let Ok(raw_cmd) = dynamic_rx.try_recv() {
+        while let Some(raw_cmd) = pending_dynamic_cmds
+            .pop_front()
+            .or_else(|| dynamic_rx.try_recv().ok())
+        {
             let (dyn_cmd, dyn_ack) = raw_cmd.into_parts();
             match dyn_cmd {
                 DynamicTableCommand::AddTables(added) => {
@@ -688,7 +694,7 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                                             .override_cfg
                                             .as_ref()
                                             .and_then(|o| o.where_filter.as_deref());
-                                        if let Ok(Some(cur_max)) = query_doris_max_watermark(
+                                        match query_doris_max_watermark(
                                             &doris_src,
                                             &meta.source_db,
                                             &meta.source_table,
@@ -697,32 +703,64 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                                         )
                                         .await
                                         {
-                                            let mut cp = checkpoint.lock().await;
-                                            let entry = cp.tables.entry(add_key).or_insert_with(
-                                                || TableCheckpointState {
-                                                    source_db: meta.source_db.clone(),
-                                                    source_table: meta.source_table.clone(),
-                                                    target_db: meta.target_db.clone(),
-                                                    target_table: meta.target_table.clone(),
-                                                    stage: TableStage::Streaming,
-                                                    completed_chunks: vec![0],
-                                                    total_chunks: 1,
-                                                    schema_version: 1,
-                                                    doris_watermark_value: Some(cur_max.clone()),
-                                                    doris_initial_cutoff: Some(cur_max.clone()),
-                                                    ..Default::default()
-                                                },
-                                            );
-                                            entry.doris_watermark_value = Some(cur_max.clone());
-                                            entry.doris_initial_cutoff = Some(cur_max);
-                                            drop(cp);
-                                            let _ = persist_checkpoint_locked(
-                                                &checkpoint,
-                                                &persist_lock,
-                                                &wal,
-                                                control_plane,
-                                            )
-                                            .await;
+                                            Ok(Some(cur_max)) => {
+                                                let mut cp = checkpoint.lock().await;
+                                                let entry = cp.tables.entry(add_key).or_insert_with(
+                                                    || TableCheckpointState {
+                                                        source_db: meta.source_db.clone(),
+                                                        source_table: meta.source_table.clone(),
+                                                        target_db: meta.target_db.clone(),
+                                                        target_table: meta.target_table.clone(),
+                                                        stage: TableStage::Streaming,
+                                                        completed_chunks: vec![0],
+                                                        total_chunks: 1,
+                                                        schema_version: 1,
+                                                        doris_watermark_value: Some(
+                                                            cur_max.clone(),
+                                                        ),
+                                                        doris_initial_cutoff: Some(
+                                                            cur_max.clone(),
+                                                        ),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                entry.doris_watermark_value =
+                                                    Some(cur_max.clone());
+                                                entry.doris_initial_cutoff = Some(cur_max);
+                                                drop(cp);
+                                                if let Err(pe) = persist_checkpoint_locked(
+                                                    &checkpoint,
+                                                    &persist_lock,
+                                                    &wal,
+                                                    control_plane,
+                                                )
+                                                .await
+                                                {
+                                                    if pe.to_string().contains("FENCING_CONFLICT") {
+                                                        if let Some(ack) = dyn_ack {
+                                                            ack.complete();
+                                                        }
+                                                        return Err(pe);
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => {}
+                                            Err(wm_err) => {
+                                                let wm_chain = format!("{:#}", wm_err);
+                                                warn!(
+                                                    "IncrementalOnly AddTables failed to query initial Doris max watermark on {}.{}: {}; refusing to add table without cutoff (prevents unintended full snapshot)",
+                                                    meta.source_db, meta.source_table, wm_chain
+                                                );
+                                                if wm_chain.contains(FATAL_POLICY_PREFIX)
+                                                    || wm_chain.contains("FENCING_CONFLICT")
+                                                {
+                                                    if let Some(ack) = dyn_ack {
+                                                        ack.complete();
+                                                    }
+                                                    return Err(wm_err);
+                                                }
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -1118,6 +1156,40 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
                                     e
                                 ));
                             }
+                            // Advance the watermark past the ignored batch so the next poll
+                            // does not replay the exact same failing window infinitely.
+                            if let Some(ref candidate) = next_wm {
+                                let mut cp = checkpoint.lock().await;
+                                let entry =
+                                    cp.tables.entry(key.clone()).or_insert_with(|| {
+                                        TableCheckpointState {
+                                            source_db: meta.source_db.clone(),
+                                            source_table: meta.source_table.clone(),
+                                            target_db: meta.target_db.clone(),
+                                            target_table: meta.target_table.clone(),
+                                            stage: TableStage::Streaming,
+                                            completed_chunks: vec![0],
+                                            total_chunks: 1,
+                                            schema_version: 1,
+                                            ..Default::default()
+                                        }
+                                    });
+                                if let Some(advanced) = advance_watermark_monotonic(
+                                    entry.doris_watermark_value.as_deref(),
+                                    Some(candidate.as_str()),
+                                ) {
+                                    entry.doris_watermark_value = Some(advanced);
+                                }
+                                last_wm_changed_at.remove(&key);
+                                drop(cp);
+                                persist_checkpoint_locked(
+                                    &checkpoint,
+                                    &persist_lock,
+                                    &wal,
+                                    control_plane,
+                                )
+                                .await?;
+                            }
                             continue;
                         }
                     }
@@ -1255,6 +1327,12 @@ pub(super) async fn run_doris_watermark_realtime_pipeline(
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(poll_secs)) => {}
             _ = inner_stop_rx.changed() => {}
+            maybe_cmd = dynamic_rx.recv(), if dynamic_rx_open => {
+                match maybe_cmd {
+                    Some(cmd) => pending_dynamic_cmds.push_back(cmd),
+                    None => dynamic_rx_open = false,
+                }
+            }
         }
     }
 }

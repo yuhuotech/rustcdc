@@ -1470,11 +1470,14 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                             }
                         }
                         Err(fe) => {
-                            let fe_msg = fe.to_string();
                             buffers.lock().await.clear_active();
-                            if is_non_ignorable_write_error(&fe_msg) {
+                            if should_abort_mysql_stream_reconnect_flush(&fe) {
                                 return Err(fe);
                             }
+                            warn!(
+                                "Flush on binlog disconnect failed transiently ({:#}); keeping reconnect loop alive",
+                                fe
+                            );
                         }
                     }
                 }
@@ -1488,4 +1491,12 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
             }
         }
     }
+}
+
+/// Decides whether a sink flush error during a binlog disconnect must abort the reconnect loop.
+/// Only fencing conflicts and deterministic fatal errors should terminate the worker; transient
+/// timeouts, connection resets, and 5xx errors must retry after reconnect backoff.
+pub(super) fn should_abort_mysql_stream_reconnect_flush(err: &anyhow::Error) -> bool {
+    let msg = format!("{:#}", err);
+    msg.contains("FENCING_CONFLICT") || is_fatal_realtime_error(&msg)
 }

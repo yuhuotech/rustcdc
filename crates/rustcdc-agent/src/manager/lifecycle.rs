@@ -704,11 +704,12 @@ pub(super) async fn gracefully_stop_all_workers_with_timeout(
     wal_dir: &Path,
     max_wait: Duration,
 ) {
-    // Share ONE single deadline across all 3 phases so total drain NEVER exceeds `max_wait`
+    // Share ONE single deadline across all phases so total drain NEVER exceeds `max_wait`
     // (120s < systemd TimeoutStopSec=150 on normal shutdown; 5s during self-fencing) (AGT-02).
     let deadline_at = Instant::now() + max_wait;
 
-    // 1. Cancel any in-flight background Start commands and wait for them to settle
+    // 1. Immediately cancel any in-flight background Start commands AND collect active workers
+    // so healthy running workers start flushing concurrently instead of starving behind a hung starter.
     let start_rxs: Vec<watch::Receiver<bool>> = {
         let stmap = starting_workers.lock().unwrap_or_else(|e| e.into_inner());
         stmap
@@ -719,35 +720,71 @@ pub(super) async fn gracefully_stop_all_workers_with_timeout(
             })
             .collect()
     };
-    if !start_rxs.is_empty() {
-        let rem = remaining_until(deadline_at, Instant::now());
-        if !rem.is_zero() {
-            let _ = tokio::time::timeout(
-                rem,
-                futures::future::join_all(start_rxs.into_iter().map(|mut rx| async move {
-                    let _ = rx.wait_for(|&done| done).await;
-                })),
-            )
-            .await;
-        }
-    }
 
-    // Collect both active workers and any newly committed pending_spawned workers to stop concurrently
-    let mut all_to_stop: Vec<ManagedWorker> = workers.drain().map(|(_, w)| w).collect();
+    let mut active_to_stop: Vec<ManagedWorker> = workers.drain().map(|(_, w)| w).collect();
     {
         let mut q = pending_spawned.lock().unwrap_or_else(|e| e.into_inner());
         for (_, w) in q.drain(..) {
-            all_to_stop.push(w);
+            active_to_stop.push(w);
         }
     }
 
-    // 2. Stop all active & newly spawned workers concurrently within the remaining shared budget
-    let rem_phase2 = remaining_until(deadline_at, Instant::now());
-    let futs = all_to_stop.iter_mut().map(|w| {
-        w.intentionally_stopped = true;
-        stop_worker_process_with_timeout(w, wal_dir, true, rem_phase2)
-    });
-    futures::future::join_all(futs).await;
+    // 2. Run active-worker graceful stop CONCURRENTLY with capped waiting for cancelled starters.
+    // Cap starter wait to at most half the budget (<= 5s) so hung bootstrap HTTP calls during
+    // self-fencing never consume the entire drain budget and force immediate SIGKILL on healthy workers.
+    let active_stop_fut = async {
+        let rem = remaining_until(deadline_at, Instant::now());
+        let futs = active_to_stop.iter_mut().map(|w| {
+            w.intentionally_stopped = true;
+            stop_worker_process_with_timeout(w, wal_dir, true, rem)
+        });
+        futures::future::join_all(futs).await;
+    };
+
+    let starter_drain_fut = async {
+        if !start_rxs.is_empty() {
+            let starter_cap = remaining_until(deadline_at, Instant::now())
+                .min(max_wait / 2)
+                .min(Duration::from_secs(5));
+            if !starter_cap.is_zero() {
+                let _ = tokio::time::timeout(
+                    starter_cap,
+                    futures::future::join_all(start_rxs.into_iter().map(|mut rx| async move {
+                        let _ = rx.wait_for(|&done| done).await;
+                    })),
+                )
+                .await;
+            }
+        }
+        let mut late_spawned: Vec<ManagedWorker> = {
+            let mut q = pending_spawned.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).map(|(_, w)| w).collect()
+        };
+        if !late_spawned.is_empty() {
+            let rem = remaining_until(deadline_at, Instant::now());
+            let futs = late_spawned.iter_mut().map(|w| {
+                w.intentionally_stopped = true;
+                stop_worker_process_with_timeout(w, wal_dir, true, rem)
+            });
+            futures::future::join_all(futs).await;
+        }
+    };
+
+    tokio::join!(active_stop_fut, starter_drain_fut);
+
+    // Final sweep for any late worker committed right after join!
+    let mut final_spawned: Vec<ManagedWorker> = {
+        let mut q = pending_spawned.lock().unwrap_or_else(|e| e.into_inner());
+        q.drain(..).map(|(_, w)| w).collect()
+    };
+    if !final_spawned.is_empty() {
+        let rem = remaining_until(deadline_at, Instant::now());
+        let futs = final_spawned.iter_mut().map(|w| {
+            w.intentionally_stopped = true;
+            stop_worker_process_with_timeout(w, wal_dir, true, rem)
+        });
+        futures::future::join_all(futs).await;
+    }
 
     // 3. Also wait for all already-detached `stopping_workers` to complete their flush/2PC
     // within the SAME remaining shared budget before MainPID exits.

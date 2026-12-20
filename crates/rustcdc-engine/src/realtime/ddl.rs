@@ -758,6 +758,34 @@ pub(super) struct MissingTargetColumn {
 
 /// Validates explicit field mappings against `source_schema` and computes every expected target
 /// column (mapped business columns + enabled system metadata columns) missing from `target_schema`.
+/// Validates whether a field mapping's `source_column` (plain column, JSONPath `$.a.b` / `$`,
+/// or legacy dotted/indexed path `a.b` / `a[0]`) references an existing column in `source_schema`.
+fn mapping_source_column_exists(source_schema: &TableSchema, raw_sc: &str) -> bool {
+    let sc = raw_sc.trim();
+    if sc.is_empty() {
+        return true;
+    }
+    if source_schema.column(sc).is_some() {
+        return true;
+    }
+    if rustcdc_protocol::JsonPath::is_json_path(sc) {
+        let Ok(jp) = rustcdc_protocol::JsonPath::parse(sc) else {
+            return false;
+        };
+        if jp.is_root() {
+            return true;
+        }
+        return jp
+            .root_column()
+            .is_some_and(|root| source_schema.column(root).is_some());
+    }
+    if sc.contains('.') || sc.contains('[') {
+        let root = rustcdc_protocol::extract_root_column_name(sc);
+        return !root.is_empty() && source_schema.column(root).is_some();
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_missing_target_columns(
     source_engine: EngineType,
@@ -776,7 +804,7 @@ pub(super) fn compute_missing_target_columns(
             .iter()
             .filter(|m| m.constant_expr.as_deref().map(str::trim).unwrap_or("").is_empty())
             .filter_map(|m| m.source_column.as_deref().map(str::trim))
-            .filter(|sc| !sc.is_empty() && source_schema.column(sc).is_none())
+            .filter(|sc| !sc.is_empty() && !mapping_source_column_exists(source_schema, sc))
             .collect();
         if !missing_src.is_empty() {
             return Err(anyhow!(
@@ -1786,9 +1814,18 @@ pub(super) fn preview_in_scope_ddl_ops(
                 .new_source_table
                 .as_ref()
                 .is_some_and(|(ndb, ntbl)| scope_matcher.matches(ndb, ntbl));
-            dynamically_registered
-                || scope_matcher.matches(&op.source_db, &op.source_table)
-                || rename_dst_in_scope
+            if dynamically_registered {
+                return true;
+            }
+            if !adv.newly_added_table_enabled
+                && matches!(
+                    op.kind,
+                    DdlEventKind::CreateTable | DdlEventKind::RenameTable
+                )
+            {
+                return false;
+            }
+            scope_matcher.matches(&op.source_db, &op.source_table) || rename_dst_in_scope
         })
         .collect()
 }
@@ -1963,16 +2000,36 @@ pub(super) async fn handle_live_ddl(
                 ensure_lease_valid(control_plane)?;
                 if op.kind == DdlEventKind::CreateTable {
                     skip_source_evolve = true;
-                    // Prefer parsing the exact point-in-time schema directly from the binlog
-                    // `CREATE TABLE` DDL so back-to-back `CREATE TABLE -> INSERT -> DROP/ADD/MODIFY`
-                    // or ephemeral `CREATE TABLE -> DROP TABLE` never reads a drifted future schema.
-                    let parsed_create_schema = parse_mysql_create_table_schema(sql, default_db)
+                    let already_tracked = schemas
+                        .read()
+                        .ok()
+                        .is_some_and(|g| g.contains_key(&lkey))
+                        || {
+                            let cp = checkpoint.lock().await;
+                            let (canon_key, _, _, _) = resolve_canonical_table_key(
+                                &cp,
+                                schemas,
+                                &op.source_db,
+                                &op.source_table,
+                            );
+                            cp.tables.contains_key(&canon_key)
+                        };
+                    let resolved_source_schema = if !adv.newly_added_table_enabled
+                        && !already_tracked
+                    {
+                        status = "ignored".to_string();
+                        err_msg = Some(format!(
+                            "已禁用新增表自动接入 (newly_added_table_enabled=false)，已跳过 CREATE TABLE {}.{}",
+                            op.source_db, op.source_table
+                        ));
+                        None
+                    } else if let Some(parsed) = parse_mysql_create_table_schema(sql, default_db)
                         .filter(|s| {
                             s.database.eq_ignore_ascii_case(&op.source_db)
                                 && s.table.eq_ignore_ascii_case(&op.source_table)
                                 && !s.columns.is_empty()
-                        });
-                    let resolved_source_schema = if let Some(parsed) = parsed_create_schema {
+                        })
+                    {
                         Some(Ok(parsed))
                     } else {
                         match src_mysql
@@ -2163,6 +2220,29 @@ pub(super) async fn handle_live_ddl(
                             }
                         }
                     }
+                } else if op.kind == DdlEventKind::RenameTable
+                    && !adv.newly_added_table_enabled
+                    && !schemas
+                        .read()
+                        .ok()
+                        .is_some_and(|g| g.contains_key(&lkey))
+                    && !{
+                        let cp = checkpoint.lock().await;
+                        let (canon_key, _, _, _) = resolve_canonical_table_key(
+                            &cp,
+                            schemas,
+                            &op.source_db,
+                            &op.source_table,
+                        );
+                        cp.tables.contains_key(&canon_key)
+                    }
+                {
+                    skip_source_evolve = true;
+                    status = "ignored".to_string();
+                    err_msg = Some(format!(
+                        "已禁用新增表自动接入 (newly_added_table_enabled=false)，已跳过未追踪表 RENAME TABLE {}.{}",
+                        op.source_db, op.source_table
+                    ));
                 } else if let Some(target_sql) = op.target_sql.as_deref() {
                     let (exec_res, executed_sql) = execute_ddl_with_doris_fallbacks(
                         sink,
@@ -2199,7 +2279,7 @@ pub(super) async fn handle_live_ddl(
                                 sync_row_skip_from_checkpoint(row_skip, &cp);
                             } else if op.kind == DdlEventKind::RenameTable {
                                 skip_source_evolve = true;
-                                let old_cp = {
+                                let (old_schema_existed, old_cp) = {
                                     let mut cp = checkpoint.lock().await;
                                     let (canon_key, _, _, _) = resolve_canonical_table_key(
                                         &cp,
@@ -2207,13 +2287,18 @@ pub(super) async fn handle_live_ddl(
                                         &op.source_db,
                                         &op.source_table,
                                     );
-                                    if let Ok(mut g) = schemas.write() {
-                                        g.remove(&lkey);
-                                    }
-                                    cp.tables.remove(&canon_key)
+                                    let removed_schema = schemas
+                                        .write()
+                                        .ok()
+                                        .and_then(|mut g| g.remove(&lkey))
+                                        .is_some();
+                                    (removed_schema, cp.tables.remove(&canon_key))
                                 };
+                                let old_was_tracked = old_schema_existed || old_cp.is_some();
                                 if let Some((new_db, new_tbl)) = op.new_source_table.as_ref() {
-                                    if scope_matcher.matches(new_db, new_tbl) {
+                                    if scope_matcher.matches(new_db, new_tbl)
+                                        && (old_was_tracked || adv.newly_added_table_enabled)
+                                    {
                                         match prepare_table_meta(
                                             src_mysql,
                                             target_ds,
@@ -2372,9 +2457,11 @@ pub(super) async fn handle_live_ddl(
                                     err_msg = Some(err_text);
                                 } else if op.kind == DdlEventKind::RenameTable {
                                     skip_source_evolve = true;
-                                    if let Ok(mut g) = schemas.write() {
-                                        g.remove(&lkey);
-                                    }
+                                    let old_schema_existed = schemas
+                                        .write()
+                                        .ok()
+                                        .and_then(|mut g| g.remove(&lkey))
+                                        .is_some();
                                     let old_cp = {
                                         let mut cp = checkpoint.lock().await;
                                         let (canon_key, _, _, _) = resolve_canonical_table_key(
@@ -2385,9 +2472,12 @@ pub(super) async fn handle_live_ddl(
                                         );
                                         cp.tables.remove(&canon_key)
                                     };
+                                    let old_was_tracked = old_schema_existed || old_cp.is_some();
                                     let mut rename_meta_err: Option<(String, String)> = None;
                                     if let Some((new_db, new_tbl)) = op.new_source_table.as_ref() {
-                                        if scope_matcher.matches(new_db, new_tbl) {
+                                        if scope_matcher.matches(new_db, new_tbl)
+                                            && (old_was_tracked || adv.newly_added_table_enabled)
+                                        {
                                             match prepare_table_meta(
                                                 src_mysql,
                                                 target_ds,

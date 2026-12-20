@@ -3882,3 +3882,189 @@ fn decide_catchup_event_handles_out_of_order_gtid_and_anonymous_ddl_without_earl
     assert_eq!(decide_catchup_event(None, &end_fp, &end_fp), (true, true));
     assert_eq!(decide_catchup_event(None, &past_fp, &end_fp), (false, true));
 }
+
+#[test]
+fn realtime_ddl_jsonpath_mapping_and_newly_added_table_disabled_filter() {
+    use crate::realtime::ddl::{compute_missing_target_columns, preview_in_scope_ddl_ops};
+    use rustcdc_protocol::{
+        EffectiveAdvancedParams, EngineType, FieldMappingItem, RealtimeTaskConfig,
+    };
+    use rustcdc_schema::{ColumnSchema, TableSchema};
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    let src = TableSchema {
+        database: "shop".into(),
+        table: "events".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("payload", "json"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let tgt = TableSchema {
+        database: "shop".into(),
+        table: "events".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("user_id", "varchar(64)"),
+            ColumnSchema::from_raw_type("meta_code", "varchar(64)"),
+            ColumnSchema::from_raw_type("raw_doc", "json"),
+            ColumnSchema::from_raw_type("city", "varchar(64)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let mappings = vec![
+        FieldMappingItem {
+            source_column: Some("id".into()),
+            target_column: "id".into(),
+            source_type: None,
+            target_type: None,
+            constant_expr: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.payload.user.id".into()),
+            target_column: "user_id".into(),
+            source_type: None,
+            target_type: Some("varchar(64)".into()),
+            constant_expr: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$['payload']['meta.code']".into()),
+            target_column: "meta_code".into(),
+            source_type: None,
+            target_type: Some("varchar(64)".into()),
+            constant_expr: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$".into()),
+            target_column: "raw_doc".into(),
+            source_type: None,
+            target_type: Some("json".into()),
+            constant_expr: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("payload.city".into()),
+            target_column: "city".into(),
+            source_type: None,
+            target_type: Some("varchar(64)".into()),
+            constant_expr: None,
+            transform: None,
+        },
+    ];
+    let cfg: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+        "task_type": "whole_db",
+        "source": { "engine_type": "mysql", "data_source_id": 1 },
+        "target": { "engine_type": "doris", "data_source_id": 2 }
+    }))
+    .unwrap();
+    let adv_default = EffectiveAdvancedParams::default();
+    let missing = compute_missing_target_columns(
+        EngineType::Mysql,
+        EngineType::Doris,
+        &src,
+        &tgt,
+        &tgt,
+        &mappings,
+        None,
+        &cfg,
+        &adv_default,
+    )
+    .expect("JSONPath & nested source_column mappings referencing existing root column must pass");
+    assert!(missing.is_empty(), "expected no missing cols, got {:?}", missing);
+
+    // Nonexistent root column in JSONPath must still fail fast
+    let bad_mappings = vec![FieldMappingItem {
+        source_column: Some("$.nonexistent.user.id".into()),
+        target_column: "user_id".into(),
+        source_type: None,
+        target_type: None,
+        constant_expr: None,
+        transform: None,
+    }];
+    assert!(compute_missing_target_columns(
+        EngineType::Mysql,
+        EngineType::Doris,
+        &src,
+        &src,
+        &tgt,
+        &bad_mappings,
+        None,
+        &cfg,
+        &adv_default,
+    )
+    .is_err());
+
+    // When newly_added_table_enabled == false, CREATE TABLE & untracked RENAME TABLE into scope are skipped
+    let cfg_scope: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+        "task_type": "whole_db",
+        "source": {
+            "engine_type": "mysql",
+            "data_source_id": 1,
+            "scope_mode": "selected_databases",
+            "database_rules": [{"database": "shop"}]
+        },
+        "target": { "engine_type": "mysql", "data_source_id": 2 }
+    }))
+    .unwrap();
+    let matcher = CompiledScopeMatcher::try_from_config(&cfg_scope.source).unwrap();
+    let schemas: crate::realtime::types::SharedSchemas = Arc::new(RwLock::new(HashMap::new()));
+    let adv_no_new = EffectiveAdvancedParams {
+        newly_added_table_enabled: false,
+        ..Default::default()
+    };
+
+    let create_ops = preview_in_scope_ddl_ops(
+        "CREATE TABLE shop.brand_new (id INT PRIMARY KEY)",
+        "shop",
+        EngineType::Mysql,
+        &cfg_scope,
+        &adv_no_new,
+        &matcher,
+        &schemas,
+    );
+    assert!(
+        create_ops.is_empty(),
+        "CREATE TABLE for untracked table must be skipped when newly_added_table_enabled=false, got {:?}",
+        create_ops
+    );
+    let rename_ops = preview_in_scope_ddl_ops(
+        "RENAME TABLE other_db.temp_tbl TO shop.renamed_in",
+        "shop",
+        EngineType::Mysql,
+        &cfg_scope,
+        &adv_no_new,
+        &matcher,
+        &schemas,
+    );
+    assert!(
+        rename_ops.is_empty(),
+        "RENAME TABLE of untracked table into scope must be skipped when newly_added_table_enabled=false, got {:?}",
+        rename_ops
+    );
+
+    // Reconnect flush error handling: only fencing conflicts and fatal realtime errors abort reconnect loop
+    use crate::realtime::mysql_stream::should_abort_mysql_stream_reconnect_flush;
+    assert!(!should_abort_mysql_stream_reconnect_flush(&anyhow::anyhow!(
+        "request timed out (503 Service Unavailable)"
+    )));
+    assert!(!should_abort_mysql_stream_reconnect_flush(&anyhow::anyhow!(
+        "connection reset by peer"
+    )));
+    assert!(should_abort_mysql_stream_reconnect_flush(&anyhow::anyhow!(
+        "FENCING_CONFLICT: token superseded"
+    )));
+    assert!(should_abort_mysql_stream_reconnect_flush(&anyhow::anyhow!(
+        "FATAL_POLICY_ERROR: schema mismatch"
+    )));
+}

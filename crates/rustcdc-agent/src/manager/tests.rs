@@ -1100,3 +1100,75 @@ async fn handle_node_command_nonblocking_ack_pause_barriers_orphan_marker_and_re
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_fence_stops_active_workers_concurrently_without_waiting_for_hung_starter() {
+    use tokio::process::Command;
+
+    let dir = std::env::temp_dir().join(format!(
+        "xsync_self_fence_concurrent_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("graceful_exit.ok");
+    let ready = dir.join("child_ready.ok");
+    let script = format!(
+        "trap 'sleep 0.15; touch \"{}\"; exit 0' TERM; touch \"{}\"; while true; do sleep 0.05; done",
+        marker.display(),
+        ready.display()
+    );
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .spawn()
+        .expect("spawn test worker shell");
+    let pid = child.id().expect("child pid");
+    // Wait until trap is installed
+    for _ in 0..50 {
+        if ready.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready.exists(), "child trap did not initialize");
+
+    let mut worker = dummy_managed_worker_with_fencing(90, 901, 1);
+    worker.pid = pid;
+    worker.child = Some(child);
+
+    let mut workers: HashMap<(i64, i64), ManagedWorker> = HashMap::new();
+    workers.insert((90, 0), worker);
+
+    let stopping: StoppingWorkersMap = Arc::new(Mutex::new(HashMap::new()));
+    let starting: StartingWorkersMap = Arc::new(Mutex::new(HashMap::new()));
+    let pending: PendingSpawnedQueue = Arc::new(Mutex::new(Vec::new()));
+
+    // Insert a hung starting_worker that NEVER completes even after cancel_flag is set
+    let (_hung_tx, hung_rx) = watch::channel(false);
+    starting.lock().unwrap().insert(
+        (91, 0),
+        StartingWorkerEntry {
+            run_id: 911,
+            fencing_token: 1,
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            done_rx: hung_rx,
+        },
+    );
+
+    gracefully_stop_all_workers_with_timeout(
+        &mut workers,
+        &stopping,
+        &starting,
+        &pending,
+        &dir,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    assert!(
+        marker.exists(),
+        "active healthy worker must receive SIGTERM and finish graceful flush even when another worker is hung in starting_workers"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
