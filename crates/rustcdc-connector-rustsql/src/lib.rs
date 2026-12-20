@@ -79,21 +79,20 @@ impl RustSqlConnector {
         Ok(rows)
     }
 
-    pub(crate) async fn get_or_connect_cached<'a>(
+    /// Takes the cached sink wire client out of the slot (cancel-safe: if the caller is dropped
+    /// mid-transaction or returns an error, the connection is automatically closed rather than
+    /// left poisoned inside `sink_conn`).
+    pub(crate) async fn take_or_connect_cached(
         &self,
-        slot: &'a mut Option<RustSqlWireClient>,
+        slot: &mut Option<RustSqlWireClient>,
         db: &str,
-    ) -> Result<&'a mut RustSqlWireClient> {
-        if let Some(ref mut c) = slot {
-            if !c.current_db().eq_ignore_ascii_case(db) && c.use_database(db).await.is_err() {
-                *slot = None;
+    ) -> Result<RustSqlWireClient> {
+        if let Some(mut c) = slot.take() {
+            if c.current_db().eq_ignore_ascii_case(db) || c.use_database(db).await.is_ok() {
+                return Ok(c);
             }
         }
-        if slot.is_none() {
-            let fresh = self.connect_db(Some(db)).await?;
-            *slot = Some(fresh);
-        }
-        Ok(slot.as_mut().expect("cached rustsql wire client present"))
+        self.connect_db(Some(db)).await
     }
 }
 

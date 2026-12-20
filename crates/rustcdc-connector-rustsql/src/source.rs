@@ -5,7 +5,7 @@ use crate::types::{
 };
 use crate::wire::{EngineHint, SqlValue};
 use crate::RustSqlConnector;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -15,6 +15,8 @@ use rustcdc_protocol::{ResourceId, RowRecord};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RustSqlSplitSpec {
     pub where_clause: Option<String>,
+    #[serde(default)]
+    pub custom_sql: Option<String>,
 }
 
 /// Build balanced integer range splits (plus `IS NULL` split if nullable) for concurrent reading.
@@ -43,6 +45,7 @@ pub fn build_rustsql_integer_splits(
             description: format!("rustsql {} split {} (IS NULL)", resource, sid),
             spec: serde_json::to_value(RustSqlSplitSpec {
                 where_clause: Some(combined),
+                custom_sql: None,
             })?,
             estimated_rows: None,
         })
@@ -61,6 +64,7 @@ pub fn build_rustsql_integer_splits(
             description: format!("rustsql {} single split", resource),
             spec: serde_json::to_value(RustSqlSplitSpec {
                 where_clause: base_where_owned,
+                custom_sql: None,
             })?,
             estimated_rows: Some(1),
         }]);
@@ -88,6 +92,7 @@ pub fn build_rustsql_integer_splits(
             description: format!("rustsql {} split {}", resource, sid),
             spec: serde_json::to_value(RustSqlSplitSpec {
                 where_clause: Some(combined),
+                custom_sql: None,
             })?,
             estimated_rows: None,
         });
@@ -116,6 +121,19 @@ impl BatchSource for RustSqlConnector {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+
+        if let Some(ref csql) = self.cfg.custom_sql {
+            return Ok(vec![SplitPlan {
+                split_id: 0,
+                description: format!("rustsql custom_sql {}", resource),
+                spec: serde_json::to_value(RustSqlSplitSpec {
+                    where_clause: base_where,
+                    custom_sql: Some(csql.clone()),
+                })?,
+                estimated_rows: None,
+            }]);
+        }
+
         let parts = concurrency.clamp(1, 32);
 
         let single_fallback = || -> Result<Vec<SplitPlan>> {
@@ -124,6 +142,7 @@ impl BatchSource for RustSqlConnector {
                 description: format!("rustsql {} full scan", resource),
                 spec: serde_json::to_value(RustSqlSplitSpec {
                     where_clause: base_where.clone(),
+                    custom_sql: None,
                 })?,
                 estimated_rows: None,
             }])
@@ -219,7 +238,7 @@ impl BatchSource for RustSqlConnector {
                     col_id, tbl_id
                 ),
             };
-            if let Ok(mixed_out) = client
+            match client
                 .query(
                     &apply_consistency_hint(&mixed_raw, self.cfg.consistency.as_deref()),
                     &[],
@@ -227,10 +246,18 @@ impl BatchSource for RustSqlConnector {
                 )
                 .await
             {
-                if !mixed_out.rows.is_empty() {
+                Ok(mixed_out) if !mixed_out.rows.is_empty() => {
                     warn!(
                         "RustSQL {}.{} column '{}' contains mixed dynamic types; falling back to single scan",
                         db, resource.name, col_name
+                    );
+                    return single_fallback();
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(
+                        "RustSQL {}.{} mixed-type check on '{}' failed ({}); falling back to single scan",
+                        db, resource.name, col_name, e
                     );
                     return single_fallback();
                 }
@@ -262,8 +289,67 @@ impl BatchSource for RustSqlConnector {
         batch_size: usize,
         on_batch: &mut BatchCallback<'_>,
     ) -> Result<u64> {
+        let split_spec: RustSqlSplitSpec = serde_json::from_value(split.spec.clone())
+            .context("invalid RustSQL split spec")?;
         let db = self.resolve_db_name(&resource.namespace);
         let mut client = self.connect_db(Some(&db)).await?;
+        let cap = batch_size.clamp(1, 50_000);
+
+        if let Some(csql) = split_spec
+            .custom_sql
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let trimmed_sql = csql.trim_end_matches(';').trim();
+            let raw_sql = match split_spec
+                .where_clause
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(w) => format!(
+                    "SELECT * FROM ({}) AS _rustcdc_csql WHERE {}",
+                    trimmed_sql, w
+                ),
+                None => trimmed_sql.to_string(),
+            };
+            let sql = apply_consistency_hint(&raw_sql, self.cfg.consistency.as_deref());
+            let header = client
+                .begin_query_stream(&sql, &[], self.cfg.engine_hint)
+                .await?;
+            let out_cols: Vec<String> = header.iter().map(|c| c.name.clone()).collect();
+            let mut total = 0u64;
+            let mut pending: Vec<RowRecord> = Vec::with_capacity(cap);
+            while let Some(chunk_rows) = client.next_query_chunk().await? {
+                for raw_row in chunk_rows {
+                    let row_cols = if out_cols.is_empty() {
+                        (0..raw_row.len()).map(|i| format!("col_{}", i)).collect()
+                    } else {
+                        out_cols.clone()
+                    };
+                    let values = raw_row
+                        .iter()
+                        .map(|v| sql_value_to_cell(v, None))
+                        .collect();
+                    pending.push(RowRecord {
+                        columns: row_cols,
+                        values,
+                    });
+                    if pending.len() >= cap {
+                        let batch = std::mem::replace(&mut pending, Vec::with_capacity(cap));
+                        total = total.saturating_add(batch.len() as u64);
+                        on_batch(batch).await?;
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                total = total.saturating_add(pending.len() as u64);
+                on_batch(pending).await?;
+            }
+            return Ok(total);
+        }
+
         let schema = introspect_table_on_client(
             &mut client,
             &db,
@@ -292,15 +378,12 @@ impl BatchSource for RustSqlConnector {
             .collect::<Vec<_>>()
             .join(", ");
         let tbl_id = escape_sqlite_ident(&resource.name);
-        let split_spec: RustSqlSplitSpec = serde_json::from_value(split.spec.clone())
-            .unwrap_or(RustSqlSplitSpec { where_clause: None });
 
         let raw_sql = match split_spec.where_clause.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(w) => format!("SELECT {} FROM {} WHERE {}", select_list, tbl_id, w),
             None => format!("SELECT {} FROM {}", select_list, tbl_id),
         };
         let sql = apply_consistency_hint(&raw_sql, self.cfg.consistency.as_deref());
-        let cap = batch_size.clamp(1, 50_000);
 
         let mut total = 0u64;
         let mut pending: Vec<RowRecord> = Vec::with_capacity(cap);

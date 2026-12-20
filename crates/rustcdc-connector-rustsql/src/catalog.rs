@@ -91,8 +91,12 @@ impl CatalogClient for RustSqlConnector {
         let db = self.resolve_db_name(&resource.namespace);
         let mut client = match self.connect_db(Some(&db)).await {
             Ok(c) => c,
-            Err(_) => {
-                // Database may not exist yet; connect to default DB and create it if permitted.
+            Err(err)
+                if err
+                    .downcast_ref::<crate::wire::ServerWireError>()
+                    .is_some_and(|we| we.code == 1003) =>
+            {
+                // Database does not exist yet (code 1003 = DatabaseNotFound); connect to default DB and create it.
                 let mut admin = self.connect_db(None).await?;
                 let create_db = format!(
                     "CREATE DATABASE IF NOT EXISTS {}",
@@ -105,6 +109,7 @@ impl CatalogClient for RustSqlConnector {
                 admin.use_database(&db).await?;
                 admin
             }
+            Err(err) => return Err(err),
         };
 
         let mut eff_opts = opts.clone();
@@ -164,13 +169,8 @@ impl CatalogClient for RustSqlConnector {
 
     async fn cluster_fingerprint(&self) -> Result<Option<String>> {
         let mut client = self.connect_db(None).await?;
-        if client.supports_cdc() {
-            if let Ok(st) = client.cdc_status().await {
-                if !st.db_uuid.is_empty() {
-                    return Ok(Some(format!("rustsql:uuid:{}", st.db_uuid)));
-                }
-            }
-        }
+        // Prefer cluster-level identity over single-database db_uuid so multi-database topologies
+        // on the same RustSQL cluster resolve to a consistent cluster fingerprint.
         if let Ok(out) = client
             .query("SHOW RUSTSQL CLUSTER", &[], EngineHint::Sqlite)
             .await
@@ -201,6 +201,13 @@ impl CatalogClient for RustSqlConnector {
                     leader,
                     eps.join(",")
                 )));
+            }
+        }
+        if client.supports_cdc() {
+            if let Ok(st) = client.cdc_status().await {
+                if !st.db_uuid.is_empty() {
+                    return Ok(Some(format!("rustsql:uuid:{}", st.db_uuid)));
+                }
             }
         }
         Ok(None)
@@ -249,6 +256,17 @@ pub(crate) async fn introspect_table_on_client(
         .unwrap_or_default();
     let has_autoinc_kw = create_sql_upper.contains("AUTOINCREMENT");
 
+    let is_without_rowid = create_sql_upper.contains("WITHOUT ROWID");
+    let pk_col_count = out
+        .rows
+        .iter()
+        .filter(|r| {
+            let hidden = r.get(6).and_then(SqlValue::as_i64).unwrap_or(0);
+            let pk_ord = r.get(5).and_then(SqlValue::as_i64).unwrap_or(0);
+            hidden != 1 && pk_ord > 0
+        })
+        .count();
+
     let mut columns = Vec::with_capacity(out.rows.len());
     let mut pk_pairs: Vec<(i64, String)> = Vec::new();
     for row in &out.rows {
@@ -282,7 +300,11 @@ pub(crate) async fn introspect_table_on_client(
             decl_type.clone()
         };
         let mut col = ColumnSchema::from_raw_type(name.clone(), &raw_type);
-        col.nullable = !notnull && pk_ord == 0;
+        // In SQLite, only `INTEGER PRIMARY KEY` (exact `INTEGER`, non-WITHOUT ROWID, single PK)
+        // or WITHOUT ROWID PKs are implicitly NOT NULL; `INT PRIMARY KEY` without NOT NULL allows NULL.
+        let implicitly_not_null = pk_ord > 0
+            && (is_without_rowid || (pk_col_count == 1 && decl_type.eq_ignore_ascii_case("INTEGER")));
+        col.nullable = !notnull && !implicitly_not_null;
         col.default_value = dflt;
         col.is_primary_key = pk_ord > 0;
         col.is_generated = hidden == 2 || hidden == 3;
@@ -316,7 +338,10 @@ pub(crate) async fn introspect_table_on_client(
                 continue;
             }
             let esc_idx = idx_name.replace('"', "\"\"");
-            let info_sql = format!("PRAGMA index_info(\"{}\")", esc_idx);
+            let info_sql = apply_consistency_hint(
+                &format!("PRAGMA index_info(\"{}\")", esc_idx),
+                consistency,
+            );
             if let Ok(info_out) = client.query(&info_sql, &[], EngineHint::Sqlite).await {
                 let mut cols_with_seq: Vec<(i64, String)> = info_out
                     .rows

@@ -9,8 +9,11 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -61,6 +64,79 @@ pub(crate) struct HybridCdcSpool {
     spilled_count: usize,
 }
 
+fn sanitize_sql_values_for_json(vals: &mut [SqlValue]) {
+    for v in vals {
+        if let SqlValue::Real(f) = v {
+            if !f.is_finite() {
+                *v = SqlValue::Null;
+            }
+        }
+    }
+}
+
+fn sanitize_cdc_event_for_spool(mut ev: CdcEvent) -> CdcEvent {
+    if let Some(ref mut before) = ev.before {
+        sanitize_sql_values_for_json(before);
+    }
+    if let Some(ref mut after) = ev.after {
+        sanitize_sql_values_for_json(after);
+    }
+    ev
+}
+
+fn create_private_spool_file() -> Result<(PathBuf, File)> {
+    let base_dir = std::env::temp_dir();
+    for _ in 0..8 {
+        let seq = SPOOL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rs = std::collections::hash_map::RandomState::new();
+        let mut h = rs.build_hasher();
+        h.write_u64(seq);
+        h.write_u32(std::process::id());
+        let rand_hex = format!("{:016x}", h.finish());
+        let path = base_dir.join(format!(
+            "rustcdc_rustsql_cdc_spool_{}_{}_{}.jsonl",
+            std::process::id(),
+            seq,
+            rand_hex
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(anyhow!("无法创建唯一的 RustSQL CDC 临时落盘文件"))
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn join(mut self) -> std::result::Result<T, tokio::task::JoinError> {
+        self.0
+            .take()
+            .expect("AbortOnDrop join called once")
+            .await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
 impl HybridCdcSpool {
     pub(crate) fn new() -> Self {
         Self::with_mem_limit(DEFAULT_SPOOL_MEM_LIMIT)
@@ -86,18 +162,13 @@ impl HybridCdcSpool {
             return Ok(());
         }
         if self.spill_writer.is_none() {
-            let seq = SPOOL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "rustcdc_rustsql_cdc_spool_{}_{}.jsonl",
-                std::process::id(),
-                seq
-            ));
-            let file = File::create(&path)?;
+            let (path, file) = create_private_spool_file()?;
             self.spill_writer = Some(BufWriter::new(file));
             self.spill_path = Some(path);
         }
+        let clean_ev = sanitize_cdc_event_for_spool(ev);
         if let Some(writer) = self.spill_writer.as_mut() {
-            serde_json::to_writer(&mut *writer, &ev)?;
+            serde_json::to_writer(&mut *writer, &clean_ev)?;
             writer.write_all(b"\n")?;
             self.spilled_count += 1;
         }
@@ -473,6 +544,7 @@ async fn run_multiplexed_cdc_worker(
     let mut client: Option<RustSqlWireClient> = None;
     let mut backoff_ms = 200u64;
     let mut incoming_open = true;
+    let mut rr_offset = 0usize;
 
     loop {
         if *abort_rx.borrow() {
@@ -508,9 +580,13 @@ async fn run_multiplexed_cdc_worker(
 
         let mut any_busy = false;
         let mut had_transient_err = false;
-        let only_one_db = initial_dbs.len() == 1;
+        let db_count = initial_dbs.len();
+        let only_one_db = db_count == 1;
+        let start_idx = rr_offset % db_count;
+        rr_offset = rr_offset.wrapping_add(1);
 
-        for st in &mut initial_dbs {
+        for step in 0..db_count {
+            let st = &mut initial_dbs[(start_idx + step) % db_count];
             if *abort_rx.borrow() {
                 return;
             }
@@ -518,18 +594,44 @@ async fn run_multiplexed_cdc_worker(
                 match RustSqlWireClient::connect(&cfg, Some(&st.db)).await {
                     Ok(c) => client = Some(c),
                     Err(e) => {
+                        if e.downcast_ref::<crate::wire::ServerWireError>()
+                            .is_some_and(crate::wire::ServerWireError::is_fail_fast_connect_error)
+                        {
+                            let _ = tx
+                                .send(DbStreamItem::Fatal(anyhow!(
+                                    "FATAL_POLICY_ERROR: RustSQL 多路复用 CDC 连接数据库 '{}' 失败: {:#}",
+                                    st.db,
+                                    e
+                                )))
+                                .await;
+                            let _ = abort_tx.send(true);
+                            return;
+                        }
                         warn!("RustSQL 多路复用 CDC 连接数据库 '{}' 失败: {}", st.db, e);
                         had_transient_err = true;
-                        break;
+                        continue;
                     }
                 }
             }
             if let Some(c) = client.as_mut() {
                 if let Err(e) = c.use_database(&st.db).await {
+                    if e.downcast_ref::<crate::wire::ServerWireError>()
+                        .is_some_and(crate::wire::ServerWireError::is_fail_fast_connect_error)
+                    {
+                        let _ = tx
+                            .send(DbStreamItem::Fatal(anyhow!(
+                                "FATAL_POLICY_ERROR: RustSQL 多路复用 CDC 切换数据库 '{}' 失败: {:#}",
+                                st.db,
+                                e
+                            )))
+                            .await;
+                        let _ = abort_tx.send(true);
+                        return;
+                    }
                     warn!("RustSQL 多路复用 CDC 切换数据库 '{}' 失败，准备重连: {}", st.db, e);
                     client = None;
                     had_transient_err = true;
-                    break;
+                    continue;
                 }
             }
 
@@ -561,7 +663,12 @@ async fn run_multiplexed_cdc_worker(
                     }
                     Err(e) => {
                         let msg = format!("{:#}", e);
-                        if msg.contains("CDC is disabled") || msg.contains("FATAL_POLICY_ERROR") {
+                        if msg.contains("CDC is disabled")
+                            || msg.contains("FATAL_POLICY_ERROR")
+                            || e.downcast_ref::<crate::wire::ServerWireError>().is_some_and(
+                                crate::wire::ServerWireError::is_fail_fast_connect_error,
+                            )
+                        {
                             let _ = tx.send(DbStreamItem::Fatal(anyhow!("FATAL_POLICY_ERROR: {}", msg))).await;
                             let _ = abort_tx.send(true);
                             return;
@@ -777,7 +884,7 @@ async fn run_db_snapshot_then_cdc(
     let (live_cursor_tx, mut live_cursor_rx) = watch::channel(anchor_id);
     let (snap_done_tx, mut snap_done_rx) = watch::channel(false);
 
-    let spooler_handle = {
+    let spooler_handle = AbortOnDrop::new({
         let cfg_sp = cfg.clone();
         let db_sp = db.clone();
         let table_names_sp = table_names.clone();
@@ -893,8 +1000,14 @@ async fn run_db_snapshot_then_cdc(
                 }
 
                 let mut live_events = Vec::new();
+                let mut live_schema_updates = Vec::new();
                 {
                     let mut g = spool_state_sp.lock().await;
+                    for (tbl_lower, ts) in schema_updates {
+                        if !g.pending_tables.contains(&tbl_lower) {
+                            live_schema_updates.push((tbl_lower, ts));
+                        }
+                    }
                     for ev in batch.events {
                         let tbl_lower = ev.table.to_ascii_lowercase();
                         if g.pending_tables.contains(&tbl_lower) {
@@ -919,7 +1032,7 @@ async fn run_db_snapshot_then_cdc(
                     }
                 }
 
-                if !live_events.is_empty() || !schema_updates.is_empty() {
+                if !live_events.is_empty() || !live_schema_updates.is_empty() {
                     let live_batch = CdcBatch {
                         db_uuid: batch.db_uuid,
                         latest_event_id: batch.latest_event_id,
@@ -933,7 +1046,7 @@ async fn run_db_snapshot_then_cdc(
                         DbStreamItem::CdcDeliver {
                             db: db_sp.clone(),
                             batch: live_batch,
-                            schema_updates,
+                            schema_updates: live_schema_updates,
                             advance_checkpoint: false,
                         },
                         &mut abort_rx_sp,
@@ -948,7 +1061,7 @@ async fn run_db_snapshot_then_cdc(
                 let _ = live_cursor_tx.send(cur_sp.event_id);
             }
         })
-    };
+    });
 
     // 4. Snapshot every table in this database while `spooler_handle` keeps CDC drained live
     let mut snap_client = match RustSqlWireClient::connect(&cfg, Some(&db)).await {
@@ -956,14 +1069,14 @@ async fn run_db_snapshot_then_cdc(
         Err(e) => {
             let _ = abort_tx.send(true);
             let _ = tx.send(DbStreamItem::Fatal(e)).await;
-            let _ = spooler_handle.await;
+            let _ = spooler_handle.join().await;
             return;
         }
     };
 
     for res in &res_list {
         if *abort_rx.borrow() {
-            let _ = spooler_handle.await;
+            let _ = spooler_handle.join().await;
             return;
         }
         let tbl_lower = res.name.to_ascii_lowercase();
@@ -998,7 +1111,7 @@ async fn run_db_snapshot_then_cdc(
         )
         .await
         {
-            let _ = spooler_handle.await;
+            let _ = spooler_handle.join().await;
             return;
         }
 
@@ -1029,7 +1142,7 @@ async fn run_db_snapshot_then_cdc(
             {
                 let _ = tx.send(DbStreamItem::Fatal(e)).await;
                 let _ = abort_tx.send(true);
-                let _ = spooler_handle.await;
+                let _ = spooler_handle.join().await;
                 return;
             }
             let snap_ts = Utc::now().timestamp_millis();
@@ -1039,7 +1152,7 @@ async fn run_db_snapshot_then_cdc(
                     Err(e) => {
                         let _ = tx.send(DbStreamItem::Fatal(e)).await;
                         let _ = abort_tx.send(true);
-                        let _ = spooler_handle.await;
+                        let _ = spooler_handle.join().await;
                         return;
                     }
                 };
@@ -1047,7 +1160,7 @@ async fn run_db_snapshot_then_cdc(
                     break;
                 };
                 if *abort_rx.borrow() {
-                    let _ = spooler_handle.await;
+                    let _ = spooler_handle.join().await;
                     return;
                 }
                 for raw_row in chunk {
@@ -1076,7 +1189,7 @@ async fn run_db_snapshot_then_cdc(
                     if !send_item_cancellable(&tx, DbStreamItem::SnapshotChange(ev), &mut abort_rx)
                         .await
                     {
-                        let _ = spooler_handle.await;
+                        let _ = spooler_handle.join().await;
                         return;
                     }
                     done_rows += 1;
@@ -1094,7 +1207,7 @@ async fn run_db_snapshot_then_cdc(
         )
         .await
         {
-            let _ = spooler_handle.await;
+            let _ = spooler_handle.join().await;
             return;
         }
 
@@ -1107,7 +1220,7 @@ async fn run_db_snapshot_then_cdc(
             .unwrap_or(anchor_id);
         while *live_cursor_rx.borrow() < post_snap_id {
             if *abort_rx.borrow() {
-                let _ = spooler_handle.await;
+                let _ = spooler_handle.join().await;
                 return;
             }
             tokio::select! {
@@ -1117,7 +1230,7 @@ async fn run_db_snapshot_then_cdc(
                     }
                 }
                 _ = abort_rx.changed() => {
-                    let _ = spooler_handle.await;
+                    let _ = spooler_handle.join().await;
                     return;
                 }
             }
@@ -1126,7 +1239,7 @@ async fn run_db_snapshot_then_cdc(
         // Drain spooled CDC events for this table in exact order, then atomically release it to live CDC.
         loop {
             if *abort_rx.borrow() {
-                let _ = spooler_handle.await;
+                let _ = spooler_handle.join().await;
                 return;
             }
             let drain_opt = {
@@ -1145,7 +1258,7 @@ async fn run_db_snapshot_then_cdc(
                         Err(e) => {
                             let _ = tx.send(DbStreamItem::Fatal(e)).await;
                             let _ = abort_tx.send(true);
-                            let _ = spooler_handle.await;
+                            let _ = spooler_handle.join().await;
                             return;
                         }
                     }
@@ -1155,13 +1268,32 @@ async fn run_db_snapshot_then_cdc(
                 break;
             };
             loop {
-                let chunk = match drain.next_chunk(1_000) {
+                // Offload potentially disk-backed spill reads onto the blocking pool so the async
+                // executor is never stalled while draining large spooled tables.
+                let (returned_drain, chunk_res) =
+                    tokio::task::spawn_blocking(move || {
+                        let res = drain.next_chunk(1_000);
+                        (drain, res)
+                    })
+                    .await
+                    .unwrap_or_else(|je| {
+                        (
+                            SpoolDrain {
+                                in_mem: Vec::new().into_iter(),
+                                spill_path: None,
+                                reader: None,
+                            },
+                            Err(anyhow!("RustSQL spool drain task panicked: {}", je)),
+                        )
+                    });
+                drain = returned_drain;
+                let chunk = match chunk_res {
                     Ok(Some(c)) => c,
                     Ok(None) => break,
                     Err(e) => {
                         let _ = tx.send(DbStreamItem::Fatal(e)).await;
                         let _ = abort_tx.send(true);
-                        let _ = spooler_handle.await;
+                        let _ = spooler_handle.join().await;
                         return;
                     }
                 };
@@ -1187,7 +1319,7 @@ async fn run_db_snapshot_then_cdc(
                 )
                 .await
                 {
-                    let _ = spooler_handle.await;
+                    let _ = spooler_handle.join().await;
                     return;
                 }
             }
@@ -1200,7 +1332,7 @@ async fn run_db_snapshot_then_cdc(
 
     // 6. Stop snapshot-phase spooler and hand off seamlessly to steady-state incremental CDC
     let _ = snap_done_tx.send(true);
-    let Some((cdc_client_opt, mut final_cur)) = spooler_handle.await.ok().flatten() else {
+    let Some((cdc_client_opt, mut final_cur)) = spooler_handle.join().await.ok().flatten() else {
         return;
     };
     final_cur.snapshot_done = true;
@@ -1248,27 +1380,32 @@ async fn run_db_snapshot_then_cdc(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum WatermarkValue {
+    Null,
     Int(i64),
     Float(f64),
     Text(String),
+    Blob(Vec<u8>),
 }
 
 impl WatermarkValue {
     pub fn from_sql_value(val: &SqlValue) -> Self {
         match val {
+            SqlValue::Null => Self::Null,
             SqlValue::Integer(n) => Self::Int(*n),
             SqlValue::Real(f) if f.is_finite() => Self::Float(*f),
+            SqlValue::Real(_) => Self::Null,
             SqlValue::Text(s) => Self::Text(s.clone()),
-            SqlValue::Blob(b) => Self::Text(String::from_utf8_lossy(b).into_owned()),
-            _ => Self::Text(String::new()),
+            SqlValue::Blob(b) => Self::Blob(b.clone()),
         }
     }
 
     pub fn to_sql_value(&self) -> SqlValue {
         match self {
+            Self::Null => SqlValue::Null,
             Self::Int(n) => SqlValue::Integer(*n),
             Self::Float(f) => SqlValue::Real(*f),
             Self::Text(s) => SqlValue::Text(s.clone()),
+            Self::Blob(b) => SqlValue::Blob(b.clone()),
         }
     }
 }
@@ -2049,6 +2186,12 @@ impl RustSqlConnector {
         on_message: &mut StreamCallback<'_>,
         stop_rx: watch::Receiver<bool>,
     ) -> Result<()> {
+        if self.cfg.lookback_secs > 0 {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: RustSQL watermark 模式使用严格单调 (watermark, pk) 游标分页，暂不支持 rustsql.lookback_secs > 0（当前={}）；请将其设为 0 或启用 native_cdc 模式",
+                self.cfg.lookback_secs
+            ));
+        }
         let wm_col = self
             .cfg
             .watermark_column
@@ -2093,6 +2236,7 @@ impl RustSqlConnector {
         let poll_interval = Duration::from_millis(self.cfg.poll_interval_ms);
         let mut last_hb = Instant::now();
         let mut clients: BTreeMap<String, RustSqlWireClient> = BTreeMap::new();
+        let mut schema_cache: HashMap<String, TableSchema> = HashMap::new();
         let mut backoff_ms = 200u64;
 
         let mut probed_default_db: Option<String> = None;
@@ -2141,24 +2285,34 @@ impl RustSqlConnector {
                     }
                 }
                 let client = clients.get_mut(&db).unwrap();
-                let schema = match introspect_table_on_client(
-                    client,
-                    &db,
-                    &res.name,
-                    self.cfg.consistency.as_deref(),
-                )
-                .await
-                {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let msg = format!("{:#}", e);
-                        if msg.contains("不存在") {
-                            return Err(anyhow!("FATAL_POLICY_ERROR: {}", msg));
+                let schema = if let Some(cached) = schema_cache.get(&tbl_key) {
+                    cached.clone()
+                } else {
+                    match introspect_table_on_client(
+                        client,
+                        &db,
+                        &res.name,
+                        self.cfg.consistency.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(s) => {
+                            schema_cache.insert(tbl_key.clone(), s.clone());
+                            s
                         }
-                        warn!("RustSQL watermark 查询表结构 {}.{} 失败，准备重连: {}", db, res.name, msg);
-                        clients.remove(&db);
-                        had_transient_err = true;
-                        continue;
+                        Err(e) => {
+                            let msg = format!("{:#}", e);
+                            if msg.contains("不存在") {
+                                return Err(anyhow!("FATAL_POLICY_ERROR: {}", msg));
+                            }
+                            warn!(
+                                "RustSQL watermark 查询表结构 {}.{} 失败，准备重连: {}",
+                                db, res.name, msg
+                            );
+                            clients.remove(&db);
+                            had_transient_err = true;
+                            continue;
+                        }
                     }
                 };
                 if find_col(&schema, &wm_col).is_none() {
@@ -2172,6 +2326,16 @@ impl RustSqlConnector {
                 let tie_cols: Vec<String> = if !schema.primary_keys.is_empty() {
                     schema.primary_keys.clone()
                 } else if !self.cfg.tie_breaker_columns.is_empty() {
+                    for tc in &self.cfg.tie_breaker_columns {
+                        if find_col(&schema, tc).is_none() {
+                            return Err(anyhow!(
+                                "FATAL_POLICY_ERROR: RustSQL 表 {}.{} 不存在 tie_breaker_columns 指定的列 '{}'",
+                                db,
+                                res.name,
+                                tc
+                            ));
+                        }
+                    }
                     self.cfg.tie_breaker_columns.clone()
                 } else if let Some(uk) = schema.unique_keys.first() {
                     uk.clone()
@@ -2208,6 +2372,15 @@ impl RustSqlConnector {
                         break;
                     }
                     let (raw_sql, params) = if let Some(cur) = cursors.get(&tbl_key) {
+                        if cur.ties.len() != tie_cols.len() {
+                            return Err(anyhow!(
+                                "FATAL_POLICY_ERROR: RustSQL 表 {}.{} 保存的 watermark 游标 tie_breaker 数量 ({}) 与当前表键列数量 ({}) 不一致，请重置位点",
+                                db,
+                                res.name,
+                                cur.ties.len(),
+                                tie_cols.len()
+                            ));
+                        }
                         let tuple_lhs = std::iter::once(wm_id.clone())
                             .chain(tie_cols.iter().map(|c| escape_sqlite_ident(c)))
                             .collect::<Vec<_>>()
@@ -2246,6 +2419,7 @@ impl RustSqlConnector {
                         Err(e) => {
                             warn!("RustSQL watermark 拉取 {}.{} 失败，准备重连: {:#}", db, res.name, e);
                             clients.remove(&db);
+                            schema_cache.remove(&tbl_key);
                             had_transient_err = true;
                             break;
                         }
@@ -2256,8 +2430,13 @@ impl RustSqlConnector {
                     let row_count = out.rows.len();
                     let ev_ts = Utc::now().timestamp_millis();
                     let data_len = col_names.len();
+                    let mut stopped_mid_page = false;
 
                     for raw_row in out.rows {
+                        if *stop_rx.borrow() {
+                            stopped_mid_page = true;
+                            break;
+                        }
                         let values = schema
                             .columns
                             .iter()
@@ -2272,13 +2451,13 @@ impl RustSqlConnector {
                         let wm_val = raw_row
                             .get(data_len)
                             .map(WatermarkValue::from_sql_value)
-                            .unwrap_or_else(|| WatermarkValue::Text(String::new()));
+                            .unwrap_or(WatermarkValue::Null);
                         let ties: Vec<WatermarkValue> = (0..tie_cols.len())
                             .map(|i| {
                                 raw_row
                                     .get(data_len + 1 + i)
                                     .map(WatermarkValue::from_sql_value)
-                                    .unwrap_or_else(|| WatermarkValue::Text(String::new()))
+                                    .unwrap_or(WatermarkValue::Null)
                             })
                             .collect();
                         on_message(StreamMessage::Change(ChangeEvent {
@@ -2307,7 +2486,7 @@ impl RustSqlConnector {
                     })?;
                     on_message(StreamMessage::Offset(off_val)).await?;
 
-                    if row_count < page_limit {
+                    if stopped_mid_page || row_count < page_limit {
                         break;
                     }
                 }

@@ -346,6 +346,7 @@ pub struct RustSqlConfig {
     pub tie_breaker_columns: Vec<String>,
     pub poll_interval_ms: u64,
     pub lookback_secs: u64,
+    pub custom_sql: Option<String>,
     pub connect_timeout: Duration,
     pub query_timeout: Duration,
 }
@@ -486,6 +487,7 @@ impl RustSqlConfig {
             .rustsql_consistency
             .clone()
             .or_else(|| extra_str("consistency"))
+            .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| matches!(s.as_str(), "local" | "session" | "strong" | "linearizable"));
 
         // Leave empty when user did not configure a database so the RustSQL server selects its own `server.default_database` on handshake.
@@ -559,6 +561,7 @@ impl RustSqlConfig {
                 .rustsql_lookback_secs
                 .or_else(|| extra_u64("lookback_secs"))
                 .unwrap_or(0),
+            custom_sql: extra_str("__custom_sql__"),
             connect_timeout: Duration::from_secs(adv.connect_timeout_secs.clamp(3, 120)),
             query_timeout: Duration::from_secs(adv.query_timeout_secs.clamp(10, 86_400)),
         })
@@ -583,11 +586,18 @@ pub fn parse_endpoints(raw: &str, default_port: u16) -> Result<Vec<Endpoint>> {
             .trim();
         let (host, port) = if let Some(rest) = cleaned.strip_prefix('[') {
             if let Some((h, tail)) = rest.split_once(']') {
-                let p = tail
-                    .strip_prefix(':')
-                    .and_then(|ps| ps.parse::<u16>().ok())
-                    .unwrap_or(default_port);
-                (h.to_string(), p)
+                let p = if tail.is_empty() {
+                    default_port
+                } else if let Some(ps) = tail.strip_prefix(':') {
+                    match ps.parse::<u16>() {
+                        Ok(0) => return Err(anyhow!("非法的 RustSQL IPv6 端口 (0): {}", token)),
+                        Ok(port) => port,
+                        Err(_) => return Err(anyhow!("非法的 RustSQL IPv6 端口: {}", token)),
+                    }
+                } else {
+                    return Err(anyhow!("非法的 RustSQL IPv6 地址格式: {}", token));
+                };
+                (h.trim().to_string(), p)
             } else {
                 return Err(anyhow!("非法的 RustSQL IPv6 地址: {}", token));
             }
@@ -656,6 +666,7 @@ pub struct RustSqlWireClient {
     server_caps: u32,
     server_version: String,
     io_timeout: Duration,
+    stream_ended: bool,
 }
 
 impl RustSqlWireClient {
@@ -689,11 +700,24 @@ impl RustSqlWireClient {
         cfg: &RustSqlConfig,
         target_db: &str,
     ) -> Result<Self> {
-        let addr = format!("{}:{}", ep.host, ep.port);
-        let tcp = tokio::time::timeout(cfg.connect_timeout, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| anyhow!("连接 RustSQL {} 超时 ({:?})", addr, cfg.connect_timeout))?
-            .with_context(|| format!("连接 RustSQL {} 失败", addr))?;
+        let addr_display = if ep.host.contains(':') {
+            format!("[{}]:{}", ep.host, ep.port)
+        } else {
+            format!("{}:{}", ep.host, ep.port)
+        };
+        let tcp = tokio::time::timeout(
+            cfg.connect_timeout,
+            TcpStream::connect((ep.host.as_str(), ep.port)),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "连接 RustSQL {} 超时 ({:?})",
+                addr_display,
+                cfg.connect_timeout
+            )
+        })?
+        .with_context(|| format!("连接 RustSQL {} 失败", addr_display))?;
         let _ = tcp.set_nodelay(true);
 
         let mut stream = match cfg.tls_mode {
@@ -708,8 +732,8 @@ impl RustSqlWireClient {
                     connector.connect(server_name, tcp),
                 )
                 .await
-                .map_err(|_| anyhow!("RustSQL {} TLS 握手超时", addr))?
-                .with_context(|| format!("RustSQL {} TLS 握手失败", addr))?;
+                .map_err(|_| anyhow!("RustSQL {} TLS 握手超时", addr_display))?
+                .with_context(|| format!("RustSQL {} TLS 握手失败", addr_display))?;
                 WireStream::Tls(Box::new(tls_stream))
             }
         };
@@ -765,7 +789,7 @@ impl RustSqlWireClient {
                 }
             })
             .await
-            .map_err(|_| anyhow!("RustSQL {} 鉴权握手超时", addr))??;
+            .map_err(|_| anyhow!("RustSQL {} 鉴权握手超时", addr_display))??;
 
         Ok(Self {
             stream,
@@ -774,6 +798,7 @@ impl RustSqlWireClient {
             server_caps,
             server_version,
             io_timeout: cfg.query_timeout,
+            stream_ended: true,
         })
     }
 
@@ -935,18 +960,33 @@ impl RustSqlWireClient {
         .ok_or_else(|| anyhow!("RustSQL 流式查询时连接被远端关闭"))?;
 
         match frame {
-            WireMessage::ResultHeader { columns, .. } => Ok(columns),
-            WireMessage::ResultEnd { .. } => Ok(Vec::new()),
-            WireMessage::Error(e) => Err(anyhow::Error::new(e)),
-            other => Err(anyhow!(
-                "RustSQL 流式查询期望 ResultHeader，实际 {:?}",
-                other.msg_type()
-            )),
+            WireMessage::ResultHeader { columns, .. } => {
+                self.stream_ended = false;
+                Ok(columns)
+            }
+            WireMessage::ResultEnd { .. } => {
+                self.stream_ended = true;
+                Ok(Vec::new())
+            }
+            WireMessage::Error(e) => {
+                self.stream_ended = true;
+                Err(anyhow::Error::new(e))
+            }
+            other => {
+                self.stream_ended = true;
+                Err(anyhow!(
+                    "RustSQL 流式查询期望 ResultHeader，实际 {:?}",
+                    other.msg_type()
+                ))
+            }
         }
     }
 
     /// Read the next `RowChunk` of an active streaming query; returns `Ok(None)` on `ResultEnd`.
     pub async fn next_query_chunk(&mut self) -> Result<Option<Vec<Vec<SqlValue>>>> {
+        if self.stream_ended {
+            return Ok(None);
+        }
         let frame = tokio::time::timeout(
             self.io_timeout,
             self.stream
@@ -958,12 +998,21 @@ impl RustSqlWireClient {
 
         match frame {
             WireMessage::RowChunk { rows, .. } => Ok(Some(rows)),
-            WireMessage::ResultEnd { .. } => Ok(None),
-            WireMessage::Error(e) => Err(anyhow::Error::new(e)),
-            other => Err(anyhow!(
-                "RustSQL 流式查询返回意外帧 {:?}",
-                other.msg_type()
-            )),
+            WireMessage::ResultEnd { .. } => {
+                self.stream_ended = true;
+                Ok(None)
+            }
+            WireMessage::Error(e) => {
+                self.stream_ended = true;
+                Err(anyhow::Error::new(e))
+            }
+            other => {
+                self.stream_ended = true;
+                Err(anyhow!(
+                    "RustSQL 流式查询返回意外帧 {:?}",
+                    other.msg_type()
+                ))
+            }
         }
     }
 
@@ -1491,6 +1540,7 @@ fn decode_wire_payload(msg_type: MsgType, flags: u8, data: &[u8]) -> Result<Wire
             Ok(WireMessage::ResultHeader { engine, columns })
         }
         MsgType::RowChunk => {
+            const MAX_ROW_CHUNK_CELLS: usize = 1_000_000;
             if (flags & FLAG_ARROW_IPC) != 0 {
                 return Err(anyhow!("unexpected Arrow IPC RowChunk frame"));
             }
@@ -1500,10 +1550,17 @@ fn decode_wire_payload(msg_type: MsgType, flags: u8, data: &[u8]) -> Result<Wire
             if row_count > 0 && col_count == 0 {
                 return Err(anyhow!("RowChunk invalid dimensions"));
             }
-            let min_bytes = row_count
+            let cell_count = row_count
                 .checked_mul(col_count)
                 .ok_or_else(|| anyhow!("RowChunk dimensions overflow"))?;
-            if min_bytes > cur.len() {
+            if cell_count > MAX_ROW_CHUNK_CELLS {
+                return Err(anyhow!(
+                    "RowChunk cell count {} exceeds safety cap {}",
+                    cell_count,
+                    MAX_ROW_CHUNK_CELLS
+                ));
+            }
+            if cell_count > cur.len() {
                 return Err(anyhow!("RowChunk cells exceed frame bounds"));
             }
             let mut rows = Vec::with_capacity(row_count);

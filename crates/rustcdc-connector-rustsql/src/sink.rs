@@ -128,6 +128,32 @@ pub fn build_rustsql_delete_sql(table: &str, primary_keys: &[String], row_count:
     )
 }
 
+const MAX_INSERT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+fn estimate_cell_payload_bytes(v: &CellValue) -> usize {
+    match v {
+        CellValue::Null => 1,
+        CellValue::Bool(_) => 2,
+        CellValue::Int(_) | CellValue::UInt(_) | CellValue::Float(_) => 9,
+        CellValue::String(s) | CellValue::Decimal(s) => 5usize.saturating_add(s.len()),
+        CellValue::Bytes(b) => 5usize.saturating_add(b.len()),
+        CellValue::Json(j) => 5usize.saturating_add(j.to_string().len()),
+        CellValue::Array(items) => items.iter().fold(8usize, |acc, item| {
+            acc.saturating_add(estimate_cell_payload_bytes(item))
+        }),
+        CellValue::Map(entries) => entries.iter().fold(8usize, |acc, (k, val)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_cell_payload_bytes(val))
+        }),
+    }
+}
+
+fn estimate_row_payload_bytes(row: &RowRecord) -> usize {
+    row.values.iter().fold(16usize, |acc, v| {
+        acc.saturating_add(estimate_cell_payload_bytes(v))
+    })
+}
+
 #[async_trait]
 impl BatchSink for RustSqlConnector {
     async fn prepare_target(
@@ -141,22 +167,17 @@ impl BatchSink for RustSqlConnector {
         }
         let db = self.resolve_db_name(&resource.namespace);
         let mut guard = self.sink_conn.lock().await;
-        let client = self.get_or_connect_cached(&mut guard, &db).await?;
+        let mut client = self.take_or_connect_cached(&mut guard, &db).await?;
         if truncate_before_write {
             let sql = format!("DELETE FROM {}", escape_sqlite_ident(&resource.name));
-            if let Err(e) = client.execute(&sql, &[]).await {
-                *guard = None;
-                return Err(e);
-            }
+            client.execute(&sql, &[]).await?;
         }
         if let Some(pre) = pre_sql.map(str::trim).filter(|s| !s.is_empty()) {
             for stmt in split_ddl_statements(pre) {
-                if let Err(e) = client.execute(&stmt, &[]).await {
-                    *guard = None;
-                    return Err(e);
-                }
+                client.execute(&stmt, &[]).await?;
             }
         }
+        *guard = Some(client);
         Ok(())
     }
 
@@ -173,13 +194,20 @@ impl BatchSink for RustSqlConnector {
         }
         let db = self.resolve_db_name(&resource.namespace);
         let mut guard = self.sink_conn.lock().await;
-        let client = self.get_or_connect_cached(&mut guard, &db).await?;
+        let mut client = self.take_or_connect_cached(&mut guard, &db).await?;
 
         let resolved_schema: Option<TableSchema> = match target_schema {
             Some(ts) if !ts.columns.is_empty() => Some(ts.clone()),
-            _ => introspect_table_on_client(client, &db, &resource.name, None)
-                .await
-                .ok(),
+            _ => match introspect_table_on_client(&mut client, &db, &resource.name, None).await {
+                Ok(ts) => Some(ts),
+                Err(e) if mode != WriteMode::Append => {
+                    return Err(e.context(format!(
+                        "RustSQL 写入模式 {:?} 需要探测目标表 {}.{} 主键信息失败",
+                        mode, db, resource.name
+                    )));
+                }
+                Err(_) => None,
+            },
         };
         let schema_ref = resolved_schema.as_ref();
         let primary_keys: Vec<String> = schema_ref
@@ -188,8 +216,8 @@ impl BatchSink for RustSqlConnector {
 
         // Partition into ordered contiguous runs of writes vs deletes so exact per-key ordering holds.
         let mut outcome = SinkWriteOutcome::default();
-        let res = execute_events_in_tx(
-            client,
+        execute_events_in_tx(
+            &mut client,
             &resource.name,
             events,
             mode,
@@ -198,15 +226,10 @@ impl BatchSink for RustSqlConnector {
             isolate_dirty,
             &mut outcome,
         )
-        .await;
+        .await?;
 
-        if let Err(err) = res {
-            // Drop cached connection on transport/server error so next call reconnects cleanly.
-            if !is_deterministic_dirty_error(&err) {
-                *guard = None;
-            }
-            return Err(err);
-        }
+        // Return connection to cache ONLY after COMMIT succeeded cleanly (cancel-safe & leak-free).
+        *guard = Some(client);
         Ok(outcome)
     }
 
@@ -221,22 +244,17 @@ impl BatchSink for RustSqlConnector {
         }
         let db = self.resolve_db_name(&resource.namespace);
         let mut guard = self.sink_conn.lock().await;
-        let client = self.get_or_connect_cached(&mut guard, &db).await?;
+        let mut client = self.take_or_connect_cached(&mut guard, &db).await?;
         if let Some(post) = post_sql.map(str::trim).filter(|s| !s.is_empty()) {
             for stmt in split_ddl_statements(post) {
-                if let Err(e) = client.execute(&stmt, &[]).await {
-                    *guard = None;
-                    return Err(e);
-                }
+                client.execute(&stmt, &[]).await?;
             }
         }
         if self.cfg.optimize_after_load {
             let opt_sql = format!("OPTIMIZE TABLE {}", escape_sqlite_ident(&resource.name));
-            if let Err(e) = client.execute(&opt_sql, &[]).await {
-                *guard = None;
-                return Err(e);
-            }
+            client.execute(&opt_sql, &[]).await?;
         }
+        *guard = Some(client);
         Ok(())
     }
 }
@@ -322,7 +340,13 @@ async fn apply_upsert_segment(
         }
         let max_rows = (SQLITE_MAX_PARAMS_PER_STMT / cols.len().max(1)).clamp(1, 2_000);
         let start = i;
+        let mut chunk_bytes = 0usize;
         while i < slice.len() && (i - start) < max_rows && slice[i].1.columns == *cols {
+            let row_bytes = estimate_row_payload_bytes(&slice[i].1);
+            if i > start && chunk_bytes.saturating_add(row_bytes) > MAX_INSERT_PAYLOAD_BYTES {
+                break;
+            }
+            chunk_bytes = chunk_bytes.saturating_add(row_bytes);
             i += 1;
         }
         let chunk = &slice[start..i];
@@ -355,10 +379,10 @@ async fn apply_upsert_segment(
             }
             Err(err) if isolate_dirty && is_deterministic_dirty_error(&err) => {
                 client
-                    .execute(
-                        "ROLLBACK TO SAVEPOINT _rustcdc_chunk; RELEASE SAVEPOINT _rustcdc_chunk",
-                        &[],
-                    )
+                    .execute("ROLLBACK TO SAVEPOINT _rustcdc_chunk", &[])
+                    .await?;
+                client
+                    .execute("RELEASE SAVEPOINT _rustcdc_chunk", &[])
                     .await?;
                 let single_sql = build_rustsql_upsert_sql(table, cols, primary_keys, 1, mode);
                 for (_, row) in chunk {
@@ -375,10 +399,10 @@ async fn apply_upsert_segment(
                         }
                         Err(row_err) if is_deterministic_dirty_error(&row_err) => {
                             client
-                                .execute(
-                                    "ROLLBACK TO SAVEPOINT _rustcdc_row; RELEASE SAVEPOINT _rustcdc_row",
-                                    &[],
-                                )
+                                .execute("ROLLBACK TO SAVEPOINT _rustcdc_row", &[])
+                                .await?;
+                            client
+                                .execute("RELEASE SAVEPOINT _rustcdc_row", &[])
                                 .await?;
                             outcome.dirty_rows.push((row.clone(), format!("{:#}", row_err)));
                         }

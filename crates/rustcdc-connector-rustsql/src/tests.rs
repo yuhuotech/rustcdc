@@ -2545,3 +2545,144 @@ fn parse_ddl_db_rewrites_delete_from_comments_and_unqualified_rename() {
     assert_eq!(db3, None);
     assert_eq!(sql3, "ALTER TABLE \"orders\" RENAME TO \"orders_v2\"");
 }
+
+#[tokio::test]
+async fn rustsql_hardening_ipv6_ports_consistency_cell_cap_spool_nan_and_corrupt_split() {
+    // 1. Strict IPv6 port validation
+    assert!(parse_endpoints("[::1]:0", 5432).is_err(), "IPv6 port 0 must fail");
+    assert!(parse_endpoints("[::1]:abc", 5432).is_err(), "IPv6 non-numeric port must fail");
+    assert!(parse_endpoints("[::1]junk", 5432).is_err(), "IPv6 trailing junk must fail");
+    let v6_ok = parse_endpoints("[::1]:6330", 5432).unwrap();
+    assert_eq!(v6_ok.len(), 1);
+    assert_eq!(v6_ok[0].host, "::1");
+    assert_eq!(v6_ok[0].port, 6330);
+
+    // 2. Uppercase consistency normalized before validation
+    let mut ds_cons = mk_ds("127.0.0.1", 6330, "app");
+    ds_cons
+        .extra_config
+        .insert("consistency".into(), serde_json::json!("STRONG"));
+    let cfg = RustSqlConfig::from_spec(&ds_cons, &EffectiveAdvancedParams::default()).unwrap();
+    assert_eq!(cfg.consistency.as_deref(), Some("strong"));
+
+    // 3. HybridCdcSpool normalizes non-finite floats so JSON spill never errors and sets 0600 perms
+    let mut spool = crate::cdc::HybridCdcSpool::with_mem_limit(1);
+    let mk_ev = |id: u64, v: SqlValue| CdcEvent {
+        event_id: id,
+        committed_seq: id,
+        ts_ms: 1_700_000_000_000,
+        table: "t".into(),
+        op: CdcOp::Insert,
+        rowid: id as i64,
+        old_rowid: 0,
+        columns: vec!["x".into()],
+        before: None,
+        after: Some(vec![v]),
+        ddl_sql: None,
+    };
+    spool.push(mk_ev(1, SqlValue::Real(1.5))).unwrap();
+    spool
+        .push(mk_ev(2, SqlValue::Real(f64::NAN)))
+        .expect("spilling non-finite f64 must normalize instead of failing JSON write");
+    spool
+        .push(mk_ev(3, SqlValue::Real(f64::INFINITY)))
+        .expect("spilling infinity must normalize");
+    let mut drain = spool.take_all().unwrap();
+    let mut drained = Vec::new();
+    while let Some(chunk) = drain.next_chunk(10).unwrap() {
+        drained.extend(chunk);
+    }
+    assert_eq!(drained.len(), 3);
+    assert_eq!(drained[1].after.as_ref().unwrap()[0], SqlValue::Null);
+    assert_eq!(drained[2].after.as_ref().unwrap()[0], SqlValue::Null);
+
+    // 4. RowChunk > 1_000_000 cells must be rejected against Zstd OOM amplification
+    let mut huge_payload = Vec::with_capacity(8 + 1_000_001);
+    huge_payload.extend_from_slice(&1_000_001u32.to_be_bytes());
+    huge_payload.extend_from_slice(&1u32.to_be_bytes());
+    huge_payload.resize(8 + 1_000_001, 0u8); // tag 0 = SqlValue::Null
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[b'R', b'S', MsgType::RowChunk as u8, 0]);
+    frame.extend_from_slice(&(huge_payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&huge_payload);
+    let mut slice: &[u8] = &frame;
+    assert!(
+        read_wire_message_limited(&mut slice, 64 * 1024 * 1024, false)
+            .await
+            .is_err(),
+        "RowChunk exceeding 1,000,000 cells must be rejected"
+    );
+
+    // 5. WatermarkValue::Blob and WatermarkValue::Null roundtrip cleanly
+    let blob_wm = WatermarkValue::from_sql_value(&SqlValue::Blob(vec![0xde, 0xad, 0xbe, 0xef]));
+    assert_eq!(blob_wm, WatermarkValue::Blob(vec![0xde, 0xad, 0xbe, 0xef]));
+    let blob_json = serde_json::to_string(&blob_wm).unwrap();
+    let blob_back: WatermarkValue = serde_json::from_str(&blob_json).unwrap();
+    assert_eq!(blob_back.to_sql_value(), SqlValue::Blob(vec![0xde, 0xad, 0xbe, 0xef]));
+    let null_wm = WatermarkValue::from_sql_value(&SqlValue::Null);
+    assert_eq!(null_wm, WatermarkValue::Null);
+    assert_eq!(null_wm.to_sql_value(), SqlValue::Null);
+
+    // 6. Corrupt split.spec must fail fast in read_split (never silently full-table scan)
+    let bad_split = rustcdc_connector_api::SplitPlan {
+        split_id: 0,
+        description: "corrupt".into(),
+        spec: serde_json::json!("not_an_object"),
+        estimated_rows: None,
+    };
+    let conn = RustSqlConnector::new(&ds_cons, &EffectiveAdvancedParams::default()).unwrap();
+    let mut noop_cb: rustcdc_connector_api::BatchCallback<'_> =
+        Box::new(|_rows| Box::pin(async { Ok(()) }));
+    assert!(
+        conn.read_split(
+            &ResourceId::new("app", "t"),
+            &[],
+            &bad_split,
+            100,
+            &mut noop_cb
+        )
+        .await
+        .is_err(),
+        "read_split must fail fast on corrupted split.spec"
+    );
+
+    // 7. __custom_sql__ produces a dedicated custom_sql split without connecting
+    let mut ds_csql = mk_ds("127.0.0.1", 6330, "app");
+    ds_csql
+        .extra_config
+        .insert("__custom_sql__".into(), serde_json::json!("SELECT id FROM t"));
+    let conn_csql = RustSqlConnector::new(&ds_csql, &EffectiveAdvancedParams::default()).unwrap();
+    let csql_splits = conn_csql
+        .plan_splits(&ResourceId::new("app", "t"), None, Some("id > 0"), 4)
+        .await
+        .unwrap();
+    assert_eq!(csql_splits.len(), 1);
+    let parsed_spec: RustSqlSplitSpec = serde_json::from_value(csql_splits[0].spec.clone()).unwrap();
+    assert_eq!(parsed_spec.custom_sql.as_deref(), Some("SELECT id FROM t"));
+    assert_eq!(parsed_spec.where_clause.as_deref(), Some("id > 0"));
+
+    // 8. Watermark mode with lookback_secs > 0 fails fast with FATAL_POLICY_ERROR
+    let mut ds_lb = mk_ds("127.0.0.1", 6330, "app");
+    ds_lb
+        .extra_config
+        .insert("cdc_mode".into(), serde_json::json!("watermark"));
+    ds_lb
+        .extra_config
+        .insert("watermark_column".into(), serde_json::json!("updated_at"));
+    ds_lb
+        .extra_config
+        .insert("lookback_secs".into(), serde_json::json!(60));
+    let conn_lb = RustSqlConnector::new(&ds_lb, &EffectiveAdvancedParams::default()).unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mut stream_cb: rustcdc_connector_api::StreamCallback<'_> =
+        Box::new(|_| Box::pin(async { Ok(()) }));
+    let lb_err = conn_lb
+        .run_stream(&[ResourceId::new("app", "t")], None, &mut stream_cb, rx)
+        .await
+        .unwrap_err();
+    assert!(
+        lb_err.to_string().contains("FATAL_POLICY_ERROR"),
+        "expected FATAL_POLICY_ERROR for unsupported lookback_secs > 0, got: {}",
+        lb_err
+    );
+}
