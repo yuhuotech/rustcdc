@@ -372,12 +372,23 @@ async fn agent_heartbeat(
         )
         .await?;
 
+    let node_project_id = state
+        .db
+        .fetch_optional(
+            "SELECT project_id FROM resource_groups WHERE id = ?",
+            vec![node.resource_group_id.into()],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.get_opt_i64("project_id").ok().flatten());
+
     // Resolve any offline alert on this node
     if cur_status == "offline" {
         let _ = resolve_alert_if_firing(
             &state.db,
             &state.crypto,
-            None,
+            node_project_id,
             "realtime",
             "node_recovery",
             node.id,
@@ -402,8 +413,14 @@ async fn agent_heartbeat(
         .await;
 
     // Sustained Node CPU high-load alert & recovery (suppresses transient spikes)
-    let (cpu_enabled, cpu_thresh, cpu_cd) =
-        resolve_rule_threshold(&state.db, None, "realtime", "node_cpu_high", 90.0).await;
+    let (cpu_enabled, cpu_thresh, cpu_cd) = resolve_rule_threshold(
+        &state.db,
+        node_project_id,
+        "realtime",
+        "node_cpu_high",
+        90.0,
+    )
+    .await;
     if cpu_enabled {
         let (should_fire, dur_secs, samples) =
             state.cpu_tracker.record(node.id, payload.cpu_usage, cpu_thresh, 180, 6);
@@ -412,7 +429,7 @@ async fn agent_heartbeat(
                 &state.db,
                 &state.crypto,
                 AlertEmitInput {
-                    project_id: None,
+                    project_id: node_project_id,
                     task_id: None,
                     node_id: Some(node.id),
                     scope: "realtime".into(),
@@ -432,7 +449,7 @@ async fn agent_heartbeat(
             let _ = resolve_alert_if_firing(
                 &state.db,
                 &state.crypto,
-                None,
+                node_project_id,
                 "realtime",
                 "node_cpu_recovery",
                 node.id,

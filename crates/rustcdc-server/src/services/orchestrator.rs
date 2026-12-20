@@ -145,28 +145,62 @@ pub fn is_non_idempotent_append_offline(cfg: &Value) -> bool {
     true
 }
 
-/// Selects the healthiest online node with spare slots in the given resource group (or any active group if None).
+/// Selects the healthiest online node with spare slots in the given resource group
+/// (or any public / project-owned group accessible to `project_id` if `resource_group_id` is None).
 pub async fn select_best_node(
     db: &MetaDb,
+    project_id: Option<i64>,
     resource_group_id: Option<i64>,
     exclude_node_id: Option<i64>,
 ) -> ApiResult<Option<i64>> {
     let cutoff = iso_before_secs(NODE_HEARTBEAT_TIMEOUT_SECS);
-    let rows = match resource_group_id {
-        Some(rg_id) => {
+    let rows = match (resource_group_id, project_id) {
+        (Some(rg_id), Some(pid)) => {
             db.fetch_all(
-                "SELECT id, max_slots, used_slots, cpu_usage FROM agent_nodes \
-                 WHERE resource_group_id = ? AND status = 'online' AND last_heartbeat_at >= ? \
-                 ORDER BY used_slots ASC, cpu_usage ASC, id ASC",
+                "SELECT n.id, n.max_slots, n.used_slots, n.cpu_usage \
+                 FROM agent_nodes n \
+                 JOIN resource_groups rg ON rg.id = n.resource_group_id \
+                 WHERE n.resource_group_id = ? \
+                   AND (rg.project_id IS NULL OR rg.project_id = ?) \
+                   AND n.status = 'online' AND n.last_heartbeat_at >= ? \
+                 ORDER BY n.used_slots ASC, n.cpu_usage ASC, n.id ASC",
+                vec![rg_id.into(), pid.into(), cutoff.into()],
+            )
+            .await?
+        }
+        (Some(rg_id), None) => {
+            db.fetch_all(
+                "SELECT n.id, n.max_slots, n.used_slots, n.cpu_usage \
+                 FROM agent_nodes n \
+                 JOIN resource_groups rg ON rg.id = n.resource_group_id \
+                 WHERE n.resource_group_id = ? \
+                   AND rg.project_id IS NULL \
+                   AND n.status = 'online' AND n.last_heartbeat_at >= ? \
+                 ORDER BY n.used_slots ASC, n.cpu_usage ASC, n.id ASC",
                 vec![rg_id.into(), cutoff.into()],
             )
             .await?
         }
-        None => {
+        (None, Some(pid)) => {
             db.fetch_all(
-                "SELECT id, max_slots, used_slots, cpu_usage FROM agent_nodes \
-                 WHERE status = 'online' AND last_heartbeat_at >= ? \
-                 ORDER BY used_slots ASC, cpu_usage ASC, id ASC",
+                "SELECT n.id, n.max_slots, n.used_slots, n.cpu_usage \
+                 FROM agent_nodes n \
+                 JOIN resource_groups rg ON rg.id = n.resource_group_id \
+                 WHERE (rg.project_id IS NULL OR rg.project_id = ?) \
+                   AND n.status = 'online' AND n.last_heartbeat_at >= ? \
+                 ORDER BY n.used_slots ASC, n.cpu_usage ASC, n.id ASC",
+                vec![pid.into(), cutoff.into()],
+            )
+            .await?
+        }
+        (None, None) => {
+            db.fetch_all(
+                "SELECT n.id, n.max_slots, n.used_slots, n.cpu_usage \
+                 FROM agent_nodes n \
+                 JOIN resource_groups rg ON rg.id = n.resource_group_id \
+                 WHERE rg.project_id IS NULL \
+                   AND n.status = 'online' AND n.last_heartbeat_at >= ? \
+                 ORDER BY n.used_slots ASC, n.cpu_usage ASC, n.id ASC",
                 vec![cutoff.into()],
             )
             .await?
@@ -258,8 +292,9 @@ pub async fn start_realtime_task(
     if !row.get_bool("is_submitted")? {
         return Err(ApiError::bad_request("请先提交发布任务版本后再启动"));
     }
+    let task_project_id = row.get_i64("project_id")?;
     let rg_id = row.get_opt_i64("resource_group_id")?;
-    let node_id = select_best_node(db, rg_id, exclude_node_id)
+    let node_id = select_best_node(db, Some(task_project_id), rg_id, exclude_node_id)
         .await?
         .ok_or_else(|| {
             ApiError::conflict("所属资源组内暂无可用在线执行节点或槽位已满，请检查集群节点状态")
@@ -404,10 +439,11 @@ pub async fn trigger_offline_run_on_node(
         return Err(ApiError::bad_request("任务尚未提交发布"));
     }
 
+    let task_project_id = row.get_i64("project_id")?;
     let rg_id = row.get_opt_i64("resource_group_id")?;
     let node_id = match pinned_node_id {
         Some(nid) => nid,
-        None => select_best_node(db, rg_id, None)
+        None => select_best_node(db, Some(task_project_id), rg_id, None)
             .await?
             .ok_or_else(|| ApiError::conflict("所属资源组内暂无可用在线执行节点或槽位已满"))?,
     };
@@ -819,9 +855,11 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
     let failover_cutoff = iso_before_secs(NODE_FAILOVER_TIMEOUT_SECS);
     let stale_nodes = db
         .fetch_all(
-            "SELECT id, name, host_ip, hostname, status FROM agent_nodes \
-             WHERE (status IN ('online', 'draining') AND (last_heartbeat_at IS NULL OR last_heartbeat_at < ?)) \
-                OR (status = 'restarting' AND (maintenance_until IS NULL OR maintenance_until < ?))",
+            "SELECT n.id, n.name, n.host_ip, n.hostname, n.status, rg.project_id AS rg_project_id \
+             FROM agent_nodes n \
+             LEFT JOIN resource_groups rg ON rg.id = n.resource_group_id \
+             WHERE (n.status IN ('online', 'draining') AND (n.last_heartbeat_at IS NULL OR n.last_heartbeat_at < ?)) \
+                OR (n.status = 'restarting' AND (n.maintenance_until IS NULL OR n.maintenance_until < ?))",
             vec![failover_cutoff.into(), now.clone().into()],
         )
         .await?;
@@ -829,6 +867,7 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
     for n in stale_nodes {
         let nid = n.get_i64("id")?;
         let nname = n.get_str("name")?;
+        let rg_project_id = n.get_opt_i64("rg_project_id").ok().flatten();
         db.execute(
             "UPDATE agent_nodes SET status = 'offline', used_slots = 0, maintenance_until = NULL, updated_at = ? WHERE id = ?",
             vec![now.clone().into(), nid.into()],
@@ -900,7 +939,7 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
             db,
             crypto,
             AlertEmitInput {
-                project_id: None,
+                project_id: rg_project_id,
                 task_id: None,
                 node_id: Some(nid),
                 scope: "realtime".into(),
@@ -1358,7 +1397,7 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
 async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result<()> {
     let pending = db
         .fetch_all(
-            "SELECT r.id, r.task_id, r.biz_date, t.resource_group_id, t.published_schedule_json, t.schedule_json, t.status AS task_status \
+            "SELECT r.id, r.task_id, r.biz_date, t.project_id, t.resource_group_id, t.published_schedule_json, t.schedule_json, t.status AS task_status \
              FROM sync_runs r JOIN sync_tasks t ON t.id = r.task_id \
              WHERE r.status = 'pending' AND t.sync_mode = 'offline' \
              ORDER BY r.id ASC LIMIT 100",
@@ -1372,20 +1411,23 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
     let cutoff = iso_before_secs(NODE_HEARTBEAT_TIMEOUT_SECS);
     let node_rows = db
         .fetch_all(
-            "SELECT id, resource_group_id, max_slots, used_slots, cpu_usage FROM agent_nodes \
-             WHERE status = 'online' AND last_heartbeat_at >= ? \
-             ORDER BY used_slots ASC, cpu_usage ASC, id ASC",
+            "SELECT n.id, n.resource_group_id, rg.project_id AS rg_project_id, n.max_slots, n.used_slots, n.cpu_usage \
+             FROM agent_nodes n \
+             JOIN resource_groups rg ON rg.id = n.resource_group_id \
+             WHERE n.status = 'online' AND n.last_heartbeat_at >= ? \
+             ORDER BY n.used_slots ASC, n.cpu_usage ASC, n.id ASC",
             vec![cutoff.into()],
         )
         .await?;
-    let mut node_slots: Vec<(i64, i64, i64)> = node_rows
+    let mut node_slots: Vec<(i64, i64, Option<i64>, i64)> = node_rows
         .into_iter()
         .filter_map(|r| {
             let id = r.get_i64("id").ok()?;
             let rg = r.get_i64("resource_group_id").ok()?;
+            let rg_pid = r.get_opt_i64("rg_project_id").ok().flatten();
             let spare = r.get_i64("max_slots").ok()? - r.get_i64("used_slots").ok()?;
             if spare > 0 {
-                Some((id, rg, spare))
+                Some((id, rg, rg_pid, spare))
             } else {
                 None
             }
@@ -1455,13 +1497,18 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
             }
         }
 
+        let task_pid = r.get_i64("project_id")?;
         let rg_id = r.get_opt_i64("resource_group_id")?;
-        // Choose node with highest spare slots (balanced across nodes)
+        // Choose node with highest spare slots (balanced across nodes) strictly within project-accessible groups
         let chosen_idx = node_slots
             .iter()
             .enumerate()
-            .filter(|(_, (_, nrg, spare))| *spare > 0 && rg_id.is_none_or(|want| *nrg == want))
-            .max_by_key(|(_, (_, _, spare))| *spare)
+            .filter(|(_, (_, nrg, nrg_pid, spare))| {
+                *spare > 0
+                    && nrg_pid.is_none_or(|p| p == task_pid)
+                    && rg_id.is_none_or(|want| *nrg == want)
+            })
+            .max_by_key(|(_, (_, _, _, spare))| *spare)
             .map(|(i, _)| i);
         let Some(idx) = chosen_idx else {
             if self_dep != "parallel" {
@@ -1510,7 +1557,7 @@ async fn dispatch_pending_offline_runs(db: &MetaDb, now: &str) -> anyhow::Result
             }
             continue;
         }
-        node_slots[idx].2 -= 1;
+        node_slots[idx].3 -= 1;
         if self_dep != "parallel" {
             serial_dispatched_tasks.insert(tid);
         }

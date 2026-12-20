@@ -5614,3 +5614,164 @@ async fn synced_features_rustsql_json_schema_and_per_table_ddl_isolation_e2e() {
     assert_eq!(st_a, "resolved", "recovered table A must resolve its incident");
     assert_eq!(st_b, "firing", "unrecovered sibling table B must remain firing");
 }
+
+#[tokio::test]
+async fn cross_project_resource_group_isolation_and_node_alert_scoping() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123!",
+            "display_name": "Admin"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+
+    // Create Project A and Project B
+    let (st, proj_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(&admin_tok),
+        Some(json!({ "code": "proj_iso_a", "name": "Project Iso A" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pid_a = proj_a["id"].as_i64().unwrap();
+
+    let (st, proj_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(&admin_tok),
+        Some(json!({ "code": "proj_iso_b", "name": "Project Iso B" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pid_b = proj_b["id"].as_i64().unwrap();
+
+    // Create an exclusive resource group owned by Project B and an online node inside it
+    let (st, rg_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/resource-groups",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "rg_only_b",
+            "project_id": pid_b,
+            "description": "Project B private VPC group"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rg_b_id = rg_b["id"].as_i64().unwrap();
+
+    let (st, node_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "node_only_b",
+            "resource_group_id": rg_b_id,
+            "max_slots": 16
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_b_id = node_b["id"].as_i64().unwrap();
+    let now = rustcdc_server::db::now_iso();
+    state
+        .db
+        .execute(
+            "UPDATE agent_nodes SET status = 'online', last_heartbeat_at = ? WHERE id = ?",
+            vec![now.into(), node_b_id.into()],
+        )
+        .await
+        .unwrap();
+
+    // 1. select_best_node with resource_group_id = None for Project A must NEVER pick Project B's exclusive node,
+    // while Project B itself CAN select it.
+    let picked_for_a =
+        rustcdc_server::services::orchestrator::select_best_node(&state.db, Some(pid_a), None, None)
+            .await
+            .unwrap();
+    assert_ne!(
+        picked_for_a,
+        Some(node_b_id),
+        "Project A task without resource_group_id must never be scheduled onto Project B exclusive node"
+    );
+    let picked_for_b =
+        rustcdc_server::services::orchestrator::select_best_node(&state.db, Some(pid_b), None, None)
+            .await
+            .unwrap();
+    assert_eq!(picked_for_b, Some(node_b_id));
+
+    // 2. Deleting Project B while it still owns an exclusive resource group must be rejected
+    let (st_del_proj, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{}", pid_b),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_del_proj,
+        StatusCode::CONFLICT,
+        "must refuse deleting project that still owns exclusive resource groups"
+    );
+
+    // 3. Node offline alert for Project B's exclusive node must carry project_id = pid_b (never NULL)
+    let stale_ts = "2020-01-01T00:00:00.000Z";
+    state
+        .db
+        .execute(
+            "UPDATE agent_nodes SET status = 'online', last_heartbeat_at = ? WHERE id = ?",
+            vec![stale_ts.into(), node_b_id.into()],
+        )
+        .await
+        .unwrap();
+    rustcdc_server::services::orchestrator::orchestrator_tick(&state.db, &state.crypto, 1)
+        .await
+        .unwrap();
+
+    let inc = state
+        .db
+        .fetch_optional(
+            "SELECT project_id FROM alert_incidents WHERE node_id = ? AND event_type = 'node_offline' ORDER BY id DESC LIMIT 1",
+            vec![node_b_id.into()],
+        )
+        .await
+        .unwrap()
+        .expect("node_offline alert must be emitted");
+    assert_eq!(
+        inc.get_opt_i64("project_id").unwrap(),
+        Some(pid_b),
+        "exclusive node offline alert must be scoped to its owning project_id, not NULL"
+    );
+
+    // Project A alert list must NOT see Project B's exclusive node alert
+    let (st_inc_a, inc_a_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/alert-incidents", pid_a),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_inc_a, StatusCode::OK);
+    let items_a = inc_a_body["items"].as_array().unwrap();
+    assert!(
+        !items_a.iter().any(|i| i["node_id"].as_i64() == Some(node_b_id)),
+        "Project A must not see Project B exclusive node offline alert: {:?}",
+        items_a
+    );
+}

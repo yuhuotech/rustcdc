@@ -1672,9 +1672,20 @@ async fn batch_create_offline(
         .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
     enforce_ds_allowed_role(&src_row, true)?;
     enforce_ds_allowed_role(&tgt_row, false)?;
-    if let Some(rg_id) = body.resource_group_id {
-        crate::api::middleware::verify_resource_group_accessible(&state.db, pid, rg_id).await?;
-    }
+    let effective_rg_id = match body.resource_group_id {
+        Some(rg_id) => {
+            crate::api::middleware::verify_resource_group_accessible(&state.db, pid, rg_id).await?;
+            Some(rg_id)
+        }
+        None => state
+            .db
+            .fetch_optional(
+                "SELECT id FROM resource_groups WHERE name = 'default' AND project_id IS NULL",
+                vec![],
+            )
+            .await?
+            .and_then(|r| r.get_i64("id").ok()),
+    };
     require_resource_perm(
         &state.db,
         &user,
@@ -1744,7 +1755,7 @@ async fn batch_create_offline(
                     tgt_eng.clone().into(),
                     body.source_ds_id.into(),
                     body.target_ds_id.into(),
-                    body.resource_group_id.into(),
+                    effective_rg_id.into(),
                     serde_json::to_string(&vec![user.id])?.into(),
                     cfg_str.clone().into(),
                     sched_str.clone().into(),

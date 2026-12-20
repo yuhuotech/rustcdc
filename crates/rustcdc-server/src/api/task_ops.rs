@@ -958,7 +958,7 @@ async fn trigger_reconcile(
     };
     let node_id = match assigned_online_node {
         Some(nid) => nid,
-        None => select_best_node(&state.db, rg_id, None)
+        None => select_best_node(&state.db, Some(pid), rg_id, None)
             .await?
             .ok_or_else(|| ApiError::conflict("暂无在线执行节点可用于执行对账"))?,
     };
@@ -1829,10 +1829,14 @@ async fn backfill_offline(
             state
                 .db
                 .fetch_all(
-                    "SELECT id, max_slots, used_slots FROM agent_nodes \
-                     WHERE resource_group_id = ? AND status = 'online' AND last_heartbeat_at >= ? \
-                     ORDER BY used_slots ASC, cpu_usage ASC, id ASC",
-                    vec![rg.into(), cutoff.into()],
+                    "SELECT n.id, n.max_slots, n.used_slots \
+                     FROM agent_nodes n \
+                     JOIN resource_groups rg ON rg.id = n.resource_group_id \
+                     WHERE n.resource_group_id = ? \
+                       AND (rg.project_id IS NULL OR rg.project_id = ?) \
+                       AND n.status = 'online' AND n.last_heartbeat_at >= ? \
+                     ORDER BY n.used_slots ASC, n.cpu_usage ASC, n.id ASC",
+                    vec![rg.into(), pid.into(), cutoff.into()],
                 )
                 .await?
         }
@@ -1840,10 +1844,13 @@ async fn backfill_offline(
             state
                 .db
                 .fetch_all(
-                    "SELECT id, max_slots, used_slots FROM agent_nodes \
-                     WHERE status = 'online' AND last_heartbeat_at >= ? \
-                     ORDER BY used_slots ASC, cpu_usage ASC, id ASC",
-                    vec![cutoff.into()],
+                    "SELECT n.id, n.max_slots, n.used_slots \
+                     FROM agent_nodes n \
+                     JOIN resource_groups rg ON rg.id = n.resource_group_id \
+                     WHERE (rg.project_id IS NULL OR rg.project_id = ?) \
+                       AND n.status = 'online' AND n.last_heartbeat_at >= ? \
+                     ORDER BY n.used_slots ASC, n.cpu_usage ASC, n.id ASC",
+                    vec![pid.into(), cutoff.into()],
                 )
                 .await?
         }

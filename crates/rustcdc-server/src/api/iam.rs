@@ -858,6 +858,18 @@ async fn delete_project(
     if running > 0 {
         return Err(ApiError::conflict("项目内仍有运行中的同步任务，请先停止后再删除"));
     }
+    let exclusive_rgs = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM resource_groups WHERE project_id = ?",
+            vec![pid.into()],
+        )
+        .await?;
+    if exclusive_rgs > 0 {
+        return Err(ApiError::conflict(
+            "项目下仍有专属资源组，请先清理或迁移后再删除项目",
+        ));
+    }
     state
         .db
         .execute("DELETE FROM projects WHERE id = ?", vec![pid.into()])

@@ -179,6 +179,16 @@ async fn delete_resource_group(
     if nodes > 0 {
         return Err(ApiError::conflict("资源组下仍有执行节点，无法删除"));
     }
+    let tasks = state
+        .db
+        .fetch_count(
+            "SELECT COUNT(*) AS cnt FROM sync_tasks WHERE resource_group_id = ?",
+            vec![id.into()],
+        )
+        .await?;
+    if tasks > 0 {
+        return Err(ApiError::conflict("资源组下仍有关联的同步任务，无法删除"));
+    }
     state
         .db
         .execute("DELETE FROM resource_groups WHERE id = ?", vec![id.into()])
