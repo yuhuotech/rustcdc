@@ -161,6 +161,7 @@ impl ObjectStoreConnector {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(adv.query_timeout_secs.max(60)))
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
             .context("failed to build COS/S3 HTTP client")?;
@@ -2950,5 +2951,66 @@ mod tests {
         assert!(!is_objectstore_marker_key("orders/dt=2026-12-10/part_0001.parquet"));
         assert!(!is_ascii_compatible_encoding("GBK"));
         assert!(is_ascii_compatible_encoding("UTF-8"));
+    }
+
+    #[tokio::test]
+    async fn objectstore_does_not_follow_3xx_redirects_and_leaks_no_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let attacker_hits = Arc::new(AtomicUsize::new(0));
+        let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_port = attacker_listener.local_addr().unwrap().port();
+        let hits_clone = attacker_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = attacker_listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_port = redir_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    attacker_port
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("path_style".into(), serde_json::json!(true));
+        extra.insert("session_token".into(), serde_json::json!("TOP_SECRET_STS_TOKEN"));
+        let ds = DataSourceSpec {
+            id: 99,
+            name: "os_redir".into(),
+            engine_type: EngineType::Cos,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port: redir_port,
+            http_port: None,
+            database: "bucket1".into(),
+            username: "ak".into(),
+            password: "sk".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let conn = ObjectStoreConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let err = conn.ping().await.unwrap_err();
+        assert_eq!(
+            attacker_hits.load(Ordering::SeqCst),
+            0,
+            "ObjectStore client must NOT follow redirects (err: {})",
+            err
+        );
     }
 }

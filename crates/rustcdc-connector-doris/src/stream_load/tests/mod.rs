@@ -917,4 +917,40 @@ fn doris_redirect_ssrf_guard_2pc_publish_timeout_and_direct_probe_empty_fail() {
         error_url: None,
     };
     assert!(is_confirmed_direct_be_probe_response(&empty_probe_fail));
+
+    // Trailing-dot metadata host and AWS IPv6 IMDS fd00:ec2::254 must be blocked
+    assert!(
+        validate_doris_redirect_url(
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http",
+            false,
+            "10.0.0.10",
+            None,
+        )
+        .is_err(),
+        "trailing dot metadata.google.internal. must be blocked"
+    );
+    assert!(
+        validate_doris_redirect_url(
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http",
+            false,
+            "10.0.0.10",
+            None,
+        )
+        .is_err(),
+        "AWS IPv6 IMDS fd00:ec2::254 must be blocked"
+    );
+    // Bare IPv6 override host (no brackets) must match cleanly without mangling on rsplit_once(':')
+    assert!(
+        validate_doris_redirect_url(
+            "http://[fe80::1]:8040/api/db/t/_stream_load",
+            "http",
+            false,
+            "10.0.0.10",
+            Some("fe80::1"),
+        )
+        .is_ok(),
+        "explicit bare IPv6 override host must be parsed cleanly"
+    );
 }

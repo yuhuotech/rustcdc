@@ -875,7 +875,21 @@ impl CatalogClient for SnowflakeConnector {
         source_schema: &TableSchema,
         opts: &CreateTableOptions,
     ) -> Result<()> {
+        rustcdc_schema::validate_create_table_overrides(opts)?;
         let sc = self.resolve_schema(resource);
+        let mut sf_opts = opts.clone();
+        sf_opts.target_engine = EngineType::Snowflake;
+        sf_opts.target_db = sc.clone();
+        sf_opts.target_table = resource.name.clone();
+        let ddl = build_create_table_ddl(source_schema, &sf_opts).ddl;
+        if ddl.trim().is_empty() {
+            return Err(anyhow!(
+                "Snowflake 无法为目标表 {}.{} 生成非空建表 DDL",
+                sc,
+                resource.name
+            ));
+        }
+
         let create_schema_sql = if !self.ds.database.trim().is_empty() {
             format!(
                 "CREATE SCHEMA IF NOT EXISTS {}.{}",
@@ -886,12 +900,6 @@ impl CatalogClient for SnowflakeConnector {
             format!("CREATE SCHEMA IF NOT EXISTS {}", escape_sf_ident(&sc))
         };
         self.execute_statement(&create_schema_sql).await?;
-
-        let mut sf_opts = opts.clone();
-        sf_opts.target_engine = EngineType::Snowflake;
-        sf_opts.target_db = sc;
-        sf_opts.target_table = resource.name.clone();
-        let ddl = build_create_table_ddl(source_schema, &sf_opts).ddl;
         self.execute_statement(&ddl).await?;
         Ok(())
     }
@@ -2257,5 +2265,55 @@ mod tests {
 
         let str_col = ColumnSchema::from_raw_type("CODE", "VARCHAR(32)");
         assert!(!is_sf_integer_col(&str_col));
+    }
+
+    #[tokio::test]
+    async fn snowflake_ensure_resource_rejects_injected_column_type_override() {
+        let ds = DataSourceSpec {
+            id: 88,
+            name: "sf_val".into(),
+            engine_type: EngineType::Snowflake,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port: 1,
+            http_port: Some(1),
+            database: "ANALYTICS".into(),
+            username: "u".into(),
+            password: "tok".into(),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let conn = SnowflakeConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let mut col_ov = BTreeMap::new();
+        col_ov.insert("id".into(), "NUMBER; DROP TABLE users".into());
+        let opts = CreateTableOptions {
+            source_engine: EngineType::Mysql,
+            target_engine: EngineType::Snowflake,
+            target_db: "PUBLIC".into(),
+            target_table: "t".into(),
+            case_strategy: rustcdc_protocol::CaseStrategy::KeepSource,
+            system_metadata: Default::default(),
+            doris_buckets: "10".into(),
+            doris_replication_num: None,
+            sync_default_value: true,
+            timestamp_precision_override: None,
+            custom_primary_keys: vec![],
+            column_type_overrides: col_ov,
+            excluded_columns: vec![],
+        };
+        let schema = TableSchema {
+            database: "app".into(),
+            table: "t".into(),
+            columns: vec![ColumnSchema::from_raw_type("id", "bigint")],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        assert!(
+            conn.ensure_resource(&ResourceId::new("PUBLIC", "t"), &schema, &opts)
+                .await
+                .is_err()
+        );
     }
 }

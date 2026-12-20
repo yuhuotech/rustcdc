@@ -744,15 +744,23 @@ impl CatalogClient for ClickhouseConnector {
         source_schema: &TableSchema,
         opts: &CreateTableOptions,
     ) -> Result<()> {
+        rustcdc_schema::validate_create_table_overrides(opts)?;
         let db = self.resolve_database(resource);
         let on_cluster = self.on_cluster_clause();
-        let create_db = format!("CREATE DATABASE IF NOT EXISTS {}{}", escape_ch_ident(&db), on_cluster);
-        self.execute_sql(&create_db).await?;
         let mut ch_opts = opts.clone();
         ch_opts.target_engine = EngineType::Clickhouse;
-        ch_opts.target_db = db;
+        ch_opts.target_db = db.clone();
         ch_opts.target_table = resource.name.clone();
         let mut ddl = build_create_table_ddl(source_schema, &ch_opts).ddl;
+        if ddl.trim().is_empty() {
+            return Err(anyhow!(
+                "ClickHouse 无法为目标表 {}.{} 生成非空建表 DDL",
+                db,
+                resource.name
+            ));
+        }
+        let create_db = format!("CREATE DATABASE IF NOT EXISTS {}{}", escape_ch_ident(&db), on_cluster);
+        self.execute_sql(&create_db).await?;
         if !on_cluster.is_empty() {
             let prefix = format!("CREATE TABLE IF NOT EXISTS {}", self.fq_table(resource));
             if ddl.starts_with(&prefix) {
@@ -2807,6 +2815,60 @@ mod tests {
         assert_eq!(
             coerce_ch_json_cell(JsonValue::Null, Some("Nullable(Decimal(18, 4))")),
             CellValue::Null
+        );
+    }
+
+    #[tokio::test]
+    async fn clickhouse_ensure_resource_rejects_injected_column_type_override() {
+        let ds = DataSourceSpec {
+            id: 78,
+            name: "ch_val".into(),
+            engine_type: EngineType::Clickhouse,
+            protocol: Some("http".into()),
+            host: "127.0.0.1".into(),
+            port: 1,
+            http_port: Some(1),
+            database: "default".into(),
+            username: "admin".into(),
+            password: "pwd".into(),
+            verify_ssl: false,
+            extra_config: BTreeMap::new(),
+        };
+        let conn = ClickhouseConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        let mut col_ov = BTreeMap::new();
+        col_ov.insert("id".into(), "Int64; DROP TABLE users".into());
+        let opts = CreateTableOptions {
+            source_engine: EngineType::Mysql,
+            target_engine: EngineType::Clickhouse,
+            target_db: "default".into(),
+            target_table: "t".into(),
+            case_strategy: rustcdc_protocol::CaseStrategy::KeepSource,
+            system_metadata: Default::default(),
+            doris_buckets: "10".into(),
+            doris_replication_num: None,
+            sync_default_value: true,
+            timestamp_precision_override: None,
+            custom_primary_keys: vec![],
+            column_type_overrides: col_ov,
+            excluded_columns: vec![],
+        };
+        let schema = TableSchema {
+            database: "app".into(),
+            table: "t".into(),
+            columns: vec![ColumnSchema::from_raw_type("id", "bigint")],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let err = conn
+            .ensure_resource(&ResourceId::new("default", "t"), &schema, &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("非法") || err.to_string().contains("禁止") || err.to_string().contains("DROP"),
+            "expected validation error before network connect, got: {}",
+            err
         );
     }
 }

@@ -715,6 +715,7 @@ impl HdfsConnector {
         for offset in 0..total {
             let idx = (start + offset) % total;
             let nn = &self.namenodes[idx];
+            let safe_nn = redact_url_for_log(nn);
             let url = self.build_webhdfs_url(nn, hdfs_path, op, extra)?;
             match self.apply_auth(self.http.request(method.clone(), url)).send().await {
                 Ok(resp) => {
@@ -723,9 +724,13 @@ impl HdfsConnector {
                         if body.contains("StandbyException") || body.contains("RetriableException") {
                             warn!(
                                 "WebHDFS NameNode {} is in Standby; failing over to next NameNode",
-                                nn
+                                safe_nn
                             );
-                            last_err = Some(anyhow!("NameNode {} StandbyException: {}", nn, body));
+                            last_err = Some(anyhow!(
+                                "NameNode {} StandbyException: {}",
+                                safe_nn,
+                                body
+                            ));
                             continue;
                         }
                         return Err(anyhow!(
@@ -744,12 +749,12 @@ impl HdfsConnector {
                         let body = resp.text().await.unwrap_or_default();
                         warn!(
                             "WebHDFS NameNode {} returned HTTP {}; failing over to next NameNode",
-                            nn,
+                            safe_nn,
                             st.as_u16()
                         );
                         last_err = Some(anyhow!(
                             "NameNode {} HTTP {}: {}",
-                            nn,
+                            safe_nn,
                             st.as_u16(),
                             body
                         ));
@@ -759,8 +764,13 @@ impl HdfsConnector {
                     return Ok((resp, nn.clone()));
                 }
                 Err(e) => {
-                    warn!("WebHDFS NameNode {} transport error: {}", nn, e);
-                    last_err = Some(e.into());
+                    let clean_err = e.without_url();
+                    warn!("WebHDFS NameNode {} transport error: {}", safe_nn, clean_err);
+                    last_err = Some(anyhow!(
+                        "WebHDFS NameNode {} transport error: {}",
+                        safe_nn,
+                        clean_err
+                    ));
                 }
             }
         }

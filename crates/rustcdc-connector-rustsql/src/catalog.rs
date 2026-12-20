@@ -87,6 +87,7 @@ impl CatalogClient for RustSqlConnector {
         source_schema: &TableSchema,
         opts: &CreateTableOptions,
     ) -> Result<()> {
+        rustcdc_schema::validate_create_table_overrides(opts)?;
         let db = self.resolve_db_name(&resource.namespace);
         let mut client = match self.connect_db(Some(&db)).await {
             Ok(c) => c,

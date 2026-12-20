@@ -1088,8 +1088,21 @@ impl CatalogClient for SqlServerConnector {
         source_schema: &TableSchema,
         opts: &CreateTableOptions,
     ) -> Result<()> {
-        let mut client = self.connect().await?;
+        rustcdc_schema::validate_create_table_overrides(opts)?;
         let schema = self.resolve_schema(resource);
+        let mut mssql_opts = opts.clone();
+        mssql_opts.target_engine = EngineType::Sqlserver;
+        mssql_opts.target_db = schema.clone();
+        let built = build_create_table_ddl(source_schema, &mssql_opts);
+        if built.ddl.trim().is_empty() {
+            return Err(anyhow!(
+                "SQL Server 无法为目标表 {}.{} 生成非空建表 DDL",
+                schema,
+                resource.name
+            ));
+        }
+
+        let mut client = self.connect().await?;
         let schema_lit = schema.replace('\'', "''");
         let create_schema_sql = format!(
             "IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = N'{schema_lit}') EXEC(N'CREATE SCHEMA {}');",
@@ -1105,17 +1118,11 @@ impl CatalogClient for SqlServerConnector {
         .await
         .map_err(|_| anyhow!("SQL Server CREATE SCHEMA timed out"))??;
 
-        let mut mssql_opts = opts.clone();
-        mssql_opts.target_engine = EngineType::Sqlserver;
-        mssql_opts.target_db = schema;
-        let built = build_create_table_ddl(source_schema, &mssql_opts);
-        if !built.ddl.is_empty() {
-            tokio::time::timeout(self.timeout, async {
-                client.simple_query(&built.ddl).await?.into_results().await
-            })
-            .await
-            .map_err(|_| anyhow!("SQL Server CREATE TABLE timed out"))??;
-        }
+        tokio::time::timeout(self.timeout, async {
+            client.simple_query(&built.ddl).await?.into_results().await
+        })
+        .await
+        .map_err(|_| anyhow!("SQL Server CREATE TABLE timed out"))??;
         Ok(())
     }
 

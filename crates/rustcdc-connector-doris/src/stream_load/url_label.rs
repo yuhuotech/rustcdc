@@ -98,6 +98,28 @@ pub fn rewrite_be_url(
     rewrite_be_url_with_base(raw_url, None, fe_host, override_host)
 }
 
+/// Splits an optional redirect host override into `(host_without_brackets, optional_port)`
+/// safely handling `host`, `host:port`, `[ipv6]`, `[ipv6]:port`, and bare IPv6 (`fd00::1`).
+fn parse_override_host_and_port(ov: &str) -> (&str, Option<u16>) {
+    let trimmed = ov.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|ps| ps.parse::<u16>().ok());
+            return (h, port);
+        }
+    }
+    if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        if !h.is_empty() && !h.contains(':') {
+            if let Ok(port) = p_str.parse::<u16>() {
+                return (h, Some(port));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
 /// Variant of `rewrite_be_url` that resolves relative `Location` headers against `fe_base_url`
 /// before applying loopback / host-override rewriting.
 pub fn rewrite_be_url_with_base(
@@ -121,23 +143,15 @@ pub fn rewrite_be_url_with_base(
         }
     };
     if let Some(ov) = override_host.map(str::trim).filter(|s| !s.is_empty()) {
-        // Support `host:port` (including `[ipv6]:port`) override as well as plain `host` / bare IPv6
-        if let Some((h, p_str)) = ov.rsplit_once(':') {
-            if !h.is_empty() && (!h.contains(':') || (h.starts_with('[') && h.ends_with(']'))) {
-                if let Ok(port) = p_str.parse::<u16>() {
-                    parsed
-                        .set_host(Some(&format_host_for_url(h)))
-                        .map_err(|e| anyhow!("failed to set override host {}: {}", ov, e))?;
-                    parsed
-                        .set_port(Some(port))
-                        .map_err(|_| anyhow!("failed to set override port {}", port))?;
-                    return Ok(parsed.to_string());
-                }
-            }
-        }
+        let (host, port_opt) = parse_override_host_and_port(ov);
         parsed
-            .set_host(Some(&format_host_for_url(ov)))
+            .set_host(Some(&format_host_for_url(host)))
             .map_err(|e| anyhow!("failed to set override host {}: {}", ov, e))?;
+        if let Some(port) = port_opt {
+            parsed
+                .set_port(Some(port))
+                .map_err(|_| anyhow!("failed to set override port {}", port))?;
+        }
         return Ok(parsed.to_string());
     }
     let is_loopback = parsed.host_str().map(is_loopback_host).unwrap_or(false);
@@ -152,7 +166,11 @@ pub fn rewrite_be_url_with_base(
 }
 
 fn is_link_local_or_metadata_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
         return match ip {
             std::net::IpAddr::V4(v4) => {
@@ -163,8 +181,10 @@ fn is_link_local_or_metadata_host(host: &str) -> bool {
             }
             std::net::IpAddr::V6(v6) => {
                 let seg0 = v6.segments()[0];
+                let aws_imds_v6 = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
                 v6.is_unspecified()
                     || (seg0 & 0xffc0) == 0xfe80
+                    || v6 == aws_imds_v6
                     || v6.to_ipv4_mapped().is_some_and(|v4| {
                         let oct = v4.octets();
                         v4.is_link_local()
@@ -183,7 +203,8 @@ fn is_link_local_or_metadata_host(host: &str) -> bool {
 /// - Blocks `https` -> `http` credential downgrade when `verify_ssl == true`
 /// - Strips any embedded `user:pass@` authority from the redirect URL
 /// - Blocks link-local / cloud metadata endpoints (`169.254.0.0/16`, `fe80::/10`,
-///   `100.100.100.200`, `0.0.0.0`, `::`) unless explicitly configured as FE/override host
+///   `fd00:ec2::254`, `100.100.100.200`, `0.0.0.0`, `::`, `metadata.google.internal`)
+///   unless explicitly configured as FE/override host
 pub fn validate_doris_redirect_url(
     target_url: &str,
     fe_scheme: &str,
@@ -218,21 +239,23 @@ pub fn validate_doris_redirect_url(
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow!("Doris redirect URL missing host"))?;
-    let norm_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let norm_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     let matches_configured = norm_host.eq_ignore_ascii_case(
-        fe_host.trim().trim_start_matches('[').trim_end_matches(']'),
+        fe_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.'),
     ) || override_host
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .is_some_and(|ov| {
-            let ov_h = if !ov.ends_with(']') {
-                ov.rsplit_once(':').map(|(h, _)| h).unwrap_or(ov)
-            } else {
-                ov
-            };
-            norm_host.eq_ignore_ascii_case(
-                ov_h.trim().trim_start_matches('[').trim_end_matches(']'),
-            )
+            let (ov_h, _) = parse_override_host_and_port(ov);
+            norm_host.eq_ignore_ascii_case(ov_h.trim_end_matches('.'))
         });
     if !matches_configured && is_link_local_or_metadata_host(host) {
         return Err(anyhow!(

@@ -420,24 +420,29 @@ impl SftpClient {
     }
 }
 
-pub fn validate_sftp_private_key_path(raw_path: &str) -> Result<PathBuf> {
+/// Defense-in-depth local filesystem path validation shared by local `base_path` and SFTP
+/// `private_key_path`: blocks control chars, `..`, `/`, sensitive OS directories, and enforces
+/// `RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS` when configured.
+pub(crate) fn validate_safe_local_fs_path(raw_path: &str, label: &str) -> Result<PathBuf> {
     if raw_path
         .bytes()
         .any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
     {
         return Err(anyhow!(
-            "SFTP private_key_path contains illegal control characters"
+            "FATAL_POLICY_ERROR: {} contains illegal control characters",
+            label
         ));
     }
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        return Err(anyhow!("SFTP private_key_path must not be empty"));
+        return Err(anyhow!("FATAL_POLICY_ERROR: {} must not be empty", label));
     }
     let p = std::path::Path::new(trimmed);
     for comp in p.components() {
         if matches!(comp, std::path::Component::ParentDir) {
             return Err(anyhow!(
-                "SFTP private_key_path must not contain '..' path traversal components"
+                "FATAL_POLICY_ERROR: {} must not contain '..' path traversal components",
+                label
             ));
         }
     }
@@ -450,7 +455,10 @@ pub fn validate_sftp_private_key_path(raw_path: &str) -> Result<PathBuf> {
     };
     let resolved = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
     if resolved == std::path::Path::new("/") {
-        return Err(anyhow!("SFTP private_key_path must not point to '/'"));
+        return Err(anyhow!(
+            "FATAL_POLICY_ERROR: {} must not point to '/'",
+            label
+        ));
     }
     let blocked_prefixes = [
         "/etc",
@@ -471,7 +479,8 @@ pub fn validate_sftp_private_key_path(raw_path: &str) -> Result<PathBuf> {
         let bp = std::path::Path::new(blocked);
         if resolved == bp || resolved.starts_with(bp) || abs == bp || abs.starts_with(bp) {
             return Err(anyhow!(
-                "SFTP private_key_path is blocked inside restricted system directory '{}'",
+                "FATAL_POLICY_ERROR: {} is blocked inside restricted system directory '{}'",
+                label,
                 blocked
             ));
         }
@@ -491,11 +500,16 @@ pub fn validate_sftp_private_key_path(raw_path: &str) -> Result<PathBuf> {
             && !allowed_roots.iter().any(|root| resolved.starts_with(root))
         {
             return Err(anyhow!(
-                "SFTP private_key_path is outside RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS"
+                "FATAL_POLICY_ERROR: {} is outside RUSTCDC_ALLOWED_LOCAL_FILE_ROOTS",
+                label
             ));
         }
     }
     Ok(resolved)
+}
+
+pub fn validate_sftp_private_key_path(raw_path: &str) -> Result<PathBuf> {
+    validate_safe_local_fs_path(raw_path, "SFTP private_key_path")
 }
 
 #[cfg(test)]

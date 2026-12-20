@@ -260,16 +260,7 @@ impl FileConnector {
             });
         let base_path = match protocol {
             FileProtocol::Local => {
-                if raw_base_path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
-                    || Path::new(&raw_base_path)
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir))
-                {
-                    return Err(anyhow!(
-                        "FATAL_POLICY_ERROR: 本地 base_path '{}' 包含非法字符或 '..' 上级目录跳转",
-                        raw_base_path
-                    ));
-                }
+                sftp::validate_safe_local_fs_path(&raw_base_path, "本地 base_path")?;
                 raw_base_path
             }
             _ => normalize_posix_path(&raw_base_path)?,
@@ -594,6 +585,10 @@ impl FileConnector {
                 self.base_path
             ));
         }
+        sftp::validate_safe_local_fs_path(
+            &canon_target.to_string_lossy(),
+            "本地目标路径",
+        )?;
         Ok(canon_target)
     }
 
@@ -2232,15 +2227,14 @@ mod tests {
             verify_ssl: false,
             extra_config: root_extra,
         };
-        let root_conn = FileConnector::new(&root_ds, &EffectiveAdvancedParams::default()).unwrap();
-        let trunc_err = root_conn
-            .prepare_target(&ResourceId::new("_default", ""), true, None)
-            .await
-            .unwrap_err();
+        let root_err = match FileConnector::new(&root_ds, &EffectiveAdvancedParams::default()) {
+            Ok(_) => panic!("expected FileConnector::new to reject local base_path '/'"),
+            Err(e) => e,
+        };
         assert!(
-            trunc_err.to_string().contains("FATAL_POLICY_ERROR"),
-            "expected FATAL_POLICY_ERROR on root truncate, got: {}",
-            trunc_err
+            root_err.to_string().contains("FATAL_POLICY_ERROR"),
+            "expected FATAL_POLICY_ERROR on local root base_path '/', got: {}",
+            root_err
         );
 
         // 3. Local symlink pointing outside base_path must be blocked on read and truncate
@@ -2299,6 +2293,33 @@ mod tests {
             let root_entries = local_conn.list_resources("_default").await.unwrap();
             assert!(!root_entries.contains(&"escape.csv".to_string()));
             assert!(!root_entries.contains(&"escape_dir".to_string()));
+        }
+    }
+
+    #[test]
+    fn local_file_connector_rejects_sensitive_system_base_paths() {
+        for bad_dir in ["/", "/etc", "/etc/ssh", "/proc", "/sys", "/dev"] {
+            let mut extra = BTreeMap::new();
+            extra.insert("base_path".into(), serde_json::json!(bad_dir));
+            let ds = DataSourceSpec {
+                id: 94,
+                name: "bad_local".into(),
+                engine_type: EngineType::File,
+                protocol: Some("local".into()),
+                host: "localhost".into(),
+                port: 0,
+                http_port: None,
+                database: String::new(),
+                username: String::new(),
+                password: String::new(),
+                verify_ssl: false,
+                extra_config: extra,
+            };
+            assert!(
+                FileConnector::new(&ds, &EffectiveAdvancedParams::default()).is_err(),
+                "FileConnector::new must reject sensitive system base_path '{}'",
+                bad_dir
+            );
         }
     }
 }
