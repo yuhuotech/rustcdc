@@ -3809,3 +3809,76 @@ async fn recover_snapshot_pending_doris_2pc_atomically_promotes_chunk_and_cursor
     assert_eq!(events.snapshot_keyset_cursor, Some(vec!["100".into()]));
     assert_eq!(events.snapshot_done_rows, 250);
 }
+
+#[test]
+fn decide_catchup_event_handles_out_of_order_gtid_and_anonymous_ddl_without_early_stop() {
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    let end_gtid_only = BinlogPosition {
+        file: String::new(),
+        pos: 0,
+        gtid_set: Some(format!("{}:1-100", uuid)),
+    };
+
+    // 1. In-range transaction uuid:99 -> apply=true, stop=false
+    let pos_99 = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 1000,
+        gtid_set: Some(format!("{}:1-99", uuid)),
+    };
+    let gtid_99 = (uuid.to_string(), 99u64);
+    assert_eq!(
+        decide_catchup_event(Some(&gtid_99), &pos_99, &end_gtid_only),
+        (true, false)
+    );
+
+    // 2. Parallel replica out-of-order tx uuid:102 arriving BEFORE uuid:100 ->
+    // MUST skip applying uuid:102 WITHOUT stopping catch-up!
+    let pos_99_102 = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 1200,
+        gtid_set: Some(format!("{}:1-99:102", uuid)),
+    };
+    let gtid_102 = (uuid.to_string(), 102u64);
+    assert_eq!(
+        decide_catchup_event(Some(&gtid_102), &pos_99_102, &end_gtid_only),
+        (false, false)
+    );
+
+    // 3. Anonymous DDL (tx_gtid=None) while end_pos.file is empty -> MUST NOT stop early!
+    assert_eq!(
+        decide_catchup_event(None, &pos_99_102, &end_gtid_only),
+        (true, false)
+    );
+
+    // 4. Delayed uuid:100 arrives -> cumulative set covers 1-100 -> apply=true, stop=true!
+    let pos_100_102 = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 1500,
+        gtid_set: Some(format!("{}:1-100:102", uuid)),
+    };
+    let gtid_100 = (uuid.to_string(), 100u64);
+    assert_eq!(
+        decide_catchup_event(Some(&gtid_100), &pos_100_102, &end_gtid_only),
+        (true, true)
+    );
+
+    // 5. Pure file/pos mode remains strictly monotonic
+    let end_fp = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 500,
+        gtid_set: None,
+    };
+    let before_fp = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 400,
+        gtid_set: None,
+    };
+    let past_fp = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 600,
+        gtid_set: None,
+    };
+    assert_eq!(decide_catchup_event(None, &before_fp, &end_fp), (true, false));
+    assert_eq!(decide_catchup_event(None, &end_fp, &end_fp), (true, true));
+    assert_eq!(decide_catchup_event(None, &past_fp, &end_fp), (false, true));
+}

@@ -254,6 +254,46 @@ async fn swap_rebuild_shadow_table_on_sink(
     }
 }
 
+/// Decides whether a single catch-up binlog event (`Transaction` or `Ddl`) should be applied
+/// and whether the catch-up stream has reached `end_pos` and may stop.
+///
+/// Decoupling `apply` from `stop_after` prevents two silent data-loss hazards:
+/// 1. Out-of-order parallel replication GTIDs (e.g. `uuid:102` logged before `uuid:100` when
+///    `end_pos` is `uuid:1-100`): the out-of-range tx is skipped (`apply=false`) WITHOUT stopping
+///    the stream (`stop_after=false`) until cumulative `position.has_reached(end_pos)`.
+/// 2. Anonymous events / DDLs (`tx_gtid == None`) when `end_pos` is GTID-only (`file == ""`):
+///    never prematurely abort catch-up before `position.has_reached(end_pos)`.
+pub(super) fn decide_catchup_event(
+    tx_gtid: Option<&(String, u64)>,
+    position: &BinlogPosition,
+    end_pos: &BinlogPosition,
+) -> (bool, bool) {
+    let has_end_gtid = end_pos
+        .gtid_set
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    if has_end_gtid {
+        let stop_after = position.has_reached(end_pos);
+        let apply = if tx_gtid.is_some() {
+            is_tx_already_committed(tx_gtid, position, end_pos)
+        } else if !end_pos.file.trim().is_empty() && !position.file.trim().is_empty() {
+            matches!(
+                position.cmp_file_pos(end_pos),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
+        } else {
+            !stop_after
+        };
+        return (apply, stop_after);
+    }
+
+    let apply = is_tx_already_committed(tx_gtid, position, end_pos);
+    let stop_after = !apply || position.has_reached(end_pos);
+    (apply, stop_after)
+}
+
 /// Directed single-table Binlog catch-up from `start_pos` up to `end_pos` used by `RecoverTable`
 /// so events missed during `PartialStop` isolation (INSERT/UPDATE/DELETE) are faithfully replayed (P0-4).
 #[allow(clippy::too_many_arguments)]
@@ -378,10 +418,14 @@ pub(super) async fn catchup_single_table_binlog(
                             is_tx_end,
                             ..
                         } => {
-                            // Partition strictly at `end_m`: transactions strictly after `end_m`
-                            // are buffered in `deferred_snapshotting` by the live stream.
-                            if !is_tx_already_committed(tx_gtid.as_ref(), &position, &end_m) {
-                                let _ = ltx_m.send(true);
+                            // Partition strictly at `end_m`: out-of-order GTIDs strictly after `end_m`
+                            // are skipped without prematurely halting catch-up before `end_m` is covered.
+                            let (should_apply, should_stop) =
+                                decide_catchup_event(tx_gtid.as_ref(), &position, &end_m);
+                            if !should_apply {
+                                if is_tx_end && should_stop {
+                                    let _ = ltx_m.send(true);
+                                }
                                 return Ok(());
                             }
                             let meta_m = meta_arc.lock().await.clone();
@@ -482,7 +526,7 @@ pub(super) async fn catchup_single_table_binlog(
                                     }
                                 }
                             }
-                            if is_tx_end && position.has_reached(&end_m) {
+                            if is_tx_end && should_stop {
                                 let _ = ltx_m.send(true);
                             }
                         }
@@ -493,8 +537,12 @@ pub(super) async fn catchup_single_table_binlog(
                             tx_gtid,
                             ..
                         } => {
-                            if !is_tx_already_committed(tx_gtid.as_ref(), &position, &end_m) {
-                                let _ = ltx_m.send(true);
+                            let (should_apply, should_stop) =
+                                decide_catchup_event(tx_gtid.as_ref(), &position, &end_m);
+                            if !should_apply {
+                                if should_stop {
+                                    let _ = ltx_m.send(true);
+                                }
                                 return Ok(());
                             }
                             let meta_snap = meta_arc.lock().await.clone();
@@ -732,7 +780,7 @@ pub(super) async fn catchup_single_table_binlog(
                                     );
                                 }
                             }
-                            if position.has_reached(&end_m) {
+                            if should_stop {
                                 let _ = ltx_m.send(true);
                             }
                         }
@@ -920,6 +968,20 @@ async fn finish_dynamic_snapshot_with_catchup(
                             if let Ok(mut g) = schemas.write() {
                                 g.insert(lkey.to_string(), fast_meta.clone());
                             }
+                            {
+                                let mut cp = checkpoint.lock().await;
+                                if let Some(t) = cp.tables.get_mut(key) {
+                                    t.target_table = real_tbl.to_string();
+                                    t.rebuild_shadow_table = None;
+                                    t.completed_chunks.clear();
+                                    t.total_chunks = 0;
+                                    t.snapshot_plan = None;
+                                    t.snapshot_low_watermark = None;
+                                    t.paused_at_pos = Some(fast_committed.clone());
+                                }
+                            }
+                            persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane)
+                                .await?;
                             shadow_swapped = true;
                         }
                         continue;
@@ -1190,6 +1252,19 @@ async fn finish_dynamic_snapshot_with_catchup(
                 if let Ok(mut g) = schemas.write() {
                     g.insert(lkey.to_string(), evolved_meta.clone());
                 }
+                {
+                    let mut cp = checkpoint.lock().await;
+                    if let Some(t) = cp.tables.get_mut(key) {
+                        t.target_table = real_tbl.to_string();
+                        t.rebuild_shadow_table = None;
+                        t.completed_chunks.clear();
+                        t.total_chunks = 0;
+                        t.snapshot_plan = None;
+                        t.snapshot_low_watermark = None;
+                        t.paused_at_pos = Some(max_committed_pos.clone());
+                    }
+                }
+                persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await?;
                 shadow_swapped = true;
             }
             continue;
@@ -1495,10 +1570,18 @@ pub(super) async fn resume_background_table_snapshot(
             sync_row_skip_from_buffers(row_skip, &bstate);
             return Err(anyhow!("STOP_SIGNAL: {}", e));
         }
+        let shadow_still_active = {
+            let cp = checkpoint.lock().await;
+            cp.tables
+                .get(key)
+                .is_some_and(|t| t.rebuild_shadow_table.is_some())
+        };
         if let Some(ref shadow_tbl) = saved_shadow_opt {
-            drop_rebuild_shadow_table_best_effort(sink, &real_target_db, shadow_tbl).await;
-            if let Ok(mut g) = schemas.write() {
-                g.insert(lkey.clone(), base_meta);
+            if shadow_still_active {
+                drop_rebuild_shadow_table_best_effort(sink, &real_target_db, shadow_tbl).await;
+                if let Ok(mut g) = schemas.write() {
+                    g.insert(lkey.clone(), base_meta);
+                }
             }
         }
         set_table_catching_up(row_skip, &lkey, false);
@@ -1513,12 +1596,14 @@ pub(super) async fn resume_background_table_snapshot(
             let mut cp = checkpoint.lock().await;
             if let Some(t) = cp.tables.get_mut(key) {
                 t.stage = TableStage::PausedError;
-                if saved_shadow_opt.is_some() {
+                if saved_shadow_opt.is_some() && shadow_still_active {
                     t.rebuild_shadow_table = None;
                     t.completed_chunks.clear();
                     t.snapshot_plan = None;
                     t.snapshot_low_watermark = None;
                     t.last_error = Some(format!("重启续传影子表重建/追平失败: {}", e));
+                } else if saved_shadow_opt.is_some() {
+                    t.last_error = Some(format!("重启续传影子表换表后尾段追平失败: {}", e));
                 } else {
                     if snapshot_completed {
                         if t.paused_at_pos.is_none() {
@@ -2414,11 +2499,20 @@ pub(super) async fn handle_dynamic_table_command(
                     sync_row_skip_from_buffers(row_skip, &bstate);
                     return Err(anyhow!("STOP_SIGNAL: {}", e));
                 }
+                let shadow_still_active = {
+                    let cp = checkpoint.lock().await;
+                    cp.tables
+                        .get(&key)
+                        .is_some_and(|t| t.rebuild_shadow_table.is_some())
+                };
                 if let Some(ref shadow_tbl) = active_shadow_table {
-                    drop_rebuild_shadow_table_best_effort(sink, &real_target_db, shadow_tbl).await;
-                    if let Some(pm) = prev_meta {
-                        if let Ok(mut g) = schemas.write() {
-                            g.insert(lkey.clone(), pm);
+                    if shadow_still_active {
+                        drop_rebuild_shadow_table_best_effort(sink, &real_target_db, shadow_tbl)
+                            .await;
+                        if let Some(pm) = prev_meta {
+                            if let Ok(mut g) = schemas.write() {
+                                g.insert(lkey.clone(), pm);
+                            }
                         }
                     }
                 }
@@ -2434,12 +2528,14 @@ pub(super) async fn handle_dynamic_table_command(
                     let mut cp = checkpoint.lock().await;
                     if let Some(t) = cp.tables.get_mut(&key) {
                         t.stage = TableStage::PausedError;
-                        if active_shadow_table.is_some() {
+                        if active_shadow_table.is_some() && shadow_still_active {
                             t.rebuild_shadow_table = None;
                             t.completed_chunks.clear();
                             t.snapshot_plan = None;
                             t.snapshot_low_watermark = None;
                             t.last_error = Some(format!("单表重建/重刷快照失败: {}", e));
+                        } else if active_shadow_table.is_some() {
+                            t.last_error = Some(format!("单表重建换表后尾段追平失败: {}", e));
                         } else {
                             if snapshot_completed {
                                 if t.paused_at_pos.is_none() {
