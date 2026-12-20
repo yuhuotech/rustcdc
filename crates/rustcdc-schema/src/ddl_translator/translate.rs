@@ -617,8 +617,14 @@ pub fn translate_ddl_with_source_engine(
                     let target_sql = if policy.truncate_table == DdlAction::AutoApply
                         && target_engine.is_relational_sql()
                     {
+                        let verb = if target_engine == EngineType::Rustsql {
+                            "DELETE FROM"
+                        } else {
+                            "TRUNCATE TABLE"
+                        };
                         Some(format!(
-                            "TRUNCATE TABLE {}.{}",
+                            "{} {}.{}",
+                            verb,
                             escape_ident_for_engine(&tdb, target_engine),
                             escape_ident_for_engine(&ttbl, target_engine)
                         ))
@@ -679,6 +685,18 @@ pub fn translate_ddl_with_source_engine(
         match stmt {
             Statement::CreateTable(ct) => {
                 let (sdb, stbl) = split_object_name(&ct.name, default_source_db);
+                if ct.temporary {
+                    out.push(TranslatedDdlOp {
+                        kind: DdlEventKind::Other,
+                        source_db: sdb,
+                        source_table: stbl,
+                        new_source_table: None,
+                        action: DdlAction::Ignore,
+                        target_sql: None,
+                        description: "Ignored CREATE TEMPORARY TABLE".to_string(),
+                    });
+                    continue;
+                }
                 out.push(TranslatedDdlOp {
                     kind: DdlEventKind::CreateTable,
                     source_db: sdb,
@@ -692,11 +710,24 @@ pub fn translate_ddl_with_source_engine(
             }
             Statement::Drop {
                 object_type: sqlparser::ast::ObjectType::Table,
+                temporary,
                 names,
                 ..
             } => {
                 for name in names {
                     let (sdb, stbl) = split_object_name(&name, default_source_db);
+                    if temporary {
+                        out.push(TranslatedDdlOp {
+                            kind: DdlEventKind::Other,
+                            source_db: sdb,
+                            source_table: stbl,
+                            new_source_table: None,
+                            action: DdlAction::Ignore,
+                            target_sql: None,
+                            description: "Ignored DROP TEMPORARY TABLE".to_string(),
+                        });
+                        continue;
+                    }
                     let (tdb, ttbl) = resolve_pair(&sdb, &stbl);
                     let target_sql = if policy.drop_table == DdlAction::AutoApply
                         && target_engine.is_relational_sql()
@@ -727,8 +758,14 @@ pub fn translate_ddl_with_source_engine(
                     let target_sql = if policy.truncate_table == DdlAction::AutoApply
                         && target_engine.is_relational_sql()
                     {
+                        let verb = if target_engine == EngineType::Rustsql {
+                            "DELETE FROM"
+                        } else {
+                            "TRUNCATE TABLE"
+                        };
                         Some(format!(
-                            "TRUNCATE TABLE {}.{}",
+                            "{} {}.{}",
+                            verb,
                             escape_ident_for_engine(&tdb, target_engine),
                             escape_ident_for_engine(&ttbl, target_engine)
                         ))

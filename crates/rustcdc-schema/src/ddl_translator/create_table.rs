@@ -135,17 +135,37 @@ fn unescape_sql_string_literal(raw: &str) -> String {
     while i < ib.len() {
         if ib[i] == b'\\' && i + 1 < ib.len() {
             match ib[i + 1] {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'\\' => out.push('\\'),
-                b'\'' => out.push('\''),
-                b'"' => out.push('"'),
-                other => {
-                    out.push(other as char);
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                _ => {
+                    // Advance by full UTF-8 character width so `\` followed by multibyte UTF-8 never splits a char.
+                    let ch = inner[i + 1..].chars().next().unwrap();
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
                 }
             }
-            i += 2;
             continue;
         }
         if ib[i] == q && i + 1 < ib.len() && ib[i + 1] == q {

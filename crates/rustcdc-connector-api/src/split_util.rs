@@ -744,10 +744,11 @@ pub fn format_qualified_table(engine: EngineType, db: &str, table: &str) -> Stri
     let db_t = db.trim();
     let tbl_t = table.trim();
     match engine {
-        EngineType::Postgres
-        | EngineType::Kingbase
-        | EngineType::Snowflake
-        | EngineType::Rustsql => {
+        EngineType::Rustsql => {
+            // RustSQL selects database via session-level UseDb; SQLite rejects `"db"."table"` unless ATTACHed.
+            format!("\"{}\"", tbl_t.replace('"', "\"\""))
+        }
+        EngineType::Postgres | EngineType::Kingbase | EngineType::Snowflake => {
             let q_tbl = format!("\"{}\"", tbl_t.replace('"', "\"\""));
             if db_t.is_empty() {
                 q_tbl
@@ -1267,6 +1268,19 @@ mod tests {
         assert_eq!(
             rescue_latin1_string_with_encoding("Hello 中文 🚀", "GB18030").unwrap(),
             "Hello 中文 🚀"
+        );
+    }
+
+    #[test]
+    fn format_qualified_table_omits_db_prefix_for_rustsql() {
+        // RustSQL selects database via session-level UseDb; SQLite rejects `"db"."table"`
+        assert_eq!(
+            format_qualified_table(EngineType::Rustsql, "analytics", "orders"),
+            "\"orders\""
+        );
+        assert_eq!(
+            format_qualified_table(EngineType::Postgres, "public", "orders"),
+            "\"public\".\"orders\""
         );
     }
 }

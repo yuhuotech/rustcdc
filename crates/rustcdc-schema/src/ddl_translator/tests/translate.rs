@@ -2203,3 +2203,71 @@ fn doris_modify_column_widens_decimal_superset_datetime_to_date_and_char_to_varc
         Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `code` VARCHAR(40) NULL")
     );
 }
+
+#[test]
+fn create_table_comment_backslash_multibyte_utf8_does_not_panic() {
+    let ddl = "CREATE TABLE `shop`.`t_utf8` (`id` INT NOT NULL PRIMARY KEY) COMMENT='路径\\中文说明'";
+    let schema = parse_mysql_create_table_schema(ddl, "shop")
+        .expect("must parse CREATE TABLE with backslash + multibyte UTF-8 comment without panic");
+    assert_eq!(schema.comment.as_deref(), Some("路径中文说明"));
+}
+
+#[test]
+fn ast_path_ignores_create_and_drop_temporary_table() {
+    let policy = DdlPolicyConfig {
+        create_table: DdlAction::AutoApply,
+        drop_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    let create_ops = translate_mysql_ddl(
+        "CREATE TEMPORARY TABLE `ec`.`tmp_calc` (`id` INT NOT NULL)",
+        "ec",
+        "ods",
+        "tmp_calc",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(create_ops.len(), 1);
+    assert_eq!(create_ops[0].kind, DdlEventKind::Other);
+    assert_eq!(create_ops[0].action, DdlAction::Ignore);
+    assert_eq!(create_ops[0].target_sql, None);
+
+    let drop_ops = translate_mysql_ddl(
+        "DROP TEMPORARY TABLE IF EXISTS `ec`.`tmp_calc`",
+        "ec",
+        "ods",
+        "tmp_calc",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(drop_ops.len(), 1);
+    assert_eq!(drop_ops[0].kind, DdlEventKind::Other);
+    assert_eq!(drop_ops[0].action, DdlAction::Ignore);
+    assert_eq!(drop_ops[0].target_sql, None);
+}
+
+#[test]
+fn rustsql_target_translates_truncate_table_to_delete_from() {
+    let policy = DdlPolicyConfig {
+        truncate_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
+    let ops = translate_mysql_ddl(
+        "TRUNCATE TABLE `ec`.`orders`",
+        "ec",
+        "ods",
+        "orders",
+        EngineType::Rustsql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].kind, DdlEventKind::TruncateTable);
+    assert_eq!(ops[0].target_sql.as_deref(), Some("DELETE FROM \"ods\".\"orders\""));
+}

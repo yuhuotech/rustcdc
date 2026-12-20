@@ -2523,3 +2523,25 @@ fn rustsql_tls_mode_aliases_fail_fast_and_ca_pem_rejects_local_path_and_redacts_
         dbg
     );
 }
+
+#[test]
+fn parse_ddl_db_rewrites_delete_from_comments_and_unqualified_rename() {
+    let (db, sql) = parse_ddl_db_and_rewrite_for_sqlite("DELETE FROM \"ods\".\"orders\"");
+    assert_eq!(db.as_deref(), Some("ods"));
+    assert_eq!(sql, "DELETE FROM \"orders\"");
+
+    let (db2, sql2) = parse_ddl_db_and_rewrite_for_sqlite(
+        "/* update table */ ALTER TABLE \"shop\".\"orders\" ADD COLUMN \"note\" TEXT",
+    );
+    assert_eq!(db2.as_deref(), Some("shop"));
+    assert_eq!(
+        sql2,
+        "/* update table */ ALTER TABLE \"orders\" ADD COLUMN \"note\" TEXT"
+    );
+
+    let (db3, sql3) = parse_ddl_db_and_rewrite_for_sqlite(
+        "ALTER TABLE \"orders\" RENAME TO \"shop\".\"orders_v2\"",
+    );
+    assert_eq!(db3, None);
+    assert_eq!(sql3, "ALTER TABLE \"orders\" RENAME TO \"orders_v2\"");
+}

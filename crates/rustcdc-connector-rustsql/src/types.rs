@@ -164,20 +164,36 @@ pub fn is_rustsql_integer_type(decl_type: &str) -> bool {
 }
 
 /// Parse an optional leading `<db>.<table>` qualifier in a translated DDL statement
-/// (e.g. `ALTER TABLE "db1"."orders" ADD COLUMN "note" TEXT`) and strip `"db1".` so
-/// native RustSQL can switch to `db1` via `UseDb` and execute `ALTER TABLE "orders" ...`.
+/// (e.g. `ALTER TABLE "db1"."orders" ADD COLUMN "note" TEXT` or `DELETE FROM "db1"."orders"`)
+/// and strip `"db1".` so native RustSQL can switch to `db1` via `UseDb` and execute on SQLite.
 pub fn parse_ddl_db_and_rewrite_for_sqlite(ddl: &str) -> (Option<String>, String) {
     let trimmed = ddl.trim();
     let bytes = trimmed.as_bytes();
     let n = bytes.len();
 
-    // Locate the first `TABLE` keyword outside quotes/comments (handles ALTER/DROP/CREATE TABLE [IF [NOT] EXISTS])
+    // Locate the first `TABLE` keyword or `DELETE FROM` pair outside quotes/comments.
     let mut i = 0usize;
-    let mut after_table_pos: Option<usize> = None;
+    let mut saw_delete = false;
+    let mut after_target_kw: Option<usize> = None;
     while i < n {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
             continue;
         }
         if b == b'"' || b == b'`' || b == b'\'' {
@@ -194,6 +210,7 @@ pub fn parse_ddl_db_and_rewrite_for_sqlite(ddl: &str) -> (Option<String>, String
                 }
                 i += 1;
             }
+            saw_delete = false;
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
@@ -201,17 +218,26 @@ pub fn parse_ddl_db_and_rewrite_for_sqlite(ddl: &str) -> (Option<String>, String
             while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if trimmed[start..i].eq_ignore_ascii_case("TABLE") {
-                after_table_pos = Some(i);
+            let kw = &trimmed[start..i];
+            if kw.eq_ignore_ascii_case("TABLE") {
+                after_target_kw = Some(i);
                 break;
+            } else if kw.eq_ignore_ascii_case("DELETE") {
+                saw_delete = true;
+            } else if saw_delete && kw.eq_ignore_ascii_case("FROM") {
+                after_target_kw = Some(i);
+                break;
+            } else {
+                saw_delete = false;
             }
             continue;
         }
+        saw_delete = false;
         i += 1;
     }
 
-    let Some(mut pos) = after_table_pos else {
-        return (None, trimmed.to_string());
+    let Some(mut pos) = after_target_kw else {
+        return (None, strip_rename_to_db_qualifier(trimmed));
     };
 
     // Skip optional `IF EXISTS` or `IF NOT EXISTS`
@@ -243,21 +269,21 @@ pub fn parse_ddl_db_and_rewrite_for_sqlite(ddl: &str) -> (Option<String>, String
     }
     let ident1_start = pos;
     let Some((db_name, ident1_end)) = parse_ident_at(trimmed, ident1_start) else {
-        return (None, trimmed.to_string());
+        return (None, strip_rename_to_db_qualifier(trimmed));
     };
     let mut dot_pos = ident1_end;
     while dot_pos < n && bytes[dot_pos].is_ascii_whitespace() {
         dot_pos += 1;
     }
     if dot_pos >= n || bytes[dot_pos] != b'.' {
-        return (None, trimmed.to_string());
+        return (None, strip_rename_to_db_qualifier(trimmed));
     }
     let mut ident2_start = dot_pos + 1;
     while ident2_start < n && bytes[ident2_start].is_ascii_whitespace() {
         ident2_start += 1;
     }
     if parse_ident_at(trimmed, ident2_start).is_none() {
-        return (None, trimmed.to_string());
+        return (None, strip_rename_to_db_qualifier(trimmed));
     }
 
     let mut rewritten = String::with_capacity(trimmed.len());
@@ -279,6 +305,21 @@ fn strip_rename_to_db_qualifier(ddl: &str) -> String {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
             continue;
         }
         if b == b'"' || b == b'`' || b == b'\'' {
