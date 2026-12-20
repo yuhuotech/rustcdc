@@ -816,10 +816,14 @@ export const DataSourcesPage: React.FC = () => {
               <Col span={24}>
                 <Form.Item
                   name="ex_ca_pem"
-                  label="自定义 CA 证书 PEM 或路径 (ca_pem)"
-                  tooltip="rustsqls 严格校验选填；留空使用系统根证书"
+                  label="自定义 CA 证书 PEM (ca_pem)"
+                  tooltip="rustsqls 严格校验选填；留空使用系统根证书，仅支持内联 PEM 证书内容"
                 >
-                  <Input placeholder="留空使用系统根证书；可填服务端 CA 路径或 PEM 内容" />
+                  <Input.TextArea
+                    rows={3}
+                    style={{ fontFamily: "var(--rcdc-mono)", fontSize: 12 }}
+                    placeholder={"留空使用系统根证书；粘贴内联 PEM 证书：\n-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"}
+                  />
                 </Form.Item>
               </Col>
             </Row>

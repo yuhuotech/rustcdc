@@ -2443,3 +2443,83 @@ async fn multiplexed_idle_pool_does_not_spin_after_handoff_channel_closes() {
         total_fetches
     );
 }
+
+#[test]
+fn rustsql_tls_mode_aliases_fail_fast_and_ca_pem_rejects_local_path_and_redacts_debug() {
+    for raw in [
+        "require",
+        "true",
+        "1",
+        "on",
+        "verify",
+        "verify-full",
+        "verify_full",
+        "verify-ca",
+        "verify_ca",
+        "prefer",
+    ] {
+        let mut ds = mk_ds("127.0.0.1", 6330, "app");
+        ds.extra_config
+            .insert("tls_mode".into(), serde_json::json!(raw));
+        let cfg = RustSqlConfig::from_spec(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        assert_eq!(
+            cfg.tls_mode,
+            TlsMode::Require,
+            "tls_mode '{}' must map to TlsMode::Require without silent plaintext downgrade",
+            raw
+        );
+    }
+
+    for raw in ["insecure", "skip-verify", "skip_verify"] {
+        let mut ds = mk_ds("127.0.0.1", 6330, "app");
+        ds.extra_config
+            .insert("tls_mode".into(), serde_json::json!(raw));
+        let cfg = RustSqlConfig::from_spec(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        assert_eq!(cfg.tls_mode, TlsMode::Insecure, "tls_mode '{}'", raw);
+    }
+
+    for raw in ["off", "disable", "disabled", "none", "false", "0"] {
+        let mut ds = mk_ds("127.0.0.1", 6330, "app");
+        ds.extra_config
+            .insert("tls_mode".into(), serde_json::json!(raw));
+        let cfg = RustSqlConfig::from_spec(&ds, &EffectiveAdvancedParams::default()).unwrap();
+        assert_eq!(cfg.tls_mode, TlsMode::Off, "tls_mode '{}'", raw);
+    }
+
+    // Unknown tls_mode must fail fast instead of silently downgrading to Off
+    let mut bad_ds = mk_ds("127.0.0.1", 6330, "app");
+    bad_ds
+        .extra_config
+        .insert("tls_mode".into(), serde_json::json!("bogus_tls"));
+    assert!(
+        RustSqlConfig::from_spec(&bad_ds, &EffectiveAdvancedParams::default()).is_err(),
+        "unknown tls_mode must return Err"
+    );
+
+    // Local filesystem paths must be rejected instead of read from disk
+    let mut path_ds = mk_ds("127.0.0.1", 6330, "app");
+    path_ds
+        .extra_config
+        .insert("tls_mode".into(), serde_json::json!("require"));
+    path_ds
+        .extra_config
+        .insert("ca_pem".into(), serde_json::json!("/etc/hosts"));
+    let err = RustSqlConfig::from_spec(&path_ds, &EffectiveAdvancedParams::default())
+        .expect_err("local file path in ca_pem must be rejected");
+    assert!(
+        err.to_string().contains("PEM"),
+        "expected inline PEM rejection error, got: {}",
+        err
+    );
+
+    // Debug output must never leak plaintext password
+    let mut secret_ds = mk_ds("127.0.0.1", 6330, "app");
+    secret_ds.password = "SUPER_SECRET_RUSTSQL_PASS_999".into();
+    let cfg = RustSqlConfig::from_spec(&secret_ds, &EffectiveAdvancedParams::default()).unwrap();
+    let dbg = format!("{:?}", cfg);
+    assert!(
+        !dbg.contains("SUPER_SECRET_RUSTSQL_PASS_999"),
+        "RustSqlConfig Debug output leaked plaintext password: {}",
+        dbg
+    );
+}

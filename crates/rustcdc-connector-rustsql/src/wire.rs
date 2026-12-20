@@ -312,12 +312,7 @@ impl WireMessage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TlsMode {
-    Off,
-    Require,
-    Insecure,
-}
+pub use rustcdc_protocol::RustSqlTlsMode as TlsMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CdcMode {
@@ -332,7 +327,7 @@ pub struct Endpoint {
     pub port: u16,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RustSqlConfig {
     pub endpoints: Vec<Endpoint>,
     pub username: String,
@@ -353,6 +348,38 @@ pub struct RustSqlConfig {
     pub lookback_secs: u64,
     pub connect_timeout: Duration,
     pub query_timeout: Duration,
+}
+
+impl std::fmt::Debug for RustSqlConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustSqlConfig")
+            .field("endpoints", &self.endpoints)
+            .field("username", &self.username)
+            .field("password", &"***REDACTED***")
+            .field("default_database", &self.default_database)
+            .field("tls_mode", &self.tls_mode)
+            .field(
+                "ca_pem",
+                &self
+                    .ca_pem
+                    .as_ref()
+                    .map(|p| format!("<PEM {} bytes>", p.len())),
+            )
+            .field("cdc_mode", &self.cdc_mode)
+            .field("engine_hint", &self.engine_hint)
+            .field("consistency", &self.consistency)
+            .field("cdc_wait_ms", &self.cdc_wait_ms)
+            .field("cdc_batch_limit", &self.cdc_batch_limit)
+            .field("optimize_after_load", &self.optimize_after_load)
+            .field("initial_snapshot", &self.initial_snapshot)
+            .field("watermark_column", &self.watermark_column)
+            .field("tie_breaker_columns", &self.tie_breaker_columns)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("lookback_secs", &self.lookback_secs)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("query_timeout", &self.query_timeout)
+            .finish()
+    }
 }
 
 impl RustSqlConfig {
@@ -420,10 +447,15 @@ impl RustSqlConfig {
                     "off".to_string()
                 }
             });
-        let tls_mode = match tls_raw.to_ascii_lowercase().as_str() {
-            "require" | "true" | "1" | "verify-full" | "verify-ca" => TlsMode::Require,
-            "insecure" | "skip-verify" => TlsMode::Insecure,
-            _ => TlsMode::Off,
+        let tls_mode = rustcdc_protocol::parse_rustsql_tls_mode(&tls_raw)
+            .map_err(|e| anyhow!("FATAL_POLICY_ERROR: {}", e))?;
+
+        let ca_pem = match extra_str("ca_pem") {
+            Some(raw) => Some(
+                rustcdc_protocol::validate_rustsql_inline_ca_pem(&raw)
+                    .map_err(|e| anyhow!("FATAL_POLICY_ERROR: {}", e))?,
+            ),
+            None => None,
         };
 
         let cdc_mode_raw = adv
@@ -497,7 +529,7 @@ impl RustSqlConfig {
             password: ds.password.clone(),
             default_database,
             tls_mode,
-            ca_pem: extra_str("ca_pem"),
+            ca_pem,
             cdc_mode,
             engine_hint,
             consistency,
@@ -1059,13 +1091,9 @@ fn build_tls_client_config(mode: TlsMode, ca_pem: Option<&str>) -> Result<Arc<Cl
 
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(pem_or_path) = ca_pem.map(str::trim).filter(|s| !s.is_empty()) {
-        let pem_text = if pem_or_path.contains("-----BEGIN CERTIFICATE-----") {
-            pem_or_path.to_string()
-        } else {
-            std::fs::read_to_string(pem_or_path)
-                .with_context(|| format!("读取 RustSQL CA PEM 文件失败: {}", pem_or_path))?
-        };
+    if let Some(raw_pem) = ca_pem.map(str::trim).filter(|s| !s.is_empty()) {
+        let pem_text = rustcdc_protocol::validate_rustsql_inline_ca_pem(raw_pem)
+            .map_err(|e| anyhow!("FATAL_POLICY_ERROR: {}", e))?;
         let ders = parse_pem_certificates(&pem_text)?;
         if ders.is_empty() {
             return Err(anyhow!("提供的 RustSQL ca_pem 中未解析到任何有效证书"));

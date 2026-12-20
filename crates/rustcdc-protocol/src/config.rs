@@ -1650,6 +1650,57 @@ pub fn parse_kv_lines(input: &str) -> BTreeMap<String, String> {
     map
 }
 
+/// Shared TLS mode for RustSQL datasources, used as the single source of truth by both
+/// control-plane validation and the RustSQL wire connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RustSqlTlsMode {
+    Off,
+    Require,
+    Insecure,
+}
+
+/// Maximum accepted byte length for an inline RustSQL CA PEM bundle (512 KiB).
+pub const MAX_RUSTSQL_CA_PEM_BYTES: usize = 512 * 1024;
+
+/// Strictly parses a RustSQL `tls_mode` value. Never falls back to plaintext on unknown inputs.
+pub fn parse_rustsql_tls_mode(raw: &str) -> Result<RustSqlTlsMode, String> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "off" | "disable" | "disabled" | "none" | "false" | "0" => Ok(RustSqlTlsMode::Off),
+        "require" | "verify" | "verify-full" | "verify_full" | "verify-ca" | "verify_ca"
+        | "prefer" | "on" | "true" | "1" => Ok(RustSqlTlsMode::Require),
+        "insecure" | "skip-verify" | "skip_verify" => Ok(RustSqlTlsMode::Insecure),
+        _ => Err(format!(
+            "RustSQL tls_mode 仅支持 off / require / insecure（当前: '{}'）",
+            trimmed
+        )),
+    }
+}
+
+/// Validates that a non-empty RustSQL `ca_pem` value is an inline PEM certificate bundle
+/// (rejecting local filesystem paths to prevent arbitrary file reads / blocking OOM).
+pub fn validate_rustsql_inline_ca_pem(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("RustSQL ca_pem 不能为空".to_string());
+    }
+    if trimmed.len() > MAX_RUSTSQL_CA_PEM_BYTES {
+        return Err(format!(
+            "RustSQL ca_pem 超过大小上限 ({} bytes)",
+            MAX_RUSTSQL_CA_PEM_BYTES
+        ));
+    }
+    if !trimmed.contains("-----BEGIN CERTIFICATE-----")
+        || !trimmed.contains("-----END CERTIFICATE-----")
+    {
+        return Err(
+            "RustSQL ca_pem 仅支持内联 PEM 证书内容（须包含 -----BEGIN CERTIFICATE----- / -----END CERTIFICATE----- 边界，不支持服务端本地文件路径）"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

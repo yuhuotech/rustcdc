@@ -425,31 +425,16 @@ fn validate_rustsql_datasource(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !matches!(
-                tls_mode.to_ascii_lowercase().as_str(),
-                "off"
-                    | "disable"
-                    | "disabled"
-                    | "none"
-                    | "false"
-                    | "0"
-                    | "insecure"
-                    | "skip-verify"
-                    | "skip_verify"
-                    | "prefer"
-                    | "require"
-                    | "verify"
-                    | "verify-full"
-                    | "verify_full"
-                    | "on"
-                    | "true"
-                    | "1"
-            ) {
-                return Err(ApiError::bad_request(format!(
-                    "RustSQL tls_mode 仅支持 off / require / insecure（当前: '{}'）",
-                    tls_mode
-                )));
-            }
+            rustcdc_protocol::parse_rustsql_tls_mode(tls_mode).map_err(ApiError::bad_request)?;
+        }
+        if let Some(ca_pem) = obj
+            .get("ca_pem")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rustcdc_protocol::validate_rustsql_inline_ca_pem(ca_pem)
+                .map_err(ApiError::bad_request)?;
         }
         if let Some(consistency) = obj
             .get("consistency")
@@ -1527,5 +1512,27 @@ mod tests {
             &json!({"engine_hint": "duckdb"})
         )
         .is_err());
+
+        // verify-ca / verify_ca must be accepted consistently with connector
+        validate_rustsql_datasource(
+            EngineType::Rustsql,
+            Some("rustsqls"),
+            &json!({"tls_mode": "verify-ca"}),
+        )
+        .unwrap();
+
+        // ca_pem must reject local filesystem paths and require inline PEM boundaries
+        assert!(validate_rustsql_datasource(
+            EngineType::Rustsql,
+            Some("rustsqls"),
+            &json!({"ca_pem": "/etc/shadow"})
+        )
+        .is_err());
+        validate_rustsql_datasource(
+            EngineType::Rustsql,
+            Some("rustsqls"),
+            &json!({"ca_pem": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"}),
+        )
+        .unwrap();
     }
 }
