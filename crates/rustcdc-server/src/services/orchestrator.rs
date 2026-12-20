@@ -874,6 +874,21 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
         )
         .await?;
 
+        // Collect orphaned active realtime tasks (including `starting`) BEFORE cleaning dead commands
+        // so start/resume/restart command cleanup never flips a failover-eligible `starting` task to `failed`.
+        let orphaned = db
+            .fetch_all(
+                "SELECT id, project_id, name, resource_group_id FROM sync_tasks \
+                 WHERE sync_mode = 'realtime' AND assigned_node_id = ? \
+                   AND status IN ('starting', 'running', 'running_snapshot', 'running_incremental')",
+                vec![nid.into()],
+            )
+            .await?;
+        let orphaned_ids: std::collections::HashSet<i64> = orphaned
+            .iter()
+            .filter_map(|t| t.get_i64("id").ok())
+            .collect();
+
         // Fail stale pending/dispatched commands on dead node and reconcile linked runs/jobs/tasks
         let dead_cmds = db
             .fetch_all(
@@ -894,6 +909,21 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
             let ctid = cmd.get_opt_i64("task_id").ok().flatten();
             let crid = cmd.get_opt_i64("run_id").ok().flatten();
             let cpayload = cmd.get_json("payload_json");
+            if matches!(ctype.as_str(), "start" | "resume" | "restart")
+                && ctid.is_some_and(|tid| orphaned_ids.contains(&tid))
+            {
+                // Close the orphaned run attempt, but preserve the task for immediate failover below.
+                if let Some(rid) = crid {
+                    let _ = db
+                        .execute(
+                            "UPDATE sync_runs SET status = 'failed', error_summary = '节点心跳超时失联，触发故障漂移', finished_at = ?, updated_at = ? \
+                             WHERE id = ? AND status IN ('pending', 'starting', 'running')",
+                            vec![now.clone().into(), now.clone().into(), rid.into()],
+                        )
+                        .await;
+                }
+                continue;
+            }
             cleanup_failed_command_side_effects(
                 db,
                 &ctype,
@@ -956,16 +986,7 @@ pub async fn orchestrator_tick(db: &MetaDb, crypto: &CryptoService, tick_count: 
         )
         .await;
 
-        // Failover realtime tasks pinned to dead node
-        let orphaned = db
-            .fetch_all(
-                "SELECT id, project_id, name, resource_group_id FROM sync_tasks \
-                 WHERE sync_mode = 'realtime' AND assigned_node_id = ? \
-                   AND status IN ('starting', 'running', 'running_snapshot', 'running_incremental')",
-                vec![nid.into()],
-            )
-            .await?;
-
+        // Failover realtime tasks collected above (including `starting` tasks)
         for t in orphaned {
             let tid = t.get_i64("id")?;
             let pid = t.get_i64("project_id")?;

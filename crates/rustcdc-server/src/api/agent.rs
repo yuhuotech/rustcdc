@@ -1331,13 +1331,28 @@ async fn agent_report_status(
         } else {
             effective_error.clone()
         };
+        let is_running_status = matches!(
+            norm_status,
+            "starting" | "running" | "running_snapshot" | "running_incremental"
+        );
+        // Preserve `pausing` when an in-flight running heartbeat arrives before the Agent completes
+        // `pause` and sends `agent_command_ack`; terminal reports (`paused`/`stopped`/`failed`) may still transition out of `pausing`.
+        let update_sql = if is_running_status {
+            "UPDATE sync_tasks \
+             SET status = CASE WHEN status = 'pausing' THEN 'pausing' ELSE ? END, \
+                 lease_expires_at = COALESCE(?, lease_expires_at), last_error = ?, updated_at = ? \
+             WHERE id = ? AND fencing_token = ? AND assigned_node_id = ? \
+               AND status NOT IN ('draft', 'stopped', 'paused', 'recovering')"
+        } else {
+            "UPDATE sync_tasks \
+             SET status = ?, lease_expires_at = COALESCE(?, lease_expires_at), last_error = ?, updated_at = ? \
+             WHERE id = ? AND fencing_token = ? AND assigned_node_id = ? \
+               AND status NOT IN ('draft', 'stopped', 'paused', 'recovering')"
+        };
         let updated_task = state
             .db
             .execute(
-                "UPDATE sync_tasks \
-                 SET status = ?, lease_expires_at = COALESCE(?, lease_expires_at), last_error = ?, updated_at = ? \
-                 WHERE id = ? AND fencing_token = ? AND assigned_node_id = ? \
-                   AND status NOT IN ('draft', 'stopped', 'paused', 'recovering')",
+                update_sql,
                 vec![
                     norm_status.into(),
                     lease_exp.into(),

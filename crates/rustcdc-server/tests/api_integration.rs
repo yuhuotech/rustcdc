@@ -5775,3 +5775,282 @@ async fn cross_project_resource_group_isolation_and_node_alert_scoping() {
         items_a
     );
 }
+
+#[tokio::test]
+async fn pause_status_heartbeat_race_and_dead_node_starting_task_failover() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123!",
+            "display_name": "Admin"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok = setup["access_token"].as_str().unwrap().to_string();
+
+    // Register two online nodes in default resource group
+    let mut node_creds = Vec::new();
+    for name in ["node_race_1", "node_race_2"] {
+        let (st, n) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(&tok),
+            Some(json!({ "name": name, "resource_group_id": 1, "max_slots": 16 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let nid = n["id"].as_i64().unwrap();
+        let nkey = n["node_key"].as_str().unwrap().to_string();
+        let nsec = n["node_secret"].as_str().unwrap().to_string();
+        state
+            .db
+            .execute(
+                "UPDATE agent_nodes SET status = 'online', last_heartbeat_at = ? WHERE id = ?",
+                vec![rustcdc_server::db::now_iso().into(), nid.into()],
+            )
+            .await
+            .unwrap();
+        node_creds.push((nid, nkey, nsec));
+    }
+
+    // Create MySQL source & Doris target + realtime task
+    let (st, src_ds) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&tok),
+        Some(json!({
+            "name": "src_race",
+            "engine_type": "mysql",
+            "host": "127.0.0.1",
+            "port": 3306,
+            "database": "shop",
+            "username": "root",
+            "password": "secret"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, tgt_ds) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/data-sources",
+        Some(&tok),
+        Some(json!({
+            "name": "tgt_race",
+            "engine_type": "doris",
+            "host": "127.0.0.1",
+            "port": 9030,
+            "http_port": 8030,
+            "database": "ods",
+            "username": "root",
+            "password": ""
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let src_id = src_ds["id"].as_i64().unwrap();
+    let tgt_id = tgt_ds["id"].as_i64().unwrap();
+
+    let (st, task) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/1/tasks",
+        Some(&tok),
+        Some(json!({
+            "name": "rt_pause_race",
+            "sync_mode": "realtime",
+            "source_ds_id": src_id,
+            "target_ds_id": tgt_id,
+            "resource_group_id": 1,
+            "config": {
+                "task_type": "whole_db",
+                "source": { "engine_type": "mysql", "data_source_id": src_id, "scope_mode": "selected_tables", "selected_tables": [{"database":"shop","table":"orders"}] },
+                "target": { "engine_type": "doris", "data_source_id": tgt_id }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tid = task["id"].as_i64().unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/submit", tid),
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Start task -> gets assigned to node_race_1
+    let (st, start_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/start", tid),
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run_id = start_resp["run_id"].as_i64().unwrap();
+    let (n1_id, ref n1_key, ref n1_sec) = node_creds[0];
+    let (n2_id, _, _) = node_creds[1];
+
+    // Part A: dead node failover while task is still in `starting` with a dispatched `start` command
+    let stale_ts = "2020-01-01T00:00:00.000Z";
+    state
+        .db
+        .execute(
+            "UPDATE agent_nodes SET last_heartbeat_at = ? WHERE id = ?",
+            vec![stale_ts.into(), n1_id.into()],
+        )
+        .await
+        .unwrap();
+    rustcdc_server::services::orchestrator::orchestrator_tick(&state.db, &state.crypto, 1)
+        .await
+        .unwrap();
+    let trow_after_fo = state
+        .db
+        .fetch_optional(
+            "SELECT status, assigned_node_id, fencing_token FROM sync_tasks WHERE id = ?",
+            vec![tid.into()],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        trow_after_fo.get_opt_i64("assigned_node_id").unwrap(),
+        Some(n2_id),
+        "starting realtime task on dead node must fail over to healthy node_race_2, not stay failed"
+    );
+    assert_eq!(trow_after_fo.get_str("status").unwrap(), "starting");
+
+    // Part B: restore node_race_1, move task to running_incremental on node_race_2, pause it,
+    // send an in-flight running_incremental heartbeat BEFORE pause ack, then ack pause.
+    let ftok = trow_after_fo.get_i64("fencing_token").unwrap();
+    let (_, ref n2_key, ref n2_sec) = node_creds[1];
+    let cur_run_id = state
+        .db
+        .fetch_optional(
+            "SELECT id FROM sync_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            vec![tid.into()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("id")
+        .unwrap();
+    assert!(cur_run_id >= run_id);
+    let hb_body = serde_json::to_vec(&json!({
+        "task_id": tid,
+        "run_id": cur_run_id,
+        "fencing_token": ftok,
+        "worker_pid": 4321,
+        "status": "running_incremental",
+        "rows_read": 10,
+        "rows_written": 10,
+        "bytes_written": 1024,
+        "dirty_rows": 0,
+        "business_lag_ms": 0,
+        "transport_lag_ms": 0,
+        "backpressure_pct": 0.0,
+        "rss_mb": 20.0,
+        "table_statuses": []
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/status",
+        n2_key,
+        n2_sec,
+        hb_body.clone(),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Operator clicks Pause -> status becomes `pausing`
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/1/tasks/{}/pause", tid),
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // In-flight worker heartbeat arrives while task is `pausing`: must NOT overwrite `pausing` back to `running_incremental`
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/status",
+        n2_key,
+        n2_sec,
+        hb_body,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let status_mid = state
+        .db
+        .fetch_optional("SELECT status FROM sync_tasks WHERE id = ?", vec![tid.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(
+        status_mid, "pausing",
+        "in-flight running_incremental heartbeat must NOT overwrite pausing status"
+    );
+
+    // Agent completes pause command -> status must cleanly transition to `paused`
+    let pause_cmd_id = state
+        .db
+        .fetch_optional(
+            "SELECT id FROM agent_commands WHERE task_id = ? AND command_type = 'pause' ORDER BY id DESC LIMIT 1",
+            vec![tid.into()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("id")
+        .unwrap();
+    let ack_body = serde_json::to_vec(&json!({
+        "status": "done",
+        "message": "paused cleanly"
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        &format!("/api/v1/agent/commands/{}/ack", pause_cmd_id),
+        n2_key,
+        n2_sec,
+        ack_body,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = (n1_key, n1_sec);
+    let status_final = state
+        .db
+        .fetch_optional("SELECT status FROM sync_tasks WHERE id = ?", vec![tid.into()])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(status_final, "paused");
+}

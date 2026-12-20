@@ -919,8 +919,8 @@ async fn update_task(
 
     let sync_mode = existing.get_str("sync_mode")?;
     let status = existing.get_str("status")?;
-    if sync_mode == "realtime" && is_active_realtime_status(&status) {
-        return Err(ApiError::conflict("实时任务正在运行中，请先暂停或停止后再编辑配置"));
+    if sync_mode == "realtime" && (is_active_realtime_status(&status) || status == "pausing") {
+        return Err(ApiError::conflict("实时任务正在运行或暂停中，请等待完全暂停或停止后再编辑配置"));
     }
 
     let new_src_id = body.source_ds_id.unwrap_or(existing.get_i64("source_ds_id")?);
@@ -1224,9 +1224,32 @@ async fn submit_task(
     ensure_not_locked_by_other(&row, user.id)?;
 
     let cur_ver = row.get_i64("current_version")?;
+    let src_ds_id = row.get_i64("source_ds_id")?;
+    let tgt_ds_id = row.get_i64("target_ds_id")?;
     let sync_mode = row.get_str("sync_mode")?;
     let cfg_json = row.get_str("config_json")?;
     let sched_opt = row.get_opt_str("schedule_json")?;
+
+    // Re-verify datasource allowed_role at publish time so role tightenings are enforced
+    let src_ds_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![src_ds_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("源数据源不存在"))?;
+    let tgt_ds_row = state
+        .db
+        .fetch_optional(
+            "SELECT name, allowed_role FROM data_sources WHERE id = ? AND project_id = ?",
+            vec![tgt_ds_id.into(), pid.into()],
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("目标数据源不存在"))?;
+    enforce_ds_allowed_role(&src_ds_row, true)?;
+    enforce_ds_allowed_role(&tgt_ds_row, false)?;
+
     let next_run_at = if sync_mode == "offline" {
         if let Some(ref s) = sched_opt {
             let val: Value = serde_json::from_str(s).unwrap_or(json!({}));
@@ -1249,21 +1272,33 @@ async fn submit_task(
     };
     let now = now_iso();
 
-    state
+    let updated = state
         .db
         .execute(
-            "UPDATE sync_tasks SET status = ?, is_submitted = 1, published_version = ?, published_source_ds_id = source_ds_id, published_target_ds_id = target_ds_id, published_config_json = ?, published_schedule_json = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+            "UPDATE sync_tasks \
+             SET status = ?, is_submitted = 1, published_version = ?, published_source_ds_id = ?, \
+                 published_target_ds_id = ?, published_config_json = ?, published_schedule_json = ?, \
+                 next_run_at = ?, updated_at = ? \
+             WHERE id = ? AND current_version = ?",
             vec![
                 new_status.into(),
                 cur_ver.into(),
+                src_ds_id.into(),
+                tgt_ds_id.into(),
                 cfg_json.into(),
                 sched_opt.into(),
                 next_run_at.clone().into(),
                 now.into(),
                 id.into(),
+                cur_ver.into(),
             ],
         )
         .await?;
+    if updated != 1 {
+        return Err(ApiError::conflict(
+            "任务配置已被并发修改，请刷新后重新提交发布",
+        ));
+    }
 
     let msg = body
         .and_then(|b| b.commit_message)
