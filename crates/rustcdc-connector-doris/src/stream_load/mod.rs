@@ -28,7 +28,7 @@ pub(crate) use encoding::validate_partial_columns_homogeneous_refs;
 pub use types::{DorisBatchRow, DorisBatchRowRef, StreamLoadOutcome, StreamLoadResponse};
 pub use url_label::{
     build_retry_label, redact_url_credentials, rewrite_be_url, rewrite_be_url_with_base,
-    sanitize_doris_label, sanitize_doris_label_with_max,
+    sanitize_doris_label, sanitize_doris_label_with_max, validate_doris_redirect_url,
 };
 
 use url_label::format_host_for_url;
@@ -54,8 +54,9 @@ impl DorisStreamLoader {
     pub fn new(ds: DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
         let timeout_secs = adv
             .doris_stream_load_props
-            .get("timeout")
-            .and_then(|v| v.parse::<u64>().ok())
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("timeout"))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
             .unwrap_or(600);
         let use_copy_into = adv.doris_load_method.eq_ignore_ascii_case("copy_into")
             || ds
@@ -78,10 +79,18 @@ impl DorisStreamLoader {
             .danger_accept_invalid_certs(!ds.verify_ssl)
             .build()
             .context("failed to build Doris Stream Load HTTP client")?;
+        let ds_redirect_override = ds
+            .extra_config
+            .get("doris_redirect_host")
+            .or_else(|| ds.extra_config.get("redirect_host"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         Ok(Self {
             http,
             ds,
-            redirect_host_override: adv.doris_redirect_host_override.clone(),
+            redirect_host_override: ds_redirect_override,
             extra_props: adv.doris_stream_load_props.clone(),
             omit_null_fields: adv.doris_omit_null_fields,
             use_copy_into,

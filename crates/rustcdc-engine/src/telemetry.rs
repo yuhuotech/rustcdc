@@ -646,6 +646,105 @@ pub fn compute_offline_eta(
     Some((rem / eff_rps).round().clamp(1.0, MAX_ETA_SECS as f64) as u64)
 }
 
+/// Sliding-window sink backpressure estimator based on the fraction of time spent
+/// blocked in downstream flushes, combined with any failed-flush backlog restored into memory.
+///
+/// Unlike instantaneous `buffer_rows / sink_max_rows`, a normal full-batch flush that completes
+/// in a few seconds stays low (e.g. 2s / 30s = 6.7%), whereas sustained slow writes or stalled
+/// Stream Loads climb smoothly toward 100%.
+#[derive(Debug, Clone)]
+pub struct SinkBackpressureWindow {
+    window_ms: i64,
+    in_flight_depth: usize,
+    in_flight_start_ms: Option<i64>,
+    completed: VecDeque<(i64, i64)>,
+    failed_backlog_pct_x10: u64,
+}
+
+impl SinkBackpressureWindow {
+    pub fn new(window_secs: u64) -> Self {
+        Self {
+            window_ms: (window_secs.max(10) as i64) * 1000,
+            in_flight_depth: 0,
+            in_flight_start_ms: None,
+            completed: VecDeque::with_capacity(32),
+            failed_backlog_pct_x10: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.in_flight_depth = 0;
+        self.in_flight_start_ms = None;
+        self.completed.clear();
+        self.failed_backlog_pct_x10 = 0;
+    }
+
+    pub fn begin_flush(&mut self, now_ms: i64) {
+        if self.in_flight_depth == 0 {
+            self.in_flight_start_ms = Some(now_ms);
+        }
+        self.in_flight_depth += 1;
+    }
+
+    pub fn end_flush(&mut self, now_ms: i64, failed_backlog_pct_x10: u64) {
+        self.failed_backlog_pct_x10 = failed_backlog_pct_x10.min(1000);
+        if self.in_flight_depth == 0 {
+            return;
+        }
+        self.in_flight_depth -= 1;
+        if self.in_flight_depth == 0 {
+            if let Some(start_ms) = self.in_flight_start_ms.take() {
+                if now_ms > start_ms {
+                    if let Some(last) = self.completed.back_mut() {
+                        if last.1 >= start_ms {
+                            last.1 = last.1.max(now_ms);
+                        } else {
+                            self.completed.push_back((start_ms, now_ms));
+                        }
+                    } else {
+                        self.completed.push_back((start_ms, now_ms));
+                    }
+                }
+            }
+            self.prune(now_ms);
+        }
+    }
+
+    pub fn current_pct_x10(&mut self, now_ms: i64) -> u64 {
+        self.prune(now_ms);
+        let cutoff = now_ms - self.window_ms;
+        let mut busy_ms: i64 = 0;
+        for &(start, end) in &self.completed {
+            let cs = start.max(cutoff);
+            let ce = end.min(now_ms);
+            if ce > cs {
+                busy_ms = busy_ms.saturating_add(ce - cs);
+            }
+        }
+        if let Some(start) = self.in_flight_start_ms {
+            let cs = start.max(cutoff);
+            if now_ms > cs {
+                busy_ms = busy_ms.saturating_add(now_ms - cs);
+            }
+        }
+        let busy_pct_x10 = ((busy_ms.clamp(0, self.window_ms) as u64).saturating_mul(1000)
+            / (self.window_ms as u64))
+            .min(1000);
+        busy_pct_x10.max(self.failed_backlog_pct_x10).min(1000)
+    }
+
+    fn prune(&mut self, now_ms: i64) {
+        let cutoff = now_ms - self.window_ms;
+        while let Some(&(_, end)) = self.completed.front() {
+            if end <= cutoff {
+                self.completed.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,5 +1051,54 @@ mod tests {
         assert_eq!(compute_offline_eta(1_000_000, 250_000, 25_000.0, 10.0), Some(30));
         assert_eq!(compute_offline_eta(1_000_000, 1_000_000, 25_000.0, 40.0), Some(0));
         assert_eq!(compute_offline_eta(0, 1000, 100.0, 10.0), None);
+    }
+
+    #[test]
+    fn sink_backpressure_window_filters_normal_bursts_and_catches_sustained_stalls() {
+        let mut w = SinkBackpressureWindow::new(30);
+        assert_eq!(w.current_pct_x10(0), 0);
+
+        // 1. Single normal 50k-row flush finishing in 2s stays low (2s / 30s = 6.6%) and decays to 0
+        w.begin_flush(10_000);
+        assert_eq!(w.current_pct_x10(11_000), 33);
+        w.end_flush(12_000, 0);
+        assert_eq!(w.current_pct_x10(12_000), 66);
+        assert_eq!(w.current_pct_x10(42_000), 0);
+
+        // 2. Healthy high throughput (1.6s read + 0.4s flush every 2s) stays around 20%
+        w.reset();
+        for i in 0..15 {
+            let start = i * 2_000 + 1_600;
+            w.begin_flush(start);
+            w.end_flush(start + 400, 0);
+        }
+        assert_eq!(w.current_pct_x10(30_000), 200);
+
+        // 3. Real slow sink (1s read + 9s flush every 10s) reports 90.0%
+        w.reset();
+        for i in 0..3 {
+            let start = i * 10_000 + 1_000;
+            w.begin_flush(start);
+            w.end_flush(start + 9_000, 0);
+        }
+        assert_eq!(w.current_pct_x10(30_000), 900);
+
+        // 4. Stalled in-flight flush climbs smoothly to 100% without waiting for end_flush
+        w.reset();
+        w.begin_flush(100_000);
+        assert_eq!(w.current_pct_x10(118_000), 600);
+        assert_eq!(w.current_pct_x10(126_000), 866);
+        assert_eq!(w.current_pct_x10(135_000), 1000);
+
+        // 5. Nested begin/end does not double-count; failed backlog takes effect & clears on success
+        w.reset();
+        w.begin_flush(200_000);
+        w.begin_flush(201_000);
+        w.end_flush(202_000, 0);
+        w.end_flush(203_000, 880);
+        assert_eq!(w.current_pct_x10(203_000), 880);
+        w.begin_flush(204_000);
+        w.end_flush(205_000, 0);
+        assert_eq!(w.current_pct_x10(205_000), 133);
     }
 }

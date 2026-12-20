@@ -446,6 +446,7 @@ async fn kafka_fetch_v5_wire_format_includes_log_start_offset_with_api_versions_
         "",
         "",
         Duration::from_secs(5),
+        Duration::from_secs(5),
     )
     .await
     .unwrap();
@@ -479,6 +480,7 @@ async fn kafka_k1_probe_api_versions_propagates_eof_and_falls_back_on_err35_or_e
             None,
             "",
             "",
+            Duration::from_secs(2),
             Duration::from_secs(2),
         )
         .await
@@ -521,6 +523,7 @@ async fn kafka_k1_probe_api_versions_propagates_eof_and_falls_back_on_err35_or_e
             None,
             "",
             "",
+            Duration::from_secs(2),
             Duration::from_secs(2),
         )
         .await

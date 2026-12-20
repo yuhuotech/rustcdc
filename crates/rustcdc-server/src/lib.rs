@@ -14,7 +14,7 @@ use bootstrap::{mask_database_url, PersistedConfig};
 use crypto::CryptoService;
 use db::MetaDb;
 use domain::rbac::seed_defaults;
-use services::alerting::NodeCpuTracker;
+use services::alerting::{NodeCpuTracker, TaskBackpressureTracker};
 use services::orchestrator::run_orchestrator_loop;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -40,6 +40,7 @@ pub struct AppState {
     pub crypto: CryptoService,
     pub nonce_cache: NonceReplayCache,
     pub cpu_tracker: NodeCpuTracker,
+    pub backpressure_tracker: TaskBackpressureTracker,
     pub public_api_url: String,
     pub default_wal_dir: String,
     pub metrics_token: Option<String>,
@@ -96,6 +97,7 @@ pub async fn init_app_state_with_meta(
         crypto,
         nonce_cache: NonceReplayCache::default(),
         cpu_tracker: NodeCpuTracker::default(),
+        backpressure_tracker: TaskBackpressureTracker::default(),
         public_api_url: cfg.public_api_url.trim_end_matches('/').to_string(),
         default_wal_dir: cfg.wal_dir.clone(),
         metrics_token: cfg

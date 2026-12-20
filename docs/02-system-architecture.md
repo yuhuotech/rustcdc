@@ -272,10 +272,10 @@ sequenceDiagram
 
 1. **模式一：单机极速启动（All-in-One）**
    ```bash
-   rustcdc server --db sqlite:///var/lib/rustcdc/meta.db --embedded-agent --listen 0.0.0.0:8080
+   rustcdc server --db sqlite:///var/lib/rustcdc/meta.db --embedded-agent --listen 0.0.0.0:6081
    ```
    - 单个二进制包含控制面 + 内嵌 Web Console + SQLite 元数据库 + 本地执行节点；
-   - 启动后访问 `http://localhost:8080` 按初始化向导创建超管账号即可使用，全程 `< 10 秒`。
+   - 启动后访问 `http://localhost:6081` 按初始化向导创建超管账号即可使用，全程 `< 10 秒`。
 
 2. **模式二：Docker Compose 一键体验/中小生产部署**
    - `docker-compose.yml` 编排 `rustcdc-server` + `postgres` + 可选多副本 `rustcdc-agent`，支持数据卷持久化 WAL 与元数据。

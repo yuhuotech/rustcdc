@@ -79,6 +79,7 @@ const ENGINE_SHORT_LABELS: Record<string, string> = {
   kingbase: "KingbaseES",
   oceanbase: "OceanBase",
   sqlserver: "SQL Server",
+  rustsql: "RustSQL",
   elasticsearch: "Elasticsearch",
   kafka: "Kafka",
   mongodb: "MongoDB",

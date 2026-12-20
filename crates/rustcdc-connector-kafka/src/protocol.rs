@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use bytes::{Buf, BufMut, BytesMut};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
@@ -443,7 +443,7 @@ pub fn decode_record_batches_ex(
             let mut rec_cur: &[u8] = match compression {
                 0 => body_slice,
                 1 => {
-                    let dec = GzDecoder::new(body_slice);
+                    let dec = MultiGzDecoder::new(body_slice);
                     let mut limited = dec.take(MAX_DECOMPRESSED_BATCH_BYTES + 1);
                     let mut v = Vec::new();
                     limited.read_to_end(&mut v)?;
@@ -643,7 +643,14 @@ impl PartitionMeta {
 pub struct TopicMeta {
     pub name: String,
     pub is_internal: bool,
+    pub error_code: i16,
     pub partitions: Vec<PartitionMeta>,
+}
+
+impl TopicMeta {
+    pub fn is_healthy(&self) -> bool {
+        self.error_code == 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1269,16 +1276,16 @@ pub fn parse_metadata_response_versioned(mut cur: &[u8], version: i16) -> Result
                 error_code: p_err,
             });
         }
-        if err_code == 0 {
-            partitions.sort_by_key(|p| p.partition_id);
-            topics.push(TopicMeta {
-                name,
-                is_internal,
-                partitions,
-            });
-        } else if err_code == 29 || err_code == 31 {
+        if err_code == 29 || err_code == 31 {
             return Err(KafkaProtocolError::new("Metadata", err_code, Some(name)).into());
         }
+        partitions.sort_by_key(|p| p.partition_id);
+        topics.push(TopicMeta {
+            name,
+            is_internal,
+            error_code: err_code,
+            partitions,
+        });
     }
     Ok(ClusterMetadata { brokers, topics })
 }

@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-API_PORT="${API_PORT:-8080}"
-WEB_PORT="${WEB_PORT:-5173}"
+API_PORT="${API_PORT:-6081}"
+WEB_PORT="${WEB_PORT:-6082}"
 DB_FILE="${DB_FILE:-$ROOT_DIR/rustcdc-dev.db}"
 CONFIG_FILE="${CONFIG_FILE:-$ROOT_DIR/rustcdc.config.json}"
 WAL_DIR="${WAL_DIR:-$ROOT_DIR/wal}"
@@ -21,18 +21,18 @@ usage() {
 用法: ./start_dev.sh [选项]
 
 一键启动 RustCDC 本地开发环境（支持局域网 IP 访问）：
-  - 默认同时启动 Rust 服务端 (0.0.0.0:8080，含内嵌 Agent + SQLite) 和 Vite 前端热更新 (0.0.0.0:5173)
-  - 局域网内其他设备可直接访问 http://<LAN_IP>:5173 (开发热更新) 或 http://<LAN_IP>:8080 (内嵌静态版)
+  - 默认同时启动 Rust 服务端 (0.0.0.0:6081，含内嵌 Agent + SQLite) 和 Vite 前端热更新 (0.0.0.0:6082)
+  - 局域网内其他设备可直接访问 http://<LAN_IP>:6082 (开发热更新) 或 http://<LAN_IP>:6081 (内嵌静态版)
 
 选项:
   --setup         以首次安装向导/配置文件模式启动（不预设 --db，若无 rustcdc.config.json 自动进入 /install 界面）
   --no-build      跳过 cargo build，直接运行已有 target/debug/rustcdc
-  --all-in-one    仅启动单二进制服务端 (8080)，不启动 Vite 开发服务器
+  --all-in-one    仅启动单二进制服务端 (6081)，不启动 Vite 开发服务器
   -h, --help      显示帮助信息
 
 常用环境变量:
-  API_PORT=8080                 后端监听端口
-  WEB_PORT=5173                 前端 Vite 监听端口
+  API_PORT=6081                 后端监听端口
+  WEB_PORT=6082                 前端 Vite 监听端口
   DB_FILE=./rustcdc-dev.db      默认开发模式下的 SQLite 文件路径
   CONFIG_FILE=./rustcdc.config.json  --setup 模式使用的持久化配置文件路径
   RUST_LOG=info                 Rust 日志级别 (debug / info / warn)
@@ -98,7 +98,7 @@ check_port_free() {
   local label="$2"
   if command -v lsof >/dev/null 2>&1; then
     if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-      echo "[错误] ${label} 端口 ${port} 已被占用，请先释放或通过环境变量指定其他端口（如 API_PORT=18080 WEB_PORT=15173 ./start_dev.sh）。" >&2
+      echo "[错误] ${label} 端口 ${port} 已被占用，请先释放或通过环境变量指定其他端口（如 API_PORT=16081 WEB_PORT=16082 ./start_dev.sh）。" >&2
       exit 1
     fi
   fi

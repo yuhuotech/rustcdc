@@ -673,3 +673,28 @@ fn evolve_returns_false_on_missing_drop_or_rename_column_and_wraps_compound_pare
     ));
     assert_eq!(s3.columns.len(), 3);
 }
+
+#[test]
+fn review2_evolve_modify_after_missing_column_returns_false() {
+    let mut s = TableSchema {
+        database: "db1".into(),
+        table: "t1".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("name", "varchar(32)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let ok = evolve_source_schema_from_mysql_ddl(
+        &mut s,
+        "ALTER TABLE `db1`.`t1` MODIFY COLUMN `name` VARCHAR(64) AFTER `non_existent_col`",
+        "db1",
+    );
+    assert!(
+        !ok,
+        "MODIFY COLUMN AFTER missing column must return false to trigger live re-introspection"
+    );
+}

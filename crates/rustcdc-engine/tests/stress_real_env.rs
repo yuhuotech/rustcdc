@@ -348,6 +348,9 @@ async fn stress_large_million_row_tables_performance() {
                         target_where_clause: None,
                         primary_keys: vec![],
                         mode_override: None,
+                        excluded_columns: vec![],
+                        field_mappings: vec![],
+                        unisolated_fanin: false,
                     }],
                     &adv,
                 )
@@ -602,6 +605,9 @@ async fn run_whole_db_realtime_stress(
             target_where_clause: None,
             primary_keys: vec![],
             mode_override: None,
+            excluded_columns: vec![],
+            field_mappings: vec![],
+            unisolated_fanin: false,
         })
         .collect();
     let rec = run_reconciliation(

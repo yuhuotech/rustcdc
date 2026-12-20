@@ -1,0 +1,24 @@
+[package]
+name = "rustcdc-connector-rustsql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
+rustcdc-connector-api = { path = "../rustcdc-connector-api" }
+rustcdc-protocol = { path = "../rustcdc-protocol" }
+rustcdc-schema = { path = "../rustcdc-schema" }
+zstd.workspace = true

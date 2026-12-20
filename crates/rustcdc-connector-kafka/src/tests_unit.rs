@@ -528,6 +528,7 @@ fn kafka_p0_p1_metadata_leaderless_debezium_tombstone_json_delete_acks_corrupt_f
         topics: vec![TopicMeta {
             name: "t".into(),
             is_internal: false,
+            error_code: 0,
             partitions: vec![PartitionMeta {
                 partition_id: 0,
                 leader: 0,
@@ -749,4 +750,278 @@ fn kafka_config_aliases_sasl_creds_and_explicit_plaintext_protocol_work() {
     );
     assert_eq!(conn.effective_sasl_credentials(), ("alice", "secret"));
     assert_eq!(conn.security_params(), (false, Some("SCRAM-SHA-256".to_string())));
+}
+
+#[test]
+fn review2_kafka_topic_error_timeout_canal_and_crc32c() {
+    // 1. Metadata response with non-auth topic error_code (e.g. 5=LEADER_NOT_AVAILABLE)
+    let mut raw_meta = BytesMut::new();
+    raw_meta.put_i32(1);
+    raw_meta.put_i32(0);
+    write_kafka_string(&mut raw_meta, "127.0.0.1");
+    raw_meta.put_i32(9092);
+    write_kafka_nullable_string(&mut raw_meta, None);
+    raw_meta.put_i32(0);
+    raw_meta.put_i32(2);
+    raw_meta.put_i16(0);
+    write_kafka_string(&mut raw_meta, "orders");
+    raw_meta.put_i8(0);
+    raw_meta.put_i32(1);
+    raw_meta.put_i16(0);
+    raw_meta.put_i32(0);
+    raw_meta.put_i32(0);
+    raw_meta.put_i32(0);
+    raw_meta.put_i32(0);
+    raw_meta.put_i16(5);
+    write_kafka_string(&mut raw_meta, "payments");
+    raw_meta.put_i8(0);
+    raw_meta.put_i32(0);
+    let parsed = parse_metadata_response_v1(&raw_meta).unwrap();
+    assert_eq!(parsed.topics.len(), 2);
+    assert!(parsed.topics[0].is_healthy());
+    assert_eq!(parsed.topics[1].name, "payments");
+    assert_eq!(parsed.topics[1].error_code, 5);
+    assert!(!parsed.topics[1].is_healthy());
+
+    // 2. Separate connect_timeout vs bounded rpc_timeout
+    let ds_to = DataSourceSpec {
+        id: 80,
+        name: "k_timeout".into(),
+        engine_type: EngineType::Kafka,
+        protocol: Some("plaintext".into()),
+        host: "127.0.0.1".into(),
+        port: 9092,
+        http_port: None,
+        username: String::new(),
+        password: String::new(),
+        database: String::new(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let adv = EffectiveAdvancedParams {
+        connect_timeout_secs: 8,
+        query_timeout_secs: 3600,
+        ..Default::default()
+    };
+    let conn_to = KafkaConnector::new(&ds_to, &adv).unwrap();
+    assert_eq!(conn_to.connect_timeout(), std::time::Duration::from_secs(8));
+    assert!(conn_to.rpc_timeout() <= std::time::Duration::from_secs(30));
+
+    // 3. Malformed non-DDL Canal JSON objects must return Err instead of Ok(vec![])
+    assert!(decode_kafka_message(
+        KafkaMessageFormat::Canal,
+        "_default",
+        "t",
+        br#"{"foo":"bar"}"#,
+        0
+    )
+    .is_err());
+    assert!(decode_kafka_message(
+        KafkaMessageFormat::Canal,
+        "_default",
+        "t",
+        br#"{"type":"INSERT","data":"bad"}"#,
+        0
+    )
+    .is_err());
+    assert!(decode_kafka_message(
+        KafkaMessageFormat::Canal,
+        "_default",
+        "t",
+        br#"{"type":"INSERT","data":[123]}"#,
+        0
+    )
+    .is_err());
+    assert!(decode_kafka_message(
+        KafkaMessageFormat::Canal,
+        "_default",
+        "t",
+        br#"{"isDdl":true,"sql":"ALTER TABLE t ADD c INT"}"#,
+        0
+    )
+    .unwrap()
+    .is_empty());
+    assert!(decode_kafka_message(
+        KafkaMessageFormat::Canal,
+        "_default",
+        "t",
+        br#"{"type":"INSERT","data":[]}"#,
+        0
+    )
+    .unwrap()
+    .is_empty());
+}
+
+#[test]
+fn kafka_task_level_override_arbitrary_json_records_op_event_time_and_fail_fast() {
+    use crate::codec::{decode_kafka_message_with_config, KafkaDecodeConfig};
+
+    let make_ds = |extra: BTreeMap<String, serde_json::Value>| DataSourceSpec {
+        id: 10,
+        name: "kafka-ds".into(),
+        engine_type: EngineType::Kafka,
+        protocol: Some("plaintext".into()),
+        host: "127.0.0.1".into(),
+        port: 9092,
+        http_port: None,
+        username: String::new(),
+        password: String::new(),
+        database: String::new(),
+        verify_ssl: false,
+        extra_config: extra,
+    };
+
+    // 1. Task-level advanced_params override datasource-level extra_config
+    let mut ds_extra = BTreeMap::new();
+    ds_extra.insert("format".into(), serde_json::json!("canal"));
+    ds_extra.insert("auto_offset_reset".into(), serde_json::json!("earliest"));
+    let ds = make_ds(ds_extra);
+
+    let adv = EffectiveAdvancedParams {
+        kafka_format: Some("json".into()),
+        kafka_records_path: Some("$.payload.events[*]".into()),
+        kafka_op_path: Some("$.action".into()),
+        kafka_delete_values: Some(vec!["REMOVED".into(), "99".into()]),
+        kafka_event_time_path: Some("$.ts".into()),
+        kafka_auto_offset_reset: Some("latest".into()),
+        ..Default::default()
+    };
+
+    let conn = KafkaConnector::new(&ds, &adv).unwrap();
+    assert_eq!(conn.format, KafkaMessageFormat::Json);
+    assert_eq!(conn.auto_offset_reset, "latest");
+
+    // 2. 1-to-N array expansion + nested objects + record/envelope op_path + event_time_path
+    let msg = br#"{
+        "action": "REMOVED",
+        "ts": "2026-12-12T06:00:00Z",
+        "payload": {
+            "events": [
+                {"id": 1, "action": "update", "ts": 1700000005, "user": {"name": "Alice"}},
+                null,
+                {"id": 2, "ts": "2026-12-12 14:00:00", "user": {"name": "Bob"}},
+                {"id": 3, "action": 99, "ts": "not-a-date", "user": {"name": "Carol"}}
+            ]
+        }
+    }"#;
+    let evs = decode_kafka_message_with_config(
+        &conn.decode_config,
+        "_default",
+        "nested_events",
+        msg,
+        1_700_000_000_000,
+    )
+    .unwrap();
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0].op, DmlOp::Update);
+    assert_eq!(evs[0].event_ts_ms, 1_700_000_005_000);
+    assert_eq!(evs[0].row.get("id"), Some(&CellValue::Int(1)));
+    assert!(matches!(evs[0].row.get("user"), Some(CellValue::Json(_))));
+    assert_eq!(evs[1].op, DmlOp::Delete);
+    assert_eq!(evs[1].event_ts_ms, 1_797_055_200_000);
+    assert_eq!(evs[2].op, DmlOp::Delete);
+    assert_eq!(evs[2].event_ts_ms, 1_797_055_200_000);
+
+    // 3. Top-level array without records_path fails with actionable hint
+    let plain_cfg = KafkaDecodeConfig::default();
+    let arr_err = decode_kafka_message_with_config(
+        &plain_cfg,
+        "_default",
+        "arr_topic",
+        br#"[{"id":1},{"id":2}]"#,
+        0,
+    )
+    .unwrap_err();
+    assert!(arr_err.to_string().contains("kafka.records_path=$[*]"));
+
+    let arr_adv = EffectiveAdvancedParams {
+        kafka_records_path: Some("$[*]".into()),
+        ..Default::default()
+    };
+    let arr_cfg = KafkaDecodeConfig::from_sources(&make_ds(BTreeMap::new()), &arr_adv).unwrap();
+    let arr_evs = decode_kafka_message_with_config(
+        &arr_cfg,
+        "_default",
+        "arr_topic",
+        br#"[{"id":1},{"id":2}]"#,
+        1000,
+    )
+    .unwrap();
+    assert_eq!(arr_evs.len(), 2);
+
+    // 4. Empty array / missing records_path / null -> Ok(empty)
+    assert!(decode_kafka_message_with_config(
+        &conn.decode_config,
+        "_default",
+        "nested_events",
+        br#"{"payload":{"events":[]}}"#,
+        0
+    )
+    .unwrap()
+    .is_empty());
+    assert!(decode_kafka_message_with_config(
+        &conn.decode_config,
+        "_default",
+        "nested_events",
+        br#"{"other":1}"#,
+        0
+    )
+    .unwrap()
+    .is_empty());
+
+    // 5. Non-object item in expanded array -> Err (dirty record)
+    assert!(decode_kafka_message_with_config(
+        &conn.decode_config,
+        "_default",
+        "nested_events",
+        br#"{"payload":{"events":["bad_scalar"]}}"#,
+        0
+    )
+    .is_err());
+
+    // 6. Invalid configs must FAIL FAST with FATAL_POLICY_ERROR
+    let bad_fmt = EffectiveAdvancedParams {
+        kafka_format: Some("protobuf".into()),
+        ..Default::default()
+    };
+    let e1 = KafkaConnector::new(&make_ds(BTreeMap::new()), &bad_fmt)
+        .err()
+        .expect("invalid format must fail");
+    assert!(e1.to_string().contains("FATAL_POLICY_ERROR"));
+
+    let bad_rp = EffectiveAdvancedParams {
+        kafka_records_path: Some("$.events[".into()),
+        ..Default::default()
+    };
+    let e2 = KafkaConnector::new(&make_ds(BTreeMap::new()), &bad_rp)
+        .err()
+        .expect("invalid records_path must fail");
+    assert!(e2.to_string().contains("FATAL_POLICY_ERROR"));
+
+    let bad_op = EffectiveAdvancedParams {
+        kafka_op_path: Some("$.events[*].op".into()),
+        ..Default::default()
+    };
+    let e3 = KafkaConnector::new(&make_ds(BTreeMap::new()), &bad_op)
+        .err()
+        .expect("wildcard op_path must fail");
+    assert!(e3.to_string().contains("FATAL_POLICY_ERROR"));
+
+    let bad_et = EffectiveAdvancedParams {
+        kafka_event_time_path: Some("$.events[*].ts".into()),
+        ..Default::default()
+    };
+    let e4 = KafkaConnector::new(&make_ds(BTreeMap::new()), &bad_et)
+        .err()
+        .expect("wildcard event_time_path must fail");
+    assert!(e4.to_string().contains("FATAL_POLICY_ERROR"));
+
+    let bad_reset = EffectiveAdvancedParams {
+        kafka_auto_offset_reset: Some("beginning".into()),
+        ..Default::default()
+    };
+    let e5 = KafkaConnector::new(&make_ds(BTreeMap::new()), &bad_reset)
+        .err()
+        .expect("invalid auto_offset_reset must fail");
+    assert!(e5.to_string().contains("FATAL_POLICY_ERROR"));
 }

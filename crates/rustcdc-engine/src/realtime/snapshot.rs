@@ -129,13 +129,83 @@ pub(super) async fn prepare_table_meta_with_cache(
     source_row_image: &str,
     prefetched_doris_targets: Option<&HashMap<(String, String), TableSchema>>,
 ) -> Result<(TableRuntimeMeta, bool)> {
+    prepare_table_meta_inner(
+        src_mysql,
+        target_ds,
+        sink,
+        source_db,
+        source_table,
+        config,
+        adv,
+        saved_source_schema,
+        source_row_image,
+        prefetched_doris_targets,
+        None,
+        false,
+    )
+    .await
+}
+
+/// Prepares metadata for a shadow table used during atomic single-table rebuild (`ResnapshotTable`),
+/// always using the latest source MySQL schema (unless `saved_source_schema` is explicitly passed
+/// when resuming an interrupted shadow rebuild) and forcing table creation if missing.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_rebuild_shadow_table_meta(
+    src_mysql: &MysqlClient,
+    target_ds: &DataSourceSpec,
+    sink: &RealtimeSinkClient,
+    source_db: &str,
+    source_table: &str,
+    shadow_table: &str,
+    config: &RealtimeTaskConfig,
+    adv: &EffectiveAdvancedParams,
+    saved_source_schema: Option<TableSchema>,
+    source_row_image: &str,
+) -> Result<TableRuntimeMeta> {
+    prepare_table_meta_inner(
+        src_mysql,
+        target_ds,
+        sink,
+        source_db,
+        source_table,
+        config,
+        adv,
+        saved_source_schema,
+        source_row_image,
+        None,
+        Some(shadow_table),
+        true,
+    )
+    .await
+    .map(|(meta, _)| meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_table_meta_inner(
+    src_mysql: &MysqlClient,
+    target_ds: &DataSourceSpec,
+    sink: &RealtimeSinkClient,
+    source_db: &str,
+    source_table: &str,
+    config: &RealtimeTaskConfig,
+    adv: &EffectiveAdvancedParams,
+    saved_source_schema: Option<TableSchema>,
+    source_row_image: &str,
+    prefetched_doris_targets: Option<&HashMap<(String, String), TableSchema>>,
+    target_table_override: Option<&str>,
+    force_create_if_missing: bool,
+) -> Result<(TableRuntimeMeta, bool)> {
     // Prefer persisted point-in-time historical column layout when resuming from checkpoint so
     // pre-DDL binlog rows decode exact historical column ordinals (P0-3).
     let source_schema = match saved_source_schema {
         Some(saved) if !saved.columns.is_empty() => saved,
         _ => src_mysql.introspect_table_schema(source_db, source_table).await?,
     };
-    let (target_db, target_table) = resolve_target_names(source_db, source_table, &config.target);
+    let (target_db, resolved_target_table) =
+        resolve_target_names(source_db, source_table, &config.target);
+    let target_table = target_table_override
+        .map(str::to_string)
+        .unwrap_or(resolved_target_table);
     let override_cfg = config
         .target
         .table_overrides
@@ -219,8 +289,12 @@ pub(super) async fn prepare_table_meta_with_cache(
             .map(|o| o.excluded_columns.clone())
             .unwrap_or_default(),
     };
+    rustcdc_schema::validate_create_table_overrides(&create_opts)
+        .map_err(|e| anyhow!("{} {}", FATAL_POLICY_PREFIX, e))?;
     let built = build_create_table_ddl(&ddl_schema, &create_opts);
 
+    let allow_auto_create =
+        force_create_if_missing || config.runtime.ddl_policy.create_table == DdlAction::AutoApply;
     let (target_schema, target_existed_before_init) = match sink {
         RealtimeSinkClient::Doris { sql: dc, .. } => {
             let cached_key = (
@@ -245,7 +319,7 @@ pub(super) async fn prepare_table_meta_with_cache(
                 (cached, true)
             } else {
                 let mut existed = true;
-                if config.runtime.ddl_policy.create_table == DdlAction::AutoApply {
+                if allow_auto_create {
                     dc.ensure_database(&target_db).await?;
                     if !dc.table_exists(&target_db, &target_table).await? {
                         existed = false;
@@ -262,11 +336,11 @@ pub(super) async fn prepare_table_meta_with_cache(
             }
         }
         RealtimeSinkClient::Mysql(mc) => {
-            if config.runtime.ddl_policy.create_table == DdlAction::AutoApply {
+            if allow_auto_create {
                 mc.ensure_database(&target_db).await?;
                 match mc.introspect_table_schema(&target_db, &target_table).await {
                     Ok(existing) => (existing, true),
-                    Err(e) if e.to_string().contains("not found") => {
+                    Err(e) if format!("{:#}", e).contains("not found") => {
                         mc.execute_sql(&built.ddl).await.with_context(|| {
                             format!(
                                 "Auto-create MySQL table failed for {}.{} -> {}.{} | DDL:\n{}",
@@ -285,7 +359,7 @@ pub(super) async fn prepare_table_meta_with_cache(
             let res = rustcdc_protocol::ResourceId::new(&target_db, &target_table);
             let pre_existing = catalog.introspect_schema(&res).await.ok();
             let existed = pre_existing.as_ref().is_some_and(|s| !s.columns.is_empty());
-            if config.runtime.ddl_policy.create_table == DdlAction::AutoApply && !existed {
+            if allow_auto_create && !existed {
                 catalog.ensure_resource(&res, &ddl_schema, &create_opts).await?;
             }
             let schema = match pre_existing {
@@ -715,9 +789,91 @@ pub(super) async fn snapshot_single_table(
                                     }
                                     return Err(le);
                                 }
+                                // Persist page snapshot 2PC txns to isolated `snapshot_pending_2pc_txns`
+                                // BEFORE committing so incremental reconnect recovery never races with snapshots.
+                                let wal_entries: Vec<Pending2PcTxn> = txns
+                                    .iter()
+                                    .map(|(tid, lbl)| Pending2PcTxn {
+                                        target_db: meta_b.target_db.clone(),
+                                        target_table: meta_b.target_table.clone(),
+                                        txn_id: *tid,
+                                        label: lbl.clone(),
+                                        source_key: None,
+                                    })
+                                    .collect();
+                                {
+                                    let mut cp = cp_b.lock().await;
+                                    for w in &wal_entries {
+                                        if !cp.snapshot_pending_2pc_txns.iter().any(|p| {
+                                            p.target_db == w.target_db
+                                                && p.txn_id == w.txn_id
+                                                && p.label == w.label
+                                        }) {
+                                            cp.snapshot_pending_2pc_txns.push(w.clone());
+                                        }
+                                    }
+                                }
+                                if let Err(pe) = persist_checkpoint_strict(
+                                    &cp_b,
+                                    &pl_b,
+                                    &wal_b,
+                                    api_b.as_ref(),
+                                )
+                                .await
+                                {
+                                    let mut failed_aborts: Vec<Pending2PcTxn> = Vec::new();
+                                    for w in &wal_entries {
+                                        if finish_doris_2pc_abort_one_checked(
+                                            loader,
+                                            &w.target_db,
+                                            &w.target_table,
+                                            w.txn_id,
+                                            &w.label,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            failed_aborts.push(w.clone());
+                                        }
+                                    }
+                                    {
+                                        let mut cp = cp_b.lock().await;
+                                        for w in &wal_entries {
+                                            if let Some(idx) = cp
+                                                .snapshot_pending_2pc_txns
+                                                .iter()
+                                                .position(|p| {
+                                                    p.target_db == w.target_db
+                                                        && p.txn_id == w.txn_id
+                                                        && p.label == w.label
+                                                })
+                                            {
+                                                cp.snapshot_pending_2pc_txns.remove(idx);
+                                            }
+                                        }
+                                        for fa in failed_aborts {
+                                            if !cp.pending_2pc_abort_txns.iter().any(|p| {
+                                                p.target_db == fa.target_db
+                                                    && p.txn_id == fa.txn_id
+                                                    && p.label == fa.label
+                                            }) {
+                                                cp.pending_2pc_abort_txns.push(fa);
+                                            }
+                                        }
+                                    }
+                                    let _ = persist_checkpoint_locked(
+                                        &cp_b,
+                                        &pl_b,
+                                        &wal_b,
+                                        api_b.as_ref(),
+                                    )
+                                    .await;
+                                    return Err(pe);
+                                }
+                                let mut committed_any_page = false;
                                 let dl = api_b.as_ref().map(|api| api.lease_remaining_secs().max(1));
                                 for (tid, lbl) in &txns {
-                                    finish_doris_2pc_commit_one(
+                                    match finish_doris_2pc_commit_one(
                                         loader,
                                         &meta_b.target_db,
                                         &meta_b.target_table,
@@ -725,7 +881,36 @@ pub(super) async fn snapshot_single_table(
                                         lbl,
                                         dl,
                                     )
-                                    .await?;
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            committed_any_page = true;
+                                            let mut cp = cp_b.lock().await;
+                                            if let Some(idx) = cp
+                                                .snapshot_pending_2pc_txns
+                                                .iter()
+                                                .position(|p| {
+                                                    p.target_db == meta_b.target_db
+                                                        && p.txn_id == *tid
+                                                        && p.label == *lbl
+                                                })
+                                            {
+                                                cp.snapshot_pending_2pc_txns.remove(idx);
+                                            }
+                                        }
+                                        Err(ce) => {
+                                            if committed_any_page {
+                                                let _ = persist_checkpoint_locked(
+                                                    &cp_b,
+                                                    &pl_b,
+                                                    &wal_b,
+                                                    api_b.as_ref(),
+                                                )
+                                                .await;
+                                            }
+                                            return Err(ce);
+                                        }
+                                    }
                                 }
                             }
                             table_rows_b.fetch_add(count, Ordering::Relaxed);
@@ -785,7 +970,7 @@ pub(super) async fn snapshot_single_table(
                         t.snapshot_keyset_columns.clear();
                     }
                 }
-                Err(e) if e.to_string().contains("STOP_SIGNAL") || *stop_rx.borrow() => {
+                Err(e) if format!("{:#}", e).contains("STOP_SIGNAL") || *stop_rx.borrow() => {
                     metrics.mark_table_finished(&key);
                     let _ = persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await;
                     return Ok(());
@@ -1130,26 +1315,138 @@ pub(super) async fn snapshot_single_table(
                             }
                             Err(le)
                         } else {
-                            let mut commit_err: Option<anyhow::Error> = None;
-                            let deadline = api_c.as_ref().map(|api| api.lease_remaining_secs().max(1));
-                            for (tid, lbl) in &pending {
-                                if let Err(ce) = finish_doris_2pc_commit_one(
-                                    loader,
-                                    &meta_c.target_db,
-                                    &meta_c.target_table,
-                                    *tid,
-                                    lbl,
-                                    deadline,
-                                )
-                                .await
-                                {
-                                    commit_err = Some(ce);
-                                    break;
+                            // Persist chunk snapshot 2PC txns to isolated `snapshot_pending_2pc_txns`
+                            // BEFORE committing so incremental reconnect recovery never races with snapshots.
+                            let wal_entries: Vec<Pending2PcTxn> = pending
+                                .iter()
+                                .map(|(tid, lbl)| Pending2PcTxn {
+                                    target_db: meta_c.target_db.clone(),
+                                    target_table: meta_c.target_table.clone(),
+                                    txn_id: *tid,
+                                    label: lbl.clone(),
+                                    source_key: None,
+                                })
+                                .collect();
+                            {
+                                let mut cp = cp_c.lock().await;
+                                for w in &wal_entries {
+                                    if !cp.snapshot_pending_2pc_txns.iter().any(|p| {
+                                        p.target_db == w.target_db
+                                            && p.txn_id == w.txn_id
+                                            && p.label == w.label
+                                    }) {
+                                        cp.snapshot_pending_2pc_txns.push(w.clone());
+                                    }
                                 }
                             }
-                            match commit_err {
-                                Some(ce) => Err(ce),
-                                None => Ok(n),
+                            if let Err(pe) = persist_checkpoint_strict(
+                                &cp_c,
+                                &pl_c,
+                                &wal_c,
+                                api_c.as_ref(),
+                            )
+                            .await
+                            {
+                                let mut failed_aborts: Vec<Pending2PcTxn> = Vec::new();
+                                for w in &wal_entries {
+                                    if finish_doris_2pc_abort_one_checked(
+                                        loader,
+                                        &w.target_db,
+                                        &w.target_table,
+                                        w.txn_id,
+                                        &w.label,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        failed_aborts.push(w.clone());
+                                    }
+                                }
+                                {
+                                    let mut cp = cp_c.lock().await;
+                                    for w in &wal_entries {
+                                        if let Some(idx) = cp
+                                            .snapshot_pending_2pc_txns
+                                            .iter()
+                                            .position(|p| {
+                                                p.target_db == w.target_db
+                                                    && p.txn_id == w.txn_id
+                                                    && p.label == w.label
+                                            })
+                                        {
+                                            cp.snapshot_pending_2pc_txns.remove(idx);
+                                        }
+                                    }
+                                    for fa in failed_aborts {
+                                        if !cp.pending_2pc_abort_txns.iter().any(|p| {
+                                            p.target_db == fa.target_db
+                                                && p.txn_id == fa.txn_id
+                                                && p.label == fa.label
+                                        }) {
+                                            cp.pending_2pc_abort_txns.push(fa);
+                                        }
+                                    }
+                                }
+                                let _ = persist_checkpoint_locked(
+                                    &cp_c,
+                                    &pl_c,
+                                    &wal_c,
+                                    api_c.as_ref(),
+                                )
+                                .await;
+                                Err(pe)
+                            } else {
+                                let mut commit_err: Option<anyhow::Error> = None;
+                                let mut committed_any_chunk = false;
+                                let deadline =
+                                    api_c.as_ref().map(|api| api.lease_remaining_secs().max(1));
+                                for (tid, lbl) in &pending {
+                                    match finish_doris_2pc_commit_one(
+                                        loader,
+                                        &meta_c.target_db,
+                                        &meta_c.target_table,
+                                        *tid,
+                                        lbl,
+                                        deadline,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            committed_any_chunk = true;
+                                            let mut cp = cp_c.lock().await;
+                                            if let Some(idx) = cp
+                                                .snapshot_pending_2pc_txns
+                                                .iter()
+                                                .position(|p| {
+                                                    p.target_db == meta_c.target_db
+                                                        && p.txn_id == *tid
+                                                        && p.label == *lbl
+                                                })
+                                            {
+                                                cp.snapshot_pending_2pc_txns.remove(idx);
+                                            }
+                                        }
+                                        Err(ce) => {
+                                            commit_err = Some(ce);
+                                            break;
+                                        }
+                                    }
+                                }
+                                match commit_err {
+                                    Some(ce) => {
+                                        if committed_any_chunk {
+                                            let _ = persist_checkpoint_locked(
+                                                &cp_c,
+                                                &pl_c,
+                                                &wal_c,
+                                                api_c.as_ref(),
+                                            )
+                                            .await;
+                                        }
+                                        Err(ce)
+                                    }
+                                    None => Ok(n),
+                                }
                             }
                         }
                     } else {
@@ -1226,7 +1523,7 @@ pub(super) async fn snapshot_single_table(
                     }
                     Ok(())
                 }
-                Err(e) if e.to_string().contains("STOP_SIGNAL") => Ok(()),
+                Err(e) if format!("{:#}", e).contains("STOP_SIGNAL") => Ok(()),
                 Err(e) => {
                     failed_c.store(true, Ordering::Relaxed);
                     Err(e.context(format!(

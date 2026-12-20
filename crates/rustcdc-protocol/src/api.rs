@@ -135,6 +135,7 @@ impl fmt::Debug for DataSourceSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum TaskRuntimeSpec {
     Realtime {
         config: RealtimeTaskConfig,

@@ -629,6 +629,49 @@ fn doris_2pc_visible_check_and_non_ignorable_errors() {
 }
 
 #[test]
+fn transport_and_transient_errors_are_never_ignorable() {
+    for err in [
+        "transient timeout",
+        "HTTP 503 Service Unavailable",
+        "HTTP 502 Bad Gateway",
+        "HTTP 504 Gateway Timeout",
+        "error sending request for url (http://10.0.0.2:8040): connection reset by peer",
+        "Lost connection to MySQL server during query",
+        "MySQL server has gone away",
+        "Deadlock found when trying to get lock; try restarting transaction",
+        "Lock wait timeout exceeded",
+        "broken pipe",
+        "unexpected EOF while reading response",
+        "too many versions for tablet",
+        "Publish Timeout on txn 123",
+        "Access denied for user 'sync'",
+        "The MySQL server is running with the --read-only option",
+        "TLS handshake failed: invalid peer certificate",
+        "failed to lookup address information",
+    ] {
+        assert!(
+            is_non_ignorable_write_error(err),
+            "expected non-ignorable transport/infra error: {err}"
+        );
+    }
+    for row_err in [
+        "Data truncated for column 'amount' at row 1",
+        "Incorrect integer value: 'abc' for column 'age'",
+        "Out of range value for column 'score'",
+        "Column 'name' cannot be null",
+        "Duplicate entry '42' for key 'PRIMARY'",
+        "E11000 duplicate key error collection: app.orders",
+        "mapper_parsing_exception: failed to parse field [price]",
+        "invalid input syntax for type integer: \"foo\"",
+    ] {
+        assert!(
+            !is_non_ignorable_write_error(row_err),
+            "row-level data error should remain ignorable/isolatable: {row_err}"
+        );
+    }
+}
+
+#[test]
 fn fatal_realtime_error_classifies_mysql_privilege_and_auth_failures() {
     assert!(is_fatal_realtime_error(
         "StartupMode::Timestamp requires SHOW BINARY LOGS privilege: Server error: `ERROR 42000 (1227): Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation'"

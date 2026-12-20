@@ -8,6 +8,7 @@ use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
 use rustcdc_connector_api::{
     BatchSink, BatchSource, CatalogClient, ConnectorCapabilities, ConnectorFactory,
     StreamingSource,
@@ -119,21 +120,13 @@ impl ElasticsearchConnector {
 
     /// Detects ES `(major, minor)` version to select PIT+`_shard_doc`+`slice` (`>= 7.12`) vs Scroll (`< 7.12`).
     pub(crate) async fn detect_version(&self) -> Result<(u32, u32)> {
-        let resp = self
-            .http
-            .get(self.url("/"))
-            .headers(self.base_headers("application/json"))
-            .send()
+        let body = self
+            .get_json_with_retry(
+                &self.url("/"),
+                &format!("Elasticsearch ping ({})", self.base_url),
+            )
             .await
-            .with_context(|| format!("Elasticsearch GET / failed ({})", self.base_url))?;
-        let status = resp.status();
-        let body: JsonValue = resp
-            .json()
-            .await
-            .with_context(|| format!("Elasticsearch GET / returned non-JSON (HTTP {})", status))?;
-        if !status.is_success() {
-            return Err(anyhow!("Elasticsearch ping failed (HTTP {}): {}", status, body));
-        }
+            .map_err(|(_, e)| e)?;
         let ver_str = body
             .pointer("/version/number")
             .and_then(|v| v.as_str())
@@ -142,6 +135,107 @@ impl ElasticsearchConnector {
         let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(7);
         let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(10);
         Ok((major, minor))
+    }
+
+    pub(crate) async fn get_json_with_retry(
+        &self,
+        url: &str,
+        op_desc: &str,
+    ) -> std::result::Result<JsonValue, (Option<u16>, anyhow::Error)> {
+        let max_retries = parse_es_u64_config(&self.ds.extra_config, "search_max_retries")
+            .unwrap_or(3)
+            .min(10) as u32;
+        let retry_base_ms = parse_es_u64_config(&self.ds.extra_config, "search_retry_base_ms")
+            .unwrap_or(200)
+            .clamp(10, 5_000);
+        let mut attempt = 0u32;
+        loop {
+            match self
+                .http
+                .get(url)
+                .headers(self.base_headers("application/json"))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let status_u16 = status.as_u16();
+                    let txt = match resp.text().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if attempt < max_retries {
+                                let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                                warn!(
+                                    "{} body read error (attempt {}/{}): {}; retrying in {}ms",
+                                    op_desc,
+                                    attempt + 1,
+                                    max_retries,
+                                    e,
+                                    delay
+                                );
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                                attempt += 1;
+                                continue;
+                            }
+                            return Err((
+                                Some(status_u16),
+                                anyhow::Error::from(e)
+                                    .context(format!("{} body read failed (HTTP {})", op_desc, status)),
+                            ));
+                        }
+                    };
+                    if status.is_success() {
+                        match serde_json::from_str::<JsonValue>(&txt) {
+                            Ok(v) => return Ok(v),
+                            Err(e) => {
+                                return Err((
+                                    Some(status_u16),
+                                    anyhow!("{} returned non-JSON (HTTP {}): {}", op_desc, status, e),
+                                ));
+                            }
+                        }
+                    }
+                    let retryable = crate::sink::is_es_retryable_status(status_u16, false);
+                    let err = anyhow!("{} failed (HTTP {}): {}", op_desc, status, txt);
+                    if retryable && attempt < max_retries {
+                        let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                        warn!(
+                            "{} transient failure (attempt {}/{}, status={}): {}; retrying in {}ms",
+                            op_desc,
+                            attempt + 1,
+                            max_retries,
+                            status_u16,
+                            err,
+                            delay
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err((Some(status_u16), err));
+                }
+                Err(err) => {
+                    if attempt < max_retries {
+                        let delay = retry_base_ms.saturating_mul(1u64 << attempt.min(5));
+                        warn!(
+                            "{} transport error (attempt {}/{}): {}; retrying in {}ms",
+                            op_desc,
+                            attempt + 1,
+                            max_retries,
+                            err,
+                            delay
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err((
+                        None,
+                        anyhow::Error::from(err).context(format!("{} request failed", op_desc)),
+                    ));
+                }
+            }
+        }
     }
 
     pub(crate) fn parse_filter_query(filter: Option<&str>) -> JsonValue {

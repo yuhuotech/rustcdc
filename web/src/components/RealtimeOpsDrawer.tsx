@@ -146,6 +146,15 @@ const FALLBACK_ENGINE_CAPS: Record<string, EngineCapabilityLite> = {
     namespace_label: "Schema",
     resource_label: "数据表",
   },
+  rustsql: {
+    engine: "rustsql",
+    label: "RustSQL",
+    supports_catalog_discovery: true,
+    supports_dynamic_tables: false,
+    supports_reconcile: true,
+    namespace_label: "数据库",
+    resource_label: "数据表",
+  },
   elasticsearch: {
     engine: "elasticsearch",
     label: "Elasticsearch / OpenSearch",
@@ -1385,7 +1394,9 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                   ? ` · ${formatBytes(ts.snapshot_total_bytes)}`
                                   : "";
                               const progressText = `${baseProgress}${etaPart}`;
-                              const progressTitle = `${baseProgress}${etaPart}${sizePart}（点击查看全部）`;
+                              const progressTitle = `${baseProgress}${etaPart}${sizePart}${
+                                ts.last_error ? ` · 异常：${ts.last_error}` : ""
+                              }（点击查看全部）`;
                               return (
                                 <tr key={ts.id}>
                                   <td>
@@ -1412,6 +1423,16 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                     >
                                       {progressText}
                                     </button>
+                                    {ts.last_error && (
+                                      <button
+                                        type="button"
+                                        className="ddp-ops-progress-err"
+                                        title={ts.last_error}
+                                        onClick={() => setProgressDetailTableId(ts.id)}
+                                      >
+                                        {ts.last_error}
+                                      </button>
+                                    )}
                                   </td>
                                   <td className="is-right is-num is-nowrap">
                                     {Number(ts.inc_rows || 0).toLocaleString()}
@@ -1442,9 +1463,9 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                                           disabled={acting || !canOperateTask}
                                           onClick={() =>
                                             setConfirmAction({
-                                              title: "确认重跑该表全量快照？",
-                                              description: `将清空 ${srcFull} 的全量进度并重新全量扫描同步存量数据；大表重跑耗时会较长，请确认后再执行。`,
-                                              confirmLabel: "确认重跑全量",
+                                              title: "确认重建目标表并重跑全量？",
+                                              description: `将按源表 ${srcFull} 最新结构重建目标表并重刷存量与期间增量（Doris/MySQL 独享目标表走影子表原子切换，期间查询无空窗；多源/分库分表合流表保持原表结构覆盖重刷）。大表耗时较长，请确认后再执行。`,
+                                              confirmLabel: "确认重建并重跑",
                                               destructive: true,
                                               actionLabel: "重跑全量",
                                               run: () =>
@@ -1577,28 +1598,81 @@ export const RealtimeOpsDrawer: React.FC<RealtimeOpsDrawerProps> = ({
                       {ddlLogs.length === 0 ? (
                         <div className="ddp-ops-empty">暂无 DDL 变更审计记录</div>
                       ) : (
-                        ddlLogs.map((d) => (
-                          <div key={d.id} className="ddp-ops-item-card">
-                            <div className="ddp-ops-item-head">
-                              <span className="ddp-ops-item-title">
-                                {d.source_db}.{d.source_table} · {d.ddl_type}
-                              </span>
-                              <span className="ddp-ops-item-meta">
-                                {d.policy_applied} / {d.status}
-                                {d.created_at || d.executed_at
-                                  ? ` · ${formatTimeShort(d.created_at || d.executed_at)}`
-                                  : ""}
-                              </span>
+                        ddlLogs.map((d) => {
+                          const isIdempotent = d.status === "applied_idempotent";
+                          const isIsolated = d.status === "paused_isolated";
+                          const isHardFail = d.status === "failed" || d.status === "error_stop";
+                          const isIgnored =
+                            d.status === "ignored" ||
+                            d.status === "ignored_error" ||
+                            d.status === "skipped_unsupported";
+                          const statusBadge =
+                            d.status === "applied"
+                              ? { label: "已同步", tone: "emerald" }
+                              : isIdempotent
+                                ? { label: "已幂等跳过", tone: "cyan" }
+                                : isIsolated
+                                  ? { label: "已隔离单表并告警", tone: "amber" }
+                                  : isHardFail
+                                    ? {
+                                        label: d.status === "error_stop" ? "策略阻断" : "执行失败",
+                                        tone: "red",
+                                      }
+                                    : isIgnored
+                                      ? {
+                                          label:
+                                            d.status === "ignored_error" ? "已忽略错误" : "已忽略",
+                                          tone: "neutral",
+                                        }
+                                      : { label: d.status, tone: "neutral" };
+                          const cardModifier = isIsolated
+                            ? " ddp-ops-item-card--amber"
+                            : isHardFail
+                              ? " ddp-ops-item-card--red"
+                              : "";
+                          return (
+                            <div key={d.id} className={`ddp-ops-item-card${cardModifier}`}>
+                              <div className="ddp-ops-item-head">
+                                <span className="ddp-ops-item-title">
+                                  {d.source_db}.{d.source_table} · {d.ddl_type}
+                                </span>
+                                <span className="ddp-ops-item-meta ddp-ops-item-meta--inline">
+                                  <span
+                                    className={`ddp-ops-badge ddp-ops-badge--${statusBadge.tone}`}
+                                  >
+                                    {statusBadge.label}
+                                  </span>
+                                  <span>
+                                    {d.policy_applied} / {d.status}
+                                    {d.created_at || d.executed_at
+                                      ? ` · ${formatTimeShort(d.created_at || d.executed_at)}`
+                                      : ""}
+                                  </span>
+                                </span>
+                              </div>
+                              <div className="ddp-ops-sql-box">{d.source_ddl}</div>
+                              {d.target_ddl && (
+                                <div className="ddp-ops-sql-target">目标执行：{d.target_ddl}</div>
+                              )}
+                              {d.error_message &&
+                                (isIdempotent ? (
+                                  <div className="ddp-ops-ddl-note">
+                                    目标表已具备该变更，已幂等放行（原始返回：{d.error_message}）
+                                  </div>
+                                ) : isIsolated ? (
+                                  <div className="ddp-ops-ddl-note ddp-ops-ddl-note--amber">
+                                    {d.error_message}
+                                  </div>
+                                ) : isIgnored ? (
+                                  <div className="ddp-ops-text-muted" style={{ fontSize: 11 }}>
+                                    {d.error_message}
+                                  </div>
+                                ) : (
+                                  <div className="ddp-ops-text-red">{d.error_message}</div>
+                                ))}
                             </div>
-                            <div className="ddp-ops-sql-box">{d.source_ddl}</div>
-                            {d.target_ddl && (
-                              <div className="ddp-ops-sql-target">目标执行：{d.target_ddl}</div>
-                            )}
-                            {d.error_message && (
-                              <div className="ddp-ops-text-red">{d.error_message}</div>
-                            )}
-                          </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   )}

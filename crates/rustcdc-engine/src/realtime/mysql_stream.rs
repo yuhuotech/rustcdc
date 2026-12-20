@@ -376,6 +376,8 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
         let row_img_c = source_row_image.clone();
         let active_ts_filter_m = active_ts_filter.clone();
         let stop_cb_c = stop_rx.clone();
+        let ephemeral_warned_c: Arc<StdRwLock<HashSet<String>>> =
+            Arc::new(StdRwLock::new(HashSet::new()));
         let stream_started = Instant::now();
 
         let stream_res = consumer
@@ -411,6 +413,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                     let row_img_m = row_img_c.clone();
                     let ts_filter_m = active_ts_filter_m.clone();
                     let stop_cb_m = stop_cb_c.clone();
+                    let ephemeral_warned_m = ephemeral_warned_c.clone();
 
                     async move {
                         match msg {
@@ -463,6 +466,9 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                     Vec::with_capacity(tx_events.len());
                                 let mut last_read_ts_ms = Utc::now().timestamp_millis();
 
+                                // Track source tables confirmed vanished during this transaction so
+                                // bulk INSERTs into a short-lived ephemeral table only probe once.
+                                let mut tx_vanished_tables: HashSet<String> = HashSet::new();
                                 for ev in tx_events {
                                     // Honor persisted StartupMode::Timestamp cutoff
                                     let min_ts = ts_filter_m.load(Ordering::Relaxed);
@@ -562,6 +568,55 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                         match existing_meta {
                                             Some(m) => m,
                                             None if adv_m.newly_added_table_enabled => {
+                                                if tx_vanished_tables.contains(&lkey) {
+                                                    continue;
+                                                }
+                                                let live_source_schema = match src_m
+                                                    .introspect_table_schema(
+                                                        &ev.source_db,
+                                                        &ev.source_table,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(s) => s,
+                                                    Err(e)
+                                                        if is_mysql_source_table_not_found(
+                                                            &e,
+                                                            &ev.source_db,
+                                                            &ev.source_table,
+                                                        ) =>
+                                                    {
+                                                        tx_vanished_tables.insert(lkey.clone());
+                                                        let first_warn = ephemeral_warned_m
+                                                            .write()
+                                                            .ok()
+                                                            .is_some_and(|mut g| {
+                                                                g.insert(lkey.clone())
+                                                            });
+                                                        if first_warn {
+                                                            let warn_msg = format!(
+                                                                "消费新表 {}.{} 增量行时源表已不存在（疑为短命表建后即删或改名），已安全跳过该表残留事件",
+                                                                ev.source_db, ev.source_table
+                                                            );
+                                                            warn!(
+                                                                "task={}: {}",
+                                                                task_id, warn_msg
+                                                            );
+                                                            if let Some(ref api) = api_m {
+                                                                api.report_log_line(
+                                                                    task_id,
+                                                                    run_id,
+                                                                    fencing_token,
+                                                                    "WARN",
+                                                                    warn_msg,
+                                                                )
+                                                                .await;
+                                                            }
+                                                        }
+                                                        continue;
+                                                    }
+                                                    Err(e) => return Err(e),
+                                                };
                                                 let m = prepare_table_meta(
                                                     &src_m,
                                                     &tgt_m,
@@ -570,7 +625,7 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                                     &ev.source_table,
                                                     &cfg_m,
                                                     &adv_m,
-                                                    None,
+                                                    Some(live_source_schema),
                                                     &row_img_m,
                                                 )
                                                 .await?;
@@ -753,24 +808,12 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                                     target_row,
                                                 )?;
                                             } else {
-                                                let (_, _, total_rows, _) = bstate.push_event(
+                                                bstate.push_event(
                                                     key,
                                                     effective_op,
                                                     target_row,
                                                     read_ts_ms,
                                                 );
-                                                let eff_queue_cap = adv_m
-                                                    .max_queue_size
-                                                    .map(|q| adv_m.sink_max_rows.min(q))
-                                                    .unwrap_or(adv_m.sink_max_rows)
-                                                    .max(1);
-                                                let bp_x10 = ((total_rows as u64)
-                                                    .saturating_mul(1000)
-                                                    / (eff_queue_cap as u64))
-                                                    .min(1000);
-                                                metrics_m
-                                                    .backpressure_pct_x10
-                                                    .store(bp_x10, Ordering::Relaxed);
                                             }
                                         }
                                         bstate.latest_pos = Some(tx_pos);
@@ -882,12 +925,6 @@ pub(super) async fn run_mysql_binlog_stream_loop(ctx: MysqlStreamLoopCtx<'_>) ->
                                                 .map(|q| adv_m.sink_max_rows.min(q))
                                                 .unwrap_or(adv_m.sink_max_rows)
                                                 .max(1);
-                                            let bp_x10 = ((total_rows as u64).saturating_mul(1000)
-                                                / (eff_queue_cap as u64))
-                                                .min(1000);
-                                            metrics_m
-                                                .backpressure_pct_x10
-                                                .store(bp_x10, Ordering::Relaxed);
                                             if entry_len >= eff_queue_cap
                                                 || entry_bytes >= adv_m.sink_max_bytes
                                                 || total_rows >= eff_queue_cap

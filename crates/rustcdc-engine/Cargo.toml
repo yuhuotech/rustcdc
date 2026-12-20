@@ -39,6 +39,7 @@ rustcdc-connector-mysql = { path = "../rustcdc-connector-mysql" }
 rustcdc-connector-objectstore = { path = "../rustcdc-connector-objectstore" }
 rustcdc-connector-postgres = { path = "../rustcdc-connector-postgres" }
 rustcdc-connector-redis = { path = "../rustcdc-connector-redis" }
+rustcdc-connector-rustsql = { path = "../rustcdc-connector-rustsql" }
 rustcdc-connector-snowflake = { path = "../rustcdc-connector-snowflake" }
 rustcdc-connector-sqlserver = { path = "../rustcdc-connector-sqlserver" }
 rustcdc-connector-stream = { path = "../rustcdc-connector-stream" }

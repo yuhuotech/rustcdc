@@ -189,6 +189,9 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             target_where_clause: None,
             primary_keys: vec!["Id".into()],
             mode_override: None,
+            excluded_columns: vec![],
+            field_mappings: vec![],
+            unisolated_fanin: false,
         }],
         &adv_default,
     )
@@ -438,6 +441,9 @@ async fn e2e_mysql_doris_offline_realtime_cdc_and_reconcile() {
             target_where_clause: None,
             primary_keys: vec!["Id".into()],
             mode_override: None,
+            excluded_columns: vec![],
+            field_mappings: vec![],
+            unisolated_fanin: false,
         }],
         &adv_default,
     )

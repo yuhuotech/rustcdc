@@ -18,6 +18,7 @@ members = [
     "crates/rustcdc-connector-sqlserver",
     "crates/rustcdc-connector-stream",
     "crates/rustcdc-connector-file",
+    "crates/rustcdc-connector-rustsql",
     "crates/rustcdc-engine",
     "crates/rustcdc-agent",
     "crates/rustcdc-server",

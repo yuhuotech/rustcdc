@@ -35,6 +35,7 @@ pub enum EngineType {
     Sqlserver,
     Stream,
     File,
+    Rustsql,
 }
 
 impl EngineType {
@@ -56,6 +57,7 @@ impl EngineType {
             EngineType::Sqlserver => "sqlserver",
             EngineType::Stream => "stream",
             EngineType::File => "file",
+            EngineType::Rustsql => "rustsql",
         }
     }
 
@@ -70,6 +72,7 @@ impl EngineType {
                 | EngineType::Kingbase
                 | EngineType::Oceanbase
                 | EngineType::Sqlserver
+                | EngineType::Rustsql
         )
     }
 
@@ -1062,6 +1065,36 @@ pub struct EffectiveAdvancedParams {
     pub mandatory_encoding: Option<String>,
     /// Doris write protocol: `"stream_load"` (default) or `"copy_into"` (SelectDB / cloud Doris 2-step HTTP copy).
     pub doris_load_method: String,
+    /// Optional task-level Kafka message format override (`kafka.format`: json | canal | debezium).
+    pub kafka_format: Option<String>,
+    /// Optional JSONPath to expand a 1-to-N record array in `json` mode (`kafka.records_path`, e.g. `$.data[*]`).
+    pub kafka_records_path: Option<String>,
+    /// Optional JSONPath to extract DML operation in `json` mode (`kafka.op_path`, e.g. `$.meta.op`).
+    pub kafka_op_path: Option<String>,
+    /// Optional comma-separated values treated as DELETE when using `kafka.op_path` (`kafka.delete_values`).
+    pub kafka_delete_values: Option<Vec<String>>,
+    /// Optional JSONPath to extract event timestamp (`kafka.event_time_path`, ms/sec/RFC3339).
+    pub kafka_event_time_path: Option<String>,
+    /// Optional task-level Kafka initial offset reset override (`kafka.auto_offset_reset`: earliest | latest | none).
+    pub kafka_auto_offset_reset: Option<String>,
+    /// RustSQL real-time CDC source mode (`rustsql.cdc_mode`: auto | native_cdc | watermark).
+    pub rustsql_cdc_mode: Option<String>,
+    /// RustSQL query execution engine hint (`rustsql.engine_hint`: auto | sqlite | olap).
+    pub rustsql_engine_hint: Option<String>,
+    /// RustSQL cluster read consistency hint (`rustsql.consistency`: session | local | strong | linearizable).
+    pub rustsql_consistency: Option<String>,
+    /// RustSQL native CDC long-poll wait milliseconds (`rustsql.cdc_wait_ms`, default 1000).
+    pub rustsql_cdc_wait_ms: Option<u32>,
+    /// RustSQL native CDC max events fetched per round-trip (`rustsql.cdc_batch_limit`, default 2000).
+    pub rustsql_cdc_batch_limit: Option<u32>,
+    /// Whether to run `OPTIMIZE TABLE` on target RustSQL table after offline load finishes (`rustsql.optimize_after_load`).
+    pub rustsql_optimize_after_load: bool,
+    /// Optional task-level RustSQL watermark fallback column (`rustsql.watermark_column`).
+    pub rustsql_watermark_column: Option<String>,
+    /// Optional task-level RustSQL watermark poll interval ms (`rustsql.poll_interval_ms`).
+    pub rustsql_poll_interval_ms: Option<u64>,
+    /// Optional task-level RustSQL watermark lookback seconds (`rustsql.lookback_secs`).
+    pub rustsql_lookback_secs: Option<u64>,
 }
 
 impl Default for EffectiveAdvancedParams {
@@ -1111,6 +1144,21 @@ impl Default for EffectiveAdvancedParams {
             split_factor: None,
             mandatory_encoding: None,
             doris_load_method: "stream_load".to_string(),
+            kafka_format: None,
+            kafka_records_path: None,
+            kafka_op_path: None,
+            kafka_delete_values: None,
+            kafka_event_time_path: None,
+            kafka_auto_offset_reset: None,
+            rustsql_cdc_mode: None,
+            rustsql_engine_hint: None,
+            rustsql_consistency: None,
+            rustsql_cdc_wait_ms: None,
+            rustsql_cdc_batch_limit: None,
+            rustsql_optimize_after_load: false,
+            rustsql_watermark_column: None,
+            rustsql_poll_interval_ms: None,
+            rustsql_lookback_secs: None,
         }
     }
 }
@@ -1374,9 +1422,9 @@ impl EffectiveAdvancedParams {
                         }
                     }
                     "doris.redirect.host" => {
-                        if !v.is_empty() {
-                            eff.doris_redirect_host_override = Some(v.to_string());
-                        }
+                        // Task-level redirect host override is intentionally ignored to prevent
+                        // SSRF / Basic-Auth credential exfiltration; configure `doris_redirect_host`
+                        // on the admin-managed Doris DataSourceSpec `extra_config` instead.
                     }
                     "doris.stream_load.omit_null_fields" => {
                         let lv = v.to_ascii_lowercase();
@@ -1473,6 +1521,89 @@ impl EffectiveAdvancedParams {
                             eff.doris_load_method = "copy_into".to_string();
                         } else if matches!(lv.as_str(), "stream_load" | "stream-load" | "stream") {
                             eff.doris_load_method = "stream_load".to_string();
+                        }
+                    }
+                    "kafka.format" => {
+                        if !v.is_empty() {
+                            eff.kafka_format = Some(v.to_string());
+                        }
+                    }
+                    "kafka.records_path" | "kafka.records-path" | "json.records_path" => {
+                        if !v.is_empty() {
+                            eff.kafka_records_path = Some(v.to_string());
+                        }
+                    }
+                    "kafka.op_path" | "kafka.op-path" | "json.op_path" => {
+                        if !v.is_empty() {
+                            eff.kafka_op_path = Some(v.to_string());
+                        }
+                    }
+                    "kafka.delete_values" | "kafka.delete-values" | "json.delete_values" => {
+                        let vals: Vec<String> = v
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !vals.is_empty() {
+                            eff.kafka_delete_values = Some(vals);
+                        }
+                    }
+                    "kafka.event_time_path" | "kafka.event-time-path" | "json.event_time_path" => {
+                        if !v.is_empty() {
+                            eff.kafka_event_time_path = Some(v.to_string());
+                        }
+                    }
+                    "kafka.auto_offset_reset" | "kafka.auto-offset-reset" => {
+                        if !v.is_empty() {
+                            eff.kafka_auto_offset_reset = Some(v.to_string());
+                        }
+                    }
+                    "rustsql.cdc_mode" | "rustsql.cdc-mode" => {
+                        if !v.is_empty() {
+                            eff.rustsql_cdc_mode = Some(v.to_ascii_lowercase());
+                        }
+                    }
+                    "rustsql.engine_hint" | "rustsql.engine-hint" => {
+                        if !v.is_empty() {
+                            eff.rustsql_engine_hint = Some(v.to_ascii_lowercase());
+                        }
+                    }
+                    "rustsql.consistency" => {
+                        if !v.is_empty() {
+                            eff.rustsql_consistency = Some(v.to_ascii_lowercase());
+                        }
+                    }
+                    "rustsql.cdc_wait_ms" | "rustsql.cdc-wait-ms" => {
+                        if let Ok(ms) = v.parse::<u32>() {
+                            eff.rustsql_cdc_wait_ms = Some(ms.min(30_000));
+                        }
+                    }
+                    "rustsql.cdc_batch_limit" | "rustsql.cdc-batch-limit" => {
+                        if let Ok(lim) = v.parse::<u32>() {
+                            if lim > 0 {
+                                eff.rustsql_cdc_batch_limit = Some(lim.min(10_000));
+                            }
+                        }
+                    }
+                    "rustsql.optimize_after_load" | "rustsql.optimize-after-load" => {
+                        eff.rustsql_optimize_after_load =
+                            v.eq_ignore_ascii_case("true") || v == "1";
+                    }
+                    "rustsql.watermark_column" | "rustsql.watermark-column" => {
+                        if !v.is_empty() {
+                            eff.rustsql_watermark_column = Some(v.to_string());
+                        }
+                    }
+                    "rustsql.poll_interval_ms" | "rustsql.poll-interval-ms" => {
+                        if let Ok(ms) = v.parse::<u64>() {
+                            if ms > 0 {
+                                eff.rustsql_poll_interval_ms = Some(ms);
+                            }
+                        }
+                    }
+                    "rustsql.lookback_secs" | "rustsql.lookback-secs" => {
+                        if let Ok(secs) = v.parse::<u64>() {
+                            eff.rustsql_lookback_secs = Some(secs);
                         }
                     }
                     _ => {}
@@ -1778,5 +1909,68 @@ mod tests {
                 invalid
             );
         }
+    }
+
+    #[test]
+    fn parses_kafka_task_level_override_and_json_envelope_params() {
+        let map = parse_kv_lines(
+            "kafka.format=json\n\
+             kafka.records_path=$.events[*]\n\
+             kafka.op_path=$.meta.op\n\
+             kafka.delete_values=DELETE, D, removed\n\
+             kafka.event_time_path=$.meta.ts\n\
+             kafka.auto_offset_reset=latest\n",
+        );
+        let eff = EffectiveAdvancedParams::from_maps(&[&map]);
+        assert_eq!(eff.kafka_format.as_deref(), Some("json"));
+        assert_eq!(eff.kafka_records_path.as_deref(), Some("$.events[*]"));
+        assert_eq!(eff.kafka_op_path.as_deref(), Some("$.meta.op"));
+        assert_eq!(
+            eff.kafka_delete_values,
+            Some(vec!["DELETE".into(), "D".into(), "removed".into()])
+        );
+        assert_eq!(eff.kafka_event_time_path.as_deref(), Some("$.meta.ts"));
+        assert_eq!(eff.kafka_auto_offset_reset.as_deref(), Some("latest"));
+
+        // Aliases (`json.*`) also work
+        let alias_map = parse_kv_lines(
+            "json.records_path=$[*]\n\
+             json.op_path=$.action\n\
+             json.delete_values=del\n\
+             json.event_time_path=$.created_at\n",
+        );
+        let eff2 = EffectiveAdvancedParams::from_maps(&[&alias_map]);
+        assert_eq!(eff2.kafka_records_path.as_deref(), Some("$[*]"));
+        assert_eq!(eff2.kafka_op_path.as_deref(), Some("$.action"));
+        assert_eq!(eff2.kafka_delete_values, Some(vec!["del".into()]));
+        assert_eq!(eff2.kafka_event_time_path.as_deref(), Some("$.created_at"));
+    }
+
+    #[test]
+    fn parses_rustsql_advanced_params_and_engine_type() {
+        assert_eq!(EngineType::Rustsql.as_str(), "rustsql");
+        assert!(EngineType::Rustsql.is_relational_sql());
+
+        let map = parse_kv_lines(
+            "rustsql.cdc_mode=native_cdc\n\
+             rustsql.engine_hint=sqlite\n\
+             rustsql.consistency=strong\n\
+             rustsql.cdc_wait_ms=1500\n\
+             rustsql.cdc_batch_limit=4000\n\
+             rustsql.optimize_after_load=true\n\
+             rustsql.watermark_column=updated_at\n\
+             rustsql.poll_interval_ms=2000\n\
+             rustsql.lookback_secs=15\n",
+        );
+        let eff = EffectiveAdvancedParams::from_maps(&[&map]);
+        assert_eq!(eff.rustsql_cdc_mode.as_deref(), Some("native_cdc"));
+        assert_eq!(eff.rustsql_engine_hint.as_deref(), Some("sqlite"));
+        assert_eq!(eff.rustsql_consistency.as_deref(), Some("strong"));
+        assert_eq!(eff.rustsql_cdc_wait_ms, Some(1500));
+        assert_eq!(eff.rustsql_cdc_batch_limit, Some(4000));
+        assert!(eff.rustsql_optimize_after_load);
+        assert_eq!(eff.rustsql_watermark_column.as_deref(), Some("updated_at"));
+        assert_eq!(eff.rustsql_poll_interval_ms, Some(2000));
+        assert_eq!(eff.rustsql_lookback_secs, Some(15));
     }
 }

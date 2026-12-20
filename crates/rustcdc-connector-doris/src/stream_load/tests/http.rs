@@ -1149,3 +1149,124 @@ async fn finish_2pc_retries_truncated_body_read_error_and_succeeds() {
     loader.finish_2pc("ods", 999, true).await.unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn partial_columns_preserves_explicit_null_and_blocks_reserved_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut hdr_end = None;
+            let mut clen = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if hdr_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        hdr_end = Some(pos + 4);
+                        let h = String::from_utf8_lossy(&buf[..pos]);
+                        for l in h.lines() {
+                            if let Some((k, v)) = l.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    clen = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if h.to_ascii_lowercase().contains("expect: 100-continue") {
+                            let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                        }
+                    }
+                }
+                if let Some(he) = hdr_end {
+                    if buf.len() >= he + clen {
+                        break;
+                    }
+                }
+            }
+            let he = hdr_end.unwrap_or(buf.len());
+            let hdrs = String::from_utf8_lossy(&buf[..he]).to_string();
+            let body = String::from_utf8_lossy(&buf[he..]).to_string();
+            if clen > 0 {
+                captured.push((hdrs, body));
+            }
+            let resp_body = r#"{"Status":"Success","Message":"OK","NumberLoadedRows":1}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+        captured
+    });
+
+    let ds = DataSourceSpec {
+        id: 101,
+        name: "doris_partial_null".into(),
+        engine_type: rustcdc_protocol::EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(port),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let mut adv = EffectiveAdvancedParams {
+        doris_omit_null_fields: true,
+        ..Default::default()
+    };
+    adv.doris_stream_load_props
+        .insert("jsonpaths".into(), "[\"$.id\"]".into());
+    adv.doris_stream_load_props
+        .insert("Host".into(), "evil.example.com".into());
+    let loader = DorisStreamLoader::new(ds, &adv).unwrap();
+    let rows = vec![DorisBatchRow {
+        columns: vec!["id".into(), "status".into()],
+        values: vec![CellValue::Int(1), CellValue::Null],
+        op: DmlOp::Update,
+    }];
+    loader
+        .load_batch_with_options(
+            "ods",
+            "t1",
+            "lbl_partial_null",
+            &rows,
+            WriteMode::Upsert,
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let captured = srv.await.unwrap();
+    assert_eq!(captured.len(), 1);
+    let (hdrs, body) = &captured[0];
+    let lower_hdrs = hdrs.to_ascii_lowercase();
+    assert!(
+        !lower_hdrs.contains("jsonpaths:"),
+        "reserved jsonpaths header must be stripped: {hdrs}"
+    );
+    assert!(
+        !lower_hdrs.contains("evil.example.com"),
+        "reserved Host header override must be stripped: {hdrs}"
+    );
+    let v: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
+    assert!(
+        v.as_object().unwrap().contains_key("status") && v["status"].is_null(),
+        "partial_columns=true MUST preserve explicit null field instead of omitting it: {body}"
+    );
+}

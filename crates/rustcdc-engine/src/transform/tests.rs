@@ -113,13 +113,13 @@ fn all_six_transform_expressions_and_realtime_row_matrix_work() {
                 name: "id".into(), raw_column_type: "int".into(), data_type: "int".into(),
                 char_max_len: None, numeric_precision: None, numeric_scale: None, datetime_precision: None,
                 is_unsigned: false, nullable: false, default_value: None, default_is_expr: false,
-                comment: None, is_primary_key: true, pk_ordinal: Some(1), auto_increment: false, is_generated: false, is_virtual_generated: false, is_identity: false, identity_always: false,
+                comment: None, is_primary_key: true, is_doris_key: false, pk_ordinal: Some(1), auto_increment: false, is_generated: false, is_virtual_generated: false, is_identity: false, identity_always: false,
             },
             rustcdc_schema::ColumnSchema {
                 name: "qty".into(), raw_column_type: "int".into(), data_type: "int".into(),
                 char_max_len: None, numeric_precision: None, numeric_scale: None, datetime_precision: None,
                 is_unsigned: false, nullable: false, default_value: None, default_is_expr: false,
-                comment: None, is_primary_key: false, pk_ordinal: None, auto_increment: false, is_generated: false, is_virtual_generated: false, is_identity: false, identity_always: false,
+                comment: None, is_primary_key: false, is_doris_key: false, pk_ordinal: None, auto_increment: false, is_generated: false, is_virtual_generated: false, is_identity: false, identity_always: false,
             },
         ],
     };
@@ -931,4 +931,199 @@ fn eng_18_row_filter_rejects_nonfinite_and_nonnumeric_vs_num_and_compares_iso_ch
             .eval(&tz_row),
         Some(true)
     );
+}
+
+#[test]
+fn json_path_field_mappings_nested_extract_transforms_partial_update_and_errors() {
+    use serde_json::json;
+
+    let row = RowRecord {
+        columns: vec![
+            "event_id".into(),
+            "order".into(),
+            "ext_json".into(),
+            "a.b".into(),
+        ],
+        values: vec![
+            CellValue::String("evt_1".into()),
+            CellValue::Json(json!({
+                "id": 9001,
+                "amount": "199.50",
+                "buyer": { "name": "  alice  ", "city": null },
+                "items": [
+                    { "sku": "SKU-A", "qty": 2 },
+                    { "sku": "SKU-B", "qty": 5 }
+                ]
+            })),
+            CellValue::String(r#"{"channel":"wechat","nested":{"level":3}}"#.into()),
+            CellValue::Json(json!({"code": "CN"})),
+        ],
+    };
+
+    let mappings = vec![
+        FieldMappingItem {
+            source_column: Some("event_id".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "event_id".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.id".into()),
+            source_type: Some("bigint".into()),
+            constant_expr: None,
+            target_column: "order_id".into(),
+            target_type: Some("BIGINT".into()),
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.buyer.name".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "buyer_name".into(),
+            target_type: None,
+            transform: Some("trim|upper".into()),
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.amount".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "amount".into(),
+            target_type: None,
+            transform: Some("cast_float".into()),
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.items[0].sku".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "first_sku".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.items[*].sku".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "all_skus".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.ext_json.nested.level".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "channel_level".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$['a.b'].code".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "region_code".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.buyer.missing".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "fallback_col".into(),
+            target_type: None,
+            transform: Some("default:unknown".into()),
+        },
+        FieldMappingItem {
+            source_column: Some("$".into()),
+            source_type: Some("json".into()),
+            constant_expr: None,
+            target_column: "raw_payload".into(),
+            target_type: Some("JSON".into()),
+            transform: None,
+        },
+    ];
+
+    validate_field_mapping_paths(&mappings).unwrap();
+    let out = apply_field_mappings(&row, &mappings, "20261212", &BTreeMap::new()).unwrap();
+    assert_eq!(out.get("event_id"), Some(&CellValue::String("evt_1".into())));
+    assert_eq!(out.get("order_id"), Some(&CellValue::Int(9001)));
+    assert_eq!(
+        out.get("buyer_name"),
+        Some(&CellValue::String("ALICE".into()))
+    );
+    assert_eq!(out.get("amount"), Some(&CellValue::Float(199.5)));
+    assert_eq!(
+        out.get("first_sku"),
+        Some(&CellValue::String("SKU-A".into()))
+    );
+    assert_eq!(
+        out.get("all_skus"),
+        Some(&CellValue::Json(json!(["SKU-A", "SKU-B"])))
+    );
+    assert_eq!(out.get("channel_level"), Some(&CellValue::Int(3)));
+    assert_eq!(
+        out.get("region_code"),
+        Some(&CellValue::String("CN".into()))
+    );
+    assert_eq!(
+        out.get("fallback_col"),
+        Some(&CellValue::String("unknown".into()))
+    );
+    assert!(matches!(
+        out.get("raw_payload"),
+        Some(CellValue::Json(serde_json::Value::Object(_)))
+    ));
+
+    // Partial update: absent top-level column (`$.untouched.note`) is omitted when skip_absent_source_cols=true,
+    // while present parent with missing child (`$.order.buyer.city`) emits explicit Null.
+    let partial_mappings = vec![
+        FieldMappingItem {
+            source_column: Some("$.order.id".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "order_id".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.buyer.city".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "buyer_city".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.untouched.note".into()),
+            source_type: None,
+            constant_expr: None,
+            target_column: "untouched_note".into(),
+            target_type: None,
+            transform: None,
+        },
+    ];
+    let partial_out = apply_field_mappings_with_options(
+        &row,
+        &partial_mappings,
+        "20261212",
+        &BTreeMap::new(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(partial_out.columns, vec!["order_id", "buyer_city"]);
+    assert_eq!(partial_out.get("buyer_city"), Some(&CellValue::Null));
+    assert_eq!(partial_out.get("untouched_note"), None);
+
+    // Malformed JSONPath must return Err both in validator and during row mapping
+    let bad_mappings = vec![FieldMappingItem {
+        source_column: Some("$.order[bad]".into()),
+        source_type: None,
+        constant_expr: None,
+        target_column: "bad_col".into(),
+        target_type: None,
+        transform: None,
+    }];
+    let val_err = validate_field_mapping_paths(&bad_mappings).unwrap_err();
+    assert!(val_err.to_string().contains("FATAL_POLICY_ERROR"));
+    assert!(apply_field_mappings(&row, &bad_mappings, "20261212", &BTreeMap::new()).is_err());
 }

@@ -7,7 +7,7 @@ use encoding_rs::Encoding;
 use rustcdc_protocol::EngineType;
 use sqlparser::dialect::{
     ClickHouseDialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
-    SnowflakeDialect,
+    SQLiteDialect, SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
 use std::collections::VecDeque;
@@ -573,7 +573,9 @@ pub fn expand_table_placeholder_for_engine(
         EngineType::Postgres | EngineType::Kingbase => {
             expand_table_placeholder_inner(sql, qualified_table, false, true)
         }
-        EngineType::Sqlserver => expand_table_placeholder_inner(sql, qualified_table, false, false),
+        EngineType::Sqlserver | EngineType::Rustsql => {
+            expand_table_placeholder_inner(sql, qualified_table, false, false)
+        }
         _ => expand_table_placeholder_inner(sql, qualified_table, true, false),
     }
 }
@@ -730,6 +732,7 @@ pub fn validate_hook_sql_ast(sql: &str, engine: EngineType, label: &str) -> Resu
         EngineType::Sqlserver => Parser::parse_sql(&MsSqlDialect {}, &normalized),
         EngineType::Clickhouse => Parser::parse_sql(&ClickHouseDialect {}, &normalized),
         EngineType::Snowflake => Parser::parse_sql(&SnowflakeDialect {}, &normalized),
+        EngineType::Rustsql => Parser::parse_sql(&SQLiteDialect {}, &normalized),
         _ => Parser::parse_sql(&GenericDialect {}, &normalized),
     }
     .map_err(|e| anyhow!("{} SQL 语法校验失败: {}", label, e))?;
@@ -741,7 +744,10 @@ pub fn format_qualified_table(engine: EngineType, db: &str, table: &str) -> Stri
     let db_t = db.trim();
     let tbl_t = table.trim();
     match engine {
-        EngineType::Postgres | EngineType::Kingbase | EngineType::Snowflake => {
+        EngineType::Postgres
+        | EngineType::Kingbase
+        | EngineType::Snowflake
+        | EngineType::Rustsql => {
             let q_tbl = format!("\"{}\"", tbl_t.replace('"', "\"\""));
             if db_t.is_empty() {
                 q_tbl

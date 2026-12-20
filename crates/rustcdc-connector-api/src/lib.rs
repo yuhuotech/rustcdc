@@ -50,7 +50,26 @@ pub struct SinkWriteOutcome {
 /// Messages yielded by a `StreamingSource`.
 #[derive(Debug, Clone)]
 pub enum StreamMessage {
+    /// Emitted when an inline initial snapshot starts for a specific table.
+    SnapshotTableStart {
+        resource: ResourceId,
+        total_rows: u64,
+    },
+    /// Emitted once all initial snapshot rows for a specific table have been yielded.
+    SnapshotTableDone {
+        resource: ResourceId,
+        done_rows: u64,
+    },
+    /// Emitted once all tables in the initial snapshot phase have completed and the
+    /// stream has fully transitioned to incremental capture.
+    SnapshotAllDone,
     Change(ChangeEvent),
+    /// Online DDL statement observed on a relational streaming source (e.g. RustSQL native CDC).
+    Ddl {
+        resource: ResourceId,
+        sql: String,
+        event_ts_ms: i64,
+    },
     Offset(serde_json::Value),
     Heartbeat { ts_ms: i64 },
     /// Undecodable / malformed source record that must follow task dirty-data policy instead of silent skip.

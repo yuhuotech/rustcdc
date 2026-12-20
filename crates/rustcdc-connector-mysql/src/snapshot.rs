@@ -1041,6 +1041,40 @@ pub(crate) fn build_intra_chunk_pk_page_sql(
     .expect("empty prefix_eq is infallible")
 }
 
+fn mysql_keyset_placeholder(
+    col_schema: Option<&rustcdc_schema::ColumnSchema>,
+) -> std::borrow::Cow<'static, str> {
+    if let Some(cs) = col_schema {
+        let dt = cs.data_type.to_ascii_lowercase();
+        if matches!(dt.as_str(), "decimal" | "numeric" | "dec" | "fixed") {
+            let p = cs.numeric_precision.unwrap_or(65).clamp(1, 65);
+            let s = cs.numeric_scale.unwrap_or(0).min(30).min(p);
+            return std::borrow::Cow::Owned(format!("CAST(? AS DECIMAL({}, {}))", p, s));
+        }
+    }
+    std::borrow::Cow::Borrowed("?")
+}
+
+fn mysql_keyset_value_eq(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        raw_mysql_value_to_cursor_string(a),
+        raw_mysql_value_to_cursor_string(b),
+    ) {
+        (Some(sa), Some(sb)) => sa == sb,
+        _ => false,
+    }
+}
+
+fn mysql_keyset_tuple_eq(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(va, vb)| mysql_keyset_value_eq(va, vb))
+}
+
 /// Builds a lexicographical OR predicate for composite PK cursor advancement:
 /// `((k1 = ? AND k2 = ? AND k3 > ?) OR (k1 = ? AND k2 > ?) OR (k1 > ? [AND k1 < ?]))`.
 ///
@@ -1051,48 +1085,73 @@ pub(crate) fn build_composite_keyset_or_predicate(
     pk_names: &[&str],
     lead_upper_op: Option<&str>,
 ) -> String {
+    build_composite_keyset_or_predicate_with_schemas(pk_names, &[], lead_upper_op)
+}
+
+pub(crate) fn build_composite_keyset_or_predicate_with_schemas(
+    pk_names: &[&str],
+    pk_schemas: &[Option<rustcdc_schema::ColumnSchema>],
+    lead_upper_op: Option<&str>,
+) -> String {
     debug_assert!(pk_names.len() >= 2);
     let escaped: Vec<String> = pk_names
         .iter()
         .map(|p| format!("`{}`", p.replace('`', "``")))
         .collect();
+    let phs: Vec<std::borrow::Cow<'static, str>> = (0..pk_names.len())
+        .map(|i| mysql_keyset_placeholder(pk_schemas.get(i).and_then(|s| s.as_ref())))
+        .collect();
     let mut branches = Vec::with_capacity(escaped.len());
     for j in (1..escaped.len()).rev() {
         let mut parts = Vec::with_capacity(j + 1);
-        for col in &escaped[..j] {
-            parts.push(format!("{} = ?", col));
+        for i in 0..j {
+            parts.push(format!("{} = {}", escaped[i], phs[i]));
         }
-        parts.push(format!("{} > ?", escaped[j]));
+        parts.push(format!("{} > {}", escaped[j], phs[j]));
         branches.push(format!("({})", parts.join(" AND ")));
     }
     if let Some(hi_op) = lead_upper_op {
-        branches.push(format!("({} > ? AND {} {} ?)", escaped[0], escaped[0], hi_op));
+        branches.push(format!(
+            "({} > {} AND {} {} {})",
+            escaped[0], phs[0], escaped[0], hi_op, phs[0]
+        ));
     } else {
-        branches.push(format!("({} > ?)", escaped[0]));
+        branches.push(format!("({} > {})", escaped[0], phs[0]));
     }
     format!("({})", branches.join(" OR "))
 }
 
 /// Builds `((k1 = ? AND k2 <= ?) OR (k1 < ?))` (and general m-column form) for upper-bounded
 /// parallel keyset range chunks on MySQL 5.7/8.0.
+#[cfg(test)]
 pub(crate) fn build_composite_keyset_le_predicate(pk_names: &[&str]) -> String {
+    build_composite_keyset_le_predicate_with_schemas(pk_names, &[])
+}
+
+pub(crate) fn build_composite_keyset_le_predicate_with_schemas(
+    pk_names: &[&str],
+    pk_schemas: &[Option<rustcdc_schema::ColumnSchema>],
+) -> String {
     debug_assert!(pk_names.len() >= 2);
     let escaped: Vec<String> = pk_names
         .iter()
         .map(|p| format!("`{}`", p.replace('`', "``")))
         .collect();
+    let phs: Vec<std::borrow::Cow<'static, str>> = (0..pk_names.len())
+        .map(|i| mysql_keyset_placeholder(pk_schemas.get(i).and_then(|s| s.as_ref())))
+        .collect();
     let last = escaped.len() - 1;
     let mut branches = Vec::with_capacity(escaped.len());
     for j in (1..escaped.len()).rev() {
         let mut parts = Vec::with_capacity(j + 1);
-        for col in &escaped[..j] {
-            parts.push(format!("{} = ?", col));
+        for i in 0..j {
+            parts.push(format!("{} = {}", escaped[i], phs[i]));
         }
         let op = if j == last { "<=" } else { "<" };
-        parts.push(format!("{} {} ?", escaped[j], op));
+        parts.push(format!("{} {} {}", escaped[j], op, phs[j]));
         branches.push(format!("({})", parts.join(" AND ")));
     }
-    branches.push(format!("({} < ?)", escaped[0]));
+    branches.push(format!("({} < {})", escaped[0], phs[0]));
     format!("({})", branches.join(" OR "))
 }
 
@@ -1121,6 +1180,7 @@ pub(crate) fn build_composite_keyset_or_params(
 /// Builds SQL and positional params for a bounded or unbounded keyset page `(lower_excl, upper_incl]`,
 /// automatically factoring out any identical leading PK prefix (e.g. `ChildType = ? AND SaasId > ? AND SaasId <= ?`)
 /// so MySQL 5.7 hits a single tight full-`key_len` B+Tree range scan.
+#[cfg(test)]
 pub(crate) fn build_bounded_keyset_page_sql_and_params(
     database: &str,
     table: &str,
@@ -1130,6 +1190,42 @@ pub(crate) fn build_bounded_keyset_page_sql_and_params(
     upper_incl: Option<&[Value]>,
     page_limit: usize,
 ) -> (String, mysql_async::Params) {
+    build_bounded_keyset_page_sql_and_params_with_schemas(BoundedKeysetPageQuery {
+        database,
+        table,
+        select_list,
+        pk_names,
+        pk_schemas: &[],
+        lower_excl,
+        upper_incl,
+        page_limit,
+    })
+}
+
+pub(crate) struct BoundedKeysetPageQuery<'a> {
+    pub(crate) database: &'a str,
+    pub(crate) table: &'a str,
+    pub(crate) select_list: &'a str,
+    pub(crate) pk_names: &'a [&'a str],
+    pub(crate) pk_schemas: &'a [Option<rustcdc_schema::ColumnSchema>],
+    pub(crate) lower_excl: Option<&'a [Value]>,
+    pub(crate) upper_incl: Option<&'a [Value]>,
+    pub(crate) page_limit: usize,
+}
+
+pub(crate) fn build_bounded_keyset_page_sql_and_params_with_schemas(
+    query: BoundedKeysetPageQuery<'_>,
+) -> (String, mysql_async::Params) {
+    let BoundedKeysetPageQuery {
+        database,
+        table,
+        select_list,
+        pk_names,
+        pk_schemas,
+        lower_excl,
+        upper_incl,
+        page_limit,
+    } = query;
     let order_by = pk_names
         .iter()
         .map(|p| format!("`{}` ASC", p.replace('`', "``")))
@@ -1141,42 +1237,65 @@ pub(crate) fn build_bounded_keyset_page_sql_and_params(
     match (lower_excl, upper_incl) {
         (Some(lo), Some(hi)) => {
             let prefix_len = (0..pk_names.len().saturating_sub(1))
-                .take_while(|&i| lo[i] == hi[i])
+                .take_while(|&i| mysql_keyset_value_eq(&lo[i], &hi[i]))
                 .count();
             for i in 0..prefix_len {
-                predicates.push(format!("`{}` = ?", pk_names[i].replace('`', "``")));
+                let ph = mysql_keyset_placeholder(pk_schemas.get(i).and_then(|s| s.as_ref()));
+                predicates.push(format!("`{}` = {}", pk_names[i].replace('`', "``"), ph));
                 params.push(lo[i].clone());
             }
             let rem_names = &pk_names[prefix_len..];
+            let rem_schemas = if pk_schemas.len() >= prefix_len {
+                &pk_schemas[prefix_len..]
+            } else {
+                &[]
+            };
             let rem_lo = &lo[prefix_len..];
             let rem_hi = &hi[prefix_len..];
             if rem_names.len() == 1 {
                 let col_esc = rem_names[0].replace('`', "``");
-                predicates.push(format!("(`{}` > ? AND `{}` <= ?)", col_esc, col_esc));
+                let ph = mysql_keyset_placeholder(rem_schemas.first().and_then(|s| s.as_ref()));
+                predicates.push(format!("(`{}` > {} AND `{}` <= {})", col_esc, ph, col_esc, ph));
                 params.push(rem_lo[0].clone());
                 params.push(rem_hi[0].clone());
             } else {
-                predicates.push(build_composite_keyset_or_predicate(rem_names, None));
+                predicates.push(build_composite_keyset_or_predicate_with_schemas(
+                    rem_names,
+                    rem_schemas,
+                    None,
+                ));
                 params.extend(build_composite_keyset_or_params(rem_lo, None));
-                predicates.push(build_composite_keyset_le_predicate(rem_names));
+                predicates.push(build_composite_keyset_le_predicate_with_schemas(
+                    rem_names,
+                    rem_schemas,
+                ));
                 params.extend(build_composite_keyset_or_params(rem_hi, None));
             }
         }
         (Some(lo), None) => {
             if pk_names.len() == 1 {
-                predicates.push(format!("`{}` > ?", pk_names[0].replace('`', "``")));
+                let ph = mysql_keyset_placeholder(pk_schemas.first().and_then(|s| s.as_ref()));
+                predicates.push(format!("`{}` > {}", pk_names[0].replace('`', "``"), ph));
                 params.push(lo[0].clone());
             } else {
-                predicates.push(build_composite_keyset_or_predicate(pk_names, None));
+                predicates.push(build_composite_keyset_or_predicate_with_schemas(
+                    pk_names,
+                    pk_schemas,
+                    None,
+                ));
                 params.extend(build_composite_keyset_or_params(lo, None));
             }
         }
         (None, Some(hi)) => {
             if pk_names.len() == 1 {
-                predicates.push(format!("`{}` <= ?", pk_names[0].replace('`', "``")));
+                let ph = mysql_keyset_placeholder(pk_schemas.first().and_then(|s| s.as_ref()));
+                predicates.push(format!("`{}` <= {}", pk_names[0].replace('`', "``"), ph));
                 params.push(hi[0].clone());
             } else {
-                predicates.push(build_composite_keyset_le_predicate(pk_names));
+                predicates.push(build_composite_keyset_le_predicate_with_schemas(
+                    pk_names,
+                    pk_schemas,
+                ));
                 params.extend(build_composite_keyset_or_params(hi, None));
             }
         }
@@ -1762,6 +1881,10 @@ async fn read_mysql_chunk_into_tx(
                 .collect();
             if let Some(pk_indices) = pk_indices {
                 let pk_refs: Vec<&str> = pk_names.iter().map(String::as_str).collect();
+                let pk_schemas: Vec<Option<rustcdc_schema::ColumnSchema>> = pk_indices
+                    .iter()
+                    .map(|&pi| col_schemas[pi].clone())
+                    .collect();
                 let mut cur_lower: Option<Vec<Value>> =
                     plan.keyset_lower_exclusive.as_ref().map(|vals| {
                         vals.iter()
@@ -1783,15 +1906,19 @@ async fn read_mysql_chunk_into_tx(
                 let mut total = 0u64;
 
                 loop {
-                    let (page_sql, params) = build_bounded_keyset_page_sql_and_params(
-                        &schema.database,
-                        &schema.table,
-                        &select_list,
-                        &pk_refs,
-                        cur_lower.as_deref(),
-                        upper_bound.as_deref(),
-                        page_limit,
-                    );
+                    let (page_sql, params) =
+                        build_bounded_keyset_page_sql_and_params_with_schemas(
+                            BoundedKeysetPageQuery {
+                                database: &schema.database,
+                                table: &schema.table,
+                                select_list: &select_list,
+                                pk_names: &pk_refs,
+                                pk_schemas: &pk_schemas,
+                                lower_excl: cur_lower.as_deref(),
+                                upper_incl: upper_bound.as_deref(),
+                                page_limit,
+                            },
+                        );
                     let (page_batches, fetched, last_cursor) = {
                         let mut stream = conn.exec_iter(&page_sql, params).await?;
                         drain_mysql_page(
@@ -1825,7 +1952,10 @@ async fn read_mysql_chunk_into_tx(
                             schema.table
                         ));
                     };
-                    if cur_lower.as_ref() == Some(&next_cursor) {
+                    if cur_lower
+                        .as_deref()
+                        .is_some_and(|lo| mysql_keyset_tuple_eq(lo, &next_cursor))
+                    {
                         return Err(anyhow!(
                             "Keyset PK cursor stalled at {:?} on {}.{}",
                             next_cursor,
@@ -1833,7 +1963,10 @@ async fn read_mysql_chunk_into_tx(
                             schema.table
                         ));
                     }
-                    if upper_bound.as_ref() == Some(&next_cursor) {
+                    if upper_bound
+                        .as_deref()
+                        .is_some_and(|hi| mysql_keyset_tuple_eq(hi, &next_cursor))
+                    {
                         break;
                     }
                     cur_lower = Some(next_cursor);
@@ -2038,6 +2171,40 @@ pub fn build_keyset_page_sql(
     has_cursor: bool,
     page_size: usize,
 ) -> String {
+    build_keyset_page_sql_with_schema(KeysetPageSqlSpec {
+        database,
+        table,
+        select_cols,
+        pk_columns,
+        schema: None,
+        custom_where,
+        has_cursor,
+        page_size,
+    })
+}
+
+pub struct KeysetPageSqlSpec<'a> {
+    pub database: &'a str,
+    pub table: &'a str,
+    pub select_cols: &'a [String],
+    pub pk_columns: &'a [String],
+    pub schema: Option<&'a TableSchema>,
+    pub custom_where: Option<&'a str>,
+    pub has_cursor: bool,
+    pub page_size: usize,
+}
+
+pub fn build_keyset_page_sql_with_schema(spec: KeysetPageSqlSpec<'_>) -> String {
+    let KeysetPageSqlSpec {
+        database,
+        table,
+        select_cols,
+        pk_columns,
+        schema,
+        custom_where,
+        has_cursor,
+        page_size,
+    } = spec;
     let select_list = select_cols
         .iter()
         .map(|c| format!("`{}`", c.replace('`', "``")))
@@ -2048,11 +2215,20 @@ pub fn build_keyset_page_sql(
         predicates.push(format!("({})", w));
     }
     if has_cursor && !pk_columns.is_empty() {
+        let pk_schemas: Vec<Option<rustcdc_schema::ColumnSchema>> = pk_columns
+            .iter()
+            .map(|pk| schema.and_then(|s| s.column(pk).cloned()))
+            .collect();
         if pk_columns.len() == 1 {
-            predicates.push(format!("`{}` > ?", pk_columns[0].replace('`', "``")));
+            let ph = mysql_keyset_placeholder(pk_schemas.first().and_then(|s| s.as_ref()));
+            predicates.push(format!("`{}` > {}", pk_columns[0].replace('`', "``"), ph));
         } else {
             let pk_refs: Vec<&str> = pk_columns.iter().map(String::as_str).collect();
-            predicates.push(build_composite_keyset_or_predicate(&pk_refs, None));
+            predicates.push(build_composite_keyset_or_predicate_with_schemas(
+                &pk_refs,
+                &pk_schemas,
+                None,
+            ));
         }
     }
     let order_by = pk_columns
@@ -2127,97 +2303,145 @@ where
     let _ = conn.query_drop("SET SESSION max_execution_time = 0").await;
     let _ = conn.query_drop("SET SESSION net_write_timeout = 600").await;
 
-    let mut target_cols: Vec<String> = if columns.is_empty() {
+    // Keep caller-requested output columns strictly separate from internally appended PK columns
+    // so extra PK columns needed only for cursor advancement never leak into emitted RowRecords.
+    let requested_cols: Vec<String> = if columns.is_empty() {
         schema.columns.iter().map(|c| c.name.clone()).collect()
     } else {
         columns.to_vec()
     };
-    // Ensure every PK column is present in SELECT so we can always extract the page tail cursor
+    let mut select_cols = requested_cols.clone();
     for pk in pk_columns {
-        if !target_cols.iter().any(|c| c.eq_ignore_ascii_case(pk)) {
-            target_cols.push(pk.clone());
+        if !select_cols.iter().any(|c| c.eq_ignore_ascii_case(pk)) {
+            select_cols.push(pk.clone());
         }
     }
     let pk_indices: Vec<usize> = pk_columns
         .iter()
         .map(|pk| {
-            target_cols
+            select_cols
                 .iter()
                 .position(|c| c.eq_ignore_ascii_case(pk))
                 .ok_or_else(|| anyhow!("keyset PK column `{}` missing from select list", pk))
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let col_schemas: Vec<Option<rustcdc_schema::ColumnSchema>> = target_cols
+    let select_col_schemas: Vec<Option<rustcdc_schema::ColumnSchema>> = select_cols
         .iter()
         .map(|name| schema.column(name).cloned())
         .collect();
+    let output_col_schemas = &select_col_schemas[..requested_cols.len()];
 
-    let row_fixed_heap_bytes = estimate_snapshot_row_fixed_heap_bytes(&target_cols);
+    let avg_row_bytes: u64 = conn
+        .exec_first(
+            "SELECT COALESCE(avg_row_length, 0) FROM information_schema.tables \
+             WHERE table_schema = ? AND table_name = ?",
+            (&schema.database, &schema.table),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let row_fixed_heap_bytes = estimate_snapshot_row_fixed_heap_bytes(&select_cols);
     let max_wide_page =
         (16 * 1024 * 1024 / row_fixed_heap_bytes.max(64)).clamp(MIN_WIDE_PAGE_ROWS, 50_000);
-    let eff_page_size = page_size.clamp(MIN_WIDE_PAGE_ROWS, max_wide_page);
+    let byte_budget_page = compute_effective_page_limit(page_size, avg_row_bytes);
+    let eff_page_size = page_size
+        .min(byte_budget_page)
+        .clamp(MIN_WIDE_PAGE_ROWS, max_wide_page);
     let mut cursor = initial_cursor.filter(|c| c.len() == pk_columns.len());
     let mut total = 0u64;
 
     loop {
-        let sql = build_keyset_page_sql(
-            &schema.database,
-            &schema.table,
-            &target_cols,
+        let sql = build_keyset_page_sql_with_schema(KeysetPageSqlSpec {
+            database: &schema.database,
+            table: &schema.table,
+            select_cols: &select_cols,
             pk_columns,
+            schema: Some(schema),
             custom_where,
-            cursor.is_some(),
-            eff_page_size,
-        );
-        let rows: Vec<Row> = if let Some(ref cur) = cursor {
+            has_cursor: cursor.is_some(),
+            page_size: eff_page_size,
+        });
+        let mut records: Vec<RowRecord> = Vec::with_capacity(eff_page_size.min(4096));
+        let mut next_cursor: Option<Vec<String>> = None;
+        let mut fetched: usize = 0;
+
+        if let Some(ref cur) = cursor {
             let cur_vals: Vec<Value> = cur
                 .iter()
                 .zip(pk_indices.iter())
-                .map(|(s, &pi)| keyset_cursor_str_to_mysql_value(s, col_schemas[pi].as_ref()))
+                .map(|(s, &pi)| keyset_cursor_str_to_mysql_value(s, select_col_schemas[pi].as_ref()))
                 .collect();
             let params: Vec<Value> = if cur_vals.len() <= 1 {
                 cur_vals
             } else {
                 build_composite_keyset_or_params(&cur_vals, None)
             };
-            conn.exec(&sql, mysql_async::Params::Positional(params))
-                .await?
-        } else {
-            conn.query(&sql).await?
-        };
-        if rows.is_empty() {
-            break;
-        }
-        let fetched = rows.len();
-        let mut records = Vec::with_capacity(fetched);
-        let mut next_cursor: Option<Vec<String>> = None;
-        for row in rows {
-            let mut vals = Vec::with_capacity(target_cols.len());
-            for (idx, cs) in col_schemas.iter().enumerate() {
-                vals.push(mysql_value_to_cell_with_opts(
-                    row.as_ref(idx),
-                    cs.as_ref(),
-                    client.enable_time_adjuster(),
-                ));
-            }
-            let mut cur_tuple = Vec::with_capacity(pk_indices.len());
-            let mut all_ok = true;
-            for &pi in &pk_indices {
-                if let Some(s) = row.as_ref(pi).and_then(raw_mysql_value_to_cursor_string) {
-                    cur_tuple.push(s);
-                } else {
-                    all_ok = false;
-                    break;
+            let mut stream = conn
+                .exec_iter(&sql, mysql_async::Params::Positional(params))
+                .await?;
+            while let Some(row) = stream.next().await? {
+                fetched += 1;
+                let mut cur_tuple = Vec::with_capacity(pk_indices.len());
+                let mut all_ok = true;
+                for &pi in &pk_indices {
+                    if let Some(s) = row.as_ref(pi).and_then(raw_mysql_value_to_cursor_string) {
+                        cur_tuple.push(s);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
                 }
+                if all_ok {
+                    next_cursor = Some(cur_tuple);
+                }
+                let mut vals = Vec::with_capacity(requested_cols.len());
+                for (idx, cs) in output_col_schemas.iter().enumerate() {
+                    vals.push(mysql_value_to_cell_with_opts(
+                        row.as_ref(idx),
+                        cs.as_ref(),
+                        client.enable_time_adjuster(),
+                    ));
+                }
+                records.push(RowRecord {
+                    columns: requested_cols.clone(),
+                    values: vals,
+                });
             }
-            if all_ok {
-                next_cursor = Some(cur_tuple);
+        } else {
+            let mut stream = conn.query_iter(&sql).await?;
+            while let Some(row) = stream.next().await? {
+                fetched += 1;
+                let mut cur_tuple = Vec::with_capacity(pk_indices.len());
+                let mut all_ok = true;
+                for &pi in &pk_indices {
+                    if let Some(s) = row.as_ref(pi).and_then(raw_mysql_value_to_cursor_string) {
+                        cur_tuple.push(s);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    next_cursor = Some(cur_tuple);
+                }
+                let mut vals = Vec::with_capacity(requested_cols.len());
+                for (idx, cs) in output_col_schemas.iter().enumerate() {
+                    vals.push(mysql_value_to_cell_with_opts(
+                        row.as_ref(idx),
+                        cs.as_ref(),
+                        client.enable_time_adjuster(),
+                    ));
+                }
+                records.push(RowRecord {
+                    columns: requested_cols.clone(),
+                    values: vals,
+                });
             }
-            records.push(RowRecord {
-                columns: target_cols.clone(),
-                values: vals,
-            });
+        }
+        if fetched == 0 {
+            break;
         }
         let page_cursor = next_cursor.ok_or_else(|| {
             anyhow!(
@@ -2948,5 +3172,67 @@ mod tests {
         let coalesced = rx.recv().await.unwrap();
         assert_eq!(coalesced.len(), 2_000);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn enum_pk_rejected_for_keyset_and_decimal_date_cursor_handled_accurately() {
+        let mut enum_col = rustcdc_schema::ColumnSchema::from_raw_type("st", "enum('z','a')");
+        enum_col.is_primary_key = true;
+        let enum_schema = TableSchema {
+            database: "app".into(),
+            table: "t_enum".into(),
+            columns: vec![enum_col],
+            primary_keys: vec!["st".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        assert!(
+            eligible_keyset_pk_columns(&enum_schema).is_none(),
+            "ENUM primary keys must NOT use value-based keyset pagination (ordinal vs lexical mismatch)"
+        );
+
+        // Path 2 prefix equality must match Value::Date vs Value::Bytes("2026-01-01")
+        let (sql, _params) = build_bounded_keyset_page_sql_and_params(
+            "app",
+            "t_date",
+            "`biz_date`, `id`",
+            &["biz_date", "id"],
+            Some(&[Value::Date(2026, 1, 1, 0, 0, 0, 0), Value::Int(10)]),
+            Some(&[Value::Bytes(b"2026-01-01".to_vec()), Value::Int(20)]),
+            1000,
+        );
+        assert!(
+            sql.contains("`biz_date` = ? AND (`id` > ? AND `id` <= ?)"),
+            "identical Date vs Bytes leading prefix should factor out equality predicate, got: {sql}"
+        );
+
+        let mut dec_pk = rustcdc_schema::ColumnSchema::from_raw_type("id", "decimal(20,0)");
+        dec_pk.is_primary_key = true;
+        dec_pk.numeric_precision = Some(20);
+        dec_pk.numeric_scale = Some(0);
+        let dec_schema = TableSchema {
+            database: "app".into(),
+            table: "t_dec".into(),
+            columns: vec![dec_pk],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let ks_sql = build_keyset_page_sql_with_schema(KeysetPageSqlSpec {
+            database: "app",
+            table: "t_dec",
+            select_cols: &["id".into()],
+            pk_columns: &["id".into()],
+            schema: Some(&dec_schema),
+            custom_where: None,
+            has_cursor: true,
+            page_size: 1000,
+        });
+        assert!(
+            ks_sql.contains("`id` > CAST(? AS DECIMAL(20, 0))"),
+            "keyset pagination on DECIMAL PK must emit CAST(? AS DECIMAL(p, s)), got: {ks_sql}"
+        );
     }
 }

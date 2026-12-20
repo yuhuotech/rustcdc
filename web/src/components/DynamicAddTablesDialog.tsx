@@ -35,7 +35,7 @@ export const DynamicAddTablesDialog: React.FC<DynamicAddTablesDialogProps> = ({
   const srcEngine: string = task?.source_engine || "mysql";
   const supportsCatalogDiscovery =
     srcEngineMeta?.supports_catalog_discovery ??
-    ["mysql", "doris", "postgres", "elasticsearch", "clickhouse", "oracle", "sqlserver", "mongodb"].includes(
+    ["mysql", "doris", "postgres", "rustsql", "elasticsearch", "clickhouse", "oracle", "sqlserver", "mongodb"].includes(
       srcEngine,
     );
 

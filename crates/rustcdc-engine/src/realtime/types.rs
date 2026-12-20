@@ -76,9 +76,186 @@ pub(super) fn deterministic_eo_label_with_chunk(
 }
 
 /// Errors that MUST NEVER be swallowed by `WriteErrorPolicy::Ignore` or isolated per-table by
-/// `WriteErrorPolicy::PartialStop` (fencing conflicts & fatal policy errors).
-pub(super) fn is_non_ignorable_write_error(err_msg: &str) -> bool {
-    err_msg.contains("FENCING_CONFLICT") || err_msg.contains(FATAL_POLICY_PREFIX)
+/// `WriteErrorPolicy::PartialStop`: fencing conflicts, fatal policy errors, and non-data
+/// transport/connectivity/infrastructure/overload/lock errors that must retry or restart rather
+/// than silently dropping whole batches and advancing checkpoints.
+pub(crate) fn is_non_ignorable_write_error(err_msg: &str) -> bool {
+    if err_msg.contains("FENCING_CONFLICT") || err_msg.contains(FATAL_POLICY_PREFIX) {
+        return true;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    const NON_IGNORABLE_PATTERNS: &[&str] = &[
+        // Timeouts & deadlines
+        "timeout",
+        "timed out",
+        "deadline has elapsed",
+        // Transport / socket / connection / DNS / TLS
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "connection aborted",
+        "connection lost",
+        "lost connection to",
+        "server has gone away",
+        "broken pipe",
+        "unexpected eof",
+        "early eof",
+        "network is unreachable",
+        "network unreachable",
+        "host is unreachable",
+        "host unreachable",
+        "failed to lookup address",
+        "dns error",
+        "error sending request",
+        "hyper::error",
+        "reqwest::error",
+        "transport error",
+        "pool timed out",
+        "too many connections",
+        "tls handshake",
+        "ssl handshake",
+        "invalid peer certificate",
+        "certificate verify failed",
+        // Server 5xx / overload / lock / failover / storage exhaustion
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "status 500",
+        "status 502",
+        "status 503",
+        "status 504",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "internal server error",
+        "service unavailable",
+        "too many versions",
+        "mem limit exceeded",
+        "memory limit exceeded",
+        "deadlock",
+        "try restarting transaction",
+        "cluster_block_exception",
+        "circuit_breaking_exception",
+        "not writable primary",
+        "not primary",
+        "nodeisrecovering",
+        "interruptedatshutdown",
+        "publish timeout",
+        "disk full",
+        "no space left on device",
+        // Auth / privilege / read-only target
+        "access denied",
+        "authentication failed",
+        "unauthorized",
+        "http 401",
+        "http 403",
+        "read-only",
+        "read_only",
+        "super_read_only",
+    ];
+    NON_IGNORABLE_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Resolves the policy for a whole-batch write error.
+/// Non-ignorable transport/fencing/infra errors ALWAYS force `Restart`; otherwise the user's
+/// configured `write_error_policy` is respected verbatim (setting `max_dirty_rows > 0` enables
+/// per-row dirty isolation inside sinks, NOT silent whole-batch skipping under `Restart`).
+pub(crate) fn effective_batch_write_policy(
+    policy: WriteErrorPolicy,
+    err_msg: &str,
+) -> WriteErrorPolicy {
+    if is_non_ignorable_write_error(err_msg) {
+        WriteErrorPolicy::Restart
+    } else {
+        policy
+    }
+}
+
+/// Computes the lattice join `max(floor, live_pos, master_now)` for Handover watermarks.
+///
+/// - When both positions carry GTID sets and are incomparable (e.g. HA failover / multi-writer),
+///   computes their normalized GTID set union instead of dropping intervals from either side.
+/// - When GTID sets are equal, tie-breaks by greater non-empty `(file, pos)` so an empty
+///   filename (e.g. GTID-only bootstrap) never regresses a populated file+pos.
+pub(super) fn max_binlog_pos(
+    live_pos: Option<&BinlogPosition>,
+    master_now: &BinlogPosition,
+    floor: &BinlogPosition,
+) -> BinlogPosition {
+    let pick_better_file_pos = |a: &BinlogPosition, b: &BinlogPosition| -> (String, u64) {
+        match (a.file.is_empty(), b.file.is_empty()) {
+            (false, true) => (a.file.clone(), a.pos),
+            (true, false) => (b.file.clone(), b.pos),
+            _ => {
+                if matches!(b.cmp_file_pos(a), Some(std::cmp::Ordering::Greater)) {
+                    (b.file.clone(), b.pos)
+                } else {
+                    (a.file.clone(), a.pos)
+                }
+            }
+        }
+    };
+
+    let mut best = floor.clone();
+    for cand in [live_pos, Some(master_now)].into_iter().flatten() {
+        let best_g = best
+            .gtid_set
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cand_g = cand
+            .gtid_set
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (best_g, cand_g) {
+            (Some(bg), Some(cg)) => {
+                let cand_ge = cand.has_reached(&best);
+                let best_ge = best.has_reached(cand);
+                if cand_ge && !best_ge {
+                    best = cand.clone();
+                } else if cand_ge && best_ge {
+                    let (file, pos) = pick_better_file_pos(&best, cand);
+                    best.file = file;
+                    best.pos = pos;
+                } else if !cand_ge && !best_ge {
+                    let (file, pos) = pick_better_file_pos(&best, cand);
+                    best = BinlogPosition {
+                        file,
+                        pos,
+                        gtid_set: Some(rustcdc_protocol::union_gtid_sets(bg, cg)),
+                    };
+                }
+            }
+            _ => {
+                if matches!(cand.cmp_file_pos(&best), Some(std::cmp::Ordering::Greater))
+                    || (best.file.is_empty() && !cand.file.is_empty())
+                {
+                    best = cand.clone();
+                } else if best.gtid_set.as_deref().is_none_or(|s| s.trim().is_empty())
+                    && cand_g.is_some()
+                {
+                    best.gtid_set = cand.gtid_set.clone();
+                }
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn should_skip_live_ddl_for_table_stage(
+    stage: TableStage,
+    is_catching_up: bool,
+) -> bool {
+    is_catching_up
+        || matches!(
+            stage,
+            TableStage::PausedError
+                | TableStage::PendingSnapshot
+                | TableStage::Snapshotting
+                | TableStage::Recovering
+        )
 }
 
 
@@ -248,6 +425,26 @@ pub(crate) fn reconcile_interrupted_recovering_tables(
         if entry.stage != TableStage::Recovering {
             continue;
         }
+        // Shadow-table rebuild (`ResnapshotTable`) has NOT yet swapped the shadow table into
+        // the real target table: NEVER promote directly to Streaming before atomic swap.
+        if entry.rebuild_shadow_table.is_some() {
+            if entry.paused_at_pos.is_some() {
+                warn!(
+                    "Interrupted shadow-rebuild Recovering table {}.{} (shadow={:?}); routing to Phase-2 background resume before atomic swap",
+                    entry.source_db, entry.source_table, entry.rebuild_shadow_table
+                );
+                entry.stage = TableStage::Snapshotting;
+            } else {
+                warn!(
+                    "Interrupted shadow-rebuild Recovering table {}.{} missing paused_at_pos; marking PausedError for manual resnapshot",
+                    entry.source_db, entry.source_table
+                );
+                entry.rebuild_shadow_table = None;
+                entry.stage = TableStage::PausedError;
+                entry.last_error = Some("单表影子重建中断且缺少断点位点，请重新点击「重跑全量」".to_string());
+            }
+            continue;
+        }
         match entry.paused_at_pos.clone() {
             Some(ppos) => {
                 if global_binlog.as_ref().is_some_and(|gb| ppos.has_reached(gb)) {
@@ -333,14 +530,24 @@ pub(crate) fn partition_startup_snapshot_tables(
         .map(|(k, _)| k.clone())
         .collect();
     pending.sort();
-    let resume_in_bg = cp.phase == TaskPhase::Incremental
+    let has_streaming_bg = cp.phase == TaskPhase::Incremental
         && cp.binlog.is_some()
         && cp.tables.values().any(|t| t.stage == TableStage::Streaming);
-    if resume_in_bg {
-        (Vec::new(), pending)
-    } else {
-        (pending, Vec::new())
+    let mut phase1 = Vec::new();
+    let mut bg_resume = Vec::new();
+    for k in pending {
+        let is_shadow_rebuild = cp
+            .tables
+            .get(&k)
+            .is_some_and(|t| t.rebuild_shadow_table.is_some())
+            && cp.binlog.is_some();
+        if has_streaming_bg || is_shadow_rebuild {
+            bg_resume.push(k);
+        } else {
+            phase1.push(k);
+        }
     }
+    (phase1, bg_resume)
 }
 
 /// Guard against same-instance realtime self-loop where a target table falls back into the source scope (P0-1).
@@ -543,6 +750,7 @@ pub(super) fn project_realtime_single_table_schema(
             default_is_expr: false,
             comment: None,
             is_primary_key: false,
+            is_doris_key: false,
             pk_ordinal: None,
             auto_increment: false,
             is_generated: false,
@@ -780,7 +988,7 @@ pub(super) fn build_realtime_reconcile_pairs(
 
     let quote_tgt_col = |raw_col: &str| {
         let cased = apply_case(raw_col, config.target.case_strategy);
-        if target_engine.is_postgres_protocol() {
+        if target_engine.is_postgres_protocol() || target_engine == EngineType::Rustsql {
             format!("\"{}\"", cased.replace('"', "\"\""))
         } else if target_engine == EngineType::Sqlserver {
             format!("[{}]", cased.replace(']', "]]"))
@@ -789,7 +997,9 @@ pub(super) fn build_realtime_reconcile_pairs(
         }
     };
     let quote_sql_str = |v: &str| {
-        if target_engine.is_postgres_protocol() || target_engine == EngineType::Sqlserver {
+        if target_engine.is_postgres_protocol()
+            || matches!(target_engine, EngineType::Sqlserver | EngineType::Rustsql)
+        {
             format!("'{}'", v.replace('\'', "''"))
         } else {
             format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''"))
@@ -823,7 +1033,7 @@ pub(super) fn build_realtime_reconcile_pairs(
                 && (is_multi_source || is_merged_target)
             {
                 let mut preds: Vec<String> = Vec::new();
-                if is_multi_source {
+                if is_multi_source && config.target.system_metadata.include_source_ds_id {
                     preds.push(format!(
                         "{} = {}",
                         quote_tgt_col("__src_ds_id__"),
@@ -882,6 +1092,19 @@ pub(super) fn build_realtime_reconcile_pairs(
                 target_where_clause,
                 config.reconcile.target_filter.as_deref(),
             );
+            let multi_ds_unisolated = !config.source.extra_data_source_ids.is_empty()
+                && !(config.target.system_metadata.enabled
+                    && config.target.system_metadata.include_source_ds_id);
+            let multi_db_unisolated = is_merged_target
+                && target_dbs.get(&tkey).is_some_and(|s| s.len() > 1)
+                && !(config.target.system_metadata.enabled
+                    && config.target.system_metadata.include_source_db);
+            let multi_tbl_unisolated = is_merged_target
+                && target_tbls.get(&tkey).is_some_and(|s| s.len() > 1)
+                && !(config.target.system_metadata.enabled
+                    && config.target.system_metadata.include_source_table);
+            let unisolated_fanin =
+                multi_ds_unisolated || multi_db_unisolated || multi_tbl_unisolated;
             ReconcileTablePair {
                 source_db: m.source_db.clone(),
                 source_table: m.source_table.clone(),
@@ -891,6 +1114,13 @@ pub(super) fn build_realtime_reconcile_pairs(
                 target_where_clause: final_target_where,
                 primary_keys: pks,
                 mode_override: rec_ov.and_then(|ov| ov.mode),
+                excluded_columns: m
+                    .override_cfg
+                    .as_ref()
+                    .map(|o| o.excluded_columns.clone())
+                    .unwrap_or_default(),
+                field_mappings: m.effective_field_mappings.clone(),
+                unisolated_fanin,
             }
         })
         .collect()
@@ -941,25 +1171,38 @@ pub(crate) type DeferredCdcEvent = (Option<(String, u64)>, Option<BinlogPosition
 
 /// Filters deferred CDC events captured during dynamic snapshot/resnapshot so lagged
 /// historical events older than or equal to `snap_low_wm` are never replayed over fresh snapshot rows.
+#[cfg(test)]
 pub(crate) fn filter_deferred_after_watermark(
     deferred: Vec<DeferredCdcEvent>,
     snap_low_wm: &BinlogPosition,
 ) -> Vec<(DmlOp, RowRecord)> {
-    deferred
-        .into_iter()
-        .filter_map(|(tx_gtid, tx_pos, op, row)| {
-            if let Some(ref pos) = tx_pos {
-                if is_tx_already_committed(tx_gtid.as_ref(), pos, snap_low_wm) {
-                    return None;
-                }
+    filter_deferred_after_watermark_with_max_pos(deferred, snap_low_wm).0
+}
+
+pub(crate) fn filter_deferred_after_watermark_with_max_pos(
+    deferred: Vec<DeferredCdcEvent>,
+    snap_low_wm: &BinlogPosition,
+) -> (Vec<(DmlOp, RowRecord)>, Option<BinlogPosition>) {
+    let mut out = Vec::with_capacity(deferred.len());
+    let mut max_pos: Option<BinlogPosition> = None;
+    for (tx_gtid, tx_pos, op, row) in deferred {
+        if let Some(ref pos) = tx_pos {
+            if is_tx_already_committed(tx_gtid.as_ref(), pos, snap_low_wm) {
+                continue;
             }
-            Some((op, row))
-        })
-        .collect()
+            max_pos = Some(match max_pos {
+                None => pos.clone(),
+                Some(prev) => max_binlog_pos(Some(pos), &prev, &prev),
+            });
+        }
+        out.push((op, row));
+    }
+    (out, max_pos)
 }
 
 /// Selects the later of `latest_pos` and `snap_low_wm` as a table's committed position
 /// after a dynamic snapshot + deferred replay finishes.
+#[cfg(test)]
 pub(crate) fn advance_committed_pos_with_watermark(
     latest_pos: Option<BinlogPosition>,
     snap_low_wm: BinlogPosition,

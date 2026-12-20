@@ -36,6 +36,7 @@ fn decodes_minimal_binlog_row_images_using_sparse_column_ordinals() {
         default_is_expr: false,
         comment: None,
         is_primary_key: name == "id",
+        is_doris_key: false,
         pk_ordinal: if name == "id" { Some(1) } else { None },
         auto_increment: false,
         is_identity: false,

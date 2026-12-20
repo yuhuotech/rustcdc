@@ -83,6 +83,15 @@ pub(super) async fn run_mysql_realtime_pipeline(
         control_plane,
     )
     .await?;
+    recover_snapshot_pending_doris_2pc(
+        task_id,
+        &sink_client,
+        &checkpoint,
+        &persist_lock,
+        &wal,
+        control_plane,
+    )
+    .await?;
 
     // 0. Anchor explicit historical Binlog positions (SpecificOffset / Gtid / Timestamp) upfront.
     // For StartupMode::Initial / LatestOffset, anchor AFTER table creation & schema verification
@@ -1245,13 +1254,15 @@ pub(super) async fn run_mysql_realtime_pipeline(
                 )
                 .await
                 {
-                    let interrupted = *stop_dyn.borrow() || e.to_string().contains("STOP_SIGNAL");
+                    let interrupted =
+                        *stop_dyn.borrow() || format!("{:#}", e).contains("STOP_SIGNAL");
                     if interrupted {
                         return;
                     }
+                    let err_chain = format!("{:#}", e);
                     error!(
                         "Startup auto-recover failed for {}.{} on task={}: {}",
-                        sdb, stbl, task_id, e
+                        sdb, stbl, task_id, err_chain
                     );
                     if let Some(api) = api_dyn.as_ref() {
                         api.report_log_line(
@@ -1259,7 +1270,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
                             run_id,
                             fencing_token,
                             "ERROR",
-                            format!("重启自动恢复表 {}.{} 追平失败: {}", sdb, stbl, e),
+                            format!("重启自动恢复表 {}.{} 追平失败: {}", sdb, stbl, err_chain),
                         )
                         .await;
                     }
@@ -1297,13 +1308,15 @@ pub(super) async fn run_mysql_realtime_pipeline(
                 )
                 .await
                 {
-                    let interrupted = *stop_dyn.borrow() || e.to_string().contains("STOP_SIGNAL");
+                    let interrupted =
+                        *stop_dyn.borrow() || format!("{:#}", e).contains("STOP_SIGNAL");
                     if interrupted {
                         return;
                     }
+                    let err_chain = format!("{:#}", e);
                     error!(
                         "Background snapshot resume failed for {} on task={}: {}",
-                        key, task_id, e
+                        key, task_id, err_chain
                     );
                     if let Some(api) = api_dyn.as_ref() {
                         api.report_log_line(
@@ -1311,7 +1324,7 @@ pub(super) async fn run_mysql_realtime_pipeline(
                             run_id,
                             fencing_token,
                             "ERROR",
-                            format!("重启后台续传动态全量表 {} 失败: {}", key, e),
+                            format!("重启后台续传动态全量表 {} 失败: {}", key, err_chain),
                         )
                         .await;
                     }
@@ -1359,21 +1372,25 @@ pub(super) async fn run_mysql_realtime_pipeline(
                                 }
                             }
                             Err(e) => {
+                                let err_chain = format!("{:#}", e);
                                 let interrupted = *stop_dyn.borrow()
-                                    || e.to_string().contains("STOP_SIGNAL");
+                                    || err_chain.contains("STOP_SIGNAL");
                                 if !interrupted {
                                     if let Some(ack) = dyn_ack {
                                         ack.complete();
                                     }
                                 }
-                                error!("Dynamic table command failed on task={}: {}", task_id, e);
+                                error!(
+                                    "Dynamic table command failed on task={}: {}",
+                                    task_id, err_chain
+                                );
                                 if let Some(api) = api_dyn.as_ref() {
                                     api.report_log_line(
                                         task_id,
                                         run_id,
                                         fencing_token,
                                         "ERROR",
-                                        format!("动态表运维指令执行失败: {}", e),
+                                        format!("动态表运维指令执行失败: {}", err_chain),
                                     )
                                     .await;
                                 }

@@ -1,13 +1,14 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value as JsonValue;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio_postgres::types::ToSql;
+use tracing::warn;
 use rustcdc_connector_api::{CatalogClient, StreamCallback, StreamMessage, StreamingSource};
 use rustcdc_protocol::{ChangeEvent, DmlOp, ResourceId, RowRecord};
 use rustcdc_schema::TableSchema;
@@ -93,11 +94,24 @@ pub(crate) fn resolve_pg_stream_meta(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn build_pg_stream_query(
     fq: &str,
     meta: &PgStreamMeta,
     cursor: Option<&PgStreamCursor>,
     lookback_secs: u64,
+    in_pagination: bool,
+    page_limit: usize,
+) -> (String, Vec<String>) {
+    build_pg_stream_query_with_floor(fq, meta, cursor, lookback_secs, None, in_pagination, page_limit)
+}
+
+pub(crate) fn build_pg_stream_query_with_floor(
+    fq: &str,
+    meta: &PgStreamMeta,
+    cursor: Option<&PgStreamCursor>,
+    lookback_secs: u64,
+    overflow_floor: Option<DateTime<Utc>>,
     in_pagination: bool,
     page_limit: usize,
 ) -> (String, Vec<String>) {
@@ -133,22 +147,44 @@ pub(crate) fn build_pg_stream_query(
     match cursor {
         Some(cur) if !in_pagination && lookback_secs > 0 && is_ts_wm => {
             let wm_ph = pg_param_placeholder(1, Some(meta.wm_cast.as_ref()));
-            let sql = format!(
-                "SELECT {cols}, {wm_sel}, {tie_sel} \
-                 FROM {fq} \
-                 WHERE {wm} >= ({wm_ph} - INTERVAL '{lb} seconds') \
-                 ORDER BY {wm} ASC, {tie_ord} LIMIT {lim}",
-                cols = meta.select_cols,
-                wm_sel = wm_select,
-                wm = wm_id,
-                tie_sel = tie_select,
-                fq = fq,
-                wm_ph = wm_ph,
-                lb = lookback_secs,
-                tie_ord = tie_order,
-                lim = page_limit,
-            );
-            (sql, vec![cur.wm.clone()])
+            if let Some(floor_dt) = overflow_floor {
+                let floor_ph = pg_param_placeholder(2, Some(meta.wm_cast.as_ref()));
+                let floor_str = floor_dt.to_rfc3339_opts(SecondsFormat::Micros, true);
+                let sql = format!(
+                    "SELECT {cols}, {wm_sel}, {tie_sel} \
+                     FROM {fq} \
+                     WHERE {wm} >= ({wm_ph} - INTERVAL '{lb} seconds') AND {wm} > {floor_ph} \
+                     ORDER BY {wm} ASC, {tie_ord} LIMIT {lim}",
+                    cols = meta.select_cols,
+                    wm_sel = wm_select,
+                    wm = wm_id,
+                    tie_sel = tie_select,
+                    fq = fq,
+                    wm_ph = wm_ph,
+                    floor_ph = floor_ph,
+                    lb = lookback_secs,
+                    tie_ord = tie_order,
+                    lim = page_limit,
+                );
+                (sql, vec![cur.wm.clone(), floor_str])
+            } else {
+                let sql = format!(
+                    "SELECT {cols}, {wm_sel}, {tie_sel} \
+                     FROM {fq} \
+                     WHERE {wm} >= ({wm_ph} - INTERVAL '{lb} seconds') \
+                     ORDER BY {wm} ASC, {tie_ord} LIMIT {lim}",
+                    cols = meta.select_cols,
+                    wm_sel = wm_select,
+                    wm = wm_id,
+                    tie_sel = tie_select,
+                    fq = fq,
+                    wm_ph = wm_ph,
+                    lb = lookback_secs,
+                    tie_ord = tie_order,
+                    lim = page_limit,
+                );
+                (sql, vec![cur.wm.clone()])
+            }
         }
         Some(cur) if cur.ties.len() == meta.tie_cols.len() => {
             let mut lhs = Vec::with_capacity(1 + meta.tie_cols.len());
@@ -217,13 +253,23 @@ pub(crate) fn build_pg_stream_query(
 }
 
 /// Time-ordered bounded deduplicator for PostgreSQL temporal lookback polling.
-/// Prunes entries strictly older than `max_wm - lookback_secs` and evicts only the oldest timestamp
-/// buckets when capped, preventing wholesale `.clear()` infinite re-emission loops.
+/// - Prunes entries strictly older than `max_wm - lookback_secs`.
+/// - When capacity is exceeded across multiple timestamps, evicts the ENTIRE oldest timestamp bucket
+///   so `overflow_floor()` advances strictly past that timestamp (`wm > floor`), preventing partial-
+///   bucket re-emission storms while retaining any late-arriving timestamps strictly after it.
+/// - When a single timestamp bursts past `max_entries`, evicts lowest `ties` in ascending order and
+///   tracks `single_ts_evicted_tie_floor` so newer rows at the same timestamp still emit without loss
+///   while re-scanning evicted keys is suppressed and the next lookback poll advances strictly past it.
 #[derive(Debug)]
 pub(crate) struct PgLookbackDedup {
-    by_ts: BTreeMap<PgTimestampOrder, HashSet<(String, Vec<String>)>>,
+    by_ts: BTreeMap<PgTimestampOrder, BTreeSet<Vec<String>>>,
     total_len: usize,
     max_entries: usize,
+    evicted_total: u64,
+    /// Strict exclusive lower-bound timestamp for fully evicted timestamp buckets.
+    max_evicted_ts: Option<PgTimestampOrder>,
+    /// Highest evicted tie tuple within a single-timestamp burst overflow.
+    single_ts_evicted_tie_floor: Option<(PgTimestampOrder, Vec<String>)>,
 }
 
 impl PgLookbackDedup {
@@ -232,12 +278,23 @@ impl PgLookbackDedup {
             by_ts: BTreeMap::new(),
             total_len: 0,
             max_entries: max_entries.max(1),
+            evicted_total: 0,
+            max_evicted_ts: None,
+            single_ts_evicted_tie_floor: None,
         }
     }
 
     pub(crate) fn insert(&mut self, wm: String, ties: Vec<String>) -> bool {
         let ts_key = parse_pg_timestamp_comparable(&wm).unwrap_or(PgTimestampOrder::NegInfinity);
-        let inserted = self.by_ts.entry(ts_key).or_default().insert((wm, ties));
+        if self.max_evicted_ts.is_some_and(|ev| ts_key <= ev) {
+            return false;
+        }
+        if let Some((ev_ts, ref ev_ties)) = self.single_ts_evicted_tie_floor {
+            if ts_key < ev_ts || (ts_key == ev_ts && ties <= *ev_ties) {
+                return false;
+            }
+        }
+        let inserted = self.by_ts.entry(ts_key).or_default().insert(ties);
         if inserted {
             self.total_len += 1;
             self.evict_excess();
@@ -251,6 +308,37 @@ impl PgLookbackDedup {
         for (_, set) in expired {
             self.total_len = self.total_len.saturating_sub(set.len());
         }
+        if self.max_evicted_ts.is_some_and(|ev| ev < cutoff) {
+            self.max_evicted_ts = None;
+        }
+        if self
+            .single_ts_evicted_tie_floor
+            .as_ref()
+            .is_some_and(|(ev_ts, _)| *ev_ts < cutoff)
+        {
+            self.single_ts_evicted_tie_floor = None;
+        }
+        if self.max_evicted_ts.is_none() && self.single_ts_evicted_tie_floor.is_none() {
+            self.evicted_total = 0;
+        }
+    }
+
+    /// Returns the strict exclusive lower bound (`wm > floor`) when capacity eviction has occurred,
+    /// so the next lookback poll never re-scans already evicted timestamps endlessly.
+    pub(crate) fn overflow_floor(&self) -> Option<DateTime<Utc>> {
+        let max_floor = match (
+            self.max_evicted_ts,
+            self.single_ts_evicted_tie_floor.as_ref().map(|(t, _)| *t),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match max_floor {
+            Some(PgTimestampOrder::Finite(dt)) => Some(dt),
+            _ => None,
+        }
     }
 
     fn evict_excess(&mut self) {
@@ -259,20 +347,57 @@ impl PgLookbackDedup {
                 self.total_len = 0;
                 break;
             };
-            let removed = if let Some(set) = self.by_ts.get_mut(&oldest_ts) {
-                if let Some(item) = set.iter().next().cloned() {
-                    set.remove(&item)
-                } else {
-                    false
+            if self.by_ts.len() > 1 {
+                if let Some(removed_set) = self.by_ts.remove(&oldest_ts) {
+                    let cnt = removed_set.len();
+                    self.total_len = self.total_len.saturating_sub(cnt);
+                    self.evicted_total = self.evicted_total.saturating_add(cnt as u64);
+                    self.max_evicted_ts = Some(match self.max_evicted_ts {
+                        Some(prev) => prev.max(oldest_ts),
+                        None => oldest_ts,
+                    });
+                    if self
+                        .single_ts_evicted_tie_floor
+                        .as_ref()
+                        .is_some_and(|(ev_ts, _)| *ev_ts <= oldest_ts)
+                    {
+                        self.single_ts_evicted_tie_floor = None;
+                    }
+                    if self.evicted_total == cnt as u64 || self.evicted_total.is_multiple_of(10_000) {
+                        warn!(
+                            "PostgreSQL lookback dedup window exceeded capacity ({} entries, total evicted={}); advancing strict lookback floor past evicted bucket",
+                            self.max_entries, self.evicted_total
+                        );
+                    }
                 }
             } else {
-                false
-            };
-            if removed {
-                self.total_len = self.total_len.saturating_sub(1);
-            }
-            if self.by_ts.get(&oldest_ts).is_some_and(|s| s.is_empty()) {
-                self.by_ts.remove(&oldest_ts);
+                let popped = self
+                    .by_ts
+                    .get_mut(&oldest_ts)
+                    .and_then(|set| set.pop_first());
+                if let Some(evicted_ties) = popped {
+                    self.total_len = self.total_len.saturating_sub(1);
+                    self.evicted_total = self.evicted_total.saturating_add(1);
+                    let replace = match &self.single_ts_evicted_tie_floor {
+                        None => true,
+                        Some((prev_ts, prev_ties)) => {
+                            oldest_ts > *prev_ts
+                                || (oldest_ts == *prev_ts && evicted_ties > *prev_ties)
+                        }
+                    };
+                    if replace {
+                        self.single_ts_evicted_tie_floor = Some((oldest_ts, evicted_ties));
+                    }
+                    if self.evicted_total == 1 || self.evicted_total.is_multiple_of(10_000) {
+                        warn!(
+                            "PostgreSQL lookback dedup single-timestamp burst exceeded capacity ({} entries, total evicted={}); tracking composite tie eviction floor",
+                            self.max_entries, self.evicted_total
+                        );
+                    }
+                } else {
+                    self.by_ts.remove(&oldest_ts);
+                    break;
+                }
             }
         }
     }
@@ -281,6 +406,47 @@ impl PgLookbackDedup {
     pub(crate) fn len(&self) -> usize {
         self.total_len
     }
+
+    #[cfg(test)]
+    pub(crate) fn evicted_total(&self) -> u64 {
+        self.evicted_total
+    }
+}
+
+/// Parses a `u64` option from `extra_config` accepting both JSON numbers and numeric strings.
+pub(crate) fn parse_pg_u64_extra(
+    extra: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: u64,
+) -> u64 {
+    extra
+        .get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(default)
+}
+
+/// Returns true for permanent PostgreSQL connection/authentication/permission/TLS errors that
+/// should fail fast instead of spinning forever in the reconnect loop.
+pub(crate) fn is_pg_fatal_connect_error(err: &anyhow::Error) -> bool {
+    if let Some(pg_err) = err.downcast_ref::<tokio_postgres::Error>() {
+        if let Some(code) = pg_err.code().map(|s| s.code()) {
+            if code.starts_with("28") || matches!(code, "3D000" | "3F000" | "42501") {
+                return true;
+            }
+        }
+    }
+    let lower = format!("{:#}", err).to_ascii_lowercase();
+    lower.contains("password authentication failed")
+        || lower.contains("no pg_hba.conf entry")
+        || lower.contains("permission denied")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("certificate verify failed")
+        || lower.contains("unknown ca")
+        || (lower.contains("database \"") && lower.contains("does not exist"))
+        || (lower.contains("role \"") && lower.contains("does not exist"))
 }
 
 pub(crate) fn should_advance_pg_watermark(
@@ -516,19 +682,8 @@ impl StreamingSource for PostgresConnector {
             .filter(|s| !s.is_empty())
             .unwrap_or("updated_at")
             .to_string();
-        let poll_secs = self
-            .ds
-            .extra_config
-            .get("poll_interval_secs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5)
-            .max(1);
-        let lookback_secs = self
-            .ds
-            .extra_config
-            .get("watermark_lookback_secs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let poll_secs = parse_pg_u64_extra(&self.ds.extra_config, "poll_interval_secs", 5).max(1);
+        let lookback_secs = parse_pg_u64_extra(&self.ds.extra_config, "watermark_lookback_secs", 0);
         let configured_tie_cols: Vec<String> = match self.ds.extra_config.get("tie_breaker_columns")
         {
             Some(JsonValue::Array(arr)) => arr
@@ -546,8 +701,9 @@ impl StreamingSource for PostgresConnector {
         };
 
         let mut watermarks = parse_pg_initial_offsets(initial_offset)?;
-        let client = self.connect().await?;
-        self.apply_statement_timeout(&client).await?;
+        let initial_client = self.connect().await?;
+        self.apply_statement_timeout(&initial_client).await?;
+        let mut client_opt = Some(initial_client);
 
         let mut table_metas: BTreeMap<String, PgStreamMeta> = BTreeMap::new();
         for res in resources {
@@ -558,10 +714,86 @@ impl StreamingSource for PostgresConnector {
 
         const PAGE_LIMIT: usize = 5_000;
         const MAX_SEEN_WINDOW: usize = 50_000;
+        const MAX_CONSECUTIVE_RECONNECT_FAILURES: u32 = 20;
         let mut page_cursors: BTreeMap<String, PgStreamCursor> = BTreeMap::new();
         let mut seen_lookback: BTreeMap<String, PgLookbackDedup> = BTreeMap::new();
+        let mut reconnect_backoff_secs: u64 = 1;
+        let mut consecutive_reconnect_failures: u32 = 0;
 
         while !*stop_rx.borrow() {
+            if client_opt.as_ref().is_none_or(|c| c.is_closed()) {
+                client_opt = None;
+                match self.connect().await {
+                    Ok(new_client) => {
+                        if let Err(e) = self.apply_statement_timeout(&new_client).await {
+                            consecutive_reconnect_failures += 1;
+                            if is_pg_fatal_connect_error(&e)
+                                || consecutive_reconnect_failures >= MAX_CONSECUTIVE_RECONNECT_FAILURES
+                            {
+                                return Err(anyhow!(
+                                    "PostgreSQL stream reconnect aborted after {} failures: {}",
+                                    consecutive_reconnect_failures,
+                                    e
+                                ));
+                            }
+                            warn!(
+                                "PostgreSQL stream SET statement_timeout failed after reconnect (attempt {}/{}): {}; retrying in {}s",
+                                consecutive_reconnect_failures,
+                                MAX_CONSECUTIVE_RECONNECT_FAILURES,
+                                e,
+                                reconnect_backoff_secs
+                            );
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(reconnect_backoff_secs)) => {}
+                                changed = stop_rx.changed() => {
+                                    if changed.is_err() || *stop_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                            reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(30);
+                            continue;
+                        }
+                        client_opt = Some(new_client);
+                        reconnect_backoff_secs = 1;
+                        consecutive_reconnect_failures = 0;
+                    }
+                    Err(e) => {
+                        consecutive_reconnect_failures += 1;
+                        if is_pg_fatal_connect_error(&e) {
+                            return Err(anyhow!(
+                                "FATAL_POLICY_ERROR: PostgreSQL stream permanent connection/auth failure: {}",
+                                e
+                            ));
+                        }
+                        if consecutive_reconnect_failures >= MAX_CONSECUTIVE_RECONNECT_FAILURES {
+                            return Err(anyhow!(
+                                "PostgreSQL stream reconnect failed {} consecutive times: {}",
+                                consecutive_reconnect_failures,
+                                e
+                            ));
+                        }
+                        warn!(
+                            "PostgreSQL stream reconnect failed (attempt {}/{}): {}; retrying in {}s",
+                            consecutive_reconnect_failures,
+                            MAX_CONSECUTIVE_RECONNECT_FAILURES,
+                            e,
+                            reconnect_backoff_secs
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(reconnect_backoff_secs)) => {}
+                            changed = stop_rx.changed() => {
+                                if changed.is_err() || *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                        reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(30);
+                        continue;
+                    }
+                }
+            }
+            let client = client_opt.as_ref().unwrap();
             let mut hit_page_limit = false;
             for res in resources {
                 if *stop_rx.borrow() {
@@ -577,11 +809,13 @@ impl StreamingSource for PostgresConnector {
                 } else {
                     watermarks.get(&key)
                 };
-                let (sql, params_owned) = build_pg_stream_query(
+                let overflow_floor = seen_lookback.get(&key).and_then(|s| s.overflow_floor());
+                let (sql, params_owned) = build_pg_stream_query_with_floor(
                     &fq,
                     meta,
                     active_cursor,
                     lookback_secs,
+                    overflow_floor,
                     in_pagination,
                     PAGE_LIMIT,
                 );

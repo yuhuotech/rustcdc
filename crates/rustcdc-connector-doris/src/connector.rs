@@ -53,8 +53,9 @@ impl DorisConnector {
     pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
         let two_phase_commit = adv
             .doris_stream_load_props
-            .get("two_phase_commit")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("two_phase_commit"))
+            .map(|(_, v)| v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let is_starrocks = ds
             .extra_config
@@ -107,6 +108,7 @@ impl CatalogClient for DorisConnector {
         source_schema: &TableSchema,
         opts: &CreateTableOptions,
     ) -> Result<()> {
+        rustcdc_schema::validate_create_table_overrides(opts)?;
         self.sql.ensure_database(&resource.namespace).await?;
         let mut eff_opts = opts.clone();
         eff_opts.doris_replication_num = self
@@ -126,6 +128,15 @@ impl CatalogClient for DorisConnector {
             .count_rows(&resource.namespace, &resource.name, filter)
             .await?;
         Ok(Some(count))
+    }
+
+    async fn execute_ddl(&self, ddl: &str) -> Result<bool> {
+        let trimmed = ddl.trim();
+        if trimmed.is_empty() {
+            return Ok(true);
+        }
+        self.sql.execute_sql(trimmed).await?;
+        Ok(true)
     }
 
     async fn cluster_fingerprint(&self) -> Result<Option<String>> {

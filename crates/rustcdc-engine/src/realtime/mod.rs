@@ -5,7 +5,8 @@ use crate::registry::build_default_registry;
 use rustcdc_connector_api::{BatchSink, CatalogClient};
 use crate::telemetry::{
     compute_snapshot_progress, release_unused_heap_to_os, LagCatchupTracker,
-    SnapshotSessionBaseline, TableSessionProgress, ThroughputSnapshot, ThroughputWindow,
+    SinkBackpressureWindow, SnapshotSessionBaseline, TableSessionProgress, ThroughputSnapshot,
+    ThroughputWindow,
 };
 use crate::transform::{
     estimate_row_bytes, prepare_realtime_target_row_with_ds, RowFilterExpr, TokenBucketLimiter,
@@ -40,23 +41,37 @@ use rustcdc_protocol::{
 };
 use rustcdc_schema::{
     apply_case, build_create_table_ddl, evaluate_ddl_error, evolve_source_schema_from_mysql_ddl,
-    map_column_type, resolve_target_names, translate_mysql_ddl_with_context, ColumnSchema,
-    CompiledScopeMatcher, CreateTableOptions, DdlErrorDecision, DdlEventKind, TableSchema,
-    TranslatedDdlOp,
+    is_missing_database_or_schema_error, is_missing_table_error, map_column_type,
+    parse_mysql_create_table_schema, resolve_target_names, translate_mysql_ddl_with_context,
+    translate_mysql_ddl_with_target_schema, ColumnSchema, CompiledScopeMatcher, CreateTableOptions,
+    DdlErrorDecision, DdlEventKind, TableSchema, TranslatedDdlOp,
 };
 
 /// Prefix used to classify non-retryable policy/configuration failures so worker exits with code 42.
 pub const FATAL_POLICY_PREFIX: &str = "FATAL_POLICY_ERROR:";
 
-/// Returns true for deterministic policy, privilege, auth, or binlog-disabled errors that
-/// cannot self-heal via automatic restarts and must fail fast with exit code 42.
+/// Returns true for deterministic policy, privilege, auth, binlog-disabled, or auto-create
+/// schema errors that cannot self-heal via automatic restarts and must fail fast with exit code 42.
 pub fn is_fatal_realtime_error(msg: &str) -> bool {
+    let is_deterministic_auto_create = (msg.contains("Auto-create ")
+        || msg.contains("目标资源建表/初始化失败"))
+        && (msg.contains("Incorrect column name")
+            || msg.contains("Incorrect table name")
+            || msg.contains("Incorrect database name")
+            || msg.contains("Syntax error in line")
+            || msg.contains("Invalid default value")
+            || msg.contains("Row size too large")
+            || msg.contains("Too many columns")
+            || msg.contains("Unsupported data type")
+            || msg.contains("first column could not be")
+            || msg.contains("can not be key"));
     msg.contains(FATAL_POLICY_PREFIX)
         || msg.contains("ERROR 42000 (1227)")
         || msg.contains("ERROR 42000 (1044)")
         || msg.contains("ERROR 42000 (1142)")
         || msg.contains("ERROR 28000 (1045)")
         || msg.contains("log_bin may be OFF")
+        || is_deterministic_auto_create
 }
 
 /// Hard memory bounds for deferred CDC queues held during dynamic AddTables / Resnapshot / Recover.
@@ -79,7 +94,12 @@ mod tests;
 #[cfg(test)]
 mod tests_extra;
 
+pub(crate) use ddl::{
+    confirm_ddl_idempotent_replay_on_catalog, execute_catalog_ddl_with_doris_fallbacks,
+    format_ddl_error_cause,
+};
 pub use sink::fold_batch_by_primary_key;
+pub(crate) use types::{effective_batch_write_policy, is_non_ignorable_write_error};
 pub use types::{DynamicCommandAck, DynamicCommandWaiter, DynamicTableCommand};
 
 use checkpoint::*;

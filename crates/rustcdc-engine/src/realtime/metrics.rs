@@ -58,7 +58,7 @@ pub(super) struct SharedMetrics {
     pub(super) dirty_rows: AtomicU64,
     pub(super) business_lag_ms: AtomicI64,
     pub(super) transport_lag_ms: AtomicI64,
-    pub(super) backpressure_pct_x10: AtomicU64,
+    pub(super) backpressure: std::sync::Mutex<SinkBackpressureWindow>,
     pub(super) label_seq: AtomicU64,
     pub(super) binlog_read_bytes: AtomicU64,
     pub(super) last_event_ts_ms: AtomicI64,
@@ -85,7 +85,7 @@ impl SharedMetrics {
             dirty_rows: AtomicU64::new(0),
             business_lag_ms: AtomicI64::new(0),
             transport_lag_ms: AtomicI64::new(0),
-            backpressure_pct_x10: AtomicU64::new(0),
+            backpressure: std::sync::Mutex::new(SinkBackpressureWindow::new(30)),
             label_seq: AtomicU64::new(0),
             binlog_read_bytes: AtomicU64::new(0),
             last_event_ts_ms: AtomicI64::new(0),
@@ -132,6 +132,27 @@ impl SharedMetrics {
 
     pub(super) fn mono_ms(&self) -> i64 {
         self.started_at.elapsed().as_millis() as i64
+    }
+
+    pub(super) fn begin_sink_flush(&self) -> SinkFlushGuard<'_> {
+        let now_ms = self.mono_ms();
+        if let Ok(mut bp) = self.backpressure.lock() {
+            bp.begin_flush(now_ms);
+        }
+        SinkFlushGuard {
+            metrics: self,
+            failed_backlog_pct_x10: 0,
+        }
+    }
+
+    pub(super) fn current_backpressure_pct(&self) -> f64 {
+        let now_ms = self.mono_ms();
+        let pct_x10 = self
+            .backpressure
+            .lock()
+            .map(|mut bp| bp.current_pct_x10(now_ms))
+            .unwrap_or(0);
+        (pct_x10 as f64) / 10.0
     }
 
     pub(super) fn mark_snapshot_started(&self, cp: &CheckpointState) {
@@ -185,6 +206,9 @@ impl SharedMetrics {
         let mono_ms = self.mono_ms();
         let rows_written = self.rows_written.load(Ordering::Relaxed);
         let bytes_written = self.bytes_written.load(Ordering::Relaxed);
+        if let Ok(mut bp) = self.backpressure.lock() {
+            bp.reset();
+        }
         if let Ok(mut g) = self.telemetry.lock() {
             // Reset throughput window, lag tracker & snapshot-phase backlog so Phase 2 starts
             // cleanly without trailing snapshot write bursts or synthetic (lag=0, large_backlog) points.
@@ -606,7 +630,7 @@ fn build_runtime_status_report(
         dirty_rows: metrics.dirty_rows.load(Ordering::Relaxed),
         business_lag_ms: live_lag_ms,
         transport_lag_ms: metrics.transport_lag_ms.load(Ordering::Relaxed),
-        backpressure_pct: (metrics.backpressure_pct_x10.load(Ordering::Relaxed) as f64) / 10.0,
+        backpressure_pct: metrics.current_backpressure_pct(),
         rss_mb: 0.0,
         error_summary,
         table_statuses,
@@ -659,6 +683,26 @@ pub(super) async fn report_runtime_status_locked(
         )
     };
     send_runtime_status_report(&rep, api).await
+}
+
+pub(super) struct SinkFlushGuard<'a> {
+    metrics: &'a SharedMetrics,
+    failed_backlog_pct_x10: u64,
+}
+
+impl SinkFlushGuard<'_> {
+    pub(super) fn set_failed_backlog_pct_x10(&mut self, pct_x10: u64) {
+        self.failed_backlog_pct_x10 = pct_x10.min(1000);
+    }
+}
+
+impl Drop for SinkFlushGuard<'_> {
+    fn drop(&mut self) {
+        let now_ms = self.metrics.mono_ms();
+        if let Ok(mut bp) = self.metrics.backpressure.lock() {
+            bp.end_flush(now_ms, self.failed_backlog_pct_x10);
+        }
+    }
 }
 
 pub(super) fn stage_to_str(s: TableStage) -> &'static str {

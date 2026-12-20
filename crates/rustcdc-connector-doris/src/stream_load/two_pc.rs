@@ -1,5 +1,6 @@
 use super::url_label::{
     redact_url_credentials, rewrite_be_url_with_base, sanitize_doris_label, truncate_chars,
+    validate_doris_redirect_url,
 };
 use super::DorisStreamLoader;
 use anyhow::{anyhow, Context, Result};
@@ -61,6 +62,7 @@ impl DorisStreamLoader {
             self.build_api_url(&[database, "_stream_load_2pc"])?
         };
         let op = if commit { "commit" } else { "abort" };
+        let req_timeout = Duration::from_secs(self.timeout_secs.clamp(15, 60));
         let max_attempts = 4u32;
         let mut backoff_secs = 1u64;
 
@@ -71,6 +73,7 @@ impl DorisStreamLoader {
                 .header(AUTHORIZATION, self.auth_header_value())
                 .header(id_header_name, id_header_val)
                 .header("txn_operation", op)
+                .timeout(req_timeout)
                 .send()
                 .await
             {
@@ -113,13 +116,23 @@ impl DorisStreamLoader {
                     Some(&fe_url),
                     &self.ds.host,
                     self.redirect_host_override.as_deref(),
-                )?;
+                )
+                .and_then(|u| {
+                    validate_doris_redirect_url(
+                        &u,
+                        self.scheme(),
+                        self.ds.verify_ssl,
+                        &self.ds.host,
+                        self.redirect_host_override.as_deref(),
+                    )
+                })?;
                 match self
                     .http
                     .put(&be_url)
                     .header(AUTHORIZATION, self.auth_header_value())
                     .header(id_header_name, id_header_val)
                     .header("txn_operation", op)
+                    .timeout(req_timeout)
                     .send()
                     .await
                 {
@@ -236,7 +249,9 @@ pub(super) fn parse_2pc_response(text: &str, status_code: u16, txn_id: i64, op: 
             .or_else(|| v.get("Message"))
             .and_then(|s| s.as_str())
             .unwrap_or("");
-        if st.eq_ignore_ascii_case("success") {
+        if st.eq_ignore_ascii_case("success")
+            || (commit && st.eq_ignore_ascii_case("publish timeout"))
+        {
             return Ok(());
         }
         let low = msg.to_ascii_lowercase();

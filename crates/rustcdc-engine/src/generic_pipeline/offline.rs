@@ -80,11 +80,14 @@ pub(crate) async fn run_generic_offline_pipeline(
     });
     let effective_truncate = config.target.truncate_before_write || pre_sql_is_self_truncate;
     if target_ds.engine_type == EngineType::Doris
-        && adv_tgt.doris_auto_partition_overwrite_mode.as_deref() == Some("atomic")
-        && (effective_truncate || !adv_tgt.doris_overwrite_partitions.is_empty())
+        && (adv_tgt
+            .doris_auto_partition_overwrite_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("atomic"))
+            || !adv_tgt.doris_overwrite_partitions.is_empty())
     {
         return Err(anyhow!(
-            "FATAL_POLICY_ERROR: 通用离线管道暂不支持 Doris autoPartitionOverwriteMode=atomic 原子分区覆写，拒绝静默降级为原地清表 TRUNCATE ({}.{})",
+            "FATAL_POLICY_ERROR: 通用连接器离线流水线暂不支持 Doris 原子分区覆写 (autoPartitionOverwriteMode=atomic / doris.overwrite.partitions)，拒绝静默降级为直接追加写入 ({}.{})",
             config.target.database,
             config.target.table
         ));
@@ -157,6 +160,8 @@ pub(crate) async fn run_generic_offline_pipeline(
         }
     };
 
+    validate_field_mapping_paths(&config.field_mappings)?;
+
     let ddl_schema = project_schema_for_field_mappings(&src_schema, config);
     if config.target.auto_create_table {
         let create_opts = CreateTableOptions {
@@ -171,7 +176,10 @@ pub(crate) async fn run_generic_offline_pipeline(
             sync_default_value: true,
             timestamp_precision_override: adv_tgt.timestamp_precision,
             custom_primary_keys: vec![],
-            column_type_overrides: BTreeMap::new(),
+            column_type_overrides: collect_mapping_type_overrides(
+                &config.field_mappings,
+                &BTreeMap::new(),
+            ),
             excluded_columns: vec![],
         };
         tgt_catalog
@@ -382,12 +390,14 @@ pub(crate) async fn run_generic_offline_pipeline(
 
         join_set.spawn(async move {
             let _permit = permit;
+            let mut panic_guard = crate::offline::ChunkPanicFailGuard::new(failed_c.clone());
             let mut attempt: u32 = 0;
             loop {
                 if *stop_rx_c.borrow()
-                    || failed_c.load(Ordering::Relaxed)
+                    || failed_c.load(Ordering::Acquire)
                     || fencing_c.load(Ordering::Acquire)
                 {
+                    panic_guard.disarm();
                     return Ok::<(), anyhow::Error>(());
                 }
 
@@ -628,6 +638,7 @@ pub(crate) async fn run_generic_offline_pipeline(
                                 cfg_c.channel.dirty_threshold_unit,
                             )?;
                         }
+                        panic_guard.disarm();
                         return Ok(());
                     }
                     Err(e) => {
@@ -674,7 +685,8 @@ pub(crate) async fn run_generic_offline_pipeline(
                             }
                             continue;
                         }
-                        failed_c.store(true, Ordering::Relaxed);
+                        failed_c.store(true, Ordering::Release);
+                        panic_guard.disarm();
                         return Err(e);
                     }
                 }

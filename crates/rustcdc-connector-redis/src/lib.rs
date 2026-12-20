@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use rustls::pki_types::ServerName;
 use serde_json::{Map, Value as JsonValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -509,15 +509,27 @@ pub fn render_redis_key(
 #[derive(Clone)]
 pub struct RedisConnector {
     ds: DataSourceSpec,
+    connect_timeout: Duration,
     timeout: Duration,
     conn_pool: Arc<Mutex<Vec<(u32, tokio::time::Instant, RedisStream)>>>,
 }
 
 impl RedisConnector {
     pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
+        let connect_timeout_secs = adv.connect_timeout_secs.clamp(3, 60);
+        let io_timeout_secs = ds
+            .extra_config
+            .get("timeout_secs")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .map(|v| v.clamp(3, 120))
+            .unwrap_or_else(|| connect_timeout_secs.clamp(15, 30));
         Ok(Self {
             ds: ds.clone(),
-            timeout: Duration::from_secs(adv.query_timeout_secs.clamp(10, 120)),
+            connect_timeout: Duration::from_secs(connect_timeout_secs),
+            timeout: Duration::from_secs(io_timeout_secs),
             conn_pool: Arc::new(Mutex::new(Vec::new())),
         })
     }
@@ -584,7 +596,7 @@ impl RedisConnector {
 
     async fn connect(&self, db_index: u32) -> Result<RedisStream> {
         let addr = format_host_port(&self.ds.host, self.effective_port());
-        let tcp = tokio::time::timeout(self.timeout, TcpStream::connect(&addr))
+        let tcp = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&addr))
             .await
             .map_err(|_| anyhow!("Redis connect timed out: {}", addr))?
             .with_context(|| format!("Redis connect failed: {}", addr))?;
@@ -621,7 +633,7 @@ impl RedisConnector {
                 .to_string();
             let sni = ServerName::try_from(sni_host)
                 .map_err(|_| anyhow!("invalid Redis TLS host: {}", self.ds.host))?;
-            let tls = tokio::time::timeout(self.timeout, conn.connect(sni, tcp))
+            let tls = tokio::time::timeout(self.connect_timeout, conn.connect(sni, tcp))
                 .await
                 .map_err(|_| anyhow!("Redis TLS handshake timed out: {}", addr))?
                 .with_context(|| format!("Redis TLS handshake failed: {}", addr))?;
@@ -815,6 +827,7 @@ impl BatchSink for RedisConnector {
         let mut pipe_buf = Vec::with_capacity(REDIS_PIPELINE_MAX_BYTES.min(64 * 1024));
         // (event_idx, cmd_count, optional_ttl_key_on_success)
         let mut dispatched_rows: Vec<(usize, usize, Option<String>)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
         let mut pipe_cmd_cnt: usize = 0;
 
         #[allow(clippy::too_many_arguments)]
@@ -1068,7 +1081,8 @@ impl BatchSink for RedisConnector {
                 continue;
             }
             if !dispatched_rows.is_empty()
-                && (pipe_buf.len() + row_buf.len() > REDIS_PIPELINE_MAX_BYTES
+                && (seen_keys.contains(&key)
+                    || pipe_buf.len() + row_buf.len() > REDIS_PIPELINE_MAX_BYTES
                     || pipe_cmd_cnt + row_cmds > REDIS_PIPELINE_MAX_CMDS)
             {
                 flush_pipeline(
@@ -1088,7 +1102,9 @@ impl BatchSink for RedisConnector {
                     &mut dirty_rows,
                 )
                 .await?;
+                seen_keys.clear();
             }
+            seen_keys.insert(key);
             pipe_buf.extend_from_slice(&row_buf);
             dispatched_rows.push((orig_idx, row_cmds, row_ttl_key));
             pipe_cmd_cnt += row_cmds;
@@ -2206,6 +2222,115 @@ mod tests {
         assert_eq!(
             resolve_redis_set_member(&set_row, None, &[], "grp:{gid}").unwrap(),
             "vip"
+        );
+    }
+
+    #[tokio::test]
+    async fn review2_redis_same_key_flushes_pipeline_and_bounds_default_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cmds_srv = cmds.clone();
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut r = BufReader::new(sock);
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                if !line.starts_with('*') {
+                    break;
+                }
+                let argc: usize = line[1..].trim().parse().unwrap_or(0);
+                let mut args = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    let mut hdr = String::new();
+                    if r.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let blen: usize = hdr[1..].trim().parse().unwrap_or(0);
+                    let mut b = vec![0u8; blen + 2];
+                    if r.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    args.push(String::from_utf8_lossy(&b[..blen]).to_string());
+                }
+                cmds_srv.lock().await.push(args);
+                if r.get_mut().write_all(b":1\r\n").await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let extra = BTreeMap::from([
+            ("data_structure".into(), serde_json::json!("hash")),
+            ("key_template".into(), serde_json::json!("user:${id}")),
+            ("ttl_secs".into(), serde_json::json!(60)),
+        ]);
+        let ds = DataSourceSpec {
+            id: 53,
+            name: "redis_same_key".into(),
+            engine_type: EngineType::Redis,
+            protocol: Some("redis".into()),
+            host: "127.0.0.1".into(),
+            port,
+            http_port: None,
+            username: String::new(),
+            password: String::new(),
+            database: "0".into(),
+            verify_ssl: false,
+            extra_config: extra,
+        };
+        let adv = EffectiveAdvancedParams::default();
+        let conn = RedisConnector::new(&ds, &adv).unwrap();
+        assert!(
+            conn.timeout <= Duration::from_secs(30),
+            "default Redis I/O timeout must be bounded (<=30s), not 120s from SQL query_timeout_secs, got {:?}",
+            conn.timeout
+        );
+
+        let res = ResourceId::new("0", "users");
+        let events = vec![
+            (
+                DmlOp::Update,
+                RowRecord {
+                    columns: vec!["id".into(), "email".into()],
+                    values: vec![CellValue::Int(1), CellValue::Null],
+                },
+            ),
+            (
+                DmlOp::Update,
+                RowRecord {
+                    columns: vec!["id".into(), "email".into()],
+                    values: vec![CellValue::Int(1), CellValue::String("new@example.com".into())],
+                },
+            ),
+        ];
+        conn.write_batch(&res, &events, WriteMode::Upsert, None, false)
+            .await
+            .unwrap();
+        drop(conn);
+        let _ = srv.await;
+
+        let recorded = cmds.lock().await;
+        let hdel_pos = recorded
+            .iter()
+            .position(|a| a.first().map(String::as_str) == Some("HDEL"))
+            .expect("expected HDEL command");
+        let first_expire_pos = recorded
+            .iter()
+            .position(|a| a.first().map(String::as_str) == Some("EXPIRE"))
+            .expect("expected EXPIRE command");
+        let second_hset_pos = recorded
+            .iter()
+            .rposition(|a| a.first().map(String::as_str) == Some("HSET"))
+            .expect("expected second HSET command");
+        assert!(
+            hdel_pos < second_hset_pos && first_expire_pos < second_hset_pos,
+            "Event 0 HDEL and EXPIRE MUST flush before Event 1 HSET on same key; cmds={:?}",
+            *recorded
         );
     }
 }

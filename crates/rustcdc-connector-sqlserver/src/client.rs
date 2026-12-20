@@ -1014,6 +1014,7 @@ impl CatalogClient for SqlServerConnector {
                 default_is_expr: false,
                 comment: None,
                 is_primary_key: pk_pos.is_some(),
+                is_doris_key: false,
                 pk_ordinal: pk_pos,
                 auto_increment: is_identity,
                 is_identity,

@@ -1,3 +1,4 @@
+mod create_table;
 mod evolve;
 mod lexer;
 mod partition_rename;
@@ -8,8 +9,12 @@ mod translate;
 #[cfg(test)]
 mod tests;
 
+pub use create_table::parse_mysql_create_table_schema;
 pub use evolve::evolve_source_schema_from_mysql_ddl;
-pub use translate::{translate_mysql_ddl, translate_mysql_ddl_with_context};
+pub use translate::{
+    translate_ddl_with_source_engine, translate_mysql_ddl, translate_mysql_ddl_with_context,
+    translate_mysql_ddl_with_target_schema,
+};
 
 use rustcdc_protocol::{DdlAction, DdlErrorPolicy};
 
@@ -49,23 +54,216 @@ pub enum DdlErrorDecision {
     Fail,
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn starts_with_missing_phrase(s: &str) -> bool {
+    let s = s.trim_start();
+    let s = s
+        .strip_prefix("is ")
+        .or_else(|| s.strip_prefix("was "))
+        .unwrap_or(s)
+        .trim_start();
+    s.starts_with("doesn't exist")
+        || s.starts_with("does not exist")
+        || s.starts_with("not exist")
+        || s.starts_with("not found")
+}
+
+fn starts_with_already_exists_phrase(s: &str) -> bool {
+    let s = s.trim_start();
+    let s = s
+        .strip_prefix("is ")
+        .or_else(|| s.strip_prefix("was "))
+        .unwrap_or(s)
+        .trim_start();
+    s.starts_with("already exist") || s.starts_with("already used")
+}
+
+fn consume_sql_object_name(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let first = s.as_bytes().first().copied()?;
+    match first {
+        b'\'' | b'"' | b'`' => {
+            let q = first as char;
+            let mut cur = s;
+            let mut consumed = false;
+            while let Some(inner) = cur.strip_prefix(q) {
+                let Some(close) = inner.find(q) else {
+                    consumed = false;
+                    break;
+                };
+                consumed = true;
+                cur = &inner[close + 1..];
+                if let Some(after_dot) = cur.strip_prefix('.') {
+                    cur = after_dot;
+                    continue;
+                }
+                break;
+            }
+            consumed.then_some(cur)
+        }
+        b'[' => s.find(']').map(|close| &s[close + 1..]),
+        _ if is_ident_byte(first) => {
+            let len = s
+                .bytes()
+                .take_while(|&b| is_ident_byte(b) || b == b'.' || b == b'-')
+                .count();
+            Some(&s[len..])
+        }
+        _ => None,
+    }
+}
+
+/// Checks whether an already-lowercased database error message reports `subject`
+/// (`table`, `relation`, `database`, `schema`, `column`, `partition`) followed by a phrase
+/// matched by `phrase_match`, without falsely matching SQL statement prefixes such as
+/// `ALTER TABLE ...`, `ADD COLUMN ... COMMENT 'already exists'`, or
+/// `column "c" of relation "t" does not exist`.
+fn contains_subject_with_phrase(
+    lower: &str,
+    subject: &str,
+    phrase_match: fn(&str) -> bool,
+) -> bool {
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(subject) {
+        let start = search_from + rel;
+        let end = start + subject.len();
+        search_from = end;
+
+        if start > 0 && is_ident_byte(bytes[start - 1]) {
+            continue;
+        }
+        if end < bytes.len() && is_ident_byte(bytes[end]) {
+            continue;
+        }
+
+        let before = lower[..start].trim_end();
+        let preceded_by_verb_or_prep = before
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .is_some_and(|prev| {
+                matches!(
+                    prev,
+                    "alter"
+                        | "create"
+                        | "drop"
+                        | "truncate"
+                        | "rename"
+                        | "add"
+                        | "modify"
+                        | "change"
+                        | "of"
+                        | "in"
+                        | "from"
+                )
+            });
+        if preceded_by_verb_or_prep {
+            continue;
+        }
+
+        let after = lower[end..].trim_start();
+        if phrase_match(after) {
+            return true;
+        }
+
+        let after_opt_name = after
+            .strip_prefix("name")
+            .filter(|rest| rest.as_bytes().first().is_some_and(|&b| !is_ident_byte(b)))
+            .map(str::trim_start)
+            .unwrap_or(after);
+
+        if let Some(tail) = consume_sql_object_name(after_opt_name) {
+            let tail = tail.strip_prefix("'s").unwrap_or(tail);
+            if phrase_match(tail) {
+                return true;
+            }
+            let trimmed_tail = tail.trim_start();
+            let after_owner = trimmed_tail
+                .strip_prefix("of relation")
+                .or_else(|| trimmed_tail.strip_prefix("in table"))
+                .or_else(|| trimmed_tail.strip_prefix("of table"))
+                .filter(|rest| rest.as_bytes().first().is_some_and(|&b| !is_ident_byte(b)))
+                .and_then(consume_sql_object_name);
+            if let Some(owner_tail) = after_owner {
+                if phrase_match(owner_tail) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when a lowercased error message indicates a missing target table across
+/// MySQL, Doris, PostgreSQL, and SQLite/RustSQL without being confused by `ALTER TABLE ...`
+/// wrappers or column-not-found messages.
+pub fn is_missing_table_error(lower: &str) -> bool {
+    lower.contains("unknown table")
+        || lower.contains("no such table")
+        || lower.contains("can't find table")
+        || lower.contains("cannot find table")
+        || lower.contains("failed to find table")
+        || contains_subject_with_phrase(lower, "table", starts_with_missing_phrase)
+        || contains_subject_with_phrase(lower, "relation", starts_with_missing_phrase)
+}
+
+/// Returns true when a lowercased error message indicates a missing database or schema.
+pub fn is_missing_database_or_schema_error(lower: &str) -> bool {
+    lower.contains("unknown database")
+        || lower.contains("unknown schema")
+        || lower.contains("can't find database")
+        || lower.contains("cannot find database")
+        || lower.contains("failed to find database")
+        || contains_subject_with_phrase(lower, "database", starts_with_missing_phrase)
+        || contains_subject_with_phrase(lower, "schema", starts_with_missing_phrase)
+}
+
+/// Returns true when a lowercased error message indicates the target table already exists,
+/// without being confused by `ALTER TABLE ... COMMENT 'already exists'`.
+pub fn is_table_already_exists_error(lower: &str) -> bool {
+    contains_subject_with_phrase(lower, "table", starts_with_already_exists_phrase)
+        || contains_subject_with_phrase(lower, "relation", starts_with_already_exists_phrase)
+}
+
 /// Evaluates whether a DDL execution error on the target database should be ignored or fatal
 /// according to WeData's 4-option `DdlErrorPolicy`.
 pub fn evaluate_ddl_error(policy: DdlErrorPolicy, error_msg: &str) -> DdlErrorDecision {
     let lower = error_msg.to_ascii_lowercase();
-    let is_consistent_idempotent = lower.contains("duplicate column")
-        || lower.contains("already exists")
-        || lower.contains("doesn't exist")
-        || lower.contains("does not exist")
-        || lower.contains("unknown column")
-        || lower.contains("can't drop")
-        || lower.contains("nothing is changed");
+
+    // Never treat fatal missing-object / permission / key-column drop errors as idempotent success.
+    let is_fatal_non_idempotent = is_missing_database_or_schema_error(&lower)
+        || is_missing_table_error(&lower)
+        || lower.contains("can't drop key column")
+        || lower.contains("cannot drop key column")
+        || lower.contains("can not drop key column")
+        || lower.contains("can't delete all columns")
+        || lower.contains("cannot drop all columns")
+        || lower.contains("access denied")
+        || lower.contains("permission denied");
+
+    let is_consistent_idempotent = !is_fatal_non_idempotent
+        && (lower.contains("duplicate column")
+            || lower.contains("unknown column")
+            || lower.contains("no such column")
+            || lower.contains("check that column/key exists")
+            || (lower.contains("can't drop column") && lower.contains("check that it exists"))
+            || lower.contains("nothing is changed")
+            || contains_subject_with_phrase(&lower, "column", starts_with_already_exists_phrase)
+            || contains_subject_with_phrase(&lower, "column", starts_with_missing_phrase)
+            || contains_subject_with_phrase(&lower, "partition", starts_with_already_exists_phrase)
+            || contains_subject_with_phrase(&lower, "partition", starts_with_missing_phrase)
+            || is_table_already_exists_error(&lower));
 
     let is_compatible = is_consistent_idempotent
-        || lower.contains("can not shorten")
-        || lower.contains("cannot shorten")
-        || lower.contains("can not change")
-        || lower.contains("type is same");
+        || (!is_fatal_non_idempotent
+            && (lower.contains("can not shorten")
+                || lower.contains("cannot shorten")
+                || lower.contains("can not change")
+                || lower.contains("cannot change")
+                || lower.contains("type is same")));
 
     match policy {
         DdlErrorPolicy::AllError => DdlErrorDecision::Fail,

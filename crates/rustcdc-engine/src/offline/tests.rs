@@ -771,3 +771,123 @@ fn kingbase_default_schema_normalizes_to_public_in_self_truncate_guard() {
         "Kingbase _default vs public on same physical table must be blocked"
     );
 }
+
+#[test]
+fn json_path_read_columns_and_dynamic_source_schema_projection_preserve_exact_types() {
+    use rustcdc_protocol::{CaseStrategy, EngineType, FieldMappingItem, SystemMetadataConfig};
+    use rustcdc_schema::{build_create_table_ddl, CreateTableOptions};
+
+    let empty_kafka_schema = TableSchema {
+        database: "_default".into(),
+        table: "orders_topic".into(),
+        columns: vec![],
+        primary_keys: vec![],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("KAFKA".into()),
+    };
+
+    let mappings = vec![
+        FieldMappingItem {
+            source_column: Some("$.order.id".into()),
+            source_type: Some("bigint".into()),
+            constant_expr: None,
+            target_column: "order_id".into(),
+            target_type: Some("BIGINT".into()),
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.amount".into()),
+            source_type: Some("double".into()),
+            constant_expr: None,
+            target_column: "order_amount".into(),
+            target_type: Some("DECIMAL(18,2)".into()),
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$['user.meta'].paid".into()),
+            source_type: Some("boolean".into()),
+            constant_expr: None,
+            target_column: "is_paid".into(),
+            target_type: None,
+            transform: None,
+        },
+        FieldMappingItem {
+            source_column: Some("$.order.tags".into()),
+            source_type: Some("json".into()),
+            constant_expr: None,
+            target_column: "tags_json".into(),
+            target_type: Some("JSON".into()),
+            transform: None,
+        },
+    ];
+
+    let read_cols =
+        resolve_read_columns_for_mappings(&empty_kafka_schema, &mappings, false).unwrap();
+    assert_eq!(read_cols, vec!["order".to_string(), "user.meta".to_string()]);
+
+    let with_root = vec![
+        mappings[0].clone(),
+        FieldMappingItem {
+            source_column: Some("$".into()),
+            source_type: Some("json".into()),
+            constant_expr: None,
+            target_column: "raw_msg".into(),
+            target_type: Some("JSON".into()),
+            transform: None,
+        },
+    ];
+    let root_cols =
+        resolve_read_columns_for_mappings(&empty_kafka_schema, &with_root, false).unwrap();
+    assert!(root_cols.is_empty());
+
+    let bad = vec![FieldMappingItem {
+        source_column: Some("$.order..bad".into()),
+        source_type: None,
+        constant_expr: None,
+        target_column: "x".into(),
+        target_type: None,
+        transform: None,
+    }];
+    assert!(resolve_read_columns_for_mappings(&empty_kafka_schema, &bad, false).is_err());
+
+    let projected = project_schema_for_mappings(&empty_kafka_schema, &mappings);
+    assert_eq!(projected.column("order_id").unwrap().data_type, "bigint");
+    assert_eq!(projected.column("order_amount").unwrap().data_type, "decimal");
+    assert_eq!(
+        projected.column("order_amount").unwrap().numeric_precision,
+        Some(18)
+    );
+    assert_eq!(
+        projected.column("order_amount").unwrap().numeric_scale,
+        Some(2)
+    );
+    assert_eq!(projected.column("is_paid").unwrap().data_type, "boolean");
+    assert_eq!(projected.column("tags_json").unwrap().data_type, "json");
+
+    let opts = CreateTableOptions {
+        source_engine: EngineType::Kafka,
+        target_engine: EngineType::Doris,
+        target_db: "ods".into(),
+        target_table: "orders_event".into(),
+        case_strategy: CaseStrategy::KeepSource,
+        system_metadata: SystemMetadataConfig::default(),
+        doris_buckets: "AUTO".into(),
+        doris_replication_num: Some(1),
+        sync_default_value: true,
+        timestamp_precision_override: None,
+        custom_primary_keys: vec!["order_id".into()],
+        column_type_overrides: collect_mapping_type_overrides(&mappings, &BTreeMap::new()),
+        excluded_columns: vec![],
+    };
+    let built = build_create_table_ddl(&projected, &opts);
+    assert!(built.ddl.contains("`order_id` BIGINT"), "ddl={}", built.ddl);
+    assert!(
+        built.ddl.contains("`order_amount` DECIMAL(18,2)"),
+        "ddl={}",
+        built.ddl
+    );
+    assert!(built.ddl.contains("`is_paid` BOOLEAN"), "ddl={}", built.ddl);
+    assert!(built.ddl.contains("`tags_json` JSON"), "ddl={}", built.ddl);
+    assert!(built.ddl.contains("UNIQUE KEY(`order_id`)"), "ddl={}", built.ddl);
+}

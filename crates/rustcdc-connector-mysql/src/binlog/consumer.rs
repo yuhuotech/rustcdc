@@ -486,7 +486,15 @@ impl MysqlBinlogConsumer {
                             "Binlog connect attempt {}/{} failed ({}:{}); retrying in {}ms: {}",
                             attempt, total_attempts, binlog_host, binlog_port, backoff_ms, e
                         );
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    return Ok(());
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
                     }
                     last_err = Some(wrapped);
                 }
@@ -503,7 +511,15 @@ impl MysqlBinlogConsumer {
                             "Binlog connect attempt {}/{} timed out after {}s ({}:{}); retrying in {}ms",
                             attempt, total_attempts, timeout_secs, binlog_host, binlog_port, backoff_ms
                         );
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    return Ok(());
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
                     }
                     last_err = Some(wrapped);
                 }
@@ -514,30 +530,58 @@ impl MysqlBinlogConsumer {
             None => return Err(last_err.unwrap_or_else(|| anyhow!("Binlog connect failed"))),
         };
 
-        // Ensure UTF-8 session charset & CRC32 checksum handshake on MySQL 5.7/8.0/8.4
+        // Ensure UTF-8 session charset & CRC32 checksum handshake on MySQL 5.7/8.0/8.4,
+        // bounded by `connect_timeout_secs` and interruptible by `stop_rx`.
         use mysql_async::prelude::Queryable;
-        let _ = conn.query_drop("SET NAMES utf8mb4").await;
-        let _ = conn
-            .query_drop("SET @master_binlog_checksum = @@global.binlog_checksum")
-            .await;
-        let _ = conn
-            .query_drop("SET @source_binlog_checksum = @@global.binlog_checksum")
-            .await;
-        let server_uses_crc32 = conn
-            .query_first::<Option<String>, _>("SELECT @@global.binlog_checksum")
-            .await
-            .ok()
-            .flatten()
-            .flatten()
-            .map(|v| !v.trim().eq_ignore_ascii_case("NONE") && !v.trim().is_empty())
-            .unwrap_or(true);
+        let handshake_timeout = Duration::from_secs(timeout_secs);
         let hb_ns = self.heartbeat_interval_ms.saturating_mul(1_000_000);
-        let _ = conn
-            .query_drop(format!("SET @master_heartbeat_period = {}", hb_ns))
-            .await;
-        let _ = conn
-            .query_drop(format!("SET @source_heartbeat_period = {}", hb_ns))
-            .await;
+        let handshake_fut = async {
+            let _ = conn.query_drop("SET NAMES utf8mb4").await;
+            let _ = conn
+                .query_drop("SET @master_binlog_checksum = @@global.binlog_checksum")
+                .await;
+            let _ = conn
+                .query_drop("SET @source_binlog_checksum = @@global.binlog_checksum")
+                .await;
+            let server_uses_crc32 = conn
+                .query_first::<Option<String>, _>("SELECT @@global.binlog_checksum")
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+                .map(|v| !v.trim().eq_ignore_ascii_case("NONE") && !v.trim().is_empty())
+                .unwrap_or(true);
+            let _ = conn
+                .query_drop(format!("SET @master_heartbeat_period = {}", hb_ns))
+                .await;
+            let _ = conn
+                .query_drop(format!("SET @source_heartbeat_period = {}", hb_ns))
+                .await;
+            server_uses_crc32
+        };
+        let server_uses_crc32 = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    info!("Binlog handshake cancelled on shutdown signal");
+                    return Ok(());
+                }
+                return Err(anyhow!("Binlog handshake interrupted before stream start"));
+            }
+            res = tokio::time::timeout(handshake_timeout, handshake_fut) => {
+                match res {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "MySQL binlog handshake SQL timed out after {}s ({}:{})",
+                            timeout_secs,
+                            binlog_host,
+                            binlog_port
+                        ));
+                    }
+                }
+            }
+        };
 
         let filename_bytes = self.position.file.as_bytes().to_vec();
         let mut req = BinlogStreamRequest::new(self.server_id);
@@ -568,10 +612,29 @@ impl MysqlBinlogConsumer {
                 .with_pos(self.position.pos.max(4));
         }
 
-        let mut stream = conn
-            .get_binlog_stream(req)
-            .await
-            .context("Failed to open MySQL binlog dump stream")?;
+        let mut stream = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    info!("Binlog dump open cancelled on shutdown signal");
+                    return Ok(());
+                }
+                return Err(anyhow!("Binlog dump open interrupted"));
+            }
+            res = tokio::time::timeout(handshake_timeout, conn.get_binlog_stream(req)) => {
+                match res {
+                    Ok(r) => r.context("Failed to open MySQL binlog dump stream")?,
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "Opening MySQL binlog dump stream timed out after {}s ({}:{})",
+                            timeout_secs,
+                            binlog_host,
+                            binlog_port
+                        ));
+                    }
+                }
+            }
+        };
 
         let read_timeout = Duration::from_millis(self.heartbeat_interval_ms.saturating_mul(3).max(30_000));
         let mut tx_acc = BinlogTxAccumulator::new_with_gtid(stream_uses_gtid)
@@ -631,8 +694,15 @@ impl MysqlBinlogConsumer {
                 .bytes_since_advance
                 .saturating_add(header.event_size() as u64);
 
-            let raw_event_data = ev.data().to_vec();
+            // Only clone raw event payload bytes prior to the first FormatDescriptionEvent when
+            // checksum has not yet been stripped (needed solely for pre-FDE fake Rotate CRC32 stripping).
+            // Avoids an unconditional heap allocation + memcpy on every hot-path DML binlog event.
             let checksum_stripped = ev.checksum().is_some();
+            let raw_event_data = if !seen_fde && !checksum_stripped {
+                ev.data().to_vec()
+            } else {
+                Vec::new()
+            };
             let mut header_bytes = [0u8; 19];
             header_bytes[0..4].copy_from_slice(&header.timestamp().to_le_bytes());
             header_bytes[4] = header.event_type_raw();

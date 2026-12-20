@@ -266,6 +266,22 @@ pub struct MysqlClient {
 }
 
 impl MysqlClient {
+    fn is_safe_sql_mode(mode: &str) -> bool {
+        let trimmed = mode.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        if trimmed.len() > 512 {
+            return false;
+        }
+        trimmed.split(',').all(|part| {
+            let p = part.trim();
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    }
+
     fn build_init_sqls(
         timezone: &str,
         sql_mode: Option<&str>,
@@ -275,18 +291,23 @@ impl MysqlClient {
         let tz_offset = resolve_mysql_tz_offset(timezone);
         let mut init_sqls = vec![
             "SET NAMES utf8mb4".to_string(),
-            format!("SET SESSION time_zone = '{}'", tz_offset.replace('\'', "")),
+            format!(
+                "SET SESSION time_zone = '{}'",
+                tz_offset.replace(['\'', '\\'], "")
+            ),
         ];
         if let Some(mode) = sql_mode {
-            let sanitized: String = mode
-                .chars()
-                .filter(|&c| !c.is_control() && c != ';')
-                .collect();
-            if sanitized.len() != mode.len() {
-                warn!("Stripped control characters or semicolons from MySQL sql_mode");
+            if Self::is_safe_sql_mode(mode) {
+                let normalized = mode
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                init_sqls.push(format!("SET SESSION sql_mode = '{}'", normalized));
+            } else {
+                warn!("Ignoring unsafe MySQL sql_mode value in build_init_sqls");
             }
-            let escaped = sanitized.replace('\\', "\\\\").replace('\'', "''");
-            init_sqls.push(format!("SET SESSION sql_mode = '{}'", escaped));
         }
         if let Some(fk) = foreign_key_checks {
             init_sqls.push(format!(
@@ -317,6 +338,13 @@ impl MysqlClient {
             .with_constraints(PoolConstraints::new(0, 12).unwrap())
             .with_inactive_connection_ttl(Duration::from_secs(60))
             .with_reset_connection(false);
+        if let Some(mode) = adv.sql_mode.as_deref() {
+            if !Self::is_safe_sql_mode(mode) {
+                return Err(anyhow!(
+                    "FATAL_POLICY_ERROR: 非法的 MySQL sql_mode 参数，仅允许逗号分隔的标识符列表"
+                ));
+            }
+        }
         let init_sqls = Self::build_init_sqls(
             timezone,
             adv.sql_mode.as_deref(),
@@ -370,12 +398,12 @@ impl MysqlClient {
         self.even_dist_upper_bound
     }
 
-    async fn apply_session_timezone(&self, conn: &mut Conn) {
+    async fn apply_session_timezone(&self, conn: &mut Conn) -> Result<()> {
         let Some(iana) = self.iana_tz_candidate.as_deref() else {
-            return;
+            return Ok(());
         };
         if self.iana_tz_unsupported.load(Ordering::Relaxed) {
-            return;
+            return Ok(());
         }
         // Respect explicit user session_sqls overriding time_zone.
         if self
@@ -383,22 +411,44 @@ impl MysqlClient {
             .iter()
             .any(|s| s.to_ascii_lowercase().contains("time_zone"))
         {
-            return;
+            return Ok(());
         }
-        let sql = format!("SET SESSION time_zone = '{}'", iana.replace('\'', ""));
+        let sql = format!(
+            "SET SESSION time_zone = '{}'",
+            iana.replace(['\'', '\\'], "")
+        );
         if let Err(e) = conn.query_drop(sql).await {
-            debug!(
-                "MySQL server rejected IANA time_zone '{}' ({}); caching fallback offset '{}'",
-                iana, e, self.tz_offset_fallback
+            // Only latch `iana_tz_unsupported` on MySQL ER_UNKNOWN_TIME_ZONE (1298);
+            // propagate transient transport/disconnect/timeout errors so healthy servers aren't
+            // permanently downgraded to fixed numeric offsets!
+            let is_unknown_tz = matches!(
+                &e,
+                mysql_async::Error::Server(se) if se.code == 1298
             );
-            self.iana_tz_unsupported.store(true, Ordering::Relaxed);
-            let _ = conn
-                .query_drop(format!(
+            if is_unknown_tz {
+                debug!(
+                    "MySQL server rejected IANA time_zone '{}' (code=1298); caching fallback offset '{}'",
+                    iana, self.tz_offset_fallback
+                );
+                self.iana_tz_unsupported.store(true, Ordering::Relaxed);
+                conn.query_drop(format!(
                     "SET SESSION time_zone = '{}'",
-                    self.tz_offset_fallback.replace('\'', "")
+                    self.tz_offset_fallback.replace(['\'', '\\'], "")
                 ))
-                .await;
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to apply fallback MySQL time_zone '{}'",
+                        self.tz_offset_fallback
+                    )
+                })?;
+                return Ok(());
+            }
+            return Err(e).with_context(|| {
+                format!("Failed to apply MySQL session time_zone '{}'", iana)
+            });
         }
+        Ok(())
     }
 
     /// Opens an isolated non-pooled MySQL connection (`Conn::new`) initialized with the same
@@ -479,7 +529,7 @@ impl MysqlClient {
             Some(c) => c,
             None => return Err(last_err.unwrap_or_else(|| anyhow!("MySQL dedicated connect failed"))),
         };
-        self.apply_session_timezone(&mut conn).await;
+        self.apply_session_timezone(&mut conn).await?;
         if self.query_timeout_secs > 0 && self.query_timeout_secs <= 86_400 {
             let ms = self.query_timeout_secs.saturating_mul(1000);
             if let Err(e) = conn
@@ -511,7 +561,7 @@ impl MysqlClient {
                 )
             })?
             .with_context(|| format!("MySQL connect failed: {}:{}", self.ds.host, self.ds.port))?;
-        self.apply_session_timezone(&mut conn).await;
+        self.apply_session_timezone(&mut conn).await?;
         // Apply max_execution_time best-effort (unsupported on MariaDB / MySQL < 5.7.8)
         if self.query_timeout_secs > 0 && self.query_timeout_secs <= 86_400 {
             let ms = self.query_timeout_secs.saturating_mul(1000);
@@ -1451,11 +1501,13 @@ pub(crate) fn filter_unique_keys_by_columns(
         .collect()
 }
 
-/// Returns true ONLY for true generated columns (`VIRTUAL GENERATED` / `STORED GENERATED`),
-/// never for MySQL 8 `DEFAULT_GENERATED` expression defaults like `TIMESTAMP DEFAULT CURRENT_TIMESTAMP`.
+/// Returns true ONLY for true generated columns (`VIRTUAL GENERATED` / `STORED GENERATED` /
+/// MariaDB `PERSISTENT GENERATED`), never for MySQL 8 `DEFAULT_GENERATED` expression defaults.
 pub fn is_mysql_generated_extra(extra: &str) -> bool {
     let u = extra.to_ascii_uppercase();
-    u.contains("VIRTUAL GENERATED") || u.contains("STORED GENERATED")
+    u.contains("VIRTUAL GENERATED")
+        || u.contains("STORED GENERATED")
+        || u.contains("PERSISTENT GENERATED")
 }
 
 #[cfg(test)]
@@ -1740,21 +1792,33 @@ mod tests {
             CellValue::String("2026-05-01 12:34:56.123456".into())
         );
 
-        // M-11: build_init_sqls escapes backslash before single quote and strips control chars & `;`
+        // M-11: build_init_sqls strictly whitelists sql_mode identifiers and drops unsafe values
+        let ok_init = MysqlClient::build_init_sqls(
+            "Asia/Shanghai",
+            Some("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"),
+            None,
+            &[],
+        );
+        assert!(ok_init
+            .iter()
+            .any(|s| s == "SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'"));
+
         let init_sqls = MysqlClient::build_init_sqls(
             "UTC",
             Some("STRICT_TRANS_TABLES\\'; DROP TABLE x;\n\0"),
             None,
             &[],
         );
-        let mode_sql = init_sqls
-            .iter()
-            .find(|s| s.starts_with("SET SESSION sql_mode = "))
-            .unwrap();
-        assert_eq!(
-            mode_sql,
-            "SET SESSION sql_mode = 'STRICT_TRANS_TABLES\\\\'' DROP TABLE x'"
+        assert!(
+            !init_sqls.iter().any(|s| s.starts_with("SET SESSION sql_mode = ")),
+            "unsafe sql_mode must not be emitted into init_sqls: {:?}",
+            init_sqls
         );
+        assert!(is_mysql_generated_extra("PERSISTENT GENERATED"));
+        // Non-ASCII 32-byte GTID UUID must return Err instead of panicking on char boundary slice
+        let non_ascii_32b = format!("{}:1-5", "中".repeat(10) + "ab");
+        assert_eq!("中".repeat(10).len() + 2, 32);
+        assert!(crate::binlog::parse_gtid_set_to_sids(&non_ascii_32b).is_err());
 
         // M-15: filter_unique_keys_by_columns excludes unique keys containing virtual generated cols
         let mut vcol = ColumnSchema::from_raw_type("email_hash", "varchar(64)");

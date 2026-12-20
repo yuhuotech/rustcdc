@@ -151,6 +151,98 @@ pub fn rewrite_be_url_with_base(
     Ok(parsed.to_string())
 }
 
+fn is_link_local_or_metadata_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let oct = v4.octets();
+                v4.is_link_local()
+                    || v4.is_unspecified()
+                    || (oct[0] == 100 && oct[1] == 100 && oct[2] == 100 && oct[3] == 200)
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_unspecified()
+                    || (seg0 & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        let oct = v4.octets();
+                        v4.is_link_local()
+                            || v4.is_unspecified()
+                            || (oct[0] == 100 && oct[1] == 100 && oct[2] == 100 && oct[3] == 200)
+                    })
+            }
+        };
+    }
+    trimmed.eq_ignore_ascii_case("metadata.google.internal")
+        || trimmed.eq_ignore_ascii_case("metadata")
+}
+
+/// Validates a rewritten Doris redirect / `ErrorURL` destination before sending requests:
+/// - Restricts scheme strictly to `http` / `https`
+/// - Blocks `https` -> `http` credential downgrade when `verify_ssl == true`
+/// - Strips any embedded `user:pass@` authority from the redirect URL
+/// - Blocks link-local / cloud metadata endpoints (`169.254.0.0/16`, `fe80::/10`,
+///   `100.100.100.200`, `0.0.0.0`, `::`) unless explicitly configured as FE/override host
+pub fn validate_doris_redirect_url(
+    target_url: &str,
+    fe_scheme: &str,
+    verify_ssl: bool,
+    fe_host: &str,
+    override_host: Option<&str>,
+) -> Result<String> {
+    let mut parsed = Url::parse(target_url).with_context(|| {
+        format!(
+            "invalid Doris redirect url: {}",
+            redact_url_credentials(target_url)
+        )
+    })?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(anyhow!(
+            "Doris redirect rejected unsupported scheme '{}': {}",
+            scheme,
+            redact_url_credentials(target_url)
+        ));
+    }
+    if fe_scheme.eq_ignore_ascii_case("https") && verify_ssl && scheme != "https" {
+        return Err(anyhow!(
+            "Doris redirect rejected HTTPS->HTTP downgrade under verify_ssl=true: {}",
+            redact_url_credentials(target_url)
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("Doris redirect URL missing host"))?;
+    let norm_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let matches_configured = norm_host.eq_ignore_ascii_case(
+        fe_host.trim().trim_start_matches('[').trim_end_matches(']'),
+    ) || override_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|ov| {
+            let ov_h = if !ov.ends_with(']') {
+                ov.rsplit_once(':').map(|(h, _)| h).unwrap_or(ov)
+            } else {
+                ov
+            };
+            norm_host.eq_ignore_ascii_case(
+                ov_h.trim().trim_start_matches('[').trim_end_matches(']'),
+            )
+        });
+    if !matches_configured && is_link_local_or_metadata_host(host) {
+        return Err(anyhow!(
+            "Doris redirect rejected link-local/metadata host '{}'",
+            host
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
 pub fn redact_url_credentials(raw_url: &str) -> String {
     match Url::parse(raw_url) {
         Ok(mut u) => {

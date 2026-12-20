@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::{watch, Mutex};
 use tokio::time::{Duration, Instant};
 use rustcdc_protocol::{
-    CaseStrategy, CellValue, DmlOp, FieldMappingItem, NotNullEnforcer, RateLimitUnit, RowRecord,
-    SystemMetadataConfig,
+    CaseStrategy, CellValue, DmlOp, FieldMappingItem, JsonPath, NotNullEnforcer, RateLimitUnit,
+    RowRecord, SystemMetadataConfig,
 };
 use rustcdc_schema::{apply_case, TableSchema};
 
@@ -25,7 +25,7 @@ pub use mapping::{
     apply_field_mappings_with_options_at_tz, apply_mandatory_encoding, estimate_row_bytes,
     eval_offline_row_filter, prepare_realtime_target_row, prepare_realtime_target_row_with_ds,
     render_schedule_macros, render_schedule_macros_at, render_schedule_macros_at_tz,
-    TokenBucketLimiter,
+    validate_field_mapping_paths, TokenBucketLimiter,
 };
 pub use row_filter::RowFilterExpr;
 

@@ -283,7 +283,37 @@ fn normalize_column_default(
     NormalizedDefault::Literal(raw_def.to_string())
 }
 
-fn format_doris_default(
+pub fn format_doris_default_clause(
+    col: &ColumnSchema,
+    mapped_sql_type: &str,
+    effective_nullable: bool,
+) -> String {
+    let parsed = parse_sql_type(mapped_sql_type);
+    let non_default_type = matches!(
+        parsed.base_type.as_str(),
+        "string"
+            | "text"
+            | "json"
+            | "jsonb"
+            | "array"
+            | "map"
+            | "struct"
+            | "variant"
+            | "bitmap"
+            | "hll"
+            | "quantile_state"
+            | "agg_state"
+    );
+    let mapped = MappedType {
+        sql_type: mapped_sql_type.to_string(),
+        doris_key_eligible: !non_default_type
+            && !matches!(parsed.base_type.as_str(), "float" | "double"),
+        doris_default_eligible: !non_default_type,
+    };
+    format_doris_default(col, &mapped, effective_nullable, true, EngineType::Mysql)
+}
+
+pub(crate) fn format_doris_default(
     col: &ColumnSchema,
     mapped: &MappedType,
     effective_nullable: bool,
@@ -504,6 +534,9 @@ pub fn build_create_table_ddl(
         }
         EngineType::Snowflake => {
             build_snowflake_create_table(src_schema, &active_cols, &effective_pks, opts)
+        }
+        EngineType::Rustsql => {
+            build_rustsql_create_table(src_schema, &active_cols, &effective_pks, opts)
         }
         other => build_schemaless_metadata(&active_cols, &effective_pks, opts, other),
     }
@@ -742,6 +775,16 @@ pub fn validate_sql_type_override(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Validates all `column_type_overrides` in [`CreateTableOptions`] before generating or executing
+/// DDL so invalid/injected type expressions fail fast instead of reaching SQL execution.
+pub fn validate_create_table_overrides(opts: &CreateTableOptions) -> anyhow::Result<()> {
+    for (col, raw_ty) in &opts.column_type_overrides {
+        validate_sql_type_override(raw_ty)
+            .map_err(|e| anyhow::anyhow!("列 `{}` 的类型覆写非法: {}", col, e))?;
+    }
+    Ok(())
+}
+
 fn resolve_valid_type_override(opts: &CreateTableOptions, col_name: &str) -> Option<String> {
     opts.column_type_overrides
         .iter()
@@ -799,6 +842,76 @@ fn resolve_doris_mapped_type(
     coerce_doris_key_type(mapped, is_key)
 }
 
+fn first_enabled_doris_meta_dup_key_column(
+    opts: &CreateTableOptions,
+    active_cols: &[&ColumnSchema],
+) -> Option<(ColumnSchema, &'static str)> {
+    if !opts.system_metadata.enabled {
+        return None;
+    }
+    let proc_col = opts.system_metadata.processing_time_column.trim();
+    let proc_name = if proc_col.is_empty() {
+        "processing_time_wedata_di"
+    } else {
+        proc_col
+    };
+    let candidates: [(bool, &str, &'static str, &str); 6] = [
+        (
+            opts.system_metadata.include_processing_time,
+            proc_name,
+            "DATETIME(3)",
+            "数据写入时间",
+        ),
+        (
+            opts.system_metadata.include_event_time,
+            "__event_time__",
+            "DATETIME(3)",
+            "源端事件时间",
+        ),
+        (
+            opts.system_metadata.include_source_ds_id,
+            "__src_ds_id__",
+            "BIGINT",
+            "来源数据源ID",
+        ),
+        (
+            opts.system_metadata.include_op_type,
+            "__op_type__",
+            "VARCHAR(16)",
+            "操作类型(I/U/D)",
+        ),
+        (
+            opts.system_metadata.include_source_db,
+            "__src_db__",
+            "VARCHAR(256)",
+            "来源库名",
+        ),
+        (
+            opts.system_metadata.include_source_table,
+            "__src_table__",
+            "VARCHAR(256)",
+            "来源表名",
+        ),
+    ];
+    for (enabled, raw_name, raw_type, cmt) in candidates {
+        if !enabled {
+            continue;
+        }
+        let target_name = apply_case(raw_name, opts.case_strategy);
+        if active_cols
+            .iter()
+            .any(|c| apply_case(&c.name, opts.case_strategy).eq_ignore_ascii_case(&target_name))
+        {
+            continue;
+        }
+        let mut col = ColumnSchema::from_raw_type(raw_name.to_string(), raw_type);
+        col.nullable = true;
+        col.comment = Some(cmt.to_string());
+        return Some((col, raw_type));
+    }
+    None
+}
+
 fn build_doris_create_table(
     src_schema: &TableSchema,
     active_cols: &[&ColumnSchema],
@@ -832,6 +945,7 @@ fn build_doris_create_table(
         }
     }
     let has_pk = !pk_cols.is_empty();
+    let mut promoted_string_fallback_key = false;
 
     if has_pk {
         for c in active_cols {
@@ -854,6 +968,37 @@ fn build_doris_create_table(
                 non_pk_cols.push(((*c).clone(), None));
             }
         }
+
+        // Doris OLAP tables forbid the first column from being STRING/TEXT/FLOAT/DOUBLE/JSON/
+        // ARRAY/MAP/STRUCT even under DISTRIBUTED BY RANDOM. When every source column maps to a
+        // non-key type (common for keyless TEXT+DOUBLE tables), promote a valid leading
+        // DUPLICATE KEY column using a 3-tier fallback that minimizes semantic loss:
+        //   1. First non-overridden STRING/TEXT source column -> VARCHAR(65533)
+        //   2. First enabled key-eligible system metadata column (keeps DOUBLE/JSON/ARRAY native)
+        //   3. First non-overridden source column whose `is_key=true` mapping is key-eligible
+        if pk_cols.is_empty() && !non_pk_cols.is_empty() {
+            if let Some(pos) = non_pk_cols.iter().position(|(c, _)| {
+                resolve_valid_type_override(opts, &c.name).is_none()
+                    && matches!(
+                        parse_sql_type(&resolve_doris_mapped_type(c, false, opts, None).sql_type)
+                            .base_type
+                            .as_str(),
+                        "string" | "text"
+                    )
+            }) {
+                pk_cols.push(non_pk_cols.remove(pos));
+                promoted_string_fallback_key = true;
+            } else if let Some((meta_col, meta_ty)) =
+                first_enabled_doris_meta_dup_key_column(opts, active_cols)
+            {
+                pk_cols.push((meta_col, Some(meta_ty)));
+            } else if let Some(pos) = non_pk_cols.iter().position(|(c, _)| {
+                resolve_valid_type_override(opts, &c.name).is_none()
+                    && resolve_doris_mapped_type(c, true, opts, None).doris_key_eligible
+            }) {
+                pk_cols.push(non_pk_cols.remove(pos));
+            }
+        }
     }
 
     let ordered_src: Vec<&(ColumnSchema, Option<&'static str>)> =
@@ -864,7 +1009,15 @@ fn build_doris_create_table(
 
     for (idx, (col, exact_meta_type)) in ordered_src.iter().enumerate() {
         let is_key = idx < pk_cols.len();
-        let mapped = resolve_doris_mapped_type(col, is_key, opts, *exact_meta_type);
+        let mapped = if is_key && promoted_string_fallback_key {
+            MappedType {
+                sql_type: "VARCHAR(65533)".to_string(),
+                doris_key_eligible: true,
+                doris_default_eligible: true,
+            }
+        } else {
+            resolve_doris_mapped_type(col, is_key, opts, *exact_meta_type)
+        };
 
         let target_col_name = apply_case(&col.name, opts.case_strategy);
         ordered_col_names.push(target_col_name.clone());
@@ -1246,6 +1399,179 @@ fn build_mysql_create_table(
 
 fn escape_pg_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn format_rustsql_default(
+    col: &ColumnSchema,
+    effective_nullable: bool,
+    sync_default_value: bool,
+) -> String {
+    if !sync_default_value || col.is_generated {
+        return String::new();
+    }
+    let Some(raw) = col.default_value.as_deref() else {
+        return String::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if effective_nullable {
+            String::new()
+        } else {
+            " DEFAULT ''".to_string()
+        };
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "NULL" {
+        return if effective_nullable {
+            " DEFAULT NULL".to_string()
+        } else {
+            String::new()
+        };
+    }
+    if upper == "CURRENT_TIMESTAMP" || upper.starts_with("CURRENT_TIMESTAMP(") {
+        return " DEFAULT CURRENT_TIMESTAMP".to_string();
+    }
+    if upper == "CURRENT_DATE" || upper == "CURRENT_DATE()" {
+        return " DEFAULT CURRENT_DATE".to_string();
+    }
+    if upper == "CURRENT_TIME" || upper == "CURRENT_TIME()" {
+        return " DEFAULT CURRENT_TIME".to_string();
+    }
+    if upper == "TRUE" {
+        return " DEFAULT 1".to_string();
+    }
+    if upper == "FALSE" {
+        return " DEFAULT 0".to_string();
+    }
+    if trimmed.parse::<i64>().is_ok() || trimmed.parse::<f64>().is_ok() {
+        return format!(" DEFAULT {}", trimmed);
+    }
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        &trimmed[1..trimmed.len() - 1]
+    } else if trimmed.contains('(') {
+        // Avoid forwarding MySQL/PG-specific function expressions to SQLite
+        return String::new();
+    } else {
+        trimmed
+    };
+    format!(" DEFAULT '{}'", unquoted.replace('\'', "''"))
+}
+
+fn build_rustsql_create_table(
+    _src_schema: &TableSchema,
+    active_cols: &[&ColumnSchema],
+    effective_pks: &[String],
+    opts: &CreateTableOptions,
+) -> BuiltCreateTable {
+    let mut col_defs: Vec<String> = Vec::with_capacity(active_cols.len() + 6);
+    let mut ordered_col_names: Vec<String> = Vec::new();
+    let mut key_col_names: Vec<String> = Vec::new();
+
+    for col in active_cols {
+        let is_pk = effective_pks
+            .iter()
+            .any(|pk| pk.eq_ignore_ascii_case(&col.name));
+        let sql_type = resolve_valid_type_override(opts, &col.name).unwrap_or_else(|| {
+            map_column_type(
+                opts.source_engine,
+                EngineType::Rustsql,
+                col,
+                is_pk,
+                opts.timestamp_precision_override,
+            )
+            .sql_type
+        });
+        let target_col_name = apply_case(&col.name, opts.case_strategy);
+        ordered_col_names.push(target_col_name.clone());
+        let effective_nullable = !is_pk && col.nullable;
+        let null_str = if effective_nullable { "NULL" } else { "NOT NULL" };
+        let default_str = format_rustsql_default(col, effective_nullable, opts.sync_default_value);
+        col_defs.push(format!(
+            "  {} {} {}{}",
+            escape_pg_ident(&target_col_name),
+            sql_type,
+            null_str,
+            default_str
+        ));
+    }
+
+    if opts.system_metadata.enabled {
+        let mut push_meta_col = |raw_name: &str, sqlite_type: &str| {
+            let col_name = apply_case(raw_name, opts.case_strategy);
+            if !ordered_col_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&col_name))
+            {
+                let is_pk_meta = effective_pks
+                    .iter()
+                    .any(|pk| pk.eq_ignore_ascii_case(raw_name));
+                ordered_col_names.push(col_name.clone());
+                col_defs.push(format!(
+                    "  {} {} {}",
+                    escape_pg_ident(&col_name),
+                    sqlite_type,
+                    if is_pk_meta { "NOT NULL" } else { "NULL" }
+                ));
+            }
+        };
+        if opts.system_metadata.include_processing_time {
+            push_meta_col(&opts.system_metadata.processing_time_column, "DATETIME");
+        }
+        if opts.system_metadata.include_op_type {
+            push_meta_col("__op_type__", "TEXT");
+        }
+        if opts.system_metadata.include_event_time {
+            push_meta_col("__event_time__", "DATETIME");
+        }
+        if opts.system_metadata.include_source_db {
+            push_meta_col("__src_db__", "TEXT");
+        }
+        if opts.system_metadata.include_source_table {
+            push_meta_col("__src_table__", "TEXT");
+        }
+        if opts.system_metadata.include_source_ds_id {
+            push_meta_col("__src_ds_id__", "INTEGER");
+        }
+    }
+
+    if col_defs.is_empty() {
+        return BuiltCreateTable {
+            ddl: String::new(),
+            target_model: "RUSTSQL".to_string(),
+            ordered_columns: ordered_col_names,
+            key_columns: key_col_names,
+        };
+    }
+
+    for pk in effective_pks {
+        let target_pk = apply_case(pk, opts.case_strategy);
+        if ordered_col_names
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&target_pk))
+            && !key_col_names
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&target_pk))
+        {
+            key_col_names.push(target_pk);
+        }
+    }
+    if !key_col_names.is_empty() {
+        let pks_escaped: Vec<String> = key_col_names.iter().map(|k| escape_pg_ident(k)).collect();
+        col_defs.push(format!("  PRIMARY KEY ({})", pks_escaped.join(", ")));
+    }
+
+    // Native RustSQL executes inside the selected database without `<db>.<table>` qualification.
+    let ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {} (\n{}\n);",
+        escape_pg_ident(&opts.target_table),
+        col_defs.join(",\n")
+    );
+    BuiltCreateTable {
+        ddl,
+        target_model: "RUSTSQL".to_string(),
+        ordered_columns: ordered_col_names,
+        key_columns: key_col_names,
+    }
 }
 
 fn build_postgres_create_table(
@@ -1941,6 +2267,7 @@ mod tests {
                     default_is_expr: false,
                     comment: None,
                     is_primary_key: true,
+                    is_doris_key: false,
                     pk_ordinal: Some(1),
                     auto_increment: false,
                     is_identity: false,
@@ -1962,6 +2289,7 @@ mod tests {
                     default_is_expr: false,
                     comment: None,
                     is_primary_key: false,
+                    is_doris_key: false,
                     pk_ordinal: None,
                     auto_increment: false,
                     is_identity: false,
@@ -2772,6 +3100,7 @@ mod tests {
             EngineType::Clickhouse,
             EngineType::Snowflake,
             EngineType::Sqlserver,
+            EngineType::Rustsql,
         ] {
             let built = build_create_table_ddl(
                 &one_col,
@@ -2821,6 +3150,7 @@ mod tests {
             EngineType::Clickhouse,
             EngineType::Snowflake,
             EngineType::Sqlserver,
+            EngineType::Rustsql,
         ] {
             let built = build_create_table_ddl(
                 &schema,
@@ -2975,5 +3305,239 @@ mod tests {
         assert!(validate_sql_type_override("CHARACTER VARYING(255)").is_ok());
         assert!(validate_sql_type_override("CHARACTER(10)").is_ok());
         assert!(validate_sql_type_override("SET('a', 'b')").is_ok());
+    }
+
+    #[test]
+    fn doris_keyless_all_non_key_columns_never_emits_illegal_string_or_double_first_column() {
+        // 1. Keyless all-TEXT + DOUBLE table: promotes first STRING/TEXT column `order_id` to
+        // VARCHAR(65533) as DUPLICATE KEY, keeping `amount` as DOUBLE and preserving metadata once.
+        let mut c_order = ColumnSchema::from_raw_type("order_id", "TEXT");
+        c_order.nullable = false;
+        let mut c_uid = ColumnSchema::from_raw_type("uid", "TEXT");
+        c_uid.nullable = false;
+        let c_cust = ColumnSchema::from_raw_type("customer_id", "TEXT");
+        let c_amt = ColumnSchema::from_raw_type("amount", "DOUBLE");
+        let mut c_evt = ColumnSchema::from_raw_type("event_time", "TEXT");
+        c_evt.nullable = false;
+        let rejects = TableSchema {
+            database: "default".into(),
+            table: "call_mirror_rejects".into(),
+            columns: vec![c_order, c_uid, c_cust, c_amt, c_evt],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let sys_enabled = SystemMetadataConfig {
+            enabled: true,
+            include_processing_time: true,
+            processing_time_column: "processing_time_wedata_di".into(),
+            ..Default::default()
+        };
+        let built = build_create_table_ddl(
+            &rejects,
+            &CreateTableOptions {
+                source_engine: EngineType::Rustsql,
+                target_engine: EngineType::Doris,
+                target_db: "ods_analytics".into(),
+                target_table: "call_mirror_rejects".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: sys_enabled.clone(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert_eq!(built.target_model, "DUPLICATE");
+        assert_eq!(built.key_columns, vec!["order_id"]);
+        assert_eq!(built.ordered_columns[0], "order_id");
+        assert!(
+            built.ddl.contains("`order_id` VARCHAR(65533) NOT NULL"),
+            "ddl={}",
+            built.ddl
+        );
+        assert!(built.ddl.contains("`amount` DOUBLE NULL"), "ddl={}", built.ddl);
+        assert!(
+            built.ddl.contains("DUPLICATE KEY(`order_id`)"),
+            "ddl={}",
+            built.ddl
+        );
+        assert!(
+            built.ddl.contains("DISTRIBUTED BY HASH(`order_id`) BUCKETS 10"),
+            "ddl={}",
+            built.ddl
+        );
+        assert_eq!(
+            built.ddl.matches("`processing_time_wedata_di`").count(),
+            1,
+            "metadata column must not be duplicated: {}",
+            built.ddl
+        );
+
+        // 2. Tier 2: DOUBLE-only keyless table with system_metadata enabled promotes
+        // `processing_time_wedata_di DATETIME(3)` to first column so DOUBLE columns stay numeric.
+        let floats_only = TableSchema {
+            database: "default".into(),
+            table: "metrics".into(),
+            columns: vec![
+                ColumnSchema::from_raw_type("amount", "DOUBLE"),
+                ColumnSchema::from_raw_type("score", "DOUBLE"),
+            ],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let built_meta = build_create_table_ddl(
+            &floats_only,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Doris,
+                target_db: "ods_analytics".into(),
+                target_table: "metrics".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: sys_enabled,
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert_eq!(built_meta.key_columns, vec!["processing_time_wedata_di"]);
+        assert_eq!(built_meta.ordered_columns[0], "processing_time_wedata_di");
+        assert!(built_meta.ddl.contains("`amount` DOUBLE NULL"));
+        assert!(built_meta.ddl.contains("`score` DOUBLE NULL"));
+        assert!(built_meta.ddl.contains("DUPLICATE KEY(`processing_time_wedata_di`)"));
+        assert_eq!(
+            built_meta.ddl.matches("`processing_time_wedata_di`").count(),
+            3
+        );
+        assert_eq!(built_meta.ddl.matches("DATETIME(3)").count(), 1);
+
+        // 3. Tier 3: DOUBLE-only keyless table WITHOUT system metadata promotes first column via is_key=true
+        let built_no_meta = build_create_table_ddl(
+            &floats_only,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Doris,
+                target_db: "ods_analytics".into(),
+                target_table: "metrics".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert_eq!(built_no_meta.key_columns, vec!["amount"]);
+        assert!(built_no_meta.ddl.contains("`amount` VARCHAR(64) NULL"));
+        assert!(built_no_meta.ddl.contains("`score` DOUBLE NULL"));
+        assert!(built_no_meta.ddl.contains("DUPLICATE KEY(`amount`)"));
+
+        // 4. Respects explicit column_type_overrides on column 0 by promoting column 1 instead
+        let mut ov = BTreeMap::new();
+        ov.insert("order_id".into(), "STRING".into());
+        let built_ov = build_create_table_ddl(
+            &rejects,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Doris,
+                target_db: "ods_analytics".into(),
+                target_table: "call_mirror_rejects".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig::default(),
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: ov,
+                excluded_columns: vec![],
+            },
+        );
+        assert_eq!(built_ov.key_columns, vec!["uid"]);
+        assert_eq!(built_ov.ordered_columns[0], "uid");
+        assert!(built_ov.ddl.contains("`uid` VARCHAR(65533) NOT NULL"));
+        assert!(built_ov.ddl.contains("`order_id` STRING NOT NULL"));
+    }
+
+    #[test]
+    fn builds_rustsql_create_table_ddl_with_composite_pk_defaults_and_sys_meta() {
+        let mut rs_c1 = ColumnSchema::from_raw_type("tenant_id", "bigint");
+        rs_c1.nullable = false;
+        let mut rs_c2 = ColumnSchema::from_raw_type("order_id", "bigint unsigned");
+        rs_c2.nullable = false;
+        let mut rs_c3 = ColumnSchema::from_raw_type("amount", "decimal(12, 2)");
+        rs_c3.nullable = true;
+        rs_c3.default_value = Some("0.00".into());
+        let mut rs_c4 = ColumnSchema::from_raw_type("wide_dec", "decimal(30, 8)");
+        rs_c4.nullable = true;
+        let rs_schema = TableSchema {
+            database: "shop".into(),
+            table: "orders".into(),
+            columns: vec![rs_c1, rs_c2, rs_c3, rs_c4],
+            primary_keys: vec!["tenant_id".into(), "order_id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let built_rs = build_create_table_ddl(
+            &rs_schema,
+            &CreateTableOptions {
+                source_engine: EngineType::Mysql,
+                target_engine: EngineType::Rustsql,
+                target_db: "analytics".into(),
+                target_table: "orders".into(),
+                case_strategy: CaseStrategy::KeepSource,
+                system_metadata: SystemMetadataConfig {
+                    enabled: true,
+                    include_processing_time: true,
+                    include_source_ds_id: true,
+                    ..Default::default()
+                },
+                doris_buckets: "10".into(),
+                doris_replication_num: None,
+                sync_default_value: true,
+                timestamp_precision_override: None,
+                custom_primary_keys: vec![],
+                column_type_overrides: BTreeMap::new(),
+                excluded_columns: vec![],
+            },
+        );
+        assert_eq!(built_rs.target_model, "RUSTSQL");
+        assert!(
+            built_rs.ddl.starts_with("CREATE TABLE IF NOT EXISTS \"orders\" ("),
+            "ddl={}",
+            built_rs.ddl
+        );
+        assert!(built_rs.ddl.contains("\"tenant_id\" INTEGER NOT NULL"), "ddl={}", built_rs.ddl);
+        assert!(built_rs.ddl.contains("\"order_id\" TEXT NOT NULL"), "ddl={}", built_rs.ddl);
+        assert!(
+            built_rs.ddl.contains("\"amount\" DECIMAL(12,2) NULL DEFAULT 0.00"),
+            "ddl={}",
+            built_rs.ddl
+        );
+        assert!(built_rs.ddl.contains("\"wide_dec\" TEXT NULL"), "ddl={}", built_rs.ddl);
+        assert!(
+            built_rs.ddl.contains("\"__src_ds_id__\" INTEGER NOT NULL"),
+            "ddl={}",
+            built_rs.ddl
+        );
+        assert!(
+            built_rs.ddl.contains("PRIMARY KEY (\"__src_ds_id__\", \"tenant_id\", \"order_id\")"),
+            "ddl={}",
+            built_rs.ddl
+        );
     }
 }

@@ -41,6 +41,11 @@ import {
 } from "@ant-design/icons";
 import { api } from "../api/client";
 import { FieldMapperEditor, type FieldMappingRow } from "../components/FieldMapperEditor";
+import {
+  KAFKA_DECODE_KEYS,
+  KafkaDecodeConfigCard,
+  type KafkaDecodeKey,
+} from "../components/KafkaDecodeConfigCard";
 import { MigrationAssistantModal } from "../components/MigrationAssistantModal";
 import { SourceTablePicker, type TableRefItem } from "../components/SourceTablePicker";
 import { TaskPrecheckModal } from "../components/TaskPrecheckModal";
@@ -58,6 +63,7 @@ const ENGINE_SHORT_LABELS: Record<string, string> = {
   kingbase: "KingbaseES",
   oceanbase: "OceanBase",
   sqlserver: "SQL Server",
+  rustsql: "RustSQL",
   elasticsearch: "Elasticsearch",
   kafka: "Kafka",
   mongodb: "MongoDB",
@@ -159,6 +165,7 @@ export const OfflinePage: React.FC = () => {
   const [tgtNamespaces, setTgtNamespaces] = useState<string[]>([]);
   const [tgtTables, setTgtTables] = useState<string[]>([]);
   const [probingSide, setProbingSide] = useState<"source" | "target" | null>(null);
+  const [kafkaDecodeParams, setKafkaDecodeParams] = useState<Record<string, string>>({});
 
   // Backfill Modal
   const [backfillOpen, setBackfillOpen] = useState(false);
@@ -263,6 +270,16 @@ export const OfflinePage: React.FC = () => {
     const sourceAdv: Record<string, any> = {
       ...(editing?.config?.source?.advanced_params || {}),
     };
+    if (srcDs?.engine_type === "kafka") {
+      for (const k of KAFKA_DECODE_KEYS) {
+        const val = (kafkaDecodeParams[k] || "").trim();
+        if (val) {
+          sourceAdv[k] = val;
+        } else {
+          delete sourceAdv[k];
+        }
+      }
+    }
     const targetAdv: Record<string, any> = {
       ...(editing?.config?.target?.advanced_params || {}),
     };
@@ -402,6 +419,14 @@ export const OfflinePage: React.FC = () => {
       setEditorInitialVals(vals);
       form.setFieldsValue(vals);
       setFieldMappings(c.field_mappings || []);
+      const loadedKafkaAdv: Record<string, string> = {};
+      for (const k of KAFKA_DECODE_KEYS) {
+        const rawVal = c.source?.advanced_params?.[k];
+        if (rawVal !== undefined && rawVal !== null && String(rawVal).trim()) {
+          loadedKafkaAdv[k] = String(rawVal).trim();
+        }
+      }
+      setKafkaDecodeParams(loadedKafkaAdv);
       const mode = task.config_mode === "script" ? "script" : "form";
       setConfigMode(mode);
       setScriptText(JSON.stringify({ config: c, schedule: s }, null, 2));
@@ -433,6 +458,7 @@ export const OfflinePage: React.FC = () => {
       setEditorInitialVals(defaults);
       form.setFieldsValue(defaults);
       setFieldMappings([]);
+      setKafkaDecodeParams({});
       setConfigMode("form");
       setScriptText("{}");
       setEditorTab(initialTab || "basic");
@@ -509,6 +535,14 @@ export const OfflinePage: React.FC = () => {
         if (Array.isArray(c.field_mappings)) {
           setFieldMappings(c.field_mappings);
         }
+        const syncedKafkaAdv: Record<string, string> = {};
+        for (const k of KAFKA_DECODE_KEYS) {
+          const rawVal = c.source?.advanced_params?.[k];
+          if (rawVal !== undefined && rawVal !== null && String(rawVal).trim()) {
+            syncedKafkaAdv[k] = String(rawVal).trim();
+          }
+        }
+        setKafkaDecodeParams(syncedKafkaAdv);
         if (enteringFormTab) {
           setConfigMode("form");
         }
@@ -1472,6 +1506,25 @@ export const OfflinePage: React.FC = () => {
                         <div className="ddp-hint">仅允许单条只读 SELECT / WITH 查询（AST 安全校验禁止 DML/DDL）；填写后将以子查询流式抽取结果集</div>
                       </div>
                     </div>
+
+                    {srcDsObj?.engine_type === "kafka" && (
+                      <div className="ddp-row">
+                        <label className="ddp-label">Kafka 解析</label>
+                        <KafkaDecodeConfigCard
+                          mode="offline"
+                          dsDefaultFormat={srcDsObj?.extra_config?.format || srcDsObj?.extra_config?.codec || "json"}
+                          params={kafkaDecodeParams}
+                          onChangeKey={(key: KafkaDecodeKey, val: string) => {
+                            setKafkaDecodeParams((prev) => {
+                              const next = { ...prev };
+                              if (val.trim()) next[key] = val.trim();
+                              else delete next[key];
+                              return next;
+                            });
+                          }}
+                        />
+                      </div>
+                    )}
                   </div>
 
                   {/* Target Block */}

@@ -2,7 +2,8 @@ use crate::api::middleware::{parse_json_body, verify_agent_request};
 use crate::db::{iso_after_secs, now_iso, DbRow, MetaDb};
 use crate::error::{ApiError, ApiResult};
 use crate::services::alerting::{
-    emit_alert, resolve_alert_if_firing, resolve_rule_threshold, AlertEmitInput,
+    emit_alert, emit_table_isolated_alert, resolve_alert_if_firing,
+    resolve_alert_if_firing_with_payload, resolve_rule_threshold, AlertEmitInput,
 };
 use crate::services::catalog::load_data_source_spec;
 use crate::services::http_guard::{notify_semaphore, shared_http_client, validate_outbound_url};
@@ -13,6 +14,10 @@ use crate::services::orchestrator::{
 use crate::AppState;
 
 const MAX_AGENT_LOG_BATCH_ENTRIES: usize = 2_000;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
 
 fn effective_task_schedule_json(task: &DbRow) -> Value {
     task.get_opt_str("published_schedule_json")
@@ -1334,7 +1339,9 @@ async fn agent_report_status(
         }
     }
 
-    // Upsert table-level progress
+    // Upsert table-level progress and detect per-table isolation / recovery transitions
+    let mut newly_paused_tables: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut recovered_tables: Vec<(String, String)> = Vec::new();
     for ts in &report.table_statuses {
         let last_ev = ts
             .last_event_at
@@ -1342,7 +1349,7 @@ async fn agent_report_status(
         let exists = state
             .db
             .fetch_optional(
-                "SELECT id FROM sync_table_statuses WHERE task_id = ? AND source_db = ? AND source_table = ?",
+                "SELECT id, stage FROM sync_table_statuses WHERE task_id = ? AND source_db = ? AND source_table = ?",
                 vec![
                     report.task_id.into(),
                     ts.source_db.clone().into(),
@@ -1350,6 +1357,9 @@ async fn agent_report_status(
                 ],
             )
             .await?;
+        let prev_stage = exists
+            .as_ref()
+            .and_then(|row| row.get_str("stage").ok());
         if let Some(row) = exists {
             state
                 .db
@@ -1397,6 +1407,68 @@ async fn agent_report_status(
                     ],
                 )
                 .await?;
+        }
+        if !ts.source_db.trim().is_empty() && !ts.source_table.trim().is_empty() {
+            if ts.stage == "paused_error" && prev_stage.as_deref() != Some("paused_error") {
+                newly_paused_tables.push((
+                    ts.source_db.clone(),
+                    ts.source_table.clone(),
+                    ts.last_error.clone(),
+                ));
+            } else if ts.stage == "streaming"
+                && matches!(
+                    prev_stage.as_deref(),
+                    Some("paused_error" | "recovering" | "snapshotting")
+                )
+            {
+                recovered_tables.push((ts.source_db.clone(), ts.source_table.clone()));
+            }
+        }
+    }
+
+    if sync_mode == "realtime" {
+        for (s_db, s_tbl, ts_err) in newly_paused_tables {
+            let msg = match ts_err.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(err) => truncate_chars(err, 800),
+                None => format!(
+                    "表 {}.{} 同步异常已自动隔离（其余表继续同步），请在「同步表进度」排查并点击「重跑全量」重建恢复",
+                    s_db, s_tbl
+                ),
+            };
+            let _ = emit_table_isolated_alert(
+                &state.db,
+                &state.crypto,
+                Some(project_id),
+                report.task_id,
+                Some(node.id),
+                "realtime",
+                &s_db,
+                &s_tbl,
+                format!("单表异常已自动隔离: {} ({}.{})", task_name, s_db, s_tbl),
+                msg,
+                Some(json!({ "task_id": report.task_id, "run_id": report.run_id })),
+                60,
+            )
+            .await;
+        }
+        for (s_db, s_tbl) in recovered_tables {
+            let tbl_key = format!("{}.{}", s_db, s_tbl).trim().to_ascii_lowercase();
+            let _ = resolve_alert_if_firing_with_payload(
+                &state.db,
+                &state.crypto,
+                Some(project_id),
+                "realtime",
+                "table_recovery",
+                report.task_id,
+                Some(&json!({
+                    "isolated_table": tbl_key,
+                    "source_db": s_db,
+                    "source_table": s_tbl,
+                })),
+                &format!("隔离单表已恢复同步: {} ({}.{})", task_name, s_db, s_tbl),
+                &format!("表 {}.{} 已重新进入实时增量同步状态", s_db, s_tbl),
+            )
+            .await;
         }
     }
 
@@ -1546,60 +1618,104 @@ async fn agent_report_status(
             )
             .await;
         }
+    }
 
-        // Backpressure high / warn alert & recovery
-        let (bp_hi_en, bp_hi_thresh, bp_cd) =
+    // Sustained backpressure debounce alert & recovery (tracks running_snapshot / running_incremental,
+    // resets immediately on non-running states or drop < 40%)
+    if sync_mode == "realtime" {
+        let is_running_rt = matches!(norm_status, "running_snapshot" | "running_incremental");
+        let (bp_hi_en, bp_hi_thresh, bp_hi_cd) =
             resolve_rule_threshold(&state.db, Some(project_id), "realtime", "backpressure_high", 85.0).await;
-        let (bp_warn_en, bp_warn_thresh, _) =
+        let (bp_warn_en, bp_warn_thresh, bp_warn_cd) =
             resolve_rule_threshold(&state.db, Some(project_id), "realtime", "backpressure_warn", 60.0).await;
-        if bp_hi_en && report.backpressure_pct >= bp_hi_thresh {
-            let _ = emit_alert(
-                &state.db,
-                &state.crypto,
-                AlertEmitInput {
-                    project_id: Some(project_id),
-                    task_id: Some(report.task_id),
-                    node_id: Some(node.id),
-                    scope: "realtime".into(),
-                    event_type: "backpressure_high".into(),
-                    severity: "critical".into(),
-                    title: format!("Worker 背压严重: {}", task_name),
-                    message: format!("当前背压 {:.1}%（严重阈值 {:.0}%）", report.backpressure_pct, bp_hi_thresh),
-                    payload: json!({ "backpressure_pct": report.backpressure_pct }),
-                    cooldown_secs: bp_cd,
-                },
-            )
-            .await;
-        } else if bp_warn_en && report.backpressure_pct >= bp_warn_thresh {
-            let _ = emit_alert(
-                &state.db,
-                &state.crypto,
-                AlertEmitInput {
-                    project_id: Some(project_id),
-                    task_id: Some(report.task_id),
-                    node_id: Some(node.id),
-                    scope: "realtime".into(),
-                    event_type: "backpressure_warn".into(),
-                    severity: "warning".into(),
-                    title: format!("Worker 背压偏高预警: {}", task_name),
-                    message: format!("当前背压 {:.1}%（预警阈值 {:.0}%）", report.backpressure_pct, bp_warn_thresh),
-                    payload: json!({ "backpressure_pct": report.backpressure_pct }),
-                    cooldown_secs: bp_cd,
-                },
-            )
-            .await;
-        } else if report.backpressure_pct < 40.0 {
-            let _ = resolve_alert_if_firing(
-                &state.db,
-                &state.crypto,
-                Some(project_id),
-                "realtime",
-                "backpressure_recovery",
-                report.task_id,
-                &format!("Worker 背压已恢复正常: {}", task_name),
-                &format!("当前背压已降至 {:.1}%。", report.backpressure_pct),
-            )
-            .await;
+        let (bp_level, bp_secs, bp_samples) = state.backpressure_tracker.record(
+            report.task_id,
+            report.backpressure_pct,
+            is_running_rt,
+            bp_warn_thresh,
+            bp_hi_thresh,
+        );
+        match bp_level {
+            Some(crate::services::alerting::BackpressureAlertLevel::High) if bp_hi_en => {
+                let _ = emit_alert(
+                    &state.db,
+                    &state.crypto,
+                    AlertEmitInput {
+                        project_id: Some(project_id),
+                        task_id: Some(report.task_id),
+                        node_id: Some(node.id),
+                        scope: "realtime".into(),
+                        event_type: "backpressure_high".into(),
+                        severity: "critical".into(),
+                        title: format!("Worker 背压严重: {}", task_name),
+                        message: format!(
+                            "当前通道背压 {:.1}% >= {:.0}%（已持续 {} 秒，连续 {} 次采样）",
+                            report.backpressure_pct,
+                            bp_hi_thresh,
+                            bp_secs as u64,
+                            bp_samples
+                        ),
+                        payload: json!({
+                            "backpressure_pct": (report.backpressure_pct * 10.0).round() / 10.0,
+                            "level": "high",
+                            "sustained_secs": bp_secs as u64,
+                            "samples": bp_samples,
+                        }),
+                        cooldown_secs: bp_hi_cd,
+                    },
+                )
+                .await;
+            }
+            Some(crate::services::alerting::BackpressureAlertLevel::Warn) if bp_warn_en => {
+                let _ = emit_alert(
+                    &state.db,
+                    &state.crypto,
+                    AlertEmitInput {
+                        project_id: Some(project_id),
+                        task_id: Some(report.task_id),
+                        node_id: Some(node.id),
+                        scope: "realtime".into(),
+                        event_type: "backpressure_warn".into(),
+                        severity: "warning".into(),
+                        title: format!("Worker 背压偏高预警: {}", task_name),
+                        message: format!(
+                            "当前通道背压 {:.1}% >= {:.0}%（已持续 {} 秒，连续 {} 次采样）",
+                            report.backpressure_pct,
+                            bp_warn_thresh,
+                            bp_secs as u64,
+                            bp_samples
+                        ),
+                        payload: json!({
+                            "backpressure_pct": (report.backpressure_pct * 10.0).round() / 10.0,
+                            "level": "warn",
+                            "sustained_secs": bp_secs as u64,
+                            "samples": bp_samples,
+                        }),
+                        cooldown_secs: bp_warn_cd,
+                    },
+                )
+                .await;
+            }
+            _ if is_running_rt
+                && report.backpressure_pct < crate::services::alerting::BACKPRESSURE_RECOVERY_PCT =>
+            {
+                let _ = resolve_alert_if_firing(
+                    &state.db,
+                    &state.crypto,
+                    Some(project_id),
+                    "realtime",
+                    "backpressure_recovery",
+                    report.task_id,
+                    &format!("Worker 背压已恢复正常: {}", task_name),
+                    &format!(
+                        "当前通道背压已回落至 {:.1}%（< {:.0}%）。",
+                        report.backpressure_pct,
+                        crate::services::alerting::BACKPRESSURE_RECOVERY_PCT
+                    ),
+                )
+                .await;
+            }
+            _ => {}
         }
     }
 
@@ -1613,6 +1729,13 @@ async fn agent_report_ddl(
     let (node, body) = verify_agent_request(&state, req).await?;
     let report: DdlAuditReport = parse_json_body(&body)?;
     verify_node_owns_task_or_run(&state.db, node.id, report.task_id, None, false).await?;
+    let is_isolated = report.status == "paused_isolated"
+        && !report.source_db.trim().is_empty()
+        && !report.source_table.trim().is_empty();
+    let iso_db = report.source_db.clone();
+    let iso_tbl = report.source_table.clone();
+    let iso_ddl_type = report.ddl_type.clone();
+    let iso_err = report.error_message.clone();
     state
         .db
         .execute(
@@ -1632,6 +1755,47 @@ async fn agent_report_ddl(
             ],
         )
         .await?;
+    if is_isolated {
+        if let Ok(Some(t)) = state
+            .db
+            .fetch_optional(
+                "SELECT project_id, name, sync_mode FROM sync_tasks WHERE id = ?",
+                vec![report.task_id.into()],
+            )
+            .await
+        {
+            let task_name = t.get_str("name").unwrap_or_default();
+            let scope = t.get_str("sync_mode").unwrap_or_else(|_| "realtime".into());
+            let err_body = iso_err
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("目标端执行 DDL 失败，已隔离该单表");
+            let ddl_label = if iso_ddl_type.trim().is_empty() {
+                "-"
+            } else {
+                iso_ddl_type.as_str()
+            };
+            let _ = emit_table_isolated_alert(
+                &state.db,
+                &state.crypto,
+                t.get_opt_i64("project_id").ok().flatten(),
+                report.task_id,
+                Some(node.id),
+                &scope,
+                &iso_db,
+                &iso_tbl,
+                format!(
+                    "单表 DDL 失败已自动隔离: {} ({}.{})",
+                    task_name, iso_db, iso_tbl
+                ),
+                format!("DDL 类型：{}\n{}", ddl_label, truncate_chars(err_body, 800)),
+                Some(json!({ "ddl_type": iso_ddl_type })),
+                0,
+            )
+            .await;
+        }
+    }
     Ok(Json(json!({ "ok": true })))
 }
 

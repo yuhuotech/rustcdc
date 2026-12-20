@@ -26,6 +26,8 @@ pub struct ColumnSchema {
     #[serde(default)]
     pub is_primary_key: bool,
     #[serde(default)]
+    pub is_doris_key: bool,
+    #[serde(default)]
     pub pk_ordinal: Option<u32>,
     #[serde(default)]
     pub auto_increment: bool,
@@ -238,6 +240,7 @@ impl ColumnSchema {
             default_is_expr: false,
             comment: None,
             is_primary_key: false,
+            is_doris_key: false,
             pk_ordinal: None,
             auto_increment: false,
             is_identity: false,

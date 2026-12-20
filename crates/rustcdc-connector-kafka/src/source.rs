@@ -1,4 +1,4 @@
-use crate::codec::decode_kafka_message;
+use crate::codec::decode_kafka_message_with_config;
 use crate::config::{
     classify_kafka_error, KafkaErrorClass, DEFAULT_SPLIT_FETCH_BYTES, DEFAULT_STREAM_FETCH_BYTES,
     MAX_FETCH_BYTES,
@@ -60,6 +60,14 @@ impl BatchSource for KafkaConnector {
             .iter()
             .find(|t| t.name == topic)
             .ok_or_else(|| anyhow!("Kafka topic '{}' not found in broker metadata", topic))?;
+        if !tmeta.is_healthy() {
+            return Err(KafkaProtocolError::new(
+                "Metadata",
+                tmeta.error_code,
+                Some(format!("topic '{}'", topic)),
+            )
+            .into());
+        }
 
         let mut splits = Vec::new();
         for p in &tmeta.partitions {
@@ -268,8 +276,8 @@ impl BatchSource for KafkaConnector {
                 }
                 max_off = max_off.max(rec.offset + 1);
                 if let Some(ref payload) = rec.value {
-                    let evs = decode_kafka_message(
-                        self.format,
+                    let evs = decode_kafka_message_with_config(
+                        &self.decode_config,
                         "_default",
                         &spec.topic,
                         payload,
@@ -335,14 +343,7 @@ impl StreamingSource for KafkaConnector {
             })?,
         };
 
-        let auto_offset_reset = self
-            .ds
-            .extra_config
-            .get("auto_offset_reset")
-            .and_then(|v| v.as_str())
-            .unwrap_or("earliest")
-            .trim()
-            .to_ascii_lowercase();
+        let auto_offset_reset = self.auto_offset_reset.clone();
         let strict_no_reset = auto_offset_reset == "none" || auto_offset_reset == "error";
         let reset_ts: i64 = if auto_offset_reset == "latest" { -1 } else { -2 };
         let max_consecutive_errors: u32 = self
@@ -376,7 +377,35 @@ impl StreamingSource for KafkaConnector {
         let mut initial_has_unhealthy = false;
         for res in resources {
             let topic = self.topic_name(res);
-            if let Some(tmeta) = meta.topics.iter().find(|t| t.name == topic) {
+            let Some(tmeta) = meta.topics.iter().find(|t| t.name == topic) else {
+                return Err(KafkaProtocolError::new(
+                    "Metadata",
+                    3,
+                    Some(format!("topic '{}' missing from broker metadata", topic)),
+                )
+                .into());
+            };
+            if !tmeta.is_healthy() {
+                let err: anyhow::Error = KafkaProtocolError::new(
+                    "Metadata",
+                    tmeta.error_code,
+                    Some(format!("topic '{}'", topic)),
+                )
+                .into();
+                if classify_kafka_error(&err) == KafkaErrorClass::Fatal {
+                    return Err(anyhow!("FATAL_POLICY_ERROR: {}", err));
+                }
+                return Err(err);
+            }
+            if tmeta.partitions.is_empty() {
+                return Err(KafkaProtocolError::new(
+                    "Metadata",
+                    3,
+                    Some(format!("topic '{}' has 0 partitions", topic)),
+                )
+                .into());
+            }
+            {
                 let mut parts = tmeta.partitions.clone();
                 parts.sort_by_key(|p| p.partition_id);
                 for p in &parts {
@@ -617,8 +646,8 @@ impl StreamingSource for KafkaConnector {
                             }
                             fetched_any = true;
                             if let Some(ref payload) = rec.value {
-                                match decode_kafka_message(
-                                    self.format,
+                                match decode_kafka_message_with_config(
+                                    &self.decode_config,
                                     &res.namespace,
                                     &res.name,
                                     payload,
@@ -754,11 +783,33 @@ impl StreamingSource for KafkaConnector {
                             let mut had_new_part_init_failure = false;
                             for res in resources {
                                 let topic = self.topic_name(res);
-                                if let Some(tmeta) = new_meta
-                                    .topics
-                                    .iter()
-                                    .find(|t| t.name == topic && !t.partitions.is_empty())
-                                {
+                                match new_meta.topics.iter().find(|t| t.name == topic) {
+                                    Some(tmeta) if !tmeta.is_healthy() => {
+                                        let err: anyhow::Error = KafkaProtocolError::new(
+                                            "Metadata",
+                                            tmeta.error_code,
+                                            Some(format!("topic '{}'", topic)),
+                                        )
+                                        .into();
+                                        if classify_kafka_error(&err) == KafkaErrorClass::Fatal {
+                                            return Err(anyhow!("FATAL_POLICY_ERROR: {}", err));
+                                        }
+                                        warn!(
+                                            "Kafka topic '{}' returned metadata error_code={}; preserving existing targets with leader=None",
+                                            topic, tmeta.error_code
+                                        );
+                                        still_unhealthy = true;
+                                        for prev in targets.iter().filter(|t| t.topic == topic) {
+                                            refreshed.push(StreamTarget {
+                                                res: prev.res.clone(),
+                                                topic: prev.topic.clone(),
+                                                partition_id: prev.partition_id,
+                                                leader: None,
+                                                discovered_after_start: prev.discovered_after_start,
+                                            });
+                                        }
+                                    }
+                                    Some(tmeta) if !tmeta.partitions.is_empty() => {
                                     let mut parts = tmeta.partitions.clone();
                                     parts.sort_by_key(|p| p.partition_id);
                                     for p in &parts {
@@ -875,20 +926,22 @@ impl StreamingSource for KafkaConnector {
                                             discovered_after_start: false,
                                         });
                                     }
-                                } else {
-                                    warn!(
-                                        "Kafka metadata refresh omitted subscribed topic '{}'; marking unhealthy and preserving existing targets with leader=None",
-                                        topic
-                                    );
-                                    still_unhealthy = true;
-                                    for prev in targets.iter().filter(|t| t.topic == topic) {
-                                        refreshed.push(StreamTarget {
-                                            res: prev.res.clone(),
-                                            topic: prev.topic.clone(),
-                                            partition_id: prev.partition_id,
-                                            leader: None,
-                                            discovered_after_start: prev.discovered_after_start,
-                                        });
+                                    }
+                                    _ => {
+                                        warn!(
+                                            "Kafka metadata refresh omitted subscribed topic '{}' or returned 0 partitions; marking unhealthy and preserving existing targets with leader=None",
+                                            topic
+                                        );
+                                        still_unhealthy = true;
+                                        for prev in targets.iter().filter(|t| t.topic == topic) {
+                                            refreshed.push(StreamTarget {
+                                                res: prev.res.clone(),
+                                                topic: prev.topic.clone(),
+                                                partition_id: prev.partition_id,
+                                                leader: None,
+                                                discovered_after_start: prev.discovered_after_start,
+                                            });
+                                        }
                                     }
                                 }
                             }

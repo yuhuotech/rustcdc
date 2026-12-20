@@ -55,6 +55,7 @@ pub fn to_canonical(src_engine: EngineType, col: &ColumnSchema) -> CanonicalLogi
 
     match src_engine {
         EngineType::Postgres | EngineType::Kingbase => pg_to_canonical(&dt, &raw_lower, col, &parsed),
+        EngineType::Rustsql => rustsql_to_canonical(&dt, &raw_lower, col, &parsed),
         EngineType::Elasticsearch => es_to_canonical(&dt),
         EngineType::Mongodb => mongo_to_canonical(&dt),
         EngineType::Clickhouse => clickhouse_to_canonical(&dt, &raw_lower, col),
@@ -772,6 +773,7 @@ pub fn from_canonical(
         EngineType::Postgres | EngineType::Kingbase => {
             canonical_to_postgres(canonical, ts_prec_override)
         }
+        EngineType::Rustsql => canonical_to_rustsql(canonical),
         EngineType::Sqlserver => canonical_to_sqlserver(canonical, is_key_col, ts_prec_override),
         EngineType::Clickhouse => canonical_to_clickhouse(canonical, ts_prec_override),
         EngineType::Snowflake => canonical_to_snowflake(canonical, ts_prec_override),
@@ -1314,6 +1316,146 @@ fn canonical_to_es(canonical: &CanonicalLogicalType, is_key_col: bool) -> Mapped
     }
 }
 
+fn rustsql_to_canonical(
+    dt: &str,
+    raw_lower: &str,
+    col: &ColumnSchema,
+    parsed: &crate::types::ParsedSqlType,
+) -> CanonicalLogicalType {
+    if raw_lower.is_empty() || dt.is_empty() {
+        return CanonicalLogicalType::String;
+    }
+    match dt {
+        "bool" | "boolean" => CanonicalLogicalType::Boolean,
+        "tinyint" | "int1" => CanonicalLogicalType::Int8,
+        "smallint" | "int2" => CanonicalLogicalType::Int16,
+        "mediumint" | "int" | "int4" => CanonicalLogicalType::Int32,
+        "integer" | "bigint" | "int8" => CanonicalLogicalType::Int64,
+        "real" | "float" | "float4" => CanonicalLogicalType::Float64,
+        "double" | "float8" | "double precision" => CanonicalLogicalType::Float64,
+        "decimal" | "numeric" | "dec" | "fixed" => {
+            let p = col
+                .numeric_precision
+                .or_else(|| parsed.args.first().map(|&v| v as u32))
+                .unwrap_or(0);
+            let s = col
+                .numeric_scale
+                .or_else(|| parsed.args.get(1).map(|&v| v as u32))
+                .unwrap_or(0);
+            if p > 0 {
+                CanonicalLogicalType::Decimal {
+                    precision: p,
+                    scale: s,
+                }
+            } else {
+                CanonicalLogicalType::Float64
+            }
+        }
+        "date" => CanonicalLogicalType::Date,
+        "time" => CanonicalLogicalType::Time { precision: 0 },
+        "datetime" | "timestamp" => CanonicalLogicalType::Timestamp {
+            precision: col
+                .datetime_precision
+                .or_else(|| parsed.args.first().map(|&v| v as u8))
+                .unwrap_or(0)
+                .min(6),
+            with_tz: false,
+        },
+        "blob" | "binary" | "varbinary" | "bytea" => CanonicalLogicalType::Binary,
+        "json" | "jsonb" => CanonicalLogicalType::Json,
+        "char" | "character" | "nchar" => {
+            let len = col
+                .char_max_len
+                .or_else(|| parsed.args.first().copied())
+                .unwrap_or(0);
+            if len > 0 {
+                CanonicalLogicalType::Char { max_chars: len }
+            } else {
+                CanonicalLogicalType::String
+            }
+        }
+        "varchar" | "nvarchar" | "varying character" | "character varying" => {
+            let len = col
+                .char_max_len
+                .or_else(|| parsed.args.first().copied())
+                .unwrap_or(0);
+            if len > 0 {
+                CanonicalLogicalType::Varchar { max_chars: len }
+            } else {
+                CanonicalLogicalType::String
+            }
+        }
+        "text" | "clob" | "string" | "tinytext" | "mediumtext" | "longtext" => {
+            CanonicalLogicalType::String
+        }
+        _ => {
+            // Follow SQLite 3.1 column affinity fallback rules for uncommon declared types
+            if raw_lower.contains("int") {
+                CanonicalLogicalType::Int64
+            } else if raw_lower.contains("char")
+                || raw_lower.contains("clob")
+                || raw_lower.contains("text")
+            {
+                CanonicalLogicalType::String
+            } else if raw_lower.contains("blob") {
+                CanonicalLogicalType::Binary
+            } else if raw_lower.contains("real")
+                || raw_lower.contains("floa")
+                || raw_lower.contains("doub")
+            {
+                CanonicalLogicalType::Float64
+            } else {
+                CanonicalLogicalType::String
+            }
+        }
+    }
+}
+
+fn canonical_to_rustsql(canonical: &CanonicalLogicalType) -> MappedType {
+    let sql = match canonical {
+        CanonicalLogicalType::Boolean => "BOOLEAN".to_string(),
+        CanonicalLogicalType::Int8
+        | CanonicalLogicalType::Int16
+        | CanonicalLogicalType::Int32
+        | CanonicalLogicalType::Int64
+        | CanonicalLogicalType::UInt8
+        | CanonicalLogicalType::UInt16
+        | CanonicalLogicalType::UInt32 => "INTEGER".to_string(),
+        // SQLite INTEGER is signed 64-bit; preserve full precision for UInt64/Int128 via TEXT.
+        CanonicalLogicalType::UInt64 | CanonicalLogicalType::Int128 => "TEXT".to_string(),
+        CanonicalLogicalType::Float32 | CanonicalLogicalType::Float64 => "REAL".to_string(),
+        CanonicalLogicalType::Decimal { precision, scale } => {
+            if *precision > 0 && *precision <= 15 && *scale <= *precision {
+                format!("DECIMAL({},{})", precision, scale)
+            } else {
+                "TEXT".to_string()
+            }
+        }
+        CanonicalLogicalType::Char { max_chars } if *max_chars > 0 && *max_chars <= 65_535 => {
+            format!("VARCHAR({})", max_chars)
+        }
+        CanonicalLogicalType::Varchar { max_chars } if *max_chars > 0 && *max_chars <= 65_535 => {
+            format!("VARCHAR({})", max_chars)
+        }
+        CanonicalLogicalType::Char { .. }
+        | CanonicalLogicalType::Varchar { .. }
+        | CanonicalLogicalType::String => "TEXT".to_string(),
+        CanonicalLogicalType::Binary => "BLOB".to_string(),
+        CanonicalLogicalType::Date => "DATE".to_string(),
+        CanonicalLogicalType::Time { .. } => "TIME".to_string(),
+        CanonicalLogicalType::Timestamp { .. } => "DATETIME".to_string(),
+        CanonicalLogicalType::Json
+        | CanonicalLogicalType::Array
+        | CanonicalLogicalType::Map
+        | CanonicalLogicalType::Struct => "JSON".to_string(),
+    };
+    MappedType {
+        sql_type: sql,
+        doris_key_eligible: true,
+        doris_default_eligible: true,
+    }
+}
+
 fn canonical_to_logical(canonical: &CanonicalLogicalType) -> MappedType {
     let sql = match canonical {
         CanonicalLogicalType::Boolean => "boolean",
@@ -1630,6 +1772,73 @@ mod tests {
         assert_eq!(
             to_canonical(EngineType::Snowflake, &sf_time),
             CanonicalLogicalType::Time { precision: 3 }
+        );
+    }
+
+    #[test]
+    fn canonical_2n_maps_rustsql_bidirectionally_across_all_types() {
+        // MySQL -> RustSQL
+        let m_int = ColumnSchema::from_raw_type("id", "bigint");
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Rustsql, &m_int, true, None).sql_type,
+            "INTEGER"
+        );
+        let mut m_u64 = ColumnSchema::from_raw_type("big_u", "bigint unsigned");
+        m_u64.is_unsigned = true;
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Rustsql, &m_u64, false, None).sql_type,
+            "TEXT"
+        );
+        let m_dec_safe = ColumnSchema::from_raw_type("price", "decimal(10,2)");
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Rustsql, &m_dec_safe, false, None)
+                .sql_type,
+            "DECIMAL(10,2)"
+        );
+        let m_dec_wide = ColumnSchema::from_raw_type("huge_dec", "decimal(30,8)");
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Rustsql, &m_dec_wide, false, None)
+                .sql_type,
+            "TEXT"
+        );
+        let m_json = ColumnSchema::from_raw_type("meta", "json");
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Rustsql, &m_json, false, None).sql_type,
+            "JSON"
+        );
+        let m_blob = ColumnSchema::from_raw_type("raw", "varbinary(128)");
+        assert_eq!(
+            map_column_type(EngineType::Mysql, EngineType::Rustsql, &m_blob, false, None).sql_type,
+            "BLOB"
+        );
+
+        // RustSQL -> Doris / MySQL / Postgres
+        let r_int = ColumnSchema::from_raw_type("id", "INTEGER");
+        assert_eq!(
+            map_column_type(EngineType::Rustsql, EngineType::Doris, &r_int, true, None).sql_type,
+            "BIGINT"
+        );
+        let r_real = ColumnSchema::from_raw_type("score", "REAL");
+        assert_eq!(
+            map_column_type(EngineType::Rustsql, EngineType::Mysql, &r_real, false, None).sql_type,
+            "DOUBLE"
+        );
+        let r_json = ColumnSchema::from_raw_type("doc", "JSON");
+        assert_eq!(
+            map_column_type(EngineType::Rustsql, EngineType::Postgres, &r_json, false, None)
+                .sql_type,
+            "JSONB"
+        );
+        let r_blob = ColumnSchema::from_raw_type("bin", "BLOB");
+        assert_eq!(
+            map_column_type(EngineType::Rustsql, EngineType::Postgres, &r_blob, false, None)
+                .sql_type,
+            "BYTEA"
+        );
+        let r_untyped = ColumnSchema::from_raw_type("dyn_col", "");
+        assert_eq!(
+            to_canonical(EngineType::Rustsql, &r_untyped),
+            CanonicalLogicalType::String
         );
     }
 }

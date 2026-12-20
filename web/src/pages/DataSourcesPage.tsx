@@ -50,6 +50,7 @@ const ENGINE_OPTIONS = [
   { value: "kingbase", label: "人大金仓 KingbaseES (V8/V9)", defaultPort: 54321 },
   { value: "oceanbase", label: "OceanBase (MySQL 模式)", defaultPort: 2881 },
   { value: "sqlserver", label: "Microsoft SQL Server (纯 Rust TDS)", defaultPort: 1433 },
+  { value: "rustsql", label: "RustSQL (纯 Rust 原生协议)", defaultPort: 6330 },
   { value: "clickhouse", label: "ClickHouse", defaultPort: 8123 },
   { value: "hdfs", label: "Apache HDFS / Hive (WebHDFS)", defaultPort: 9870 },
   { value: "snowflake", label: "Snowflake Cloud DW", defaultPort: 443 },
@@ -81,6 +82,7 @@ const MANAGED_EXTRA_KEYS: Record<string, string[]> = {
   ],
   oceanbase: ["charset", "server_id", "obbinlog_host", "obbinlog_port"],
   sqlserver: ["encrypt", "trust_server_certificate", "cdc_mode", "watermark_column"],
+  rustsql: ["endpoints", "cdc_mode", "consistency", "engine_hint", "watermark_column", "ca_pem"],
   clickhouse: ["table_engine", "cluster_name", "compress", "soft_delete_column", "watermark_column"],
   hdfs: [
     "base_path",
@@ -144,6 +146,12 @@ const ENGINE_DEFAULT_FIELDS: Record<string, Record<string, any>> = {
     ex_cdc_mode: "cdc",
     ex_encrypt: "optional",
     ex_trust_server_certificate: true,
+  },
+  rustsql: {
+    protocol: "rustsql",
+    ex_cdc_mode: "auto",
+    ex_consistency: "session",
+    ex_engine_hint: "sqlite",
   },
   clickhouse: { protocol: "http", ex_table_engine: "ReplacingMergeTree", ex_compress: true },
   hdfs: {
@@ -729,6 +737,89 @@ export const DataSourcesPage: React.FC = () => {
               <Col span={12}>
                 <Form.Item name="ex_server_id" label="默认 Binlog server_id">
                   <InputNumber style={{ width: "100%" }} placeholder="留空自动分配" />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
+        );
+      case "rustsql":
+        return (
+          <div className="rustcdc-form-section">
+            <div className="rustcdc-form-section-header">
+              <span className="rustcdc-form-section-title">
+                RustSQL 原生协议参数（默认端口 6330，支持 Zstd 压缩与原生 CDC）
+              </span>
+            </div>
+            <Row gutter={12}>
+              <Col span={8}>
+                <Form.Item name="protocol" label="原生通信协议">
+                  <Select
+                    options={[
+                      { value: "rustsql", label: "rustsql:// (原生二进制协议)" },
+                      { value: "rustsqls", label: "rustsqls:// (原生 TLS)" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_cdc_mode" label="实时增量模式 (cdc_mode)">
+                  <Select
+                    options={[
+                      { value: "auto", label: "auto（优先原生 CDC，未开启回退水位轮询）" },
+                      { value: "native_cdc", label: "native_cdc（强制原生 CDC 变更日志）" },
+                      { value: "watermark", label: "watermark（水位列增量轮询）" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_consistency" label="集群读一致性 (consistency)">
+                  <Select
+                    options={[
+                      { value: "session", label: "session（会话因果一致，默认）" },
+                      { value: "local", label: "local（本节点 WAL 读）" },
+                      { value: "strong", label: "strong（强一致读）" },
+                      { value: "linearizable", label: "linearizable（线性一致读）" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="ex_engine_hint" label="查询引擎提示 (engine_hint)">
+                  <Select
+                    options={[
+                      { value: "sqlite", label: "sqlite（精确 WAL 行级快照，默认）" },
+                      { value: "auto", label: "auto（服务端自动路由）" },
+                      { value: "olap", label: "olap（DataFusion/Parquet 列存加速）" },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item
+                  name="ex_watermark_column"
+                  label="水位回退字段 (watermark_column)"
+                  tooltip="仅 watermark 模式使用；原生 CDC 无需填写"
+                >
+                  <Input placeholder="例如：updated_at" />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item
+                  name="ex_endpoints"
+                  label="高可用多节点 (endpoints)"
+                  tooltip="逗号分隔 host:port，主节点故障自动切换"
+                >
+                  <Input placeholder="如 10.0.0.2:6330,10.0.0.3:6330" />
+                </Form.Item>
+              </Col>
+              <Col span={24}>
+                <Form.Item
+                  name="ex_ca_pem"
+                  label="自定义 CA 证书 PEM 或路径 (ca_pem)"
+                  tooltip="rustsqls 严格校验选填；留空使用系统根证书"
+                >
+                  <Input placeholder="留空使用系统根证书；可填服务端 CA 路径或 PEM 内容" />
                 </Form.Item>
               </Col>
             </Row>

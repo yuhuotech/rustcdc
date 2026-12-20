@@ -232,6 +232,49 @@ pub fn apply_field_mappings_with_options_at(
     )
 }
 
+fn cached_json_path(raw: &str) -> Result<JsonPath> {
+    static CACHE: OnceLock<RwLock<HashMap<String, JsonPath>>> = OnceLock::new();
+    let key = raw.trim();
+    let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(jp) = guard.get(key) {
+            return Ok(jp.clone());
+        }
+    }
+    let parsed = JsonPath::parse(key)?;
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert(key.to_string(), parsed.clone());
+    }
+    Ok(parsed)
+}
+
+/// Validates all JSONPath `source_column` expressions in `mappings` upfront (Fail-Fast at startup).
+pub fn validate_field_mapping_paths(mappings: &[FieldMappingItem]) -> Result<()> {
+    for m in mappings {
+        if let Some(sc) = m
+            .source_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if sc.starts_with('$') {
+                cached_json_path(sc).map_err(|e| {
+                    anyhow!(
+                        "FATAL_POLICY_ERROR: 字段映射目标列 `{}` 的源路径 '{}' 非法: {}",
+                        m.target_column,
+                        sc,
+                        e
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn apply_field_mappings_with_options_at_tz(
     row: &RowRecord,
     mappings: &[FieldMappingItem],
@@ -261,26 +304,47 @@ pub fn apply_field_mappings_with_options_at_tz(
     let mut vals = Vec::with_capacity(mappings.len());
 
     for m in mappings {
-        let mut cell = if let Some(src_col) = m.source_column.as_deref().filter(|s| !s.is_empty()) {
-            let direct = if let Some(idx_map) = &col_index {
-                idx_map
-                    .get(&src_col.to_ascii_lowercase())
-                    .and_then(|&i| row.values.get(i))
-                    .cloned()
-            } else {
-                row.get(src_col).cloned()
-            };
-            let found = direct.or_else(|| {
-                if src_col.contains('.') || src_col.contains('[') || src_col.starts_with('$') {
-                    row.get_path(src_col)
-                } else {
-                    None
+        let mut cell = if let Some(src_col) = m
+            .source_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if src_col.starts_with('$') {
+                let jp = cached_json_path(src_col).map_err(|e| {
+                    anyhow!(
+                        "字段映射目标列 `{}` 的 JSONPath '{}' 非法: {}",
+                        m.target_column,
+                        src_col,
+                        e
+                    )
+                })?;
+                match jp.extract_from_row(row) {
+                    Some(v) => v,
+                    None if skip_absent_source_cols => continue,
+                    None => CellValue::Null,
                 }
-            });
-            match found {
-                Some(v) => v,
-                None if skip_absent_source_cols => continue,
-                None => CellValue::Null,
+            } else {
+                let direct = if let Some(idx_map) = &col_index {
+                    idx_map
+                        .get(&src_col.to_ascii_lowercase())
+                        .and_then(|&i| row.values.get(i))
+                        .cloned()
+                } else {
+                    row.get(src_col).cloned()
+                };
+                let found = direct.or_else(|| {
+                    if src_col.contains('.') || src_col.contains('[') {
+                        row.get_path(src_col)
+                    } else {
+                        None
+                    }
+                });
+                match found {
+                    Some(v) => v,
+                    None if skip_absent_source_cols => continue,
+                    None => CellValue::Null,
+                }
             }
         } else if let Some(expr) = m.constant_expr.as_deref() {
             if let Some(tpl) = expr.trim().strip_prefix("template:") {
@@ -447,7 +511,16 @@ fn json_extract_path(raw: &str, path: &str) -> CellValue {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return CellValue::Null;
     };
-    let trimmed = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let trimmed_orig = path.trim();
+    if JsonPath::is_json_path(trimmed_orig) {
+        if let Ok(jp) = cached_json_path(trimmed_orig) {
+            return match jp.extract_from_json(&val) {
+                Some(found) => CellValue::from_json_value(found),
+                None => CellValue::Null,
+            };
+        }
+    }
+    let trimmed = trimmed_orig.trim_start_matches('$').trim_start_matches('.');
     if trimmed.is_empty() {
         return CellValue::String(val.to_string());
     }

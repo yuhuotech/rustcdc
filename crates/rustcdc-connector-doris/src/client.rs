@@ -576,6 +576,10 @@ impl DorisSqlClient {
                         });
                     }
                     tokio::time::sleep(Duration::from_millis(800)).await;
+                    // Reacquire connection on error so a dropped/broken FE session does not fail 5x in a row
+                    if let Ok(fresh_conn) = self.get_initialized_conn().await {
+                        conn = fresh_conn;
+                    }
                     continue;
                 }
             };
@@ -724,13 +728,20 @@ impl DorisSqlClient {
                     let key_up = ckey.to_ascii_uppercase();
                     if is_doris_key_column_flag(&key_up) {
                         col.is_primary_key = true;
+                        col.is_doris_key = true;
                         col.pk_ordinal = Some(idx as u32 + 1);
                         primary_keys.push(name);
                         detected_model = Some("UNIQUE_MOR".to_string());
-                    } else if key_up == "DUP" && detected_model.is_none() {
-                        detected_model = Some("DUPLICATE".to_string());
-                    } else if key_up == "AGG" && detected_model.is_none() {
-                        detected_model = Some("AGGREGATE".to_string());
+                    } else if key_up == "DUP" {
+                        col.is_doris_key = true;
+                        if detected_model.is_none() {
+                            detected_model = Some("DUPLICATE".to_string());
+                        }
+                    } else if key_up == "AGG" {
+                        col.is_doris_key = true;
+                        if detected_model.is_none() {
+                            detected_model = Some("AGGREGATE".to_string());
+                        }
                     }
                     columns.push(col);
                 }
@@ -784,13 +795,20 @@ impl DorisSqlClient {
                             let key_up = ckey.to_ascii_uppercase();
                             if is_doris_key_column_flag(&key_up) {
                                 col.is_primary_key = true;
+                                col.is_doris_key = true;
                                 col.pk_ordinal = Some(idx as u32 + 1);
                                 primary_keys.push(name);
                                 detected_model = Some("UNIQUE_MOR".to_string());
-                            } else if key_up == "DUP" && detected_model.is_none() {
-                                detected_model = Some("DUPLICATE".to_string());
-                            } else if key_up == "AGG" && detected_model.is_none() {
-                                detected_model = Some("AGGREGATE".to_string());
+                            } else if key_up == "DUP" {
+                                col.is_doris_key = true;
+                                if detected_model.is_none() {
+                                    detected_model = Some("DUPLICATE".to_string());
+                                }
+                            } else if key_up == "AGG" {
+                                col.is_doris_key = true;
+                                if detected_model.is_none() {
+                                    detected_model = Some("AGGREGATE".to_string());
+                                }
                             }
                             columns.push(col);
                         }
@@ -1007,16 +1025,23 @@ impl DorisSqlClient {
                 let key_up = ckey.to_ascii_uppercase();
                 if is_doris_key_column_flag(&key_up) {
                     col.is_primary_key = true;
+                    col.is_doris_key = true;
                     col.pk_ordinal = Some(idx as u32 + 1);
                     entry.primary_keys.push(name);
                     entry.table_model = Some("UNIQUE_MOR".to_string());
                     if matches!(key_up.as_str(), "YES" | "TRUE") {
                         ambiguous_key_tables.insert(key.clone());
                     }
-                } else if key_up == "DUP" && entry.table_model.is_none() {
-                    entry.table_model = Some("DUPLICATE".to_string());
-                } else if key_up == "AGG" && entry.table_model.is_none() {
-                    entry.table_model = Some("AGGREGATE".to_string());
+                } else if key_up == "DUP" {
+                    col.is_doris_key = true;
+                    if entry.table_model.is_none() {
+                        entry.table_model = Some("DUPLICATE".to_string());
+                    }
+                } else if key_up == "AGG" {
+                    col.is_doris_key = true;
+                    if entry.table_model.is_none() {
+                        entry.table_model = Some("AGGREGATE".to_string());
+                    }
                 }
                 entry.columns.push(col);
             }
@@ -1714,13 +1739,65 @@ fn contains_sql_clause_with_paren(normalized_lower: &str, clause: &str) -> bool 
     false
 }
 
+/// Strips SQL line/block comments and optionally single-quoted string literals so table-model
+/// detection cannot be fooled by keywords appearing inside `COMMENT '...'` or `/* ... */`.
+fn strip_ddl_comments_and_strings(ddl: &str, strip_single_quoted: bool) -> String {
+    let bytes = ddl.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push(' ');
+            continue;
+        }
+        if strip_single_quoted && bytes[i] == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch = ddl[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Classifies Doris / StarRocks table model from `SHOW CREATE TABLE` output.
 /// - StarRocks `PRIMARY KEY (...)` -> `"UNIQUE"` (supports delete + partial updates like Doris MoW).
 /// - Doris `UNIQUE KEY (...)` -> `"UNIQUE"` only when `enable_unique_key_merge_on_write` is
 ///   explicitly `"true"`, and `"UNIQUE_MOR"` otherwise (preventing invalid `partial_columns` writes).
 /// - `DUPLICATE KEY (...)` -> `"DUPLICATE"`, `AGGREGATE KEY (...)` -> `"AGGREGATE"`.
 pub(crate) fn detect_doris_model_from_create_ddl(ddl: &str) -> Option<&'static str> {
-    let normalized: String = ddl
+    let no_comments_or_strings = strip_ddl_comments_and_strings(ddl, true);
+    let normalized: String = no_comments_or_strings
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -1728,7 +1805,8 @@ pub(crate) fn detect_doris_model_from_create_ddl(ddl: &str) -> Option<&'static s
     if contains_sql_clause_with_paren(&normalized, "primary key") {
         Some("UNIQUE")
     } else if contains_sql_clause_with_paren(&normalized, "unique key") {
-        let is_mow = normalized
+        let no_comments = strip_ddl_comments_and_strings(ddl, false).to_ascii_lowercase();
+        let is_mow = no_comments
             .split("enable_unique_key_merge_on_write")
             .nth(1)
             .and_then(|rest| rest.split(&[',', ')'][..]).next())
@@ -2153,6 +2231,35 @@ mod tests {
                 false
             ),
             CellValue::String("hello".into())
+        );
+    }
+
+    #[test]
+    fn detect_doris_model_ignores_comments_and_handles_space_before_paren() {
+        let dup_with_comment = r#"
+CREATE TABLE `t_dup` (
+  `id` BIGINT COMMENT 'not a UNIQUE KEY(id) table'
+) ENGINE=OLAP
+DUPLICATE KEY (`id`)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+"#;
+        assert_eq!(
+            detect_doris_model_from_create_ddl(dup_with_comment),
+            Some("DUPLICATE")
+        );
+
+        let uniq_spaced = r#"
+CREATE TABLE `t_uniq` (
+  `id` BIGINT /* DUPLICATE KEY(id) */
+) ENGINE=OLAP
+UNIQUE KEY (`id`)
+PROPERTIES (
+  "enable_unique_key_merge_on_write" = "true"
+)
+"#;
+        assert_eq!(
+            detect_doris_model_from_create_ddl(uniq_spaced),
+            Some("UNIQUE")
         );
     }
 }

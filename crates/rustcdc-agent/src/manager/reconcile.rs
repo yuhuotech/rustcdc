@@ -155,6 +155,7 @@ async fn execute_reconcile_inner(
         diff_tables: 0,
         details: Vec::new(),
     };
+    let mut all_fanin_flags: Vec<bool> = Vec::new();
     for (src_ds, pairs) in source_groups {
         if pairs.is_empty() {
             continue;
@@ -175,10 +176,16 @@ async fn execute_reconcile_inner(
         )
         .await?;
         combined.total_tables += rep.total_tables;
-        combined.matched_tables += rep.matched_tables;
-        combined.diff_tables += rep.diff_tables;
+        all_fanin_flags.extend(pairs.iter().map(|p| p.unisolated_fanin));
         combined.details.extend(rep.details);
     }
+    let (agg_matched, agg_diff) = rustcdc_engine::finalize_unisolated_fanin_row_counts(
+        &mut combined.details,
+        &all_fanin_flags,
+        mode,
+    );
+    combined.matched_tables = agg_matched;
+    combined.diff_tables = agg_diff;
     if combined.total_tables == 0 {
         return Err(anyhow!(
             "对账范围内未匹配到任何可对账表（task_id={}），拒绝返回 matched，请检查源库连接与库表范围配置",
@@ -291,6 +298,9 @@ async fn build_reconcile_groups_from_bootstrap(
                         target_where_clause: target_where,
                         primary_keys: pks,
                         mode_override: None,
+                        excluded_columns: Vec::new(),
+                        field_mappings: config.field_mappings.clone(),
+                        unisolated_fanin: false,
                     }],
                 )],
                 adv,
@@ -329,6 +339,7 @@ async fn build_reconcile_groups_from_bootstrap(
             let mut discovered: Vec<DiscoveredReconcileGroup> =
                 Vec::with_capacity(all_sources.len());
             let mut target_fanin_total: HashMap<(String, String), usize> = HashMap::new();
+            let mut target_distinct_ds: HashMap<(String, String), HashSet<i64>> = HashMap::new();
             let mut target_distinct_dbs: HashMap<(String, String), HashSet<String>> = HashMap::new();
             let mut target_distinct_tbls: HashMap<(String, String), HashSet<String>> =
                 HashMap::new();
@@ -407,6 +418,10 @@ async fn build_reconcile_groups_from_bootstrap(
                     let (tdb, ttbl) = resolve_target_names(&sdb, &stbl, &config.target);
                     let tkey = (tdb.to_ascii_lowercase(), ttbl.to_ascii_lowercase());
                     *target_fanin_total.entry(tkey.clone()).or_insert(0) += 1;
+                    target_distinct_ds
+                        .entry(tkey.clone())
+                        .or_default()
+                        .insert(src_ds.id);
                     target_distinct_dbs
                         .entry(tkey.clone())
                         .or_default()
@@ -422,7 +437,9 @@ async fn build_reconcile_groups_from_bootstrap(
 
             let quote_tgt_col = |raw_col: &str| {
                 let cased = apply_case(raw_col, config.target.case_strategy);
-                if boot.target_ds.engine_type.is_postgres_protocol() {
+                if boot.target_ds.engine_type.is_postgres_protocol()
+                    || boot.target_ds.engine_type == rustcdc_protocol::EngineType::Rustsql
+                {
                     format!("\"{}\"", cased.replace('"', "\"\""))
                 } else if boot.target_ds.engine_type == rustcdc_protocol::EngineType::Sqlserver {
                     format!("[{}]", cased.replace(']', "]]"))
@@ -432,7 +449,11 @@ async fn build_reconcile_groups_from_bootstrap(
             };
             let quote_sql_str = |v: &str| {
                 if boot.target_ds.engine_type.is_postgres_protocol()
-                    || boot.target_ds.engine_type == rustcdc_protocol::EngineType::Sqlserver
+                    || matches!(
+                        boot.target_ds.engine_type,
+                        rustcdc_protocol::EngineType::Sqlserver
+                            | rustcdc_protocol::EngineType::Rustsql
+                    )
                 {
                     format!("'{}'", v.replace('\'', "''"))
                 } else {
@@ -474,7 +495,7 @@ async fn build_reconcile_groups_from_bootstrap(
                         && (is_multi_source || is_merged_target)
                     {
                         let mut preds: Vec<String> = Vec::new();
-                        if is_multi_source || config.target.system_metadata.include_source_ds_id {
+                        if config.target.system_metadata.include_source_ds_id {
                             preds.push(format!("{} = {}", quote_tgt_col("__src_ds_id__"), src_ds.id));
                         }
                         if is_merged_target
@@ -511,6 +532,32 @@ async fn build_reconcile_groups_from_bootstrap(
                     } else {
                         None
                     };
+                    let tbl_ov = config.target.table_overrides.iter().find(|o| {
+                        o.source_db.eq_ignore_ascii_case(&sdb)
+                            && o.source_table.eq_ignore_ascii_case(&stbl)
+                    });
+                    let excluded_columns = tbl_ov
+                        .map(|o| o.excluded_columns.clone())
+                        .unwrap_or_default();
+                    let field_mappings = tbl_ov
+                        .filter(|o| !o.field_mappings.is_empty())
+                        .map(|o| o.field_mappings.clone())
+                        .unwrap_or_else(|| config.target.field_mappings.clone());
+                    let multi_ds_unisolated = target_distinct_ds
+                        .get(&tkey)
+                        .is_some_and(|s| s.len() > 1)
+                        && !(config.target.system_metadata.enabled
+                            && config.target.system_metadata.include_source_ds_id);
+                    let multi_db_unisolated = is_merged_target
+                        && target_distinct_dbs.get(&tkey).is_some_and(|s| s.len() > 1)
+                        && !(config.target.system_metadata.enabled
+                            && config.target.system_metadata.include_source_db);
+                    let multi_tbl_unisolated = is_merged_target
+                        && target_distinct_tbls.get(&tkey).is_some_and(|s| s.len() > 1)
+                        && !(config.target.system_metadata.enabled
+                            && config.target.system_metadata.include_source_table);
+                    let unisolated_fanin =
+                        multi_ds_unisolated || multi_db_unisolated || multi_tbl_unisolated;
                     pairs.push(ReconcileTablePair {
                         source_db: sdb,
                         source_table: stbl,
@@ -520,6 +567,9 @@ async fn build_reconcile_groups_from_bootstrap(
                         target_where_clause,
                         primary_keys: eff_pks,
                         mode_override: rec_ov.and_then(|ov| ov.mode),
+                        excluded_columns,
+                        field_mappings,
+                        unisolated_fanin,
                     });
                 }
                 groups.push((src_ds, pairs));

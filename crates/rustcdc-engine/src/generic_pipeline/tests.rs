@@ -106,6 +106,32 @@ fn merge_target_schema_preserves_ddl_columns_and_source_pks_for_schemaless_sinks
     );
     assert_eq!(merged_mongo.columns.len(), 2);
     assert_eq!(merged_mongo.primary_keys, vec!["order_id"]);
+
+    // MongoDB NON-EMPTY collection always includes Mongo's auto-generated `_id` column;
+    // when source DDL has no `_id` column and carries `order_id` PK, target PK MUST still inherit `order_id`!
+    let mongo_non_empty = TableSchema {
+        database: "ods".into(),
+        table: "orders".into(),
+        columns: vec![
+            rustcdc_schema::ColumnSchema::from_raw_type("_id", "objectId"),
+            rustcdc_schema::ColumnSchema::from_raw_type("order_id", "bigint"),
+        ],
+        primary_keys: vec!["_id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let merged_mongo_non_empty = merge_target_schema_with_fallback(
+        EngineType::Mongodb,
+        &tgt_res,
+        Ok(mongo_non_empty),
+        &ddl_schema,
+    );
+    assert_eq!(
+        merged_mongo_non_empty.primary_keys,
+        vec!["order_id"],
+        "non-empty MongoDB target collection must still inherit source PK when source lacks `_id`"
+    );
 }
 
 #[test]
@@ -296,4 +322,103 @@ fn kingbase_generic_resource_key_normalizes_default_schema_to_public() {
         normalize_generic_resource_key(&kb, "_default", "orders"),
         normalize_generic_resource_key(&kb, "public", "orders")
     );
+}
+
+#[test]
+fn generic_snapshot_progress_helpers_track_phase_eta_and_mixed_buffer_counts() {
+    // 0. RustSQL handles initial snapshot inline inside StreamingSource (never runs duplicate external BatchSource loop)
+    assert!(!should_run_generic_initial_snapshot(
+        rustcdc_protocol::ReadMode::FullAndIncremental,
+        true,
+        EngineType::Rustsql,
+        &CheckpointState::new(1, 1),
+    ));
+
+    // 1. Fresh/reset offset -> pending snapshot for all DBs (empty completed set)
+    assert_eq!(
+        rustsql_pending_snapshot_completed_dbs(&None),
+        Some(HashSet::new())
+    );
+    // 2. Partial snapshot resume -> preserves completed DBs while flagging incomplete ones
+    let partial = Some(serde_json::json!({
+        "mode": "native_cdc",
+        "per_db": {
+            "db_done": { "db_uuid": "u1", "event_id": 100, "snapshot_done": true },
+            "app_db": { "db_uuid": "u2", "event_id": 0, "snapshot_done": false }
+        }
+    }));
+    let completed = rustsql_pending_snapshot_completed_dbs(&partial).expect("still snapshotting");
+    assert!(completed.contains("db_done"));
+    assert!(!completed.contains("app_db"));
+    // 3. Legacy or fully completed offset -> incremental resume (None)
+    let legacy = Some(serde_json::json!({
+        "mode": "native_cdc",
+        "per_db": { "app_db": { "db_uuid": "u2", "event_id": 200 } }
+    }));
+    assert_eq!(rustsql_pending_snapshot_completed_dbs(&legacy), None);
+
+    // 4. Task status, table progress items, and telemetry reflect real snapshot progress
+    let mut cp = CheckpointState::new(45, 7);
+    cp.phase = TaskPhase::Snapshot;
+    cp.tables.insert(
+        "app_db.t1".into(),
+        TableCheckpointState {
+            source_db: "app_db".into(),
+            source_table: "t1".into(),
+            target_db: "ods_analytics".into(),
+            target_table: "t1".into(),
+            stage: TableStage::Snapshotting,
+            snapshot_total_rows: 1000,
+            snapshot_done_rows: 400,
+            inc_rows: 0,
+            ..Default::default()
+        },
+    );
+    cp.tables.insert(
+        "app_db.t2".into(),
+        TableCheckpointState {
+            source_db: "app_db".into(),
+            source_table: "t2".into(),
+            target_db: "ods_analytics".into(),
+            target_table: "t2".into(),
+            stage: TableStage::PendingSnapshot,
+            ..Default::default()
+        },
+    );
+    assert_eq!(generic_task_status(&cp), "running_snapshot");
+    let items = build_generic_table_status_items(&cp, 100.0);
+    let t1 = items.iter().find(|i| i.source_table == "t1").unwrap();
+    assert_eq!(t1.stage, "snapshotting");
+    assert_eq!(t1.snapshot_total_rows, 1000);
+    assert_eq!(t1.snapshot_done_rows, 400);
+    assert_eq!(t1.snapshot_eta_secs, Some(6));
+    let telem = build_generic_telemetry(&cp, "running_snapshot", 100.0, 2048.0, None);
+    assert_eq!(telem.snapshot_total_rows, 1000);
+    assert_eq!(telem.snapshot_done_rows, 400);
+    assert_eq!(telem.snapshot_eta_secs, Some(6));
+
+    // Transition to incremental once all tables complete
+    cp.phase = TaskPhase::Incremental;
+    for t in cp.tables.values_mut() {
+        t.stage = TableStage::Streaming;
+    }
+    assert_eq!(generic_task_status(&cp), "running_incremental");
+
+    // 5. GenericBufferState separates snapshot vs incremental row counts across sealed/unsealed flush
+    let mut buf = GenericBufferState::new(None);
+    let mk_row = |id: i64| RowRecord {
+        columns: vec!["id".into()],
+        values: vec![rustcdc_protocol::CellValue::Int(id)],
+    };
+    buf.push_unsealed_tagged("app_db.t1".into(), DmlOp::Insert, mk_row(1), true);
+    buf.push_unsealed_tagged("app_db.t1".into(), DmlOp::Insert, mk_row(2), true);
+    assert!(buf.has_buffered_rows("app_db.t1"));
+    buf.seal_at_offset(serde_json::json!({"mode": "native_cdc"}));
+    buf.push_unsealed_tagged("app_db.t1".into(), DmlOp::Update, mk_row(2), false);
+
+    let (drained, snap_counts, off) = buf.drain_for_flush_with_counts(false);
+    assert_eq!(off, Some(serde_json::json!({"mode": "native_cdc"})));
+    assert_eq!(drained["app_db.t1"].len(), 3);
+    assert_eq!(snap_counts["app_db.t1"], 2);
+    assert!(!buf.has_buffered_rows("app_db.t1"));
 }

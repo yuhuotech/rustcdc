@@ -1,8 +1,10 @@
 use crate::ddl_translator::lexer::strip_leading_sql_comments;
 use crate::ddl_translator::partition_rename::try_translate_partition_ddl;
 use crate::ddl_translator::{
-    evaluate_ddl_error, evolve_source_schema_from_mysql_ddl, translate_mysql_ddl,
-    translate_mysql_ddl_with_context, DdlErrorDecision, DdlEventKind,
+    evaluate_ddl_error, evolve_source_schema_from_mysql_ddl, is_missing_database_or_schema_error,
+    is_missing_table_error, is_table_already_exists_error, parse_mysql_create_table_schema,
+    translate_ddl_with_source_engine, translate_mysql_ddl, translate_mysql_ddl_with_context,
+    translate_mysql_ddl_with_target_schema, DdlErrorDecision, DdlEventKind,
 };
 use crate::types::{ColumnSchema, TableSchema};
 use rustcdc_protocol::{
@@ -1022,5 +1024,1182 @@ fn high_cor4b_fallback_create_table_rename_targets_multi_partition_and_literal_d
             .contains("DEFAULT ((1) + (2))"),
         "sql={:?}",
         lit_ops[2].target_sql
+    );
+}
+
+#[test]
+fn alter_table_rejects_malicious_column_type_overrides_with_error_stop() {
+    use rustcdc_protocol::{NameMatchStrategy, SystemMetadataConfig, TableMappingOverride, WriteMode};
+    use std::collections::BTreeMap;
+
+    let policy = DdlPolicyConfig::default();
+    let mut bad_ov = BTreeMap::new();
+    bad_ov.insert("payload".to_string(), "TEXT); DROP TABLE users; --".to_string());
+    let tgt_cfg = RealtimeTargetConfig {
+        engine_type: EngineType::Postgres,
+        data_source_id: 2,
+        write_mode: WriteMode::Upsert,
+        db_match_strategy: NameMatchStrategy::SameAsSource,
+        custom_db_name: None,
+        table_match_strategy: NameMatchStrategy::SameAsSource,
+        custom_table_template: None,
+        case_strategy: CaseStrategy::KeepSource,
+        system_metadata: SystemMetadataConfig::default(),
+        table_overrides: vec![TableMappingOverride {
+            source_db: "ec".into(),
+            source_table: "orders".into(),
+            target_db: None,
+            target_table: None,
+            where_filter: None,
+            custom_primary_keys: vec![],
+            column_type_overrides: bad_ov,
+            excluded_columns: vec![],
+            buckets: None,
+            field_mappings: vec![],
+            custom_sql: None,
+            custom_sql_pk_column: None,
+        }],
+        field_mappings: vec![],
+        advanced_params: BTreeMap::new(),
+    };
+    let ops = translate_mysql_ddl_with_context(
+        "ALTER TABLE `ec`.`orders` ADD COLUMN `payload` TEXT NULL",
+        "ec",
+        "public",
+        "orders",
+        EngineType::Postgres,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        Some(&tgt_cfg),
+        &[],
+    );
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].action, DdlAction::ErrorStop);
+    assert!(ops[0].target_sql.is_none());
+}
+
+#[test]
+fn review2_unparsed_create_table_fallback_doris_pg_change_error_stop_and_mysql_add_not_null() {
+    let policy_create = DdlPolicyConfig {
+        create_table: DdlAction::AutoApply,
+        drop_table: DdlAction::AutoApply,
+        truncate_table: DdlAction::AutoApply,
+        ..Default::default()
+    };
+    // 1. Production MySQL CREATE TABLE with PARTITION BY that trips sqlparser MUST still emit CreateTable!
+    let ops_ct = translate_mysql_ddl(
+        "CREATE TABLE `ec`.`logs_2026` (`id` BIGINT NOT NULL, `dt` DATE NOT NULL, PRIMARY KEY (`id`,`dt`)) ENGINE=InnoDB ROW_FORMAT=DYNAMIC PARTITION BY RANGE (TO_DAYS(`dt`)) (PARTITION p0 VALUES LESS THAN (739000))",
+        "ec",
+        "ods",
+        "",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy_create,
+        None,
+    );
+    assert_eq!(ops_ct.len(), 1, "ops={:?}", ops_ct);
+    assert_eq!(ops_ct[0].kind, DdlEventKind::CreateTable);
+    assert_eq!(ops_ct[0].source_db, "ec");
+    assert_eq!(ops_ct[0].source_table, "logs_2026");
+    assert_eq!(ops_ct[0].action, DdlAction::AutoApply);
+
+    // 2. Doris & Postgres CHANGE COLUMN must suppress rename_sql when modify_column_type == ErrorStop
+    let policy_stop = DdlPolicyConfig {
+        rename_column: DdlAction::AutoApply,
+        modify_column_type: DdlAction::ErrorStop,
+        ..Default::default()
+    };
+    for engine in [EngineType::Doris, EngineType::Postgres] {
+        let ops_chg = translate_mysql_ddl(
+            "ALTER TABLE `ec`.`orders` CHANGE COLUMN `amt` `total` DECIMAL(18,4) NOT NULL",
+            "ec",
+            "ods",
+            "orders",
+            engine,
+            CaseStrategy::KeepSource,
+            &policy_stop,
+            None,
+        );
+        assert_eq!(ops_chg.len(), 2, "engine={:?} ops={:?}", engine, ops_chg);
+        assert_eq!(ops_chg[0].kind, DdlEventKind::RenameColumn);
+        assert!(
+            ops_chg[0].target_sql.is_none(),
+            "engine={:?} must suppress rename_sql when modify_column_type=ErrorStop, got: {:?}",
+            engine,
+            ops_chg[0].target_sql
+        );
+    }
+
+    // 3. MySQL target ADD COLUMN NOT NULL without DEFAULT must relax to NULL to avoid strict-mode failure
+    let policy_add = DdlPolicyConfig {
+        add_column: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+    let ops_add = translate_mysql_ddl(
+        "ALTER TABLE `ec`.`orders` ADD COLUMN `tag` VARCHAR(32) NOT NULL",
+        "ec",
+        "tgt",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy_add,
+        None,
+    );
+    assert_eq!(ops_add.len(), 1);
+    let sql_add = ops_add[0].target_sql.as_deref().unwrap();
+    assert!(
+        sql_add.contains("`tag` VARCHAR(32) NULL"),
+        "MySQL target ADD COLUMN NOT NULL without DEFAULT must relax to NULL, got: {sql_add}"
+    );
+}
+
+#[test]
+fn review2_ddl_translator_honors_field_mappings_on_drop_modify_and_unmapped_cols() {
+    use rustcdc_protocol::{
+        FieldMappingItem, NameMatchStrategy, RealtimeTargetConfig, SystemMetadataConfig,
+        TableMappingOverride, WriteMode,
+    };
+    use std::collections::BTreeMap;
+
+    let target_cfg = RealtimeTargetConfig {
+        engine_type: EngineType::Doris,
+        data_source_id: 2,
+        write_mode: WriteMode::Upsert,
+        db_match_strategy: NameMatchStrategy::SameAsSource,
+        custom_db_name: None,
+        table_match_strategy: NameMatchStrategy::SameAsSource,
+        custom_table_template: None,
+        case_strategy: CaseStrategy::KeepSource,
+        system_metadata: SystemMetadataConfig::default(),
+        table_overrides: vec![TableMappingOverride {
+            source_db: "ec".into(),
+            source_table: "users".into(),
+            target_db: Some("ods".into()),
+            target_table: Some("users".into()),
+            custom_primary_keys: vec![],
+            column_type_overrides: BTreeMap::new(),
+            excluded_columns: vec![],
+            buckets: None,
+            where_filter: None,
+            custom_sql: None,
+            custom_sql_pk_column: None,
+            field_mappings: vec![
+                FieldMappingItem {
+                    source_column: Some("id".into()),
+                    source_type: None,
+                    constant_expr: None,
+                    target_column: "id".into(),
+                    target_type: None,
+                    transform: None,
+                },
+                FieldMappingItem {
+                    source_column: Some("public_name".into()),
+                    source_type: None,
+                    constant_expr: None,
+                    target_column: "display_name".into(),
+                    target_type: None,
+                    transform: None,
+                },
+            ],
+        }],
+        field_mappings: vec![],
+        advanced_params: BTreeMap::new(),
+    };
+    let policy = DdlPolicyConfig {
+        drop_column: DdlAction::AutoApply,
+        modify_column_type: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    // 1. MODIFY COLUMN on mapped source column targets mapped target_column (`display_name`)
+    let ops_mod = translate_mysql_ddl_with_context(
+        "ALTER TABLE `ec`.`users` MODIFY COLUMN `public_name` VARCHAR(200)",
+        "ec",
+        "ods",
+        "users",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        Some(&target_cfg),
+        &[],
+    );
+    assert_eq!(ops_mod.len(), 1);
+    let mod_sql = ops_mod[0].target_sql.as_deref().unwrap();
+    assert!(
+        mod_sql.contains("`display_name`"),
+        "MODIFY COLUMN must target mapped target column `display_name`, got: {mod_sql}"
+    );
+
+    // 2. DROP COLUMN on unmapped source column must be Ignored (never crashes target)
+    let ops_unmapped = translate_mysql_ddl_with_context(
+        "ALTER TABLE `ec`.`users` DROP COLUMN `internal_tmp`",
+        "ec",
+        "ods",
+        "users",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        Some(&target_cfg),
+        &[],
+    );
+    assert_eq!(ops_unmapped.len(), 1);
+    assert_eq!(ops_unmapped[0].action, DdlAction::Ignore);
+    assert!(ops_unmapped[0].target_sql.is_none());
+
+    // 3. DROP COLUMN on mapped source column targets mapped target_column (`display_name`)
+    let ops_drop = translate_mysql_ddl_with_context(
+        "ALTER TABLE `ec`.`users` DROP COLUMN `public_name`",
+        "ec",
+        "ods",
+        "users",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        Some(&target_cfg),
+        &[],
+    );
+    assert_eq!(ops_drop.len(), 1);
+    assert_eq!(ops_drop[0].action, DdlAction::AutoApply);
+    let drop_sql = ops_drop[0].target_sql.as_deref().unwrap();
+    assert!(
+        drop_sql.contains("`display_name`"),
+        "DROP COLUMN must target mapped target column `display_name`, got: {drop_sql}"
+    );
+}
+
+#[test]
+fn doris_modify_and_change_column_preserve_null_for_existing_nullable_target_columns() {
+    let policy = DdlPolicyConfig {
+        modify_column_type: DdlAction::AutoApply,
+        rename_column: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    let mut id_col = ColumnSchema::from_raw_type("id", "bigint");
+    id_col.nullable = false;
+    id_col.is_primary_key = true;
+    let mut nullable_ext = ColumnSchema::from_raw_type("external_user_id", "varchar(256)");
+    nullable_ext.nullable = true;
+    let mut non_null_status = ColumnSchema::from_raw_type("status", "varchar(32)");
+    non_null_status.nullable = false;
+    let mut nullable_old = ColumnSchema::from_raw_type("old_ext", "varchar(128)");
+    nullable_old.nullable = true;
+
+    let target_schema = TableSchema {
+        database: "app_ods".into(),
+        table: "auth_external_identity".into(),
+        columns: vec![id_col, nullable_ext, non_null_status, nullable_old],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("UNIQUE".into()),
+    };
+
+    // 1. Doris MODIFY COLUMN nullable -> NOT NULL must keep NULL while still widening VARCHAR
+    let ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `app_src`.`auth_external_identity` MODIFY COLUMN `external_user_id` VARCHAR(256) NOT NULL",
+        "app_src",
+        "app_ods",
+        "auth_external_identity",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(ops.len(), 1);
+    assert_eq!(
+        ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `app_ods`.`auth_external_identity` MODIFY COLUMN `external_user_id` VARCHAR(1024) NULL")
+    );
+
+    // 2. Doris CHANGE COLUMN on existing nullable column with no Doris default keeps NULL,
+    // preserves COMMENT, and omits MySQL's newly added DEFAULT (Doris forbids changing default on MODIFY)
+    let chg_ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `app_src`.`auth_external_identity` CHANGE COLUMN `old_ext` `new_ext` VARCHAR(256) NOT NULL DEFAULT 'u0' COMMENT '外部ID'",
+        "app_src",
+        "app_ods",
+        "auth_external_identity",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(chg_ops.len(), 2);
+    assert_eq!(
+        chg_ops[1].target_sql.as_deref(),
+        Some("ALTER TABLE `app_ods`.`auth_external_identity` MODIFY COLUMN `new_ext` VARCHAR(1024) NULL COMMENT \"外部ID\"")
+    );
+
+    // 3. Existing NOT NULL column and KEY column on Doris still preserve NOT NULL
+    let non_null_ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `app_src`.`auth_external_identity` MODIFY COLUMN `status` VARCHAR(64) NOT NULL",
+        "app_src",
+        "app_ods",
+        "auth_external_identity",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(
+        non_null_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `app_ods`.`auth_external_identity` MODIFY COLUMN `status` VARCHAR(256) NOT NULL")
+    );
+
+    // 4. MySQL target engine still allows NULL -> NOT NULL tightening
+    let mysql_ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `app_src`.`auth_external_identity` MODIFY COLUMN `external_user_id` VARCHAR(256) NOT NULL",
+        "app_src",
+        "app_ods",
+        "auth_external_identity",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(
+        mysql_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `app_ods`.`auth_external_identity` MODIFY COLUMN `external_user_id` VARCHAR(256) NOT NULL")
+    );
+}
+
+#[test]
+fn doris_modify_column_widening_only_duplicate_key_and_default_preservation() {
+    let policy = DdlPolicyConfig {
+        modify_column_type: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    let mut dup_k = ColumnSchema::from_raw_type("tenant_code", "varchar(256)");
+    dup_k.is_doris_key = true;
+    dup_k.nullable = true;
+
+    let mut wide_vc = ColumnSchema::from_raw_type("title", "varchar(1024)");
+    wide_vc.nullable = true;
+    wide_vc.default_value = Some("INIT".into());
+
+    let mut str_col = ColumnSchema::from_raw_type("body", "string");
+    str_col.nullable = true;
+
+    let mut big_col = ColumnSchema::from_raw_type("seq_no", "bigint");
+    big_col.nullable = false;
+    big_col.default_value = Some("0".into());
+
+    let mut dbl_col = ColumnSchema::from_raw_type("ratio", "double");
+    dbl_col.nullable = true;
+
+    let mut dt_col = ColumnSchema::from_raw_type("event_ts", "datetime(6)");
+    dt_col.nullable = true;
+
+    let mut dec_col = ColumnSchema::from_raw_type("amount", "decimalv3(20, 4)");
+    dec_col.nullable = true;
+
+    let target_schema = TableSchema {
+        database: "ods".into(),
+        table: "events".into(),
+        columns: vec![dup_k, wide_vc, str_col, big_col, dbl_col, dt_col, dec_col],
+        primary_keys: vec![],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("DUPLICATE".into()),
+    };
+
+    // 1. Nullable DUPLICATE KEY column emits KEY keyword while preserving NULL
+    let dup_ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `src`.`events` MODIFY COLUMN `tenant_code` VARCHAR(256) NOT NULL",
+        "src",
+        "ods",
+        "events",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(
+        dup_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`events` MODIFY COLUMN `tenant_code` VARCHAR(1024) KEY NULL")
+    );
+
+    // 2. Shortening VARCHAR + changing DEFAULT preserves wider VARCHAR(1024) and existing Doris DEFAULT "INIT"
+    let vc_ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `src`.`events` MODIFY COLUMN `title` VARCHAR(64) NOT NULL DEFAULT 'NEW' COMMENT '标题'",
+        "src",
+        "ods",
+        "events",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(
+        vc_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`events` MODIFY COLUMN `title` VARCHAR(1024) NULL DEFAULT \"INIT\" COMMENT \"标题\"")
+    );
+
+    // 3. STRING -> VARCHAR stays STRING (and never emits DEFAULT on STRING)
+    let str_ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `src`.`events` MODIFY COLUMN `body` VARCHAR(200) NULL DEFAULT 'x'",
+        "src",
+        "ods",
+        "events",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(
+        str_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`events` MODIFY COLUMN `body` STRING NULL")
+    );
+
+    // 4. Narrowing BIGINT -> INT keeps BIGINT and preserves existing Doris DEFAULT "0"
+    let int_ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `src`.`events` MODIFY COLUMN `seq_no` INT NOT NULL DEFAULT 99",
+        "src",
+        "ods",
+        "events",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(
+        int_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`events` MODIFY COLUMN `seq_no` BIGINT NOT NULL DEFAULT \"0\"")
+    );
+
+    // 5. DOUBLE -> FLOAT, DATETIME(6) -> DATETIME, DECIMALV3(20,4) -> DECIMAL(10,2) all keep wider Doris types
+    let multi_ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `src`.`events` MODIFY COLUMN `ratio` FLOAT NULL, MODIFY COLUMN `event_ts` DATETIME NULL, MODIFY COLUMN `amount` DECIMAL(10, 2) NULL",
+        "src",
+        "ods",
+        "events",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(multi_ops.len(), 3);
+    assert_eq!(
+        multi_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`events` MODIFY COLUMN `ratio` DOUBLE NULL")
+    );
+    assert_eq!(
+        multi_ops[1].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`events` MODIFY COLUMN `event_ts` DATETIME(6) NULL")
+    );
+    assert_eq!(
+        multi_ops[2].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`events` MODIFY COLUMN `amount` DECIMALV3(20, 4) NULL")
+    );
+
+    // 6. Doris RENAME COLUMN target-name-in-use error and `cannot change` wording are classified cleanly
+    assert_eq!(
+        evaluate_ddl_error(
+            DdlErrorPolicy::IgnoreIfConsistent,
+            "errCode = 2, detailMessage = Column name[create_by] is already used"
+        ),
+        DdlErrorDecision::Ignore
+    );
+    assert_eq!(
+        evaluate_ddl_error(
+            DdlErrorPolicy::IgnoreIfCompatible,
+            "errCode = 2, detailMessage = Cannot change from nullable to non-nullable"
+        ),
+        DdlErrorDecision::Ignore
+    );
+}
+
+#[test]
+fn evaluate_ddl_error_and_missing_object_detection_ignore_alter_table_sql_wrappers() {
+    // 1. Doris DROP COLUMN error wrapped with `Doris SQL failed: ALTER TABLE ...`
+    // must NOT be misclassified as missing table.
+    let prod_doris_drop = "Doris SQL failed: ALTER TABLE `ods_dw`.`customer_flow_item` DROP COLUMN `target_user_id`: Server error: `ERROR HY000 (1105): errCode = 2, detailMessage = Column does not exists: target_user_id': ERROR HY000 (1105): errCode = 2, detailMessage = Column does not exists: target_user_id";
+    assert!(!is_missing_table_error(&prod_doris_drop.to_ascii_lowercase()));
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, prod_doris_drop),
+        DdlErrorDecision::Ignore
+    );
+
+    // 2. Column/partition errors mentioning `in table` or PostgreSQL `of relation` or SQLite `no such column`
+    for idempotent_wrapped in [
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: errCode = 2, detailMessage = Column 'c1' does not exist in table 't1'",
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP PARTITION `p202601`: Error in list of partitions to DROP: partition 'p202601' does not exist",
+        "PostgreSQL execute_ddl failed: ALTER TABLE \"public\".\"t1\" DROP COLUMN \"c1\": db error: ERROR: column \"c1\" of relation \"t1\" does not exist",
+        "RustSQL execute_ddl 失败: ALTER TABLE \"t1\" DROP COLUMN \"c1\": no such column: c1",
+        "MySQL SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: Can't DROP COLUMN `c1`; check that it exists",
+    ] {
+        let low = idempotent_wrapped.to_ascii_lowercase();
+        assert!(
+            !is_missing_table_error(&low),
+            "must NOT misclassify column/partition error as missing table: {}",
+            idempotent_wrapped
+        );
+        assert!(
+            !is_missing_database_or_schema_error(&low),
+            "must NOT misclassify as missing db/schema: {}",
+            idempotent_wrapped
+        );
+        assert_eq!(
+            evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, idempotent_wrapped),
+            DdlErrorDecision::Ignore,
+            "expected Ignore for IgnoreIfConsistent: {}",
+            idempotent_wrapped
+        );
+    }
+
+    // 3. Real missing table / database / schema errors MUST still be detected and fail fast
+    for missing_tbl in [
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: Table 'ods.t1' doesn't exist",
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: errCode = 2, detailMessage = Table[t1] does not exist",
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: errCode = 2, detailMessage = Table name[t1] not exist",
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: errCode = 2, detailMessage = Table 't1' is not exist",
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: Table does not exist: t1",
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: Table `ods`.`t1` does not exist",
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: Unknown table 't1'",
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`: Failed to find table 't1'",
+        "PostgreSQL execute_ddl failed: ALTER TABLE \"public\".\"t1\" DROP COLUMN \"c1\": db error: ERROR: relation \"public\".\"t1\" does not exist",
+        "RustSQL execute_ddl 失败: ALTER TABLE \"t1\" DROP COLUMN \"c1\": no such table: t1",
+    ] {
+        assert!(
+            is_missing_table_error(&missing_tbl.to_ascii_lowercase()),
+            "expected missing table: {}",
+            missing_tbl
+        );
+        assert_eq!(
+            evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, missing_tbl),
+            DdlErrorDecision::Fail,
+            "missing table must Fail IgnoreIfConsistent: {}",
+            missing_tbl
+        );
+        assert_eq!(
+            evaluate_ddl_error(DdlErrorPolicy::IgnoreIfCompatible, missing_tbl),
+            DdlErrorDecision::Fail,
+            "missing table must Fail IgnoreIfCompatible: {}",
+            missing_tbl
+        );
+    }
+
+    for missing_db in [
+        "Unknown database 'ods'",
+        "Database 'ods' does not exist",
+        "Database[ods] not exist",
+        "Database name[ods] does not exist",
+        "ERROR: schema \"ods\" does not exist",
+        "Unknown schema 'ods'",
+        "Failed to find database 'ods'",
+    ] {
+        assert!(
+            is_missing_database_or_schema_error(&missing_db.to_ascii_lowercase()),
+            "expected missing db/schema: {}",
+            missing_db
+        );
+        assert_eq!(
+            evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, missing_db),
+            DdlErrorDecision::Fail
+        );
+    }
+
+    // 4. Non-missing table messages must not trigger false positives
+    assert!(!is_missing_table_error(
+        "table[t1]'s state(schema_change) is not normal"
+    ));
+    assert!(!is_missing_table_error("table 'ods.t1' already exists"));
+    assert!(!is_missing_table_error(
+        "doris sql failed: alter table `ods`.`t1` drop column `table_status`: column does not exists: table_status"
+    ));
+
+    // 5. `is_table_already_exists_error` rejects poisoned SQL comments while matching real table-exists errors
+    let poisoned_comment = "Doris SQL failed: ALTER TABLE `ods`.`t1` ADD COLUMN `c1` VARCHAR(64) COMMENT 'already exists': Syntax error near line 1";
+    assert!(!is_table_already_exists_error(&poisoned_comment.to_ascii_lowercase()));
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, poisoned_comment),
+        DdlErrorDecision::Fail
+    );
+    for already_tbl in [
+        "Table 'ods.t1' already exists",
+        "errCode = 2, detailMessage = Table[t1] already exist",
+        "ERROR: relation \"public.t1\" already exists",
+    ] {
+        assert!(
+            is_table_already_exists_error(&already_tbl.to_ascii_lowercase()),
+            "expected table already exists: {}",
+            already_tbl
+        );
+        assert_eq!(
+            evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, already_tbl),
+            DdlErrorDecision::Ignore
+        );
+    }
+}
+
+#[test]
+fn parses_mysql_create_table_point_in_time_schema_accurately_and_rejects_non_static_forms() {
+    // 1. Standard Alembic MySQL CREATE TABLE DDL
+    let alembic_ddl = r#"
+        CREATE TABLE `customer_flow_item` (
+            `id` int NOT NULL AUTO_INCREMENT,
+            `run_id` int NOT NULL,
+            `rule_id` int NOT NULL,
+            `row_index` int NOT NULL,
+            `customer_id` bigint DEFAULT NULL,
+            `target_pool_id` int DEFAULT NULL,
+            `target_user_id` int DEFAULT NULL,
+            `quota_record_id` bigint DEFAULT NULL,
+            `row_data_json` json NOT NULL,
+            `request_path` varchar(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+            `status` varchar(32) NOT NULL DEFAULT 'pending',
+            `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            KEY `ix_cf_item_run_status` (`run_id`,`status`) USING BTREE,
+            CONSTRAINT `fk_item_run` FOREIGN KEY (`run_id`) REFERENCES `customer_flow_run` (`id`) ON DELETE CASCADE
+        ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='客资流转明细'
+    "#;
+    let mut parsed = parse_mysql_create_table_schema(alembic_ddl, "app_db")
+        .expect("must parse standard Alembic CREATE TABLE");
+    assert_eq!(parsed.database, "app_db");
+    assert_eq!(parsed.table, "customer_flow_item");
+    assert_eq!(parsed.comment.as_deref(), Some("客资流转明细"));
+    assert_eq!(parsed.table_model.as_deref(), Some("MYSQL"));
+    assert_eq!(parsed.columns.len(), 12);
+    assert_eq!(parsed.primary_keys, vec!["id"]);
+    assert!(parsed.columns[0].is_primary_key);
+    assert_eq!(parsed.columns[0].pk_ordinal, Some(1));
+    assert!(parsed.columns[0].auto_increment);
+    assert!(!parsed.columns[0].nullable);
+    assert_eq!(parsed.columns[6].name, "target_user_id");
+    assert!(parsed.columns[6].nullable);
+    assert_eq!(parsed.columns[7].name, "quota_record_id");
+    assert_eq!(parsed.columns[10].default_value.as_deref(), Some("pending"));
+    assert_eq!(
+        parsed.columns[11].default_value.as_deref(),
+        Some("CURRENT_TIMESTAMP")
+    );
+
+    // Subsequent point-in-time ALTER TABLE DROP COLUMN evolves the parsed schema cleanly
+    assert!(evolve_source_schema_from_mysql_ddl(
+        &mut parsed,
+        "ALTER TABLE `customer_flow_item` DROP COLUMN `target_user_id`",
+        "app_db"
+    ));
+    assert_eq!(parsed.columns.len(), 11);
+    assert!(parsed.column("target_user_id").is_none());
+    assert!(parsed.column("quota_record_id").is_some());
+
+    // 2. Complex MySQL features: composite PK order, quoted keyword columns, inline & table UKs,
+    // functional UK discarded, virtual & stored generated columns, BIT literal, ON UPDATE,
+    // UNSIGNED ZEROFILL, INVISIBLE, SRID, and PARTITION BY with partition-level comments.
+    let complex_ddl = r#"
+        /* lead comment */
+        CREATE TABLE IF NOT EXISTS `shop`.`orders_v2` (
+            `id` BIGINT(20) UNSIGNED ZEROFILL NOT NULL,
+            `tenant_id` INT NOT NULL,
+            `key` VARCHAR(64) NOT NULL UNIQUE COMMENT 'quoted keyword col',
+            `primary` BIT(1) NOT NULL DEFAULT b'1',
+            `email` VARCHAR(128) NULL INVISIBLE,
+            `email_lower` VARCHAR(128) GENERATED ALWAYS AS (lower(`email`)) VIRTUAL,
+            `amount_cents` BIGINT GENERATED ALWAYS AS (`id` * 100) STORED,
+            `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+            PRIMARY KEY (`tenant_id`, `id`),
+            UNIQUE KEY `uk_code` (`tenant_id`, `key`(32) DESC),
+            UNIQUE KEY `uk_virtual` (`email_lower`),
+            UNIQUE KEY `uk_func` ((lower(`email`))),
+            FULLTEXT KEY `ft_email` (`email`) WITH PARSER ngram,
+            CHECK (`tenant_id` > 0)
+        ) ENGINE=InnoDB COMMENT = '订单主表'
+        PARTITION BY RANGE (`tenant_id`) (
+            PARTITION p0 VALUES LESS THAN (100) COMMENT = 'partition comment must not win'
+        );
+    "#;
+    let c = parse_mysql_create_table_schema(complex_ddl, "default_db")
+        .expect("must parse complex MySQL CREATE TABLE");
+    assert_eq!(c.database, "shop");
+    assert_eq!(c.table, "orders_v2");
+    assert_eq!(c.comment.as_deref(), Some("订单主表"));
+    assert_eq!(c.columns.len(), 8);
+    assert_eq!(c.primary_keys, vec!["tenant_id", "id"]);
+    assert_eq!(c.column("tenant_id").unwrap().pk_ordinal, Some(1));
+    assert_eq!(c.column("id").unwrap().pk_ordinal, Some(2));
+    assert!(c.column("id").unwrap().is_unsigned);
+    assert_eq!(c.column("key").unwrap().comment.as_deref(), Some("quoted keyword col"));
+    assert_eq!(c.column("primary").unwrap().default_value.as_deref(), Some("b'1'"));
+    assert!(c.column("email_lower").unwrap().is_generated);
+    assert!(c.column("email_lower").unwrap().is_virtual_generated);
+    assert!(c.column("amount_cents").unwrap().is_generated);
+    assert!(!c.column("amount_cents").unwrap().is_virtual_generated);
+    assert!(c
+        .column("updated_at")
+        .unwrap()
+        .default_value
+        .as_deref()
+        .is_some_and(|d| d.to_ascii_uppercase().contains("ON UPDATE CURRENT_TIMESTAMP")));
+    // Inline UNIQUE (`key`) + valid table UNIQUE (`tenant_id`, `key`) kept; virtual & functional UKs dropped
+    assert_eq!(
+        c.unique_keys,
+        vec![
+            vec!["key".to_string()],
+            vec!["tenant_id".to_string(), "key".to_string()]
+        ]
+    );
+
+    // 3. Inline PRIMARY KEY works when no table-level PRIMARY KEY exists
+    let inline_pk = parse_mysql_create_table_schema(
+        "CREATE TABLE `kv` (`k` VARCHAR(32) PRIMARY KEY, `v` TEXT)",
+        "app",
+    )
+    .expect("must parse inline PK");
+    assert_eq!(inline_pk.primary_keys, vec!["k"]);
+    assert!(!inline_pk.columns[0].nullable);
+    assert_eq!(inline_pk.columns[0].pk_ordinal, Some(1));
+
+    // 4. Non-static / temporary / CTAS / LIKE forms MUST return None (fallback to introspection)
+    for non_static in [
+        "CREATE TEMPORARY TABLE `tmp_1` (`id` INT)",
+        "CREATE /*!40101 TEMPORARY */ TABLE `tmp_2` (`id` INT)",
+        "CREATE TABLE `t_copy` LIKE `t_orig`",
+        "CREATE TABLE `t_ctas` AS SELECT * FROM `t_orig`",
+        "CREATE TABLE `t_ctas2` (`id` INT) AS SELECT `id`, `extra` FROM `t_orig`",
+        "CREATE TABLE `t_ctas3` (`id` INT) SELECT `id`, `extra` FROM `t_orig`",
+        "CREATE TABLE `t_empty` ()",
+        "CREATE DATABASE `new_db`",
+    ] {
+        assert!(
+            parse_mysql_create_table_schema(non_static, "app").is_none(),
+            "must return None for non-static CREATE TABLE: {}",
+            non_static
+        );
+    }
+}
+
+#[test]
+fn translates_ddl_targeting_rustsql_with_sqlite_constraints() {
+    let policy = DdlPolicyConfig {
+        add_column: DdlAction::AutoApply,
+        drop_column: DdlAction::AutoApply,
+        rename_column: DdlAction::AutoApply,
+        rename_table: DdlAction::AutoApply,
+        modify_column_type: DdlAction::AutoApply,
+        drop_table: DdlAction::AutoApply,
+        truncate_table: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    // ADD COLUMN -> SQLite double-quoted target with mapped type
+    let add_ops = translate_mysql_ddl(
+        "ALTER TABLE `shop`.`orders` ADD COLUMN `remark` VARCHAR(128) NULL",
+        "shop",
+        "analytics",
+        "orders",
+        EngineType::Rustsql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(add_ops.len(), 1);
+    assert_eq!(add_ops[0].kind, DdlEventKind::AddColumn);
+    assert_eq!(
+        add_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE \"analytics\".\"orders\" ADD COLUMN \"remark\" VARCHAR(128)")
+    );
+
+    // DROP COLUMN & RENAME COLUMN
+    let drop_ops = translate_mysql_ddl(
+        "ALTER TABLE `shop`.`orders` DROP COLUMN `remark`",
+        "shop",
+        "analytics",
+        "orders",
+        EngineType::Rustsql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(
+        drop_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE \"analytics\".\"orders\" DROP COLUMN \"remark\"")
+    );
+
+    let ren_col_ops = translate_mysql_ddl(
+        "ALTER TABLE `shop`.`orders` RENAME COLUMN `note` TO `memo`",
+        "shop",
+        "analytics",
+        "orders",
+        EngineType::Rustsql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(
+        ren_col_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE \"analytics\".\"orders\" RENAME COLUMN \"note\" TO \"memo\"")
+    );
+
+    // Same-DB RENAME TABLE succeeds; cross-DB RENAME TABLE fails fast with ErrorStop
+    let ren_tbl_ops = translate_mysql_ddl(
+        "RENAME TABLE `shop`.`orders` TO `shop`.`orders_v2`",
+        "shop",
+        "analytics",
+        "orders",
+        EngineType::Rustsql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(ren_tbl_ops[0].action, DdlAction::AutoApply);
+    assert_eq!(
+        ren_tbl_ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE \"analytics\".\"orders\" RENAME TO \"orders_v2\"")
+    );
+
+    let same_as_source_cfg = RealtimeTargetConfig {
+        engine_type: EngineType::Rustsql,
+        data_source_id: 2,
+        write_mode: rustcdc_protocol::WriteMode::Upsert,
+        db_match_strategy: rustcdc_protocol::NameMatchStrategy::SameAsSource,
+        custom_db_name: None,
+        table_match_strategy: rustcdc_protocol::NameMatchStrategy::SameAsSource,
+        custom_table_template: None,
+        case_strategy: CaseStrategy::KeepSource,
+        system_metadata: rustcdc_protocol::SystemMetadataConfig::default(),
+        table_overrides: vec![],
+        field_mappings: vec![],
+        advanced_params: std::collections::BTreeMap::new(),
+    };
+    let cross_db_ren = translate_mysql_ddl_with_context(
+        "RENAME TABLE `shop`.`orders` TO `archive`.`orders_v2`",
+        "shop",
+        "shop",
+        "orders",
+        EngineType::Rustsql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        Some(&same_as_source_cfg),
+        &[],
+    );
+    assert_eq!(cross_db_ren[0].action, DdlAction::ErrorStop);
+    assert!(cross_db_ren[0].target_sql.is_none());
+    assert!(cross_db_ren[0].description.contains("FATAL_POLICY_ERROR"));
+
+    // MODIFY COLUMN in SQLite cannot alter column type in-place: AutoApply escalates to ErrorStop,
+    // while explicit Ignore policy is respected.
+    let mod_ops = translate_mysql_ddl(
+        "ALTER TABLE `shop`.`orders` MODIFY COLUMN `amount` DECIMAL(18, 4) NULL",
+        "shop",
+        "analytics",
+        "orders",
+        EngineType::Rustsql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+    );
+    assert_eq!(mod_ops[0].action, DdlAction::ErrorStop);
+    assert!(mod_ops[0].target_sql.is_none());
+
+    let ignore_mod_policy = DdlPolicyConfig {
+        modify_column_type: DdlAction::Ignore,
+        ..policy
+    };
+    let mod_ign = translate_mysql_ddl(
+        "ALTER TABLE `shop`.`orders` MODIFY COLUMN `amount` DECIMAL(18, 4) NULL",
+        "shop",
+        "analytics",
+        "orders",
+        EngineType::Rustsql,
+        CaseStrategy::KeepSource,
+        &ignore_mod_policy,
+        None,
+    );
+    assert_eq!(mod_ign[0].action, DdlAction::Ignore);
+}
+
+#[test]
+fn translates_rustsql_sqlite_source_ddl_to_mysql_and_doris() {
+    let policy = DdlPolicyConfig {
+        add_column: DdlAction::AutoApply,
+        drop_column: DdlAction::AutoApply,
+        rename_column: DdlAction::AutoApply,
+        rename_table: DdlAction::AutoApply,
+        drop_table: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    // 1. RustSQL ADD COLUMN TEXT with literal default -> MySQL LONGTEXT WITHOUT illegal literal DEFAULT
+    let add_text = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        r#"ALTER TABLE "orders" ADD COLUMN "remark" TEXT NOT NULL DEFAULT 'pending'"#,
+        "default",
+        "sync_mysql",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(add_text.len(), 1);
+    assert_eq!(add_text[0].kind, DdlEventKind::AddColumn);
+    assert_eq!(
+        add_text[0].target_sql.as_deref(),
+        Some("ALTER TABLE `sync_mysql`.`orders` ADD COLUMN `remark` LONGTEXT NULL")
+    );
+
+    // 2. RustSQL ADD COLUMN BOOLEAN DEFAULT true -> MySQL TINYINT(1) DEFAULT '1'
+    let add_bool = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        r#"ALTER TABLE "orders" ADD COLUMN "is_vip" BOOLEAN NOT NULL DEFAULT true"#,
+        "default",
+        "sync_mysql",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(
+        add_bool[0].target_sql.as_deref(),
+        Some("ALTER TABLE `sync_mysql`.`orders` ADD COLUMN `is_vip` TINYINT(1) NOT NULL DEFAULT '1'")
+    );
+
+    // 3. RustSQL ADD COLUMN INTEGER -> MySQL BIGINT & Doris BIGINT
+    let add_int_mysql = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        "ALTER TABLE orders ADD COLUMN qty INTEGER DEFAULT 0",
+        "default",
+        "sync_mysql",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(
+        add_int_mysql[0].target_sql.as_deref(),
+        Some("ALTER TABLE `sync_mysql`.`orders` ADD COLUMN `qty` BIGINT NULL DEFAULT '0'")
+    );
+    let add_int_doris = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        "ALTER TABLE orders ADD COLUMN qty INTEGER",
+        "default",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(
+        add_int_doris[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` ADD COLUMN `qty` BIGINT NULL")
+    );
+
+    // 4. RustSQL RENAME COLUMN, DROP COLUMN, RENAME TABLE, DROP TABLE -> MySQL
+    let ren_col = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        r#"ALTER TABLE "orders" RENAME COLUMN "remark" TO "memo""#,
+        "default",
+        "sync_mysql",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(
+        ren_col[0].target_sql.as_deref(),
+        Some("ALTER TABLE `sync_mysql`.`orders` RENAME COLUMN `remark` TO `memo`")
+    );
+
+    let drop_col = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        r#"ALTER TABLE "orders" DROP COLUMN "memo""#,
+        "default",
+        "sync_mysql",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(
+        drop_col[0].target_sql.as_deref(),
+        Some("ALTER TABLE `sync_mysql`.`orders` DROP COLUMN `memo`")
+    );
+
+    let ren_tbl = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        r#"ALTER TABLE "orders" RENAME TO "orders_v2""#,
+        "default",
+        "sync_mysql",
+        "orders",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(ren_tbl[0].kind, DdlEventKind::RenameTable);
+    assert_eq!(
+        ren_tbl[0].target_sql.as_deref(),
+        Some("ALTER TABLE `sync_mysql`.`orders` RENAME TO `sync_mysql`.`orders_v2`")
+    );
+
+    let drop_tbl = translate_ddl_with_source_engine(
+        EngineType::Rustsql,
+        r#"DROP TABLE IF EXISTS "orders_v2""#,
+        "default",
+        "sync_mysql",
+        "orders_v2",
+        EngineType::Mysql,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(drop_tbl[0].kind, DdlEventKind::DropTable);
+    assert_eq!(
+        drop_tbl[0].target_sql.as_deref(),
+        Some("DROP TABLE IF EXISTS `sync_mysql`.`orders_v2`")
+    );
+}
+
+#[test]
+fn doris_modify_column_widens_decimal_superset_datetime_to_date_and_char_to_varchar() {
+    let policy = DdlPolicyConfig {
+        modify_column_type: DdlAction::AutoApply,
+        sync_default_value: DdlAction::AutoApply,
+        ..Default::default()
+    };
+
+    let mut dec_cross_scale = ColumnSchema::from_raw_type("price", "decimalv3(10, 2)");
+    dec_cross_scale.nullable = true;
+    let mut dec_cross_int = ColumnSchema::from_raw_type("qty", "decimalv3(10, 4)");
+    dec_cross_int.nullable = true;
+    let mut dec_overflow = ColumnSchema::from_raw_type("huge_dec", "decimalv3(36, 2)");
+    dec_overflow.nullable = true;
+    let mut dt_col = ColumnSchema::from_raw_type("biz_time", "datetimev2(3)");
+    dt_col.nullable = true;
+    let mut dt0_col = ColumnSchema::from_raw_type("plain_time", "datetime");
+    dt0_col.nullable = true;
+    let mut char_col = ColumnSchema::from_raw_type("code", "char(40)");
+    char_col.nullable = true;
+
+    let target_schema = TableSchema {
+        database: "ods".into(),
+        table: "orders".into(),
+        columns: vec![
+            dec_cross_scale,
+            dec_cross_int,
+            dec_overflow,
+            dt_col,
+            dt0_col,
+            char_col,
+        ],
+        primary_keys: vec![],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("UNIQUE".into()),
+    };
+
+    let ops = translate_mysql_ddl_with_target_schema(
+        "ALTER TABLE `src`.`orders` \
+         MODIFY COLUMN `price` DECIMAL(10, 4) NULL, \
+         MODIFY COLUMN `qty` DECIMAL(12, 2) NULL, \
+         MODIFY COLUMN `huge_dec` DECIMAL(36, 6) NULL, \
+         MODIFY COLUMN `biz_time` DATE NULL, \
+         MODIFY COLUMN `plain_time` DATE NULL, \
+         MODIFY COLUMN `code` VARCHAR(4) NULL",
+        "src",
+        "ods",
+        "orders",
+        EngineType::Doris,
+        CaseStrategy::KeepSource,
+        &policy,
+        None,
+        None,
+        &target_schema.primary_keys,
+        Some(&target_schema),
+    );
+    assert_eq!(ops.len(), 6);
+    assert_eq!(
+        ops[0].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `price` DECIMALV3(12, 4) NULL")
+    );
+    assert_eq!(
+        ops[1].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `qty` DECIMALV3(14, 4) NULL")
+    );
+    assert_eq!(
+        ops[2].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `huge_dec` DECIMALV3(36, 6) NULL")
+    );
+    assert_eq!(
+        ops[3].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `biz_time` DATETIME(3) NULL")
+    );
+    assert_eq!(
+        ops[4].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `plain_time` DATETIME NULL")
+    );
+    assert_eq!(
+        ops[5].target_sql.as_deref(),
+        Some("ALTER TABLE `ods`.`orders` MODIFY COLUMN `code` VARCHAR(40) NULL")
     );
 }

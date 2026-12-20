@@ -139,12 +139,12 @@ cargo build --release -p rustcdc-cli
 
 # 3. 启动服务（内置 SQLite 元数据库 + 本地 Agent + Web 控制台）
 ./target/release/rustcdc server \
-  --listen 0.0.0.0:8080 \
+  --listen 0.0.0.0:6081 \
   --db "sqlite://./rustcdc.db?mode=rwc" \
   --embedded-agent
 ```
 
-浏览器访问 **`http://127.0.0.1:8080`**，首次进入按页面引导创建管理员账号即可使用。
+浏览器访问 **`http://127.0.0.1:6081`**，首次进入按页面引导创建管理员账号即可使用。
 
 ### 方式二：Docker Compose 启动（PostgreSQL 16）
 
@@ -153,7 +153,7 @@ cd deploy
 docker compose up -d --build
 ```
 
-启动后访问 `http://127.0.0.1:8080`。用于生产环境前，请修改 [deploy/docker-compose.yml](./deploy/docker-compose.yml) 中的 `RUSTCDC_MASTER_KEY` 和数据库密码。
+启动后访问 `http://127.0.0.1:6081`。用于生产环境前，请修改 [deploy/docker-compose.yml](./deploy/docker-compose.yml) 中的 `RUSTCDC_MASTER_KEY` 和数据库密码。
 
 ### 方式三：分布式部署（多管理端 + 独立执行节点）
 
@@ -164,7 +164,7 @@ export RUSTCDC_MASTER_KEY="replace-with-strong-32byte-random-secret"
 export RUSTCDC_METRICS_TOKEN="optional-prometheus-bearer-token"
 
 ./target/release/rustcdc server \
-  --listen 0.0.0.0:8080 \
+  --listen 0.0.0.0:6081 \
   --db "postgres://rustcdc:strong_pass@10.0.0.5:5432/rustcdc" \
   --public-url "https://cdc.example.com"
 # 使用 MySQL 8.0：--db "mysql://rustcdc:strong_pass@10.0.0.6:3306/rustcdc"
@@ -211,10 +211,10 @@ rustcdc maintenance --api-url "https://cdc.example.com" --node-key "$KEY" --node
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `RUSTCDC_LISTEN` | `0.0.0.0:8080` | 服务端 HTTP 监听地址 |
+| `RUSTCDC_LISTEN` | `0.0.0.0:6081` | 服务端 HTTP 监听地址 |
 | `RUSTCDC_DATABASE_URL` | `sqlite://./rustcdc.db` | 元数据库连接地址（支持 `sqlite://`、`postgres://`、`mysql://`） |
 | `RUSTCDC_MASTER_KEY` | 开发默认值 | AES-256-GCM 密文加密与 JWT 签名密钥（**生产环境务必替换为强随机串**） |
-| `RUSTCDC_PUBLIC_URL` | `http://127.0.0.1:8080` | 供 Agent 回调和 OIDC 登录跳转使用的外部访问地址 |
+| `RUSTCDC_PUBLIC_URL` | `http://127.0.0.1:6081` | 供 Agent 回调和 OIDC 登录跳转使用的外部访问地址 |
 | `RUSTCDC_EMBEDDED_AGENT` | `false` | 设为 `true` 时在服务端进程内一并启动本地 Agent |
 | `RUSTCDC_METRICS_TOKEN` | 未设置 | 可选；设置后拉取 `/metrics` 需携带 `Authorization: Bearer <token>` |
 | `RUSTCDC_WAL_DIR` | `./wal` | 本地断点 WAL 存储目录 |

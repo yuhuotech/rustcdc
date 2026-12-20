@@ -168,6 +168,34 @@ pub(crate) fn build_es_index_properties(
     props
 }
 
+impl ElasticsearchConnector {
+    pub(crate) async fn introspect_schema_detailed(
+        &self,
+        resource: &ResourceId,
+    ) -> std::result::Result<TableSchema, (Option<u16>, anyhow::Error)> {
+        let index = self.index_name(resource);
+        if let Err(e) = validate_es_index_name(&index, false) {
+            return Err((None, e));
+        }
+        let body = self
+            .get_json_with_retry(
+                &self.url(&format!("{}/_mapping", urlencoding_seg(&index))),
+                &format!("ES mapping introspection for '{}'", index),
+            )
+            .await?;
+        let cols = extract_es_mapping_columns(&body);
+        Ok(TableSchema {
+            database: "_default".to_string(),
+            table: index,
+            columns: cols,
+            primary_keys: vec!["_id".to_string()],
+            unique_keys: Vec::new(),
+            comment: None,
+            table_model: Some("ELASTICSEARCH".to_string()),
+        })
+    }
+}
+
 #[async_trait]
 impl CatalogClient for ElasticsearchConnector {
     async fn ping(&self) -> Result<()> {
@@ -207,35 +235,9 @@ impl CatalogClient for ElasticsearchConnector {
     }
 
     async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
-        let index = self.index_name(resource);
-        validate_es_index_name(&index, false)?;
-        let resp = self
-            .http
-            .get(self.url(&format!("{}/_mapping", urlencoding_seg(&index))))
-            .headers(self.base_headers("application/json"))
-            .send()
+        self.introspect_schema_detailed(resource)
             .await
-            .with_context(|| format!("ES GET /{}/_mapping failed", index))?;
-        let st = resp.status();
-        let body: JsonValue = resp.json().await?;
-        if !st.is_success() {
-            return Err(anyhow!(
-                "ES mapping introspection failed for '{}' (HTTP {}): {}",
-                index,
-                st,
-                body
-            ));
-        }
-        let cols = extract_es_mapping_columns(&body);
-        Ok(TableSchema {
-            database: "_default".to_string(),
-            table: index,
-            columns: cols,
-            primary_keys: vec!["_id".to_string()],
-            unique_keys: Vec::new(),
-            comment: None,
-            table_model: Some("ELASTICSEARCH".to_string()),
-        })
+            .map_err(|(_, e)| e)
     }
 
     async fn ensure_resource(

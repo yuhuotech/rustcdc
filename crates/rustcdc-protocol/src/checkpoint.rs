@@ -230,6 +230,31 @@ pub fn gtid_set_contains_tx(gtid_set: &str, uuid: &str, gno: u64) -> bool {
     false
 }
 
+/// Computes the normalized lattice join (set union) of two MySQL GTID set strings so merging
+/// incomparable GTID sets never drops executed intervals from either side.
+pub fn union_gtid_sets(a: &str, b: &str) -> String {
+    let combined = format!("{},{}", a, b);
+    let merged = parse_gtid_intervals(&combined);
+    let mut parts = Vec::with_capacity(merged.len());
+    for (uuid, ivs) in merged {
+        if ivs.is_empty() {
+            continue;
+        }
+        let iv_strs: Vec<String> = ivs
+            .into_iter()
+            .map(|(lo, hi)| {
+                if lo == hi {
+                    lo.to_string()
+                } else {
+                    format!("{}-{}", lo, hi)
+                }
+            })
+            .collect();
+        parts.push(format!("{}:{}", uuid, iv_strs.join(":")));
+    }
+    parts.join(",")
+}
+
 /// Persisted point-in-time source column definition so restarts across DDL decode historical
 /// Binlog row ordinals accurately instead of misapplying the latest MySQL table schema.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -361,6 +386,11 @@ pub struct TableCheckpointState {
     pub last_event_ts_ms: Option<i64>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Active shadow table name during atomic single-table rebuild (`ResnapshotTable`),
+    /// persisted so graceful stop/restart seamlessly resumes snapshot/catch-up into the same
+    /// shadow table before atomic swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_shadow_table: Option<String>,
 }
 
 impl TableCheckpointState {
@@ -397,6 +427,7 @@ impl TableCheckpointState {
             source_offset: self.source_offset.clone(),
             last_event_ts_ms: self.last_event_ts_ms,
             last_error: self.last_error.clone(),
+            rebuild_shadow_table: self.rebuild_shadow_table.clone(),
         }
     }
 }
@@ -418,6 +449,17 @@ pub struct CheckpointState {
     pub pending_2pc_target_pos: Option<BinlogPosition>,
     #[serde(default)]
     pub pending_2pc_committed_any: bool,
+    /// Per-table keys whose 2PC transactions were already committed during a partial commit failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_2pc_committed_keys: Vec<String>,
+    /// Precommitted Doris 2PC transactions that were decided to ABORT (e.g. strict persist failed)
+    /// and whose abort RPC also failed before crash; recovery MUST strictly ABORT these, never COMMIT.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_2pc_abort_txns: Vec<Pending2PcTxn>,
+    /// Isolated Doris 2PC WAL for snapshot pages/chunks so runtime incremental reconnect recovery
+    /// never races with or mutates in-flight snapshot transactions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_pending_2pc_txns: Vec<Pending2PcTxn>,
     /// Generic task-level opaque streaming offset for non-MySQL connectors (Kafka, ES, MongoDB, PG, COS)
     #[serde(default)]
     pub source_offset: Option<serde_json::Value>,
@@ -441,6 +483,9 @@ impl CheckpointState {
             pending_2pc_txns: Vec::new(),
             pending_2pc_target_pos: None,
             pending_2pc_committed_any: false,
+            pending_2pc_committed_keys: Vec::new(),
+            pending_2pc_abort_txns: Vec::new(),
+            snapshot_pending_2pc_txns: Vec::new(),
             source_offset: None,
             tables: BTreeMap::new(),
             shards: BTreeMap::new(),
@@ -581,11 +626,11 @@ mod tests {
             gtid_set: Some("uuid-1:1-99".to_string()),
         });
         cp.tables.insert(
-            CheckpointState::table_key("xjdw_ddp", "users"),
+            CheckpointState::table_key("app_db", "users"),
             TableCheckpointState {
-                source_db: "xjdw_ddp".to_string(),
+                source_db: "app_db".to_string(),
                 source_table: "users".to_string(),
-                target_db: "ods_ddp".to_string(),
+                target_db: "ods_analytics".to_string(),
                 target_table: "users".to_string(),
                 stage: TableStage::Streaming,
                 completed_chunks: vec![0, 1, 2],
@@ -617,6 +662,7 @@ mod tests {
                 source_offset: None,
                 last_event_ts_ms: Some(1_765_000_000_000),
                 last_error: None,
+                rebuild_shadow_table: None,
             },
         );
 
@@ -628,7 +674,7 @@ mod tests {
         assert_eq!(
             loaded
                 .tables
-                .get("xjdw_ddp.users")
+                .get("app_db.users")
                 .and_then(|t| t.snapshot_plan.as_ref())
                 .map(|p| p.step.as_str()),
             Some("20000")
@@ -828,12 +874,17 @@ mod tests {
             source_offset: Some(serde_json::json!({"lsn": 7})),
             last_event_ts_ms: Some(1_796_800_000_000),
             last_error: Some("none".to_string()),
+            rebuild_shadow_table: Some("task_instances__rcdc_rb_deadbeef".to_string()),
         };
 
         let compact = orig.clone_omitting_schema();
         assert!(compact.schema_omitted);
         assert!(compact.source_columns.is_empty());
         assert!(compact.source_primary_keys.is_empty());
+        assert_eq!(
+            compact.rebuild_shadow_table.as_deref(),
+            Some("task_instances__rcdc_rb_deadbeef")
+        );
 
         let mut expected = orig.clone();
         expected.source_columns.clear();

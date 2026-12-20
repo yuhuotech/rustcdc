@@ -850,7 +850,10 @@ fn compact_checkpoint_json(raw: &Value) -> (Value, Value) {
                 } else {
                     out.insert(k.clone(), v.clone());
                 }
-            } else if k == "pending_2pc_txns" {
+            } else if k == "pending_2pc_txns"
+                || k == "pending_2pc_abort_txns"
+                || k == "snapshot_pending_2pc_txns"
+            {
                 if let Some(arr) = v.as_array() {
                     *pending_2pc_count += arr.len();
                 }

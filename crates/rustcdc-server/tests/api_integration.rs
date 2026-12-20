@@ -757,11 +757,11 @@ async fn full_control_plane_and_agent_protocol_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(graf["uid"], "rustcdc-overview-v1");
 
-    // 19. 16-engine capability matrix & pure-Rust engines (incl. Stream / File) CRUD
+    // 19. 17-engine capability matrix & pure-Rust engines (incl. RustSQL / Stream / File) CRUD
     let (st, eng_res) = send_json(&app, Method::GET, "/api/v1/engines", Some(&admin_token), None).await;
     assert_eq!(st, StatusCode::OK);
     let engines = eng_res["items"].as_array().unwrap();
-    assert_eq!(engines.len(), 16);
+    assert_eq!(engines.len(), 17);
     for expected in [
         "clickhouse",
         "hdfs",
@@ -769,6 +769,7 @@ async fn full_control_plane_and_agent_protocol_e2e() {
         "kingbase",
         "oceanbase",
         "sqlserver",
+        "rustsql",
         "stream",
         "file",
     ] {
@@ -5144,4 +5145,472 @@ async fn round1_rereview_server_security_and_boot_cleanup_regressions() {
         .get_str("status")
         .unwrap();
     assert_eq!(rec_st, "failed", "in-flight reconcile job must fail after fast agent restart");
+}
+
+#[tokio::test]
+async fn synced_features_rustsql_json_schema_and_per_table_ddl_isolation_e2e() {
+    let state = make_test_state().await;
+    let app = build_router(state.clone());
+
+    // 0. Embedded web/dist index.html is served cleanly
+    let (st, html_v) = send_json(&app, Method::GET, "/", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let raw_html = html_v["_raw"].as_str().unwrap_or("");
+    assert!(
+        raw_html.to_ascii_lowercase().contains("<!doctype html>")
+            && raw_html.contains("id=\"root\""),
+        "embedded web bundle missing root index.html"
+    );
+
+    // Setup admin & default project
+    let (st, setup) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({ "username": "admin", "password": "AdminPassword123!", "display_name": "Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tok = setup["access_token"].as_str().unwrap().to_string();
+    let (_, me) = send_json(&app, Method::GET, "/api/v1/auth/me", Some(&admin_tok), None).await;
+    let pid = me["projects"][0]["id"].as_i64().unwrap();
+
+    // 1. POST /api/v1/projects/{pid}/parse-json-schema (nested array + RustSQL type mapping + 422 on invalid input)
+    let (st, parsed) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/parse-json-schema", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "input_text": "{\"items\":[{\"id\":1,\"user\":{\"name\":\"Alice\"},\"amount\":19.5}]}",
+            "mode": "sample",
+            "records_path": "$.items[*]",
+            "target_engine": "rustsql"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "parse-json-schema failed: {:?}", parsed);
+    let fields = parsed["fields"].as_array().unwrap();
+    assert!(
+        fields.iter().any(|f| f["path"] == "$.user.name"
+            && f["suggested_target_column"] == "user_name"
+            && f["recommended_target_type"] == "TEXT"),
+        "expected flattened nested $.user.name -> TEXT for rustsql, got {:?}",
+        fields
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|f| f["path"] == "$.id" && f["recommended_target_type"] == "INTEGER"),
+        "expected $.id -> INTEGER for rustsql, got {:?}",
+        fields
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|f| f["path"] == "$.amount" && f["recommended_target_type"] == "REAL"),
+        "expected $.amount -> REAL for rustsql, got {:?}",
+        fields
+    );
+
+    let (st_bad, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/parse-json-schema", pid),
+        Some(&admin_tok),
+        Some(json!({ "input_text": "{not valid json", "mode": "auto" })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. RustSQL datasource validation (valid + fail-fast rejection on bad protocol / extra_config)
+    let (st, bad_proto) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "bad-rs-proto",
+            "engine_type": "rustsql",
+            "protocol": "http",
+            "host": "10.0.0.10",
+            "port": 6330,
+            "database": "main"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "bad protocol should fail: {:?}", bad_proto);
+
+    let (st, bad_cdc) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "bad-rs-cdc",
+            "engine_type": "rustsql",
+            "protocol": "rustsql",
+            "host": "10.0.0.10",
+            "port": 6330,
+            "database": "main",
+            "extra_config": { "cdc_mode": "bogus_mode" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "bad cdc_mode should fail: {:?}", bad_cdc);
+
+    let (st, rs_src) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "prod-rustsql-src",
+            "engine_type": "rustsql",
+            "protocol": "rustsqls",
+            "host": "10.0.0.10",
+            "port": 6330,
+            "username": "root",
+            "password": "secret",
+            "database": "shop",
+            "extra_config": { "cdc_mode": "native_cdc", "consistency": "strong", "max_batch_rows": 2000 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "valid rustsql datasource failed: {:?}", rs_src);
+    let rs_src_id = rs_src["id"].as_i64().unwrap();
+
+    let (st, doris_tgt) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/data-sources", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "prod-doris-tgt",
+            "engine_type": "doris",
+            "host": "10.0.0.20",
+            "port": 9030,
+            "http_port": 8030,
+            "username": "root",
+            "password": "secret",
+            "database": "ods"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let doris_tgt_id = doris_tgt["id"].as_i64().unwrap();
+
+    // 3. RustSQL task advanced_params validation (reject invalid rustsql.cdc_mode; accept native_cdc)
+    let (st, bad_task) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "rt-rustsql-bad",
+            "sync_mode": "realtime",
+            "task_type": "whole_db",
+            "source_ds_id": rs_src_id,
+            "target_ds_id": doris_tgt_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "rustsql",
+                    "data_source_id": rs_src_id,
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [{ "database": "shop", "table": "goods_warehouse" }]
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": doris_tgt_id,
+                    "db_match_strategy": "custom",
+                    "custom_db_name": "ods"
+                },
+                "runtime": {
+                    "advanced_params": { "rustsql.cdc_mode": "bogus" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "invalid rustsql.cdc_mode must fail: {:?}",
+        bad_task
+    );
+    assert!(
+        bad_task["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rustsql.cdc_mode"),
+        "expected rustsql.cdc_mode validation error, got {:?}",
+        bad_task
+    );
+
+    let rg_id = state
+        .db
+        .fetch_optional("SELECT id FROM resource_groups LIMIT 1", vec![])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("id")
+        .unwrap();
+    let (st, node_resp) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&admin_tok),
+        Some(json!({ "resource_group_id": rg_id, "name": "node-iso-e2e", "max_slots": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_id = node_resp["id"].as_i64().unwrap();
+    let node_key = node_resp["node_key"].as_str().unwrap().to_string();
+    let node_secret = node_resp["node_secret"].as_str().unwrap().to_string();
+
+    let (st, task_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/tasks", pid),
+        Some(&admin_tok),
+        Some(json!({
+            "name": "rt-rustsql-iso-e2e",
+            "sync_mode": "realtime",
+            "task_type": "whole_db",
+            "source_ds_id": rs_src_id,
+            "target_ds_id": doris_tgt_id,
+            "resource_group_id": rg_id,
+            "config": {
+                "task_type": "whole_db",
+                "source": {
+                    "engine_type": "rustsql",
+                    "data_source_id": rs_src_id,
+                    "scope_mode": "selected_tables",
+                    "selected_tables": [
+                        { "database": "shop", "table": "goods_warehouse" },
+                        { "database": "shop", "table": "orders" }
+                    ]
+                },
+                "target": {
+                    "engine_type": "doris",
+                    "data_source_id": doris_tgt_id,
+                    "db_match_strategy": "custom",
+                    "custom_db_name": "ods"
+                },
+                "runtime": {
+                    "advanced_params": { "rustsql.cdc_mode": "native_cdc" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "valid rustsql task create failed: {:?}", task_resp);
+    let task_id = task_resp["id"].as_i64().unwrap();
+
+    // Assign task to node with fencing_token=1 and an active run
+    let now = chrono::Utc::now().to_rfc3339();
+    state
+        .db
+        .execute(
+            "UPDATE sync_tasks SET status = 'running_incremental', assigned_node_id = ?, fencing_token = 1 WHERE id = ?",
+            vec![node_id.into(), task_id.into()],
+        )
+        .await
+        .unwrap();
+    let run_id = state
+        .db
+        .insert_returning_id(
+            "INSERT INTO sync_runs (task_id, node_id, run_type, task_version, config_snapshot_json, fencing_token, status, started_at, created_at, updated_at) VALUES (?, ?, 'realtime', 1, '{}', 1, 'running', ?, ?, ?)",
+            vec![
+                task_id.into(),
+                node_id.into(),
+                now.clone().into(),
+                now.clone().into(),
+                now.into(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // 4. Agent reports `paused_isolated` DDL audit for table A -> immediate per-table alert incident
+    let ddl_body = serde_json::to_vec(&json!({
+        "task_id": task_id,
+        "fencing_token": 1,
+        "source_db": "shop",
+        "source_table": "goods_warehouse",
+        "ddl_type": "AlterColumn",
+        "source_ddl": "ALTER TABLE `shop`.`goods_warehouse` MODIFY COLUMN `UpdateSource` VARCHAR(256)",
+        "target_ddl": "ALTER TABLE `ods`.`goods_warehouse` MODIFY COLUMN `UpdateSource` VARCHAR(256) NULL",
+        "policy_applied": "auto_apply",
+        "status": "paused_isolated",
+        "error_message": "Can not change DATETIMEV2 to VARCHAR"
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/ddl-audit",
+        &node_key,
+        &node_secret,
+        ddl_body,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Agent reports status with table A (dedups) and table B (independent firing incident) both paused_error
+    let st_body_1 = serde_json::to_vec(&json!({
+        "task_id": task_id,
+        "run_id": run_id,
+        "fencing_token": 1,
+        "worker_pid": 9001,
+        "status": "running_incremental",
+        "rows_read": 100,
+        "rows_written": 100,
+        "bytes_written": 4096,
+        "dirty_rows": 0,
+        "business_lag_ms": 100,
+        "transport_lag_ms": 50,
+        "backpressure_pct": 10.0,
+        "rss_mb": 32.0,
+        "table_statuses": [
+            {
+                "source_db": "shop",
+                "source_table": "goods_warehouse",
+                "target_db": "ods",
+                "target_table": "goods_warehouse",
+                "stage": "paused_error",
+                "snapshot_total_rows": 50,
+                "snapshot_done_rows": 50,
+                "inc_rows": 10,
+                "last_error": "Can not change DATETIMEV2 to VARCHAR"
+            },
+            {
+                "source_db": "shop",
+                "source_table": "orders",
+                "target_db": "ods",
+                "target_table": "orders",
+                "stage": "paused_error",
+                "snapshot_total_rows": 50,
+                "snapshot_done_rows": 50,
+                "inc_rows": 20,
+                "last_error": "incompatible type change on orders"
+            }
+        ]
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/status",
+        &node_key,
+        &node_secret,
+        st_body_1,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let gk_a = format!("realtime:{}:tbl:shop.goods_warehouse", task_id);
+    let gk_b = format!("realtime:{}:tbl:shop.orders", task_id);
+    let cnt_a = state
+        .db
+        .fetch_all(
+            "SELECT id, status FROM alert_incidents WHERE group_key = ?",
+            vec![gk_a.clone().into()],
+        )
+        .await
+        .unwrap();
+    let cnt_b = state
+        .db
+        .fetch_all(
+            "SELECT id, status FROM alert_incidents WHERE group_key = ?",
+            vec![gk_b.clone().into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cnt_a.len(), 1, "table A ddl-audit + status report must dedup into 1 incident");
+    assert_eq!(cnt_a[0].get_str("status").unwrap(), "firing");
+    assert_eq!(cnt_b.len(), 1, "table B must have its own independent firing incident");
+    assert_eq!(cnt_b[0].get_str("status").unwrap(), "firing");
+
+    // 6. Table A recovers to streaming -> ONLY table A resolves; table B stays firing
+    let st_body_2 = serde_json::to_vec(&json!({
+        "task_id": task_id,
+        "run_id": run_id,
+        "fencing_token": 1,
+        "worker_pid": 9001,
+        "status": "running_incremental",
+        "rows_read": 200,
+        "rows_written": 200,
+        "bytes_written": 8192,
+        "dirty_rows": 0,
+        "business_lag_ms": 100,
+        "transport_lag_ms": 50,
+        "backpressure_pct": 10.0,
+        "rss_mb": 32.0,
+        "table_statuses": [
+            {
+                "source_db": "shop",
+                "source_table": "goods_warehouse",
+                "target_db": "ods",
+                "target_table": "goods_warehouse",
+                "stage": "streaming",
+                "snapshot_total_rows": 50,
+                "snapshot_done_rows": 50,
+                "inc_rows": 15,
+                "last_error": null
+            },
+            {
+                "source_db": "shop",
+                "source_table": "orders",
+                "target_db": "ods",
+                "target_table": "orders",
+                "stage": "paused_error",
+                "snapshot_total_rows": 50,
+                "snapshot_done_rows": 50,
+                "inc_rows": 20,
+                "last_error": "incompatible type change on orders"
+            }
+        ]
+    }))
+    .unwrap();
+    let (st, _) = send_signed_agent(
+        &app,
+        Method::POST,
+        "/api/v1/agent/status",
+        &node_key,
+        &node_secret,
+        st_body_2,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let st_a = state
+        .db
+        .fetch_optional(
+            "SELECT status FROM alert_incidents WHERE group_key = ?",
+            vec![gk_a.into()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    let st_b = state
+        .db
+        .fetch_optional(
+            "SELECT status FROM alert_incidents WHERE group_key = ?",
+            vec![gk_b.into()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("status")
+        .unwrap();
+    assert_eq!(st_a, "resolved", "recovered table A must resolve its incident");
+    assert_eq!(st_b, "firing", "unrecovered sibling table B must remain firing");
 }

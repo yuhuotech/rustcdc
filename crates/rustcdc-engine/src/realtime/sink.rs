@@ -166,6 +166,7 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
             had_data: false,
         });
     }
+    let mut bp_guard = metrics.begin_sink_flush();
     let fold_mode = effective_upsert_materialize(adv.upsert_materialize, config.target.write_mode);
     let inc_parallelism = config.runtime.incremental_resource.parallelism.clamp(1, 16) as usize;
     let mut failed_restore: Vec<(String, Vec<(DmlOp, RowRecord)>)> = Vec::new();
@@ -254,7 +255,7 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
                     }
                 }
                 Err(err) => {
-                    let err_msg = err.to_string();
+                    let err_msg = format!("{:#}", err);
                     if is_non_ignorable_write_error(&err_msg) {
                         failed_restore.push((key, events));
                         if first_restart_err.is_none() {
@@ -276,13 +277,8 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
                             })
                             .await;
                     }
-                    let effective_policy = if config.runtime.write_error_policy == WriteErrorPolicy::Restart
-                        && config.runtime.max_dirty_rows > 0
-                    {
-                        WriteErrorPolicy::Ignore
-                    } else {
-                        config.runtime.write_error_policy
-                    };
+                    let effective_policy =
+                        effective_batch_write_policy(config.runtime.write_error_policy, &err_msg);
                     match effective_policy {
                         WriteErrorPolicy::Restart => {
                             failed_restore.push((key, events));
@@ -447,7 +443,7 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
                     }
                 }
                 Err(err) => {
-                    let err_msg = err.to_string();
+                    let err_msg = format!("{:#}", err);
                     let non_ignorable = is_non_ignorable_write_error(&err_msg);
                     if !non_ignorable {
                         if let Some(api) = control_plane {
@@ -467,15 +463,8 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
                                 .await;
                         }
                     }
-                    let effective_policy = if non_ignorable {
-                        WriteErrorPolicy::Restart
-                    } else if config.runtime.write_error_policy == WriteErrorPolicy::Restart
-                        && config.runtime.max_dirty_rows > 0
-                    {
-                        WriteErrorPolicy::Ignore
-                    } else {
-                        config.runtime.write_error_policy
-                    };
+                    let effective_policy =
+                        effective_batch_write_policy(config.runtime.write_error_policy, &err_msg);
                     match effective_policy {
                         WriteErrorPolicy::Restart => {
                             // Abort all precommitted 2PC txns (BEFORE commit decision) and restore them + failed + remaining untouched tables
@@ -590,10 +579,18 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
     }
 
     if let Some(err) = first_restart_err {
-        buffers
-            .lock()
-            .await
-            .restore_failed(failed_restore, drained_pos, oldest_read_ts_ms);
+        let rem_rows = {
+            let mut b = buffers.lock().await;
+            b.restore_failed(failed_restore, drained_pos, oldest_read_ts_ms);
+            b.total_rows
+        };
+        let eff_cap = adv
+            .max_queue_size
+            .map(|q| adv.sink_max_rows.min(q))
+            .unwrap_or(adv.sink_max_rows)
+            .max(1);
+        let failed_bp_x10 = ((rem_rows as u64).saturating_mul(1000) / (eff_cap as u64)).min(1000);
+        bp_guard.set_failed_backlog_pct_x10(failed_bp_x10);
         return Err(err);
     }
 
@@ -615,9 +612,7 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
         }
     }
 
-    let rem_rows = buffers.lock().await.total_rows;
-    let bp_x10 = ((rem_rows as u64).saturating_mul(1000) / (adv.sink_max_rows.max(1) as u64)).min(1000);
-    metrics.backpressure_pct_x10.store(bp_x10, Ordering::Relaxed);
+    drop(bp_guard);
     Ok(FlushOutcome {
         committed_pos: if advance_checkpoint { drained_pos } else { None },
         oldest_read_ts_ms,
@@ -625,11 +620,13 @@ pub(super) async fn flush_all_buffers_with_tx_chunk(
     })
 }
 
-/// Concurrently aborts all precommitted Doris 2PC transactions before any commit decision.
+/// Concurrently aborts all precommitted Doris 2PC transactions before any commit decision,
+/// returning any transactions whose abort failed transiently so callers can record them into
+/// `pending_2pc_abort_txns` (strictly abort-only on recovery).
 pub(super) async fn abort_precommitted_2pc_concurrent(
     loader: &DorisStreamLoader,
     precommitted: &[Precommitted2PcTable],
-) {
+) -> Vec<(String, String, i64, String)> {
     let sem = Arc::new(Semaphore::new(8));
     let mut handles = Vec::new();
     for item in precommitted {
@@ -642,19 +639,30 @@ pub(super) async fn abort_precommitted_2pc_concurrent(
                 let lbl_c = lbl.clone();
                 handles.push(tokio::spawn(async move {
                     let _permit = permit;
-                    finish_doris_2pc_abort_one(&loader_c, &db_c, &tbl_c, tid_c, &lbl_c).await;
+                    let res =
+                        finish_doris_2pc_abort_one_checked(&loader_c, &db_c, &tbl_c, tid_c, &lbl_c)
+                            .await;
+                    (db_c, tbl_c, tid_c, lbl_c, res)
                 }));
             }
         }
     }
+    let mut failed_aborts = Vec::new();
     for h in handles {
-        let _ = h.await;
+        if let Ok((db, tbl, tid, lbl, Err(e))) = h.await {
+            warn!(
+                "Failed to abort precommitted Doris 2PC txn_id={} (db={}, table={}, label={}): {}",
+                tid, db, tbl, lbl, e
+            );
+            failed_aborts.push((db, tbl, tid, lbl));
+        }
     }
+    failed_aborts
 }
 
 /// Durably persists `pending_2pc_txns` (local WAL + strict remote control-plane sync) BEFORE
 /// calling Doris commit, commits all precommitted transactions concurrently (2 persists total
-/// instead of N+1), and safely restores/aborts if the pre-commit persist fails.
+/// instead of N+1), and safely aborts + rewrites local WAL if the pre-commit persist fails.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn commit_precommitted_2pc_batch(
     loader: &DorisStreamLoader,
@@ -687,27 +695,81 @@ pub(super) async fn commit_precommitted_2pc_batch(
         .collect();
     {
         let mut cp = checkpoint.lock().await;
-        cp.pending_2pc_txns = wal_txns;
+        for w in &wal_txns {
+            if !cp.pending_2pc_txns.iter().any(|p| {
+                p.target_db == w.target_db && p.txn_id == w.txn_id && p.label == w.label
+            }) {
+                cp.pending_2pc_txns.push(w.clone());
+            }
+        }
         cp.pending_2pc_target_pos = if advance_checkpoint {
             drained_pos.clone()
         } else {
             None
         };
         cp.pending_2pc_committed_any = false;
+        cp.pending_2pc_committed_keys.clear();
     }
     // Fail-closed BEFORE commit decision: require BOTH local WAL fsync and remote control-plane sync
     // so cross-node failover never loses the committed 2PC txn list. On failure, abort all precommitted
-    // txns cleanly and restore buffered rows (zero duplicates, zero data loss).
+    // txns cleanly, rewrite local WAL with aborted txns removed, and restore buffered rows.
     if let Err(persist_err) =
         persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await
     {
-        {
+        let failed_aborts = abort_precommitted_2pc_concurrent(loader, &precommitted_2pc).await;
+        let cp_cleared = {
             let mut cp = checkpoint.lock().await;
-            cp.pending_2pc_txns.clear();
+            for w in &wal_txns {
+                // ALWAYS remove every pre-commit-aborted txn from `pending_2pc_txns` (commit WAL)
+                // so restarts can NEVER commit a transaction that was decided to ABORT.
+                if let Some(idx) = cp.pending_2pc_txns.iter().position(|p| {
+                    p.target_db == w.target_db && p.txn_id == w.txn_id && p.label == w.label
+                }) {
+                    cp.pending_2pc_txns.remove(idx);
+                }
+                let abort_failed = failed_aborts.iter().any(|(db, _, tid, lbl)| {
+                    db == &w.target_db && *tid == w.txn_id && lbl == &w.label
+                });
+                if abort_failed
+                    && !cp.pending_2pc_abort_txns.iter().any(|p| {
+                        p.target_db == w.target_db && p.txn_id == w.txn_id && p.label == w.label
+                    })
+                {
+                    cp.pending_2pc_abort_txns.push(w.clone());
+                }
+            }
             cp.pending_2pc_target_pos = None;
-            cp.pending_2pc_committed_any = false;
+            cp.pending_2pc_committed_keys.clear();
+            if cp.pending_2pc_txns.is_empty() {
+                cp.pending_2pc_committed_any = false;
+            }
+            cp.updated_at = Utc::now();
+            Arc::new(cp.clone())
+        };
+        if !failed_aborts.is_empty() {
+            warn!(
+                "{} precommitted Doris 2PC txn(s) failed to abort after strict persist failure; moved to pending_2pc_abort_txns for explicit abort-only recovery",
+                failed_aborts.len()
+            );
         }
-        abort_precommitted_2pc_concurrent(loader, &precommitted_2pc).await;
+        // Rewrite local WAL immediately so restarts NEVER attempt to COMMIT already-ABORTED txns.
+        {
+            let _pguard = persist_lock.lock().await;
+            let wal_clone = wal.clone();
+            let cp_disk = Arc::clone(&cp_cleared);
+            match tokio::task::spawn_blocking(move || wal_clone.save(&cp_disk)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(
+                        "Failed to rewrite local WAL after aborting precommitted 2PC batch: {:#}",
+                        e
+                    );
+                }
+                Err(je) => {
+                    warn!("Local WAL rewrite task panicked after 2PC abort: {}", je);
+                }
+            }
+        }
         for item in precommitted_2pc.drain(..) {
             failed_restore.push((item.key, item.events));
         }

@@ -385,6 +385,108 @@ fn validate_local_file_path(state: &AppState, raw_base_path: &str) -> ApiResult<
     Ok(())
 }
 
+fn validate_rustsql_datasource(
+    engine: EngineType,
+    protocol: Option<&str>,
+    extra_config: &Value,
+) -> ApiResult<()> {
+    if engine != EngineType::Rustsql {
+        return Ok(());
+    }
+    if let Some(proto) = protocol.map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(proto.to_ascii_lowercase().as_str(), "rustsql" | "rustsqls") {
+            return Err(ApiError::bad_request(format!(
+                "RustSQL 协议仅支持 rustsql 或 rustsqls（当前: '{}'）",
+                proto
+            )));
+        }
+    }
+    if let Some(obj) = extra_config.as_object() {
+        if let Some(cdc_mode) = obj
+            .get("cdc_mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(
+                cdc_mode.to_ascii_lowercase().as_str(),
+                "auto" | "native_cdc" | "watermark"
+            ) {
+                return Err(ApiError::bad_request(format!(
+                    "RustSQL cdc_mode 仅支持 auto / native_cdc / watermark（当前: '{}'）",
+                    cdc_mode
+                )));
+            }
+        }
+        if let Some(tls_mode) = obj
+            .get("tls_mode")
+            .or_else(|| obj.get("tls"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(
+                tls_mode.to_ascii_lowercase().as_str(),
+                "off"
+                    | "disable"
+                    | "disabled"
+                    | "none"
+                    | "false"
+                    | "0"
+                    | "insecure"
+                    | "skip-verify"
+                    | "skip_verify"
+                    | "prefer"
+                    | "require"
+                    | "verify"
+                    | "verify-full"
+                    | "verify_full"
+                    | "on"
+                    | "true"
+                    | "1"
+            ) {
+                return Err(ApiError::bad_request(format!(
+                    "RustSQL tls_mode 仅支持 off / require / insecure（当前: '{}'）",
+                    tls_mode
+                )));
+            }
+        }
+        if let Some(consistency) = obj
+            .get("consistency")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(
+                consistency.to_ascii_lowercase().as_str(),
+                "local" | "session" | "strong" | "linearizable"
+            ) {
+                return Err(ApiError::bad_request(format!(
+                    "RustSQL consistency 仅支持 local / session / strong / linearizable（当前: '{}'）",
+                    consistency
+                )));
+            }
+        }
+        if let Some(engine_hint) = obj
+            .get("engine_hint")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(
+                engine_hint.to_ascii_lowercase().as_str(),
+                "auto" | "sqlite" | "olap"
+            ) {
+                return Err(ApiError::bad_request(format!(
+                    "RustSQL engine_hint 仅支持 auto / sqlite / olap（当前: '{}'）",
+                    engine_hint
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_file_datasource_access(
     state: &AppState,
     user: &AuthUser,
@@ -495,6 +597,7 @@ async fn create_data_source(
         &db_name,
         &extra_val,
     )?;
+    validate_rustsql_datasource(eng, body.protocol.as_deref(), &extra_val)?;
     let pw_enc = state
         .crypto
         .encrypt_secret(body.password.as_deref().unwrap_or(""))?;
@@ -627,6 +730,7 @@ async fn update_data_source(
         &db_name,
         &merged_extra,
     )?;
+    validate_rustsql_datasource(eng, body.protocol.as_deref(), &merged_extra)?;
     let extra_enc = state
         .crypto
         .encrypt_secret(&serde_json::to_string(&merged_extra)?)?;
@@ -1302,7 +1406,9 @@ async fn import_data_sources(
             item.port,
             &db_name,
             &extra_val,
-        ) {
+        )
+        .and_then(|()| validate_rustsql_datasource(eng, item.protocol.as_deref(), &extra_val))
+        {
             failed_count += 1;
             details.push(json!({ "name": name, "status": "failed", "error": e.to_string() }));
             continue;
@@ -1374,4 +1480,52 @@ async fn import_data_sources(
         "failed_count": failed_count,
         "details": details,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_rustsql_datasource_protocol_and_extra_config() {
+        validate_rustsql_datasource(
+            EngineType::Rustsql,
+            Some("rustsql"),
+            &json!({
+                "cdc_mode": "native_cdc",
+                "tls_mode": "off",
+                "consistency": "strong",
+                "engine_hint": "sqlite"
+            }),
+        )
+        .unwrap();
+        validate_rustsql_datasource(EngineType::Rustsql, Some("rustsqls"), &json!({})).unwrap();
+        validate_rustsql_datasource(EngineType::Rustsql, None, &json!({})).unwrap();
+
+        assert!(validate_rustsql_datasource(EngineType::Rustsql, Some("mysql"), &json!({})).is_err());
+        assert!(validate_rustsql_datasource(
+            EngineType::Rustsql,
+            Some("rustsql"),
+            &json!({"cdc_mode": "invalid"})
+        )
+        .is_err());
+        assert!(validate_rustsql_datasource(
+            EngineType::Rustsql,
+            Some("rustsql"),
+            &json!({"tls_mode": "unknown"})
+        )
+        .is_err());
+        assert!(validate_rustsql_datasource(
+            EngineType::Rustsql,
+            Some("rustsql"),
+            &json!({"consistency": "eventual"})
+        )
+        .is_err());
+        assert!(validate_rustsql_datasource(
+            EngineType::Rustsql,
+            Some("rustsql"),
+            &json!({"engine_hint": "duckdb"})
+        )
+        .is_err());
+    }
 }

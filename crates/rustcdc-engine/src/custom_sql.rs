@@ -463,7 +463,10 @@ pub fn validate_readonly_custom_sql(raw_sql: &str, engine: EngineType) -> Result
 
 fn quote_ident(ident: &str, engine: EngineType) -> String {
     match engine {
-        EngineType::Postgres | EngineType::Kingbase | EngineType::Snowflake => {
+        EngineType::Postgres
+        | EngineType::Kingbase
+        | EngineType::Snowflake
+        | EngineType::Rustsql => {
             format!("\"{}\"", ident.replace('"', "\"\""))
         }
         EngineType::Sqlserver => format!("[{}]", ident.replace(']', "]]")),

@@ -532,14 +532,24 @@ impl BatchSink for PostgresConnector {
                             .map_err(|_| anyhow!("PostgreSQL batch DELETE timed out"))??;
                         written += chunk.len() as u64;
                     } else {
-                        let sp = tx.savepoint("xsync_del_batch").await?;
+                        let sp = tokio::time::timeout(timeout, tx.savepoint("rcdc_del_batch"))
+                            .await
+                            .map_err(|_| anyhow!("PostgreSQL SAVEPOINT timed out"))??;
                         match tokio::time::timeout(timeout, sp.execute(&del_sql, &params)).await {
                             Ok(Ok(_)) => {
-                                sp.commit().await?;
+                                tokio::time::timeout(timeout, sp.commit())
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow!("PostgreSQL RELEASE SAVEPOINT timed out")
+                                    })??;
                                 written += chunk.len() as u64;
                             }
                             Ok(Err(e)) if is_pg_deterministic_dirty_error(&e) => {
-                                sp.rollback().await?;
+                                tokio::time::timeout(timeout, sp.rollback())
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow!("PostgreSQL ROLLBACK TO SAVEPOINT timed out")
+                                    })??;
                                 let single_sql = build_pg_delete_sql_with_schema(
                                     &schema,
                                     &resource.name,
@@ -548,7 +558,14 @@ impl BatchSink for PostgresConnector {
                                     eff_schema,
                                 );
                                 for (_, row) in chunk {
-                                    let row_sp = tx.savepoint("xsync_del_row").await?;
+                                    let row_sp = tokio::time::timeout(
+                                        timeout,
+                                        tx.savepoint("rcdc_del_row"),
+                                    )
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow!("PostgreSQL row SAVEPOINT timed out")
+                                    })??;
                                     let row_vals: Vec<Option<String>> = pks
                                         .iter()
                                         .zip(pk_casts.iter())
@@ -568,13 +585,25 @@ impl BatchSink for PostgresConnector {
                                     .await
                                     {
                                         Ok(Ok(_)) => {
-                                            row_sp.commit().await?;
+                                            tokio::time::timeout(timeout, row_sp.commit())
+                                                .await
+                                                .map_err(|_| {
+                                                    anyhow!(
+                                                        "PostgreSQL row RELEASE SAVEPOINT timed out"
+                                                    )
+                                                })??;
                                             written += 1;
                                         }
                                         Ok(Err(row_err))
                                             if is_pg_deterministic_dirty_error(&row_err) =>
                                         {
-                                            row_sp.rollback().await?;
+                                            tokio::time::timeout(timeout, row_sp.rollback())
+                                                .await
+                                                .map_err(|_| {
+                                                    anyhow!(
+                                                        "PostgreSQL row ROLLBACK TO SAVEPOINT timed out"
+                                                    )
+                                                })??;
                                             dirty_rows.push((row.clone(), row_err.to_string()));
                                         }
                                         Ok(Err(row_err)) => return Err(row_err.into()),
@@ -676,14 +705,24 @@ impl BatchSink for PostgresConnector {
 
                 if !isolate_dirty {
                     if chunk.len() > 1 && check_dup_pk {
-                        let sp = tx.savepoint("xsync_ins_batch").await?;
+                        let sp = tokio::time::timeout(timeout, tx.savepoint("rcdc_ins_batch"))
+                            .await
+                            .map_err(|_| anyhow!("PostgreSQL SAVEPOINT timed out"))??;
                         match tokio::time::timeout(timeout, sp.execute(&sql, &params)).await {
                             Ok(Ok(_)) => {
-                                sp.commit().await?;
+                                tokio::time::timeout(timeout, sp.commit())
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow!("PostgreSQL RELEASE SAVEPOINT timed out")
+                                    })??;
                                 written += chunk.len() as u64;
                             }
                             Ok(Err(e)) if is_pg_cardinality_violation(&e) => {
-                                sp.rollback().await?;
+                                tokio::time::timeout(timeout, sp.rollback())
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow!("PostgreSQL ROLLBACK TO SAVEPOINT timed out")
+                                    })??;
                                 let single_sql = build_pg_upsert_sql_with_schema(
                                     &schema,
                                     &resource.name,
@@ -730,17 +769,27 @@ impl BatchSink for PostgresConnector {
                         written += chunk.len() as u64;
                     }
                 } else {
-                    let sp = tx.savepoint("xsync_ins_batch").await?;
+                    let sp = tokio::time::timeout(timeout, tx.savepoint("rcdc_ins_batch"))
+                        .await
+                        .map_err(|_| anyhow!("PostgreSQL SAVEPOINT timed out"))??;
                     match tokio::time::timeout(timeout, sp.execute(&sql, &params)).await {
                         Ok(Ok(_)) => {
-                            sp.commit().await?;
+                            tokio::time::timeout(timeout, sp.commit())
+                                .await
+                                .map_err(|_| {
+                                    anyhow!("PostgreSQL RELEASE SAVEPOINT timed out")
+                                })??;
                             written += chunk.len() as u64;
                         }
                         Ok(Err(e))
                             if is_pg_deterministic_dirty_error(&e)
                                 || (chunk.len() > 1 && is_pg_cardinality_violation(&e)) =>
                         {
-                            sp.rollback().await?;
+                            tokio::time::timeout(timeout, sp.rollback())
+                                .await
+                                .map_err(|_| {
+                                    anyhow!("PostgreSQL ROLLBACK TO SAVEPOINT timed out")
+                                })??;
                             let single_sql = build_pg_upsert_sql_with_schema(
                                 &schema,
                                 &resource.name,
@@ -751,7 +800,14 @@ impl BatchSink for PostgresConnector {
                                 eff_schema,
                             );
                             for (_, row) in chunk {
-                                let row_sp = tx.savepoint("xsync_ins_row").await?;
+                                let row_sp = tokio::time::timeout(
+                                    timeout,
+                                    tx.savepoint("rcdc_ins_row"),
+                                )
+                                .await
+                                .map_err(|_| {
+                                    anyhow!("PostgreSQL row SAVEPOINT timed out")
+                                })??;
                                 let row_vals: Vec<Option<String>> = writable_indices
                                     .iter()
                                     .zip(col_casts.iter())
@@ -772,13 +828,25 @@ impl BatchSink for PostgresConnector {
                                 .await
                                 {
                                     Ok(Ok(_)) => {
-                                        row_sp.commit().await?;
+                                        tokio::time::timeout(timeout, row_sp.commit())
+                                            .await
+                                            .map_err(|_| {
+                                                anyhow!(
+                                                    "PostgreSQL row RELEASE SAVEPOINT timed out"
+                                                )
+                                            })??;
                                         written += 1;
                                     }
                                     Ok(Err(row_err))
                                         if is_pg_deterministic_dirty_error(&row_err) =>
                                     {
-                                        row_sp.rollback().await?;
+                                        tokio::time::timeout(timeout, row_sp.rollback())
+                                            .await
+                                            .map_err(|_| {
+                                                anyhow!(
+                                                    "PostgreSQL row ROLLBACK TO SAVEPOINT timed out"
+                                                )
+                                            })??;
                                         dirty_rows.push((row.clone(), row_err.to_string()));
                                     }
                                     Ok(Err(row_err)) => return Err(row_err.into()),

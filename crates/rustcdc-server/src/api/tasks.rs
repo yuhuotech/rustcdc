@@ -55,6 +55,10 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{pid}/tasks/import", post(import_task))
         .route("/projects/{pid}/tasks/{id}/export", get(export_task))
         .route("/projects/{pid}/transform/preview", post(preview_transform))
+        .route(
+            "/projects/{pid}/parse-json-schema",
+            post(parse_json_schema_api),
+        )
 }
 
 pub fn serialize_task(r: &DbRow) -> Value {
@@ -520,8 +524,25 @@ pub(crate) fn has_doris_2pc_group_commit_conflict(config: &Value) -> bool {
 }
 
 pub(crate) fn validate_config_sql_type_overrides(config: &Value) -> Result<(), String> {
-    let check_mappings = |arr: &[Value]| -> Result<(), String> {
-        for m in arr {
+    let check_mappings = |arr: &[Value], scope_label: &str| -> Result<(), String> {
+        for (idx, m) in arr.iter().enumerate() {
+            let tcol = m
+                .get("target_column")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("#{}", idx + 1));
+            if let Some(sc) = m
+                .get("source_column")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with('$'))
+            {
+                crate::services::json_schema_mapper::validate_json_path(sc, true).map_err(
+                    |e| format!("{} 目标列 `{}` 的源路径非法: {}", scope_label, tcol, e),
+                )?;
+            }
             if let Some(ty) = m
                 .get("target_type")
                 .and_then(|v| v.as_str())
@@ -534,11 +555,11 @@ pub(crate) fn validate_config_sql_type_overrides(config: &Value) -> Result<(), S
         Ok(())
     };
     if let Some(arr) = config.get("field_mappings").and_then(|v| v.as_array()) {
-        check_mappings(arr)?;
+        check_mappings(arr, "离线字段映射")?;
     }
     if let Some(target) = config.get("target") {
         if let Some(arr) = target.get("field_mappings").and_then(|v| v.as_array()) {
-            check_mappings(arr)?;
+            check_mappings(arr, "目标字段映射")?;
         }
         if let Some(ovs) = target.get("table_overrides").and_then(|v| v.as_array()) {
             for ov in ovs {
@@ -550,9 +571,38 @@ pub(crate) fn validate_config_sql_type_overrides(config: &Value) -> Result<(), S
                     }
                 }
                 if let Some(arr) = ov.get("field_mappings").and_then(|v| v.as_array()) {
-                    check_mappings(arr)?;
+                    check_mappings(arr, "表级字段映射")?;
                 }
             }
+        }
+    }
+    for (sec, scope_label) in [
+        ("source", "source.advanced_params"),
+        ("target", "target.advanced_params"),
+        ("runtime", "runtime.advanced_params"),
+    ] {
+        if let Some(adv_map) = config
+            .get(sec)
+            .and_then(|s| s.get("advanced_params"))
+            .and_then(|v| v.as_object())
+        {
+            if adv_map
+                .keys()
+                .any(|k| k.trim().eq_ignore_ascii_case("doris.redirect.host"))
+            {
+                return Err(format!(
+                    "{}.doris.redirect.host 禁止在任务级覆写；如需覆盖 BE 跳转地址，请由管理员在目标数据源扩展配置中设置 doris_redirect_host",
+                    scope_label
+                ));
+            }
+            crate::services::json_schema_mapper::validate_kafka_advanced_params(
+                adv_map,
+                scope_label,
+            )?;
+            crate::services::json_schema_mapper::validate_rustsql_advanced_params(
+                adv_map,
+                scope_label,
+            )?;
         }
     }
     Ok(())
@@ -2132,4 +2182,53 @@ async fn preview_transform(
         "output_row": Value::Object(out_obj),
         "biz_date": biz,
     })))
+}
+
+#[derive(Deserialize)]
+struct ParseJsonSchemaIn {
+    input_text: String,
+    #[serde(default = "default_parse_mode")]
+    mode: String,
+    records_path: Option<String>,
+    #[serde(default = "default_parse_max_depth")]
+    max_depth: usize,
+    #[serde(default = "default_parse_case")]
+    case_strategy: String,
+    #[serde(default = "default_parse_target_engine")]
+    target_engine: String,
+}
+
+fn default_parse_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_parse_max_depth() -> usize {
+    8
+}
+
+fn default_parse_case() -> String {
+    "keep_source".to_string()
+}
+
+fn default_parse_target_engine() -> String {
+    "doris".to_string()
+}
+
+async fn parse_json_schema_api(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(pid): Path<i64>,
+    Json(body): Json<ParseJsonSchemaIn>,
+) -> ApiResult<Json<Value>> {
+    require_project_perm(&state.db, &user, pid, "task:read").await?;
+    let res = crate::services::json_schema_mapper::parse_json_or_schema(
+        &body.input_text,
+        &body.mode,
+        body.records_path.as_deref(),
+        body.max_depth,
+        &body.case_strategy,
+        &body.target_engine,
+    )
+    .map_err(ApiError::unprocessable)?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
 }

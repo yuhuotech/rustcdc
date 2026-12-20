@@ -139,10 +139,11 @@ impl KafkaConn {
         sasl_mechanism: Option<&str>,
         username: &str,
         password: &str,
-        timeout: Duration,
+        connect_timeout: Duration,
+        rpc_timeout: Duration,
     ) -> Result<Self> {
         let addr = format_host_port(host, port);
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
             .await
             .map_err(|_| anyhow!("Kafka TCP connect timed out: {}", addr))?
             .with_context(|| format!("Kafka TCP connect failed: {}", addr))?;
@@ -176,7 +177,7 @@ impl KafkaConn {
                 .to_string();
             let sni = ServerName::try_from(sni_host)
                 .map_err(|_| anyhow!("invalid TLS SNI host: {}", host))?;
-            let tls_stream = tokio::time::timeout(timeout, connector.connect(sni, tcp))
+            let tls_stream = tokio::time::timeout(connect_timeout, connector.connect(sni, tcp))
                 .await
                 .map_err(|_| anyhow!("Kafka TLS handshake timed out: {}", addr))?
                 .with_context(|| format!("Kafka TLS handshake failed: {}", addr))?;
@@ -188,7 +189,7 @@ impl KafkaConn {
         let mut conn = Self {
             stream,
             next_corr_id: AtomicI32::new(1),
-            timeout,
+            timeout: rpc_timeout,
             api_versions: NegotiatedApiVersions::default(),
         };
 

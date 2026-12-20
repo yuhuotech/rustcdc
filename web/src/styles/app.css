@@ -2203,6 +2203,31 @@ code {
   background: var(--rcdc-surface-subtle);
 }
 
+.ddp-ops-progress-err {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0 4px;
+  margin: 2px -4px 0;
+  text-align: left;
+  font-size: 10.5px;
+  color: #dc2626;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ddp-ops-progress-err:hover {
+  text-decoration: underline;
+}
+
+[data-theme="dark"] .ddp-ops-progress-err {
+  color: #f87171;
+}
+
 .ddp-ops-row-links {
   display: inline-flex;
   align-items: center;
@@ -2420,8 +2445,19 @@ code {
   gap: 6px;
 }
 
+.ddp-ops-item-card--amber {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.05);
+}
+
+.ddp-ops-item-card--red {
+  border-color: rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.05);
+}
+
 .ddp-ops-item-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -2437,6 +2473,30 @@ code {
   font-size: 11px;
   color: var(--rcdc-text-muted);
   flex-shrink: 0;
+}
+
+.ddp-ops-item-meta--inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ddp-ops-ddl-note {
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: var(--rcdc-surface-muted);
+  color: var(--rcdc-text-muted);
+  font-size: 11px;
+  word-break: break-word;
+}
+
+.ddp-ops-ddl-note--amber {
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+
+[data-theme="dark"] .ddp-ops-ddl-note--amber {
+  color: #fcd34d;
 }
 
 .ddp-ops-sql-box {

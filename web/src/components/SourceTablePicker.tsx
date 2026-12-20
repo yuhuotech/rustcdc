@@ -42,6 +42,7 @@ const DEFAULT_ENGINE_LABELS: Record<
   mongodb: { label: "MongoDB", ns: "数据库", res: "集合 (Collection)", catalog: true },
   oracle: { label: "Oracle", ns: "Schema", res: "数据表", catalog: true },
   sqlserver: { label: "SQL Server", ns: "Schema", res: "数据表", catalog: true },
+  rustsql: { label: "RustSQL", ns: "数据库", res: "数据表", catalog: true },
   redis: { label: "Redis", ns: "DB 槽位", res: "Key 前缀", catalog: false },
   stream: { label: "Stream 压测/黑洞", ns: "命名空间", res: "虚拟流", catalog: true },
   file: { label: "File / FTP / SFTP", ns: "子目录", res: "文件路径", catalog: true },

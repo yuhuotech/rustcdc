@@ -1303,3 +1303,90 @@ fn pg_bytea_domain_uses_hex_prefix_and_sink_resolves_target_schema_column_casing
         del_sql
     );
 }
+
+#[test]
+fn review2_pg_split_ddl_lookback_burst_and_fatal_connect_classification() {
+    use crate::catalog::split_pg_ddl_statements;
+    use crate::cdc::{
+        build_pg_stream_query_with_floor, is_pg_fatal_connect_error, parse_pg_u64_extra,
+        PgLookbackDedup, PgStreamCursor,
+    };
+
+    // 1. split_pg_ddl_statements preserves semicolons inside quotes & identifiers
+    let ddl = "CREATE TABLE \"public\".\"t;1\" (\"id\" BIGINT); COMMENT ON TABLE \"public\".\"t;1\" IS 'a; b ''c;d'''; COMMENT ON COLUMN \"public\".\"t;1\".\"id\" IS 'pk;id';";
+    let stmts = split_pg_ddl_statements(ddl);
+    assert_eq!(stmts.len(), 3);
+    assert_eq!(stmts[0], "CREATE TABLE \"public\".\"t;1\" (\"id\" BIGINT)");
+    assert_eq!(stmts[1], "COMMENT ON TABLE \"public\".\"t;1\" IS 'a; b ''c;d'''");
+    assert_eq!(stmts[2], "COMMENT ON COLUMN \"public\".\"t;1\".\"id\" IS 'pk;id'");
+
+    // 2. Multi-timestamp overflow advances strict exclusive overflow_floor (`wm > floor`)
+    let mut dedup = PgLookbackDedup::new(2);
+    assert!(dedup.insert("2026-12-06 00:00:01+00".into(), vec!["1".into()]));
+    assert!(dedup.insert("2026-12-06 00:00:02+00".into(), vec!["2".into()]));
+    assert!(dedup.insert("2026-12-06 00:00:03+00".into(), vec!["3".into()]));
+    assert_eq!(dedup.evicted_total(), 1);
+    let floor = dedup.overflow_floor().expect("overflow_floor must be set");
+    assert_eq!(floor.to_rfc3339(), "2026-12-06T00:00:01+00:00");
+
+    let mut wm_col = ColumnSchema::from_raw_type("updated_at", "timestamptz");
+    wm_col.data_type = "timestamptz".into();
+    let ts_tbl = TableSchema {
+        database: "public".into(),
+        table: "events".into(),
+        columns: vec![ColumnSchema::from_raw_type("id", "int8"), wm_col],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("POSTGRES".into()),
+    };
+    let meta = resolve_pg_stream_meta(
+        &ResourceId::new("public", "events"),
+        &ts_tbl,
+        "updated_at",
+        &[],
+    )
+    .unwrap();
+    let (sql, params) = build_pg_stream_query_with_floor(
+        r#""public"."events""#,
+        &meta,
+        Some(&PgStreamCursor {
+            wm: "2026-12-06 00:00:03+00".into(),
+            ties: vec!["3".into()],
+        }),
+        60,
+        Some(floor),
+        false,
+        5000,
+    );
+    assert!(
+        sql.contains(r#"AND "updated_at" > $2::text::timestamptz"#),
+        "sql={}",
+        sql
+    );
+    assert_eq!(params.len(), 2);
+
+    // 3. Single-timestamp burst suppresses re-inserting evicted ties
+    let mut burst = PgLookbackDedup::new(2);
+    assert!(burst.insert("2026-12-06 00:00:01+00".into(), vec!["1".into()]));
+    assert!(burst.insert("2026-12-06 00:00:01+00".into(), vec!["2".into()]));
+    assert!(burst.insert("2026-12-06 00:00:01+00".into(), vec!["3".into()]));
+    assert!(
+        !burst.insert("2026-12-06 00:00:01+00".into(), vec!["1".into()]),
+        "re-inserting evicted tie after single-ts burst overflow must be suppressed"
+    );
+
+    // 4. Stringified numeric extra_config & fatal connect classification
+    let extra = BTreeMap::from([
+        ("poll_interval_secs".into(), serde_json::json!("15")),
+        ("watermark_lookback_secs".into(), serde_json::json!("30")),
+    ]);
+    assert_eq!(parse_pg_u64_extra(&extra, "poll_interval_secs", 5), 15);
+    assert_eq!(parse_pg_u64_extra(&extra, "watermark_lookback_secs", 0), 30);
+    assert!(is_pg_fatal_connect_error(&anyhow::anyhow!(
+        "password authentication failed for user \"sync\""
+    )));
+    assert!(!is_pg_fatal_connect_error(&anyhow::anyhow!(
+        "connection reset by peer"
+    )));
+}

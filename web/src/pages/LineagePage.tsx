@@ -71,6 +71,7 @@ const ENGINE_COLORS: Record<string, string> = {
   postgres: "#3b82f6",
   kingbase: "#1d4ed8",
   sqlserver: "#7c3aed",
+  rustsql: "#b45309",
   doris: "#059669",
   clickhouse: "#d97706",
   elasticsearch: "#ca8a04",

@@ -194,8 +194,53 @@ fn target_col_type<'a>(target_schema: Option<&'a TableSchema>, col_name: &str) -
     })
 }
 
+fn is_datetime_column_type(raw_type: &str, data_type: &str) -> bool {
+    let check = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        let base = lower.split('(').next().unwrap_or(&lower).trim();
+        matches!(
+            base,
+            "date" | "datetime" | "timestamp" | "timestamptz" | "datetime2"
+        )
+    };
+    check(raw_type) || check(data_type)
+}
+
+fn parse_datetime_string_to_bson(s: &str) -> Option<Bson> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(Bson::DateTime(mongodb::bson::DateTime::from_millis(
+            dt.timestamp_millis(),
+        )));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(Bson::DateTime(mongodb::bson::DateTime::from_millis(
+                ndt.and_utc().timestamp_millis(),
+            )));
+        }
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+            return Some(Bson::DateTime(mongodb::bson::DateTime::from_millis(
+                ndt.and_utc().timestamp_millis(),
+            )));
+        }
+    }
+    None
+}
+
 /// Schema-guided `CellValue` -> `Bson` conversion:
-/// - Parses RFC3339 strings into `Bson::DateTime` for target `"date"`/`"datetime"`/`"timestamp"` columns.
+/// - Parses RFC3339 and standard date/datetime strings into `Bson::DateTime` for target
+///   `"date"`/`"datetime"`/`"timestamp"` columns (including parameterized forms like `datetime(3)`).
 /// - Preserves `uuid_subtype` (default `BinarySubtype::Uuid`) when writing 16-byte binaries or canonical
 ///   UUID strings into target `"uuid"`/`"binData"`/`"binary"` columns.
 /// - Recurses into `CellValue::Map` using dotted field paths (`prefix.key`) when `target_schema` is provided.
@@ -220,17 +265,18 @@ pub fn cell_to_bson_with_schema(
         }
         return Ok(Bson::Document(d));
     }
-    if let Some(raw_ty) = target_col_type(target_schema, col_path) {
-        let ty = raw_ty.trim().to_ascii_lowercase();
-        if matches!(ty.as_str(), "date" | "datetime" | "timestamp") {
+    if let Some(col) = target_schema.and_then(|ts| ts.column(col_path)) {
+        if is_datetime_column_type(&col.raw_column_type, &col.data_type) {
             if let CellValue::String(s) = val {
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
-                    return Ok(Bson::DateTime(mongodb::bson::DateTime::from_millis(
-                        dt.timestamp_millis(),
-                    )));
+                if let Some(dt) = parse_datetime_string_to_bson(s) {
+                    return Ok(dt);
                 }
             }
-        } else if matches!(ty.as_str(), "uuid" | "bindata" | "binary") {
+        }
+    }
+    if let Some(raw_ty) = target_col_type(target_schema, col_path) {
+        let ty = raw_ty.trim().to_ascii_lowercase();
+        if matches!(ty.as_str(), "uuid" | "bindata" | "binary") {
             match val {
                 CellValue::Bytes(b) if b.len() == 16 => {
                     return Ok(Bson::Binary(Binary {

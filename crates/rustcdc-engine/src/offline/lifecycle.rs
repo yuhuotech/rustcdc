@@ -217,6 +217,22 @@ pub(crate) fn resolve_offline_read_columns(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if sc.starts_with('$') {
+                if let Ok(jp) = rustcdc_protocol::JsonPath::parse(sc) {
+                    if jp.is_root() {
+                        return src_schema.columns.iter().map(|c| c.name.clone()).collect();
+                    }
+                    if let Some(root_col) = jp.root_column() {
+                        if !set
+                            .iter()
+                            .any(|x: &String| x.eq_ignore_ascii_case(root_col))
+                        {
+                            set.push(root_col.to_string());
+                        }
+                    }
+                    continue;
+                }
+            }
             let is_nested_path = sc.contains('.') || sc.contains('[') || sc.starts_with('$');
             let col_to_read = if is_nested_path && source_engine != EngineType::Elasticsearch {
                 rustcdc_protocol::extract_root_column_name(sc)
@@ -243,6 +259,7 @@ pub(crate) fn resolve_offline_read_columns(
 
 /// Decision for post-offline reconciliation (ENG-24).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PostOfflineReconcilePlan {
     Skip(&'static str),
     Run(ReconcileTablePair),
@@ -326,19 +343,70 @@ pub(crate) fn build_post_offline_reconcile_plan(
                 .is_some_and(|sc| !sc.eq_ignore_ascii_case(&m.target_column))
         });
 
+    let combine_where = |a: Option<&str>, b: Option<&str>| -> Option<String> {
+        let pa = a.map(str::trim).filter(|s| !s.is_empty());
+        let pb = b.map(str::trim).filter(|s| !s.is_empty());
+        match (pa, pb) {
+            (Some(x), Some(y)) => Some(format!("({}) AND ({})", x, y)),
+            (Some(x), None) => Some(x.to_string()),
+            (None, Some(y)) => Some(y.to_string()),
+            (None, None) => None,
+        }
+    };
+    let rendered_rec_src_filter = config
+        .reconcile
+        .source_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| {
+            render_schedule_macros_at_tz(
+                f,
+                biz_date,
+                scheduled_for,
+                &config.schedule_params,
+                timezone,
+            )
+        });
+    let rendered_rec_tgt_filter = config
+        .reconcile
+        .target_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| {
+            render_schedule_macros_at_tz(
+                f,
+                biz_date,
+                scheduled_for,
+                &config.schedule_params,
+                timezone,
+            )
+        });
+    let base_target_where = if config.target.truncate_before_write || !mappings_preserve_names {
+        None
+    } else {
+        combined_where.as_deref()
+    };
+
     PostOfflineReconcilePlan::Run(ReconcileTablePair {
         source_db: config.source.database.clone(),
         source_table: config.source.table.clone(),
         target_db: config.target.database.clone(),
         target_table: config.target.table.clone(),
-        where_clause: combined_where.clone(),
-        target_where_clause: if config.target.truncate_before_write || !mappings_preserve_names {
-            None
-        } else {
-            combined_where
-        },
+        where_clause: combine_where(
+            combined_where.as_deref(),
+            rendered_rec_src_filter.as_deref(),
+        ),
+        target_where_clause: combine_where(
+            base_target_where,
+            rendered_rec_tgt_filter.as_deref(),
+        ),
         primary_keys: target_primary_keys.to_vec(),
         mode_override: None,
+        excluded_columns: Vec::new(),
+        field_mappings: config.field_mappings.clone(),
+        unisolated_fanin: false,
     })
 }
 

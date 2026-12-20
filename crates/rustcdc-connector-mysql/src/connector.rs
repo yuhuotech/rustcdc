@@ -142,6 +142,7 @@ impl CatalogClient for MysqlConnector {
         source_schema: &TableSchema,
         opts: &CreateTableOptions,
     ) -> Result<()> {
+        rustcdc_schema::validate_create_table_overrides(opts)?;
         self.client.ensure_database(&resource.namespace).await?;
         let built = build_create_table_ddl(source_schema, opts);
         if !built.ddl.is_empty() {
@@ -156,6 +157,15 @@ impl CatalogClient for MysqlConnector {
             .count_rows(&resource.namespace, &resource.name, filter)
             .await?;
         Ok(Some(count))
+    }
+
+    async fn execute_ddl(&self, ddl: &str) -> Result<bool> {
+        let trimmed = ddl.trim();
+        if trimmed.is_empty() {
+            return Ok(true);
+        }
+        self.client.execute_sql(trimmed).await?;
+        Ok(true)
     }
 
     async fn cluster_fingerprint(&self) -> Result<Option<String>> {

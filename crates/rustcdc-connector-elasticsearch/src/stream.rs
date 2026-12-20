@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::{error, warn};
-use rustcdc_connector_api::{CatalogClient, StreamCallback, StreamMessage, StreamingSource};
+use rustcdc_connector_api::{StreamCallback, StreamMessage, StreamingSource};
 use rustcdc_protocol::{ChangeEvent, DmlOp, ResourceId};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -439,6 +439,18 @@ pub(crate) fn is_es_missing_sort_sentinel(val: &JsonValue) -> bool {
     matches!(val.as_i64(), Some(i64::MAX) | Some(i64::MIN))
 }
 
+pub(crate) fn es_unmapped_type_for_column(raw_type: Option<&str>) -> &'static str {
+    match raw_type.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("date_nanos") => "date_nanos",
+        Some("date") => "date",
+        Some("long" | "integer" | "short" | "byte" | "unsigned_long") => "long",
+        Some("double" | "float" | "half_float" | "scaled_float") => "double",
+        Some("boolean") => "boolean",
+        Some("keyword" | "text" | "ip" | "version") => "keyword",
+        _ => "keyword",
+    }
+}
+
 #[async_trait]
 impl StreamingSource for ElasticsearchConnector {
     async fn run_stream(
@@ -500,18 +512,33 @@ impl StreamingSource for ElasticsearchConnector {
         // Detect whether `wm_field` is `date` (epoch_millis), `date_nanos`, or non-date per index.
         // Track whether the mapping actually defined `wm_field` so empty/new indices re-check once docs appear.
         let mut wm_kind_map: BTreeMap<String, EsWatermarkKind> = BTreeMap::new();
+        let mut wm_unmapped_map: BTreeMap<String, &'static str> = BTreeMap::new();
         let mut wm_kind_confirmed: BTreeMap<String, bool> = BTreeMap::new();
         for res in resources {
             let index = self.index_name(res);
             validate_es_index_name(&index, false)?;
-            let (kind, confirmed) = match self.introspect_schema(res).await {
+            let (kind, wm_unmapped, confirmed) = match self.introspect_schema_detailed(res).await {
                 Ok(ts) => match ts.column(&wm_field) {
-                    Some(col) => (classify_es_watermark_kind(&col.raw_column_type), true),
-                    None => (EsWatermarkKind::DateMillis, false),
+                    Some(col) => (
+                        classify_es_watermark_kind(&col.raw_column_type),
+                        Some(es_unmapped_type_for_column(Some(&col.raw_column_type))),
+                        true,
+                    ),
+                    None => (EsWatermarkKind::DateMillis, None, false),
                 },
-                Err(_) => (EsWatermarkKind::DateMillis, false),
+                // Only HTTP 404 represents a lazily created index; propagate auth/5xx/transport errors.
+                Err((Some(404), _)) => (EsWatermarkKind::DateMillis, None, false),
+                Err((_, err)) => {
+                    return Err(err.context(format!(
+                        "ES streaming initial mapping introspection failed for '{}'",
+                        index
+                    )));
+                }
             };
             wm_kind_map.insert(index.clone(), kind);
+            if let Some(wu) = wm_unmapped {
+                wm_unmapped_map.insert(index.clone(), wu);
+            }
             wm_kind_confirmed.insert(index, confirmed);
         }
 
@@ -525,11 +552,24 @@ impl StreamingSource for ElasticsearchConnector {
                 // E-2: Re-introspect mapping at the start of each poll round while unconfirmed,
                 // BEFORE constructing `base_query` / `sort_spec`.
                 if !wm_kind_confirmed.get(&index).copied().unwrap_or(false) {
-                    if let Ok(ts) = self.introspect_schema(res).await {
-                        if let Some(col) = ts.column(&wm_field) {
-                            let detected = classify_es_watermark_kind(&col.raw_column_type);
-                            wm_kind_map.insert(index.clone(), detected);
-                            wm_kind_confirmed.insert(index.clone(), true);
+                    match self.introspect_schema_detailed(res).await {
+                        Ok(ts) => {
+                            if let Some(col) = ts.column(&wm_field) {
+                                let detected = classify_es_watermark_kind(&col.raw_column_type);
+                                wm_kind_map.insert(index.clone(), detected);
+                                wm_unmapped_map.insert(
+                                    index.clone(),
+                                    es_unmapped_type_for_column(Some(&col.raw_column_type)),
+                                );
+                                wm_kind_confirmed.insert(index.clone(), true);
+                            }
+                        }
+                        Err((Some(404), _)) => {}
+                        Err((_, err)) => {
+                            return Err(err.context(format!(
+                                "ES streaming pre-round mapping introspection failed for '{}'",
+                                index
+                            )));
                         }
                     }
                 }
@@ -539,11 +579,14 @@ impl StreamingSource for ElasticsearchConnector {
                     .copied()
                     .unwrap_or(EsWatermarkKind::DateMillis);
                 let query_wm_kind = effective_es_query_wm_kind(&wm_field, wm_kind, confirmed);
-                let unmapped_type = match query_wm_kind {
-                    EsWatermarkKind::DateMillis => "date",
-                    EsWatermarkKind::DateNanos => "date_nanos",
-                    EsWatermarkKind::NonDate => "long",
-                };
+                let unmapped_type = wm_unmapped_map
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(match query_wm_kind {
+                        EsWatermarkKind::DateMillis => "date",
+                        EsWatermarkKind::DateNanos => "date_nanos",
+                        EsWatermarkKind::NonDate => "long",
+                    });
                 let mut sort_spec = vec![serde_json::json!({
                     &wm_field: { "order": "asc", "unmapped_type": unmapped_type }
                 })];
@@ -664,11 +707,24 @@ impl StreamingSource for ElasticsearchConnector {
 
                         // Refresh `wm_kind` once the first document appears in a previously empty/unmapped index.
                         if !wm_kind_confirmed.get(&index).copied().unwrap_or(false) {
-                            if let Ok(ts) = self.introspect_schema(res).await {
-                                if let Some(col) = ts.column(&wm_field) {
-                                    wm_kind = classify_es_watermark_kind(&col.raw_column_type);
-                                    wm_kind_map.insert(index.clone(), wm_kind);
-                                    wm_kind_confirmed.insert(index.clone(), true);
+                            match self.introspect_schema_detailed(res).await {
+                                Ok(ts) => {
+                                    if let Some(col) = ts.column(&wm_field) {
+                                        wm_kind = classify_es_watermark_kind(&col.raw_column_type);
+                                        wm_kind_map.insert(index.clone(), wm_kind);
+                                        wm_unmapped_map.insert(
+                                            index.clone(),
+                                            es_unmapped_type_for_column(Some(&col.raw_column_type)),
+                                        );
+                                        wm_kind_confirmed.insert(index.clone(), true);
+                                    }
+                                }
+                                Err((Some(404), _)) => {}
+                                Err((_, err)) => {
+                                    return Err(err.context(format!(
+                                        "ES streaming post-hit mapping introspection failed for '{}'",
+                                        index
+                                    )));
                                 }
                             }
                         }

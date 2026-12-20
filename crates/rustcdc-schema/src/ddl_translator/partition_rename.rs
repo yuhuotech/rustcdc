@@ -279,7 +279,7 @@ pub(super) fn translate_rename_table(
         } else {
             (target_db.to_string(), apply_case(&dtbl, case_strategy))
         };
-        if target_engine == EngineType::Doris
+        if matches!(target_engine, EngineType::Doris | EngineType::Rustsql)
             && !old_target_db.eq_ignore_ascii_case(&new_target_db)
         {
             let eff_action = if policy.rename_table == DdlAction::Ignore {
@@ -295,8 +295,12 @@ pub(super) fn translate_rename_table(
                 action: eff_action,
                 target_sql: None,
                 description: format!(
-                    "FATAL_POLICY_ERROR: Doris 不支持跨库 RENAME TABLE ({}.{} -> {}.{})",
-                    old_target_db, old_target_tbl, new_target_db, new_target_tbl
+                    "FATAL_POLICY_ERROR: {} 不支持跨库 RENAME TABLE ({}.{} -> {}.{})",
+                    target_engine.as_str(),
+                    old_target_db,
+                    old_target_tbl,
+                    new_target_db,
+                    new_target_tbl
                 ),
             });
             continue;

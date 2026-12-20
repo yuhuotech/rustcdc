@@ -161,10 +161,11 @@ pub(super) async fn handle_node_command(
                     result: Some(val),
                 },
                 Err(err) => {
-                    error!("Background command id={} failed: {}", command_id, err);
+                    let err_chain = format!("{:#}", err);
+                    error!("Background command id={} failed: {}", command_id, err_chain);
                     CommandAckRequest {
                         status: "failed".to_string(),
-                        message: Some(err.to_string()),
+                        message: Some(err_chain),
                         result: None,
                     }
                 }
@@ -741,10 +742,11 @@ pub(super) async fn handle_node_command(
                     result: Some(val),
                 },
                 Err(err) => {
-                    error!("Start command id={} failed: {}", command_id, err);
+                    let err_chain = format!("{:#}", err);
+                    error!("Start command id={} failed: {}", command_id, err_chain);
                     CommandAckRequest {
                         status: "failed".to_string(),
-                        message: Some(err.to_string()),
+                        message: Some(err_chain),
                         result: None,
                     }
                 }
@@ -816,10 +818,11 @@ pub(super) async fn handle_node_command(
                 });
             }
             Err(err) => {
-                error!("ReloadTables command id={} failed: {}", command_id, err);
+                let err_chain = format!("{:#}", err);
+                error!("ReloadTables command id={} failed: {}", command_id, err_chain);
                 let ack = CommandAckRequest {
                     status: "failed".to_string(),
-                    message: Some(err.to_string()),
+                    message: Some(err_chain),
                     result: None,
                 };
                 guard.record_bg(ack.clone());
@@ -837,10 +840,11 @@ pub(super) async fn handle_node_command(
             result: Some(val),
         },
         Err(err) => {
-            error!("Command id={} failed: {}", command_id, err);
+            let err_chain = format!("{:#}", err);
+            error!("Command id={} failed: {}", command_id, err_chain);
             CommandAckRequest {
                 status: "failed".to_string(),
-                message: Some(err.to_string()),
+                message: Some(err_chain),
                 result: None,
             }
         }

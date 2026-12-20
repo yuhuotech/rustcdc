@@ -8,7 +8,8 @@ use mongodb::options::{
 use mongodb::Namespace;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use tracing::debug;
+use std::time::Duration;
+use tracing::{debug, warn};
 use rustcdc_connector_api::{BatchSink, SinkWriteOutcome};
 use rustcdc_protocol::{DmlOp, ResourceId, RowRecord, WriteMode};
 use rustcdc_schema::TableSchema;
@@ -41,6 +42,89 @@ pub fn is_mongo_dirty_error_code(code: i32) -> bool {
         code,
         2 | 14 | 52 | 57 | 66 | 121 | 10334 | 11000 | 11001 | 16755
     )
+}
+
+pub(crate) fn is_mongo_retryable_write_error_code(code: i32) -> bool {
+    // Standard MongoDB retryable failover/election/network codes:
+    // 6=HostUnreachable, 7=HostNotFound, 89=NetworkTimeout, 91=ShutdownInProgress,
+    // 189=PrimarySteppedDown, 262=ExceededTimeLimit, 9001=SocketException,
+    // 10107=NotWritablePrimary, 11600=InterruptedAtShutdown,
+    // 11602=InterruptedDueToReplStateChange, 13435=NotPrimaryNoSecondaryOk,
+    // 13436=NotPrimaryOrSecondary
+    matches!(
+        code,
+        6 | 7 | 89 | 91 | 189 | 262 | 9001 | 10107 | 11600 | 11602 | 13435 | 13436
+    )
+}
+
+pub(crate) fn is_mongo_retryable_cmd_error(err: &mongodb::error::Error) -> bool {
+    if err.contains_label("RetryableWriteError") || err.contains_label("ResetPool") {
+        return true;
+    }
+    match &*err.kind {
+        ErrorKind::Io(_) | ErrorKind::ConnectionPoolCleared { .. } => true,
+        ErrorKind::Command(ce) => is_mongo_retryable_write_error_code(ce.code),
+        _ => false,
+    }
+}
+
+/// Inspects an `ok: 1` MongoDB batch write command reply for transient failover/election
+/// `writeConcernError` or `writeErrors` codes so pre-8.0 `run_command` retries cleanly.
+pub(crate) fn is_mongo_reply_retryable(reply: &Document) -> bool {
+    if let Ok(wce) = reply.get_document("writeConcernError") {
+        if let Ok(code) = wce.get_i32("code") {
+            if is_mongo_retryable_write_error_code(code) {
+                return true;
+            }
+        }
+    }
+    if let Ok(write_errors) = reply.get_array("writeErrors") {
+        for item in write_errors {
+            if let Some(we_doc) = item.as_document() {
+                if let Ok(code) = we_doc.get_i32("code") {
+                    if is_mongo_retryable_write_error_code(code) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves MongoDB target primary keys, honoring explicit `extra_config["id_field"]` override
+/// before falling back to introspected/DDL `target_schema.primary_keys` and finally `["_id"]`.
+pub(crate) fn resolve_mongo_primary_keys(
+    extra_config: &std::collections::BTreeMap<String, serde_json::Value>,
+    target_schema: Option<&TableSchema>,
+) -> Vec<String> {
+    if let Some(val) = extra_config.get("id_field") {
+        if let Some(s) = val.as_str() {
+            let cols: Vec<String> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if !cols.is_empty() {
+                return cols;
+            }
+        } else if let Some(arr) = val.as_array() {
+            let cols: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|c| !c.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if !cols.is_empty() {
+                return cols;
+            }
+        }
+    }
+    target_schema
+        .map(|s| s.primary_keys.clone())
+        .filter(|pks| !pks.is_empty())
+        .unwrap_or_else(|| vec!["_id".to_string()])
 }
 
 const MONGO_BULK_MAX_OPS: usize = 1_000;
@@ -211,6 +295,72 @@ pub(crate) fn process_mongo_batch_cmd_reply(
     Ok((ok_rows, ok_bytes))
 }
 
+impl MongoDbConnector {
+    async fn run_batch_cmd_with_retry(
+        &self,
+        db: &mongodb::Database,
+        cmd: Document,
+        op_desc: &str,
+        resource: &ResourceId,
+    ) -> Result<Document> {
+        const MAX_RETRIES: u32 = 3;
+        let mut attempt = 0u32;
+        loop {
+            match tokio::time::timeout(self.timeout, db.run_command(cmd.clone())).await {
+                Ok(Ok(reply)) if is_mongo_reply_retryable(&reply) && attempt < MAX_RETRIES => {
+                    let delay_ms = 150u64 << attempt.min(4);
+                    warn!(
+                        "MongoDB batch {} ok:1 reply contains retryable failover writeError/writeConcernError on {} (attempt {}/{}); retrying in {}ms",
+                        op_desc,
+                        resource,
+                        attempt + 1,
+                        MAX_RETRIES,
+                        delay_ms
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    attempt += 1;
+                }
+                Ok(Ok(reply)) => return Ok(reply),
+                Ok(Err(e)) if is_mongo_retryable_cmd_error(&e) && attempt < MAX_RETRIES => {
+                    let delay_ms = 150u64 << attempt.min(4);
+                    warn!(
+                        "MongoDB batch {} transient error on {} (attempt {}/{}): {}; retrying in {}ms",
+                        op_desc,
+                        resource,
+                        attempt + 1,
+                        MAX_RETRIES,
+                        e,
+                        delay_ms
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    attempt += 1;
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) if attempt < MAX_RETRIES => {
+                    let delay_ms = 150u64 << attempt.min(4);
+                    warn!(
+                        "MongoDB batch {} timed out on {} (attempt {}/{}); retrying in {}ms",
+                        op_desc,
+                        resource,
+                        attempt + 1,
+                        MAX_RETRIES,
+                        delay_ms
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    attempt += 1;
+                }
+                Err(_) => {
+                    return Err(anyhow!(
+                        "MongoDB batch {} command timed out on {}",
+                        op_desc,
+                        resource
+                    ));
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl BatchSink for MongoDbConnector {
     async fn prepare_target(
@@ -257,10 +407,7 @@ impl BatchSink for MongoDbConnector {
         let db = client.database(&db_name);
         let coll = db.collection::<Document>(&resource.name);
 
-        let primary_keys: Vec<String> = target_schema
-            .map(|s| s.primary_keys.clone())
-            .filter(|pks| !pks.is_empty())
-            .unwrap_or_else(|| vec!["_id".to_string()]);
+        let primary_keys = resolve_mongo_primary_keys(&self.ds.extra_config, target_schema);
         let parse_oid =
             resolve_mongo_parse_object_id(&self.ds.extra_config, target_schema, &primary_keys);
         let uuid_subtype = resolve_mongo_uuid_subtype(&self.ds.extra_config);
@@ -437,11 +584,24 @@ impl BatchSink for MongoDbConnector {
                     doc: target_doc,
                     bytes,
                 }),
-                None => ops.push(MongoPreparedOp::Insert {
-                    event_idx: orig_idx,
-                    doc: target_doc,
-                    bytes,
-                }),
+                None => {
+                    if *op == DmlOp::Update || !primary_keys.is_empty() {
+                        let msg = format!(
+                            "MongoDB {:?} missing primary key columns {:?} on {} (refusing keyless random-_id Insert fallback under Upsert/Replace)",
+                            op, primary_keys, resource
+                        );
+                        if !isolate_dirty {
+                            return Err(anyhow!(msg));
+                        }
+                        dirty_rows.push((row.clone(), msg));
+                    } else {
+                        ops.push(MongoPreparedOp::Insert {
+                            event_idx: orig_idx,
+                            doc: target_doc,
+                            bytes,
+                        });
+                    }
+                }
             }
         }
 
@@ -550,11 +710,9 @@ impl BatchSink for MongoDbConnector {
                             "updates": updates,
                             "ordered": !isolate_dirty,
                         };
-                        let reply = tokio::time::timeout(self.timeout, db.run_command(cmd))
-                            .await
-                            .map_err(|_| {
-                                anyhow!("MongoDB batch update command timed out on {}", resource)
-                            })??;
+                        let reply = self
+                            .run_batch_cmd_with_retry(&db, cmd, "update", resource)
+                            .await?;
                         let (ok_r, ok_b) = process_mongo_batch_cmd_reply(
                             "update",
                             &reply,
@@ -583,11 +741,9 @@ impl BatchSink for MongoDbConnector {
                             "deletes": deletes,
                             "ordered": !isolate_dirty,
                         };
-                        let reply = tokio::time::timeout(self.timeout, db.run_command(cmd))
-                            .await
-                            .map_err(|_| {
-                                anyhow!("MongoDB batch delete command timed out on {}", resource)
-                            })??;
+                        let reply = self
+                            .run_batch_cmd_with_retry(&db, cmd, "delete", resource)
+                            .await?;
                         let (ok_r, ok_b) = process_mongo_batch_cmd_reply(
                             "delete",
                             &reply,

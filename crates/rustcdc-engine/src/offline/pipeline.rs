@@ -1,7 +1,283 @@
 use super::*;
 
+/// Strips `-- ...`, `# ...`, and `/* ... */` SQL comments outside quoted strings/identifiers,
+/// replacing each stripped comment with a space so adjacent lexical tokens never merge (MD-P1-05).
+pub(crate) fn strip_sql_comments(raw_sql: &str) -> String {
+    let mut out = String::with_capacity(raw_sql.len());
+    let bytes = raw_sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            let ch = raw_sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && i < len {
+                let next_ch = raw_sql[i..].chars().next().unwrap();
+                out.push(next_ch);
+                i += next_ch.len_utf8();
+            } else if b == b'\'' {
+                if i < len && bytes[i] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            let ch = raw_sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && i < len {
+                let next_ch = raw_sql[i..].chars().next().unwrap();
+                out.push(next_ch);
+                i += next_ch.len_utf8();
+            } else if b == b'"' {
+                if i < len && bytes[i] == b'"' {
+                    out.push('"');
+                    i += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+        if in_backtick {
+            let ch = raw_sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'`' {
+                if i < len && bytes[i] == b'`' {
+                    out.push('`');
+                    i += 1;
+                } else {
+                    in_backtick = false;
+                }
+            }
+            continue;
+        }
+
+        if b == b'#' {
+            out.push(' ');
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            out.push(' ');
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            out.push(' ');
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                let ch = raw_sql[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            if i + 1 < len {
+                i += 2;
+            } else {
+                i = len;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_backtick = true;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        let ch = raw_sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Splits a multi-statement SQL script on top-level `;` while respecting quotes and SQL comments.
+fn split_pre_sql_statements(raw_sql: &str) -> Vec<String> {
+    let mut stmts = Vec::new();
+    let mut cur = String::new();
+    let bytes = raw_sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < len {
+        let b = bytes[i];
+        let ch = raw_sql[i..].chars().next().unwrap();
+        if in_line_comment {
+            cur.push(ch);
+            i += ch.len_utf8();
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                cur.push_str("*/");
+                i += 2;
+                in_block_comment = false;
+                continue;
+            }
+            cur.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_single {
+            cur.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && i < len {
+                let next_ch = raw_sql[i..].chars().next().unwrap();
+                cur.push(next_ch);
+                i += next_ch.len_utf8();
+            } else if b == b'\'' {
+                if i < len && bytes[i] == b'\'' {
+                    cur.push('\'');
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            cur.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && i < len {
+                let next_ch = raw_sql[i..].chars().next().unwrap();
+                cur.push(next_ch);
+                i += next_ch.len_utf8();
+            } else if b == b'"' {
+                if i < len && bytes[i] == b'"' {
+                    cur.push('"');
+                    i += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+        if in_backtick {
+            cur.push(ch);
+            i += ch.len_utf8();
+            if b == b'`' {
+                if i < len && bytes[i] == b'`' {
+                    cur.push('`');
+                    i += 1;
+                } else {
+                    in_backtick = false;
+                }
+            }
+            continue;
+        }
+
+        if b == b'#' {
+            in_line_comment = true;
+            cur.push('#');
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            cur.push_str("--");
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            cur.push_str("/*");
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            cur.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            cur.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_backtick = true;
+            cur.push('`');
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                stmts.push(trimmed.to_string());
+            }
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        stmts.push(tail.to_string());
+    }
+    stmts
+}
+
+/// Filters `pre_sql` statements for atomic swap / partition overwrite modes, separating
+/// non-destructive statements (e.g. `ALTER TABLE ... ADD PARTITION`) from redundant target
+/// `TRUNCATE` statements so production tables are never cleared in-place before swap (MD-P1-05).
+pub(crate) fn filter_atomic_pre_sql_statements(
+    raw_sql: &str,
+    target_db: &str,
+    target_table: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut skipped_truncates = Vec::new();
+    for stmt in split_pre_sql_statements(raw_sql) {
+        if is_single_target_truncate_sql(&stmt, target_db, target_table) {
+            skipped_truncates.push(stmt);
+        } else if !strip_sql_comments(&stmt).trim().is_empty() {
+            kept.push(stmt);
+        }
+    }
+    (kept, skipped_truncates)
+}
+
 /// Returns true when `raw_sql` is a single `TRUNCATE [TABLE] [db.]table` statement targeting
-/// the exact offline destination table (ignoring trailing semicolons, quotes, and case).
+/// the exact offline destination table (ignoring SQL comments, trailing semicolons, quotes, and case).
 /// Used to prevent `swapTable=true` / `autoPartitionOverwriteMode=atomic` from accidentally
 /// truncating the live target table in-place before atomic replacement completes.
 pub(crate) fn is_single_target_truncate_sql(
@@ -9,21 +285,28 @@ pub(crate) fn is_single_target_truncate_sql(
     target_db: &str,
     target_table: &str,
 ) -> bool {
-    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    let stripped = strip_sql_comments(raw_sql);
+    let trimmed = stripped
+        .trim()
+        .trim_end_matches(|c: char| c.is_whitespace() || c == ';')
+        .trim();
     if trimmed.is_empty() || trimmed.contains(';') {
         return false;
     }
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.len() < 2 || tokens.len() > 3 || !tokens[0].eq_ignore_ascii_case("truncate") {
+    if tokens.len() < 2 || !tokens[0].eq_ignore_ascii_case("truncate") {
         return false;
     }
-    let ident = if tokens.len() == 3 {
-        if !tokens[1].eq_ignore_ascii_case("table") {
-            return false;
-        }
-        tokens[2]
+    let ident_tokens = if tokens[1].eq_ignore_ascii_case("table") {
+        &tokens[2..]
     } else {
-        tokens[1]
+        &tokens[1..]
+    };
+    let ident: String = match ident_tokens {
+        [single] => (*single).to_string(),
+        [db_part, ".", tbl_part] => format!("{}.{}", db_part, tbl_part),
+        [a, b] if a.ends_with('.') || b.starts_with('.') => format!("{}{}", a, b),
+        _ => return false,
     };
     fn clean(s: &str) -> &str {
         s.trim()
@@ -36,7 +319,37 @@ pub(crate) fn is_single_target_truncate_sql(
         clean(db_part).eq_ignore_ascii_case(target_db)
             && clean(tbl_part).eq_ignore_ascii_case(target_table)
     } else {
-        clean(ident).eq_ignore_ascii_case(target_table)
+        clean(&ident).eq_ignore_ascii_case(target_table)
+    }
+}
+
+/// Lightweight RAII drop guard for concurrent offline chunk workers: if a spawned chunk task
+/// exits via panic (or unexpected cancellation) without calling `disarm()`, Drop immediately sets
+/// `failed` with `Release` ordering BEFORE the semaphore permit drops so the dispatch loop stops
+/// spawning remaining chunks right away (MD-P3-03).
+pub(crate) struct ChunkPanicFailGuard {
+    failed: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl ChunkPanicFailGuard {
+    pub(crate) fn new(failed: Arc<AtomicBool>) -> Self {
+        Self {
+            failed,
+            completed: false,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for ChunkPanicFailGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.failed.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -194,7 +507,13 @@ pub(super) async fn execute_offline_pipeline(
     let pre_sql_is_self_truncate = rendered_pre_sql.is_some_and(|pre| {
         let expanded_live =
             expand_table_placeholder_for_engine(pre, &qual_live_tgt, target_ds.engine_type);
-        is_single_target_truncate_sql(&expanded_live, &config.target.database, &config.target.table)
+        !filter_atomic_pre_sql_statements(
+            &expanded_live,
+            &config.target.database,
+            &config.target.table,
+        )
+        .1
+        .is_empty()
     });
     let effective_truncate = config.target.truncate_before_write || pre_sql_is_self_truncate;
     let use_doris_partition_overwrite = target_ds.engine_type == EngineType::Doris
@@ -286,19 +605,47 @@ pub(super) async fn execute_offline_pipeline(
         }
         let write_cfg_ref = &write_config;
         if let Some(pre) = rendered_pre_sql.filter(|s| !s.trim().is_empty()) {
-            if (use_atomic_swap || use_doris_partition_overwrite) && pre_sql_is_self_truncate {
-                if let Some(cp) = control_plane {
-                    cp.report_log_line(
-                        task_id,
-                        run_id,
-                        fencing_token,
-                        "INFO",
-                        format!(
-                            "已跳过冗余的 TRUNCATE preSql（{}），防止在原子替换完成前清空生产原表",
-                            pre.trim()
-                        ),
-                    )
-                    .await;
+            if use_atomic_swap || use_doris_partition_overwrite {
+                let expanded_live = expand_table_placeholder_for_engine(
+                    pre,
+                    &qual_live_tgt,
+                    target_ds.engine_type,
+                );
+                let (kept_stmts, skipped_truncs) = filter_atomic_pre_sql_statements(
+                    &expanded_live,
+                    &config.target.database,
+                    &config.target.table,
+                );
+                if !skipped_truncs.is_empty() {
+                    if let Some(cp) = control_plane {
+                        cp.report_log_line(
+                            task_id,
+                            run_id,
+                            fencing_token,
+                            "INFO",
+                            format!(
+                                "已跳过 {} 条冗余的 TRUNCATE preSql（{}），防止在原子替换完成前清空生产原表",
+                                skipped_truncs.len(),
+                                skipped_truncs.join("; ")
+                            ),
+                        )
+                        .await;
+                    }
+                }
+                if !kept_stmts.is_empty() {
+                    check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
+                    let qual_write = format_qualified_table(
+                        target_ds.engine_type,
+                        &write_cfg_ref.target.database,
+                        &write_cfg_ref.target.table,
+                    );
+                    let kept_script = kept_stmts.join(";\n");
+                    let expanded_kept = expand_table_placeholder_for_engine(
+                        &kept_script,
+                        &qual_write,
+                        target_ds.engine_type,
+                    );
+                    execute_target_statements(target_ds, &expanded_kept, adv_tgt, timezone).await?;
                 }
             } else {
                 check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
@@ -313,7 +660,8 @@ pub(super) async fn execute_offline_pipeline(
             }
         }
 
-        // 4. Determine source columns to project
+        // 4. Determine source columns to project (validate JSONPath mappings upfront)
+        crate::transform::validate_field_mapping_paths(&config.field_mappings)?;
         let row_filter_opt: Option<Arc<RowFilterExpr>> = config
             .source
             .row_filter
@@ -1210,6 +1558,7 @@ pub(super) async fn execute_offline_pipeline(
     // 6. Execute post_sql after swap (binding `@table` to final target table); if post_sql fails,
     // roll back atomically and NEVER swallow rollback errors!
     if let Some(post) = rendered_post_sql.filter(|s| !s.trim().is_empty()) {
+        check_offline_lease_and_fencing(control_plane, fencing_triggered)?;
         let qual_real = format_qualified_table(
             target_ds.engine_type,
             &config.target.database,

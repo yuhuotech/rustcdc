@@ -32,10 +32,15 @@ pub(super) fn normalize_offline_resource_key(ds: &DataSourceSpec, db: &str, tbl:
             let phys_db = ds.database.trim().to_ascii_lowercase();
             (format!("{}/{}", phys_db, eff_schema.to_ascii_lowercase()), t)
         }
-        EngineType::Mongodb => {
+        EngineType::Mongodb | EngineType::Rustsql => {
             let db_raw = db.trim();
             let eff_db = if db_raw.is_empty() || db_raw == "_default" {
-                ds.database.trim()
+                let d = ds.database.trim();
+                if d.is_empty() && ds.engine_type == EngineType::Rustsql {
+                    "default"
+                } else {
+                    d
+                }
             } else {
                 db_raw
             };
@@ -474,6 +479,69 @@ pub(super) async fn write_fast_path_prepared_batch(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn resolve_read_columns_for_mappings(
+    src_schema: &TableSchema,
+    mappings: &[rustcdc_protocol::FieldMappingItem],
+    fallback_all_when_empty: bool,
+) -> Result<Vec<String>> {
+    crate::transform::validate_field_mapping_paths(mappings)?;
+    if mappings.is_empty() {
+        return Ok(src_schema.columns.iter().map(|c| c.name.clone()).collect());
+    }
+    let mut set: Vec<String> = Vec::new();
+    for m in mappings {
+        let Some(sc) = m
+            .source_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if sc.starts_with('$') {
+            let jp = rustcdc_protocol::JsonPath::parse(sc)?;
+            if jp.is_root() {
+                return Ok(src_schema.columns.iter().map(|c| c.name.clone()).collect());
+            }
+            if let Some(root_col) = jp.root_column() {
+                if !set.iter().any(|x| x.eq_ignore_ascii_case(root_col)) {
+                    set.push(root_col.to_string());
+                }
+            }
+        } else if !set.iter().any(|x| x.eq_ignore_ascii_case(sc)) {
+            set.push(sc.to_string());
+        }
+    }
+    if set.is_empty() && fallback_all_when_empty {
+        return Ok(src_schema.columns.iter().map(|c| c.name.clone()).collect());
+    }
+    Ok(set)
+}
+
+pub(crate) fn collect_mapping_type_overrides(
+    mappings: &[rustcdc_protocol::FieldMappingItem],
+    existing: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged = existing.clone();
+    for m in mappings {
+        if let Some(tt) = m
+            .target_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let already = merged
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(&m.target_column));
+            if !already {
+                merged.insert(m.target_column.clone(), tt.to_string());
+            }
+        }
+    }
+    merged
+}
+
 pub(crate) fn project_schema_for_field_mappings(
     src_schema: &TableSchema,
     config: &OfflineTaskConfig,
@@ -489,24 +557,48 @@ pub(crate) fn project_schema_for_mappings(
         return src_schema.clone();
     }
     let mut cols = Vec::with_capacity(mappings.len());
-    let mut pks = Vec::new();
     for m in mappings {
+        let explicit_target_type = m
+            .target_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_source_type = m
+            .source_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         if let Some(sc_name) = m.source_column.as_deref().filter(|s| !s.is_empty()) {
             if let Some(src_col) = src_schema.column(sc_name) {
-                let mut mapped_col = src_col.clone();
-                mapped_col.name = m.target_column.clone();
-                if src_col.is_primary_key
-                    || src_schema
-                        .primary_keys
-                        .iter()
-                        .any(|pk| pk.eq_ignore_ascii_case(sc_name))
-                {
-                    mapped_col.is_primary_key = true;
-                    pks.push(m.target_column.clone());
-                }
+                let mut mapped_col = if let Some(tt) = explicit_target_type {
+                    let mut c =
+                        rustcdc_schema::ColumnSchema::from_raw_type(m.target_column.clone(), tt);
+                    c.nullable = src_col.nullable;
+                    c.comment = src_col.comment.clone();
+                    c
+                } else {
+                    let mut c = src_col.clone();
+                    c.name = m.target_column.clone();
+                    c
+                };
+                // Reset PK flags first; only restore when EVERY source PK column is mapped.
+                mapped_col.is_primary_key = false;
+                mapped_col.pk_ordinal = None;
                 cols.push(mapped_col);
                 continue;
             }
+        }
+        // JSONPath / dynamic-source mapping or constant column: honor explicit target_type or
+        // source_type before falling back to nullable VARCHAR(512).
+        if let Some(inferred_ty) = explicit_target_type.or(explicit_source_type) {
+            let mut c =
+                rustcdc_schema::ColumnSchema::from_raw_type(m.target_column.clone(), inferred_ty);
+            c.nullable = true;
+            c.is_primary_key = false;
+            c.pk_ordinal = None;
+            cols.push(c);
+            continue;
         }
         // Constant expression or unmapped synthetic column -> nullable VARCHAR(512)
         cols.push(rustcdc_schema::ColumnSchema {
@@ -523,6 +615,7 @@ pub(crate) fn project_schema_for_mappings(
             default_is_expr: false,
             comment: None,
             is_primary_key: false,
+            is_doris_key: false,
             pk_ordinal: None,
             auto_increment: false,
             is_generated: false,
@@ -530,6 +623,34 @@ pub(crate) fn project_schema_for_mappings(
             is_identity: false,
             identity_always: false,
         });
+    }
+    let mut pks = Vec::new();
+    if !src_schema.primary_keys.is_empty() {
+        let mut mapped_pks = Vec::with_capacity(src_schema.primary_keys.len());
+        for pk in &src_schema.primary_keys {
+            if let Some(m) = mappings.iter().find(|m| {
+                m.source_column
+                    .as_deref()
+                    .is_some_and(|sc| sc.eq_ignore_ascii_case(pk))
+            }) {
+                mapped_pks.push(m.target_column.clone());
+            } else {
+                mapped_pks.clear();
+                break;
+            }
+        }
+        if !mapped_pks.is_empty() {
+            for (idx, pk_target) in mapped_pks.iter().enumerate() {
+                if let Some(col) = cols
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(pk_target))
+                {
+                    col.is_primary_key = true;
+                    col.pk_ordinal = Some((idx + 1) as u32);
+                }
+            }
+            pks = mapped_pks;
+        }
     }
     TableSchema {
         database: src_schema.database.clone(),
@@ -593,7 +714,10 @@ pub(super) async fn ensure_or_introspect_target(
                             sync_default_value: true,
                             timestamp_precision_override: adv_tgt.timestamp_precision,
                             custom_primary_keys: vec![],
-                            column_type_overrides: BTreeMap::new(),
+                            column_type_overrides: collect_mapping_type_overrides(
+                                &config.field_mappings,
+                                &BTreeMap::new(),
+                            ),
                             excluded_columns: vec![],
                         },
                     );
@@ -621,7 +745,10 @@ pub(super) async fn ensure_or_introspect_target(
                         sync_default_value: true,
                         timestamp_precision_override: adv_tgt.timestamp_precision,
                         custom_primary_keys: vec![],
-                        column_type_overrides: BTreeMap::new(),
+                        column_type_overrides: collect_mapping_type_overrides(
+                            &config.field_mappings,
+                            &BTreeMap::new(),
+                        ),
                         excluded_columns: vec![],
                     },
                 );

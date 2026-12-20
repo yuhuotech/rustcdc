@@ -55,6 +55,65 @@ FROM information_schema.columns \
 WHERE table_schema = $1 AND table_name = $2 \
 ORDER BY ordinal_position";
 
+/// Splits generated PostgreSQL DDL (e.g. `CREATE TABLE ...; COMMENT ON TABLE ...;`) on
+/// top-level semicolons outside single-quoted string literals and double-quoted identifiers so
+/// each statement can be executed individually via extended-protocol `client.execute` (which
+/// strictly disallows stacked queries at the PostgreSQL wire protocol level).
+pub(crate) fn split_pg_ddl_statements(ddl: &str) -> Vec<String> {
+    let mut stmts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = ddl.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            cur.push(ch);
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                cur.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                cur.push(ch);
+            }
+            ';' => {
+                let s = cur.trim();
+                if !s.is_empty() {
+                    stmts.push(s.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        stmts.push(tail.to_string());
+    }
+    stmts
+}
+
 #[async_trait]
 impl CatalogClient for PostgresConnector {
     async fn ping(&self) -> Result<()> {
@@ -193,6 +252,7 @@ impl CatalogClient for PostgresConnector {
                 default_is_expr: false,
                 comment: None,
                 is_primary_key: pk_pos.is_some(),
+                is_doris_key: false,
                 pk_ordinal: pk_pos,
                 auto_increment: is_identity,
                 is_identity,
@@ -264,11 +324,13 @@ impl CatalogClient for PostgresConnector {
         source_schema: &TableSchema,
         opts: &CreateTableOptions,
     ) -> Result<()> {
+        rustcdc_schema::validate_create_table_overrides(opts)?;
         let client = self.connect().await?;
         let schema = self.resolve_schema(resource);
-        client
-            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", escape_pg_ident(&schema)))
-            .await?;
+        let create_schema_sql = format!("CREATE SCHEMA IF NOT EXISTS {}", escape_pg_ident(&schema));
+        tokio::time::timeout(self.timeout, client.execute(&create_schema_sql, &[]))
+            .await
+            .map_err(|_| anyhow!("PostgreSQL CREATE SCHEMA timed out"))??;
         let mut pg_opts = opts.clone();
         pg_opts.target_engine = if self.ds.engine_type == EngineType::Kingbase {
             EngineType::Kingbase
@@ -278,7 +340,11 @@ impl CatalogClient for PostgresConnector {
         pg_opts.target_db = schema;
         let built = build_create_table_ddl(source_schema, &pg_opts);
         if !built.ddl.is_empty() {
-            client.batch_execute(&built.ddl).await?;
+            for stmt in split_pg_ddl_statements(&built.ddl) {
+                tokio::time::timeout(self.timeout, client.execute(&stmt, &[]))
+                    .await
+                    .map_err(|_| anyhow!("PostgreSQL CREATE TABLE timed out"))??;
+            }
         }
         Ok(())
     }
@@ -300,12 +366,15 @@ impl CatalogClient for PostgresConnector {
         if trimmed.is_empty() {
             return Ok(true);
         }
+        // Use extended-query `execute` (strictly single-statement at the PG wire protocol level)
+        // instead of `batch_execute` so stacked SQL injection can never execute multiple statements.
+        let single_stmt = trimmed.trim_end_matches(';').trim();
         let client = self.connect().await?;
-        let first_res = tokio::time::timeout(self.timeout, client.batch_execute(trimmed))
+        let first_res = tokio::time::timeout(self.timeout, client.execute(single_stmt, &[]))
             .await
             .map_err(|_| anyhow!("PostgreSQL execute_ddl timed out"))?;
         match first_res {
-            Ok(()) => Ok(true),
+            Ok(_) => Ok(true),
             Err(err) => {
                 // SQLSTATE 42804 (`datatype_mismatch`): retry cross-family ALTER COLUMN TYPE
                 // with a regex-guarded safe `USING CASE WHEN ...` clause.
@@ -318,14 +387,15 @@ impl CatalogClient for PostgresConnector {
                         .to_ascii_lowercase()
                         .contains("cannot be cast automatically");
                 if is_cast_mismatch {
-                    if let Some(using_sql) = build_pg_safe_using_alter_sql(trimmed) {
-                        tokio::time::timeout(self.timeout, client.batch_execute(&using_sql))
+                    if let Some(using_sql) = build_pg_safe_using_alter_sql(single_stmt) {
+                        let using_single = using_sql.trim_end_matches(';').trim();
+                        tokio::time::timeout(self.timeout, client.execute(using_single, &[]))
                             .await
                             .map_err(|_| anyhow!("PostgreSQL execute_ddl (USING retry) timed out"))?
                             .with_context(|| {
                                 format!(
                                     "PostgreSQL execute_ddl (USING retry) failed: {}",
-                                    using_sql
+                                    using_single
                                 )
                             })?;
                         return Ok(true);

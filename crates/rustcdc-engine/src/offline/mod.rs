@@ -47,12 +47,17 @@ pub(crate) use lifecycle::{
     is_target_write_idempotent, is_transient_split_error, resolve_offline_read_columns,
     AbortOnDropGuard, SharedCounters,
 };
-pub(crate) use pipeline::is_single_target_truncate_sql;
+#[cfg(test)]
+pub(crate) use pipeline::filter_atomic_pre_sql_statements;
+pub(crate) use pipeline::{is_single_target_truncate_sql, ChunkPanicFailGuard};
 pub use sink_helpers::{is_same_physical_instance, normalize_endpoint_host, validate_offline_safety};
 pub(crate) use sink_helpers::{
-    build_doris_special_column_exprs, project_schema_for_field_mappings,
-    project_schema_for_mappings, transform_and_chunk_offline_batch, PreparedOfflineBatch,
+    build_doris_special_column_exprs, collect_mapping_type_overrides,
+    project_schema_for_field_mappings, project_schema_for_mappings,
+    transform_and_chunk_offline_batch, PreparedOfflineBatch,
 };
+#[cfg(test)]
+pub(crate) use sink_helpers::resolve_read_columns_for_mappings;
 
 use lifecycle::*;
 use pipeline::*;

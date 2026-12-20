@@ -9,7 +9,7 @@ use crate::crypto::CryptoService;
 use crate::db::{builtin_migrations_for_dialect, now_iso, DbDialect, MetaDb};
 use crate::domain::rbac::{seed_defaults, AuthUser};
 use crate::error::{ApiError, ApiResult};
-use crate::services::alerting::NodeCpuTracker;
+use crate::services::alerting::{NodeCpuTracker, TaskBackpressureTracker};
 use crate::services::audit::record_audit;
 use crate::services::orchestrator::run_orchestrator_loop;
 use crate::{AppState, OnInstalledHook};
@@ -357,6 +357,7 @@ async fn setup_complete(
         crypto: crypto.clone(),
         nonce_cache: crate::api::middleware::NonceReplayCache::default(),
         cpu_tracker: NodeCpuTracker::default(),
+        backpressure_tracker: TaskBackpressureTracker::default(),
         public_api_url: public_url.clone(),
         default_wal_dir: wal_dir.clone(),
         metrics_token: metrics_token.clone(),

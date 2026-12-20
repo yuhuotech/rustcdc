@@ -7,21 +7,59 @@ use sqlparser::ast::{
 use std::sync::OnceLock;
 use rustcdc_protocol::EngineType;
 
-pub(super) fn extract_fallback_ddl_target(sql: &str, default_db: &str) -> Option<(String, String)> {
-    static RE_FALLBACK: OnceLock<Regex> = OnceLock::new();
-    let re = RE_FALLBACK.get_or_init(|| {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+pub(super) enum FallbackDdlHead {
+    CreateTable { temporary: bool },
+    DropTable { temporary: bool },
+    TruncateTable,
+    AlterTable,
+}
+
+/// Extracts `(head_kind, source_db, source_table)` from DDL statements when `sqlparser` fails
+/// (e.g. production MySQL `CREATE TABLE ... PARTITION BY ... ROW_FORMAT=DYNAMIC`).
+pub(super) fn extract_fallback_ddl_head(
+    sql: &str,
+    default_db: &str,
+) -> Option<(FallbackDdlHead, String, String)> {
+    static RE_FALLBACK_HEAD: OnceLock<Regex> = OnceLock::new();
+    let re = RE_FALLBACK_HEAD.get_or_init(|| {
         Regex::new(
-            r#"(?i)^(?:ALTER|DROP|TRUNCATE|CREATE)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+)(?:\s*\.\s*(`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+))?"#,
+            r#"(?i)^(ALTER|DROP|TRUNCATE|CREATE)\s+(?:(TEMPORARY|/\*!\d+\s+TEMPORARY\s*\*/)\s+)?(?:TABLE\s+)?(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+)(?:\s*\.\s*(`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z0-9_$]+))?"#,
         )
-        .expect("valid fallback ddl regex")
+        .expect("valid fallback ddl head regex")
     });
-    let caps = re.captures(strip_leading_sql_comments(sql))?;
-    let first = unquote_ident(caps.get(1)?.as_str());
-    if let Some(second) = caps.get(2) {
-        Some((first, unquote_ident(second.as_str())))
-    } else {
-        Some((default_db.to_string(), first))
+    let stripped = strip_leading_sql_comments(sql);
+    let caps = re.captures(stripped)?;
+    let kw = caps.get(1)?.as_str().to_ascii_uppercase();
+    // For CREATE/DROP/ALTER require explicit `TABLE` keyword so `CREATE DATABASE`/`CREATE INDEX` aren't misclassified.
+    let head_prefix = &stripped[..caps.get(3)?.start()];
+    let has_table_kw = head_prefix
+        .to_ascii_uppercase()
+        .split_whitespace()
+        .any(|tok| tok == "TABLE");
+    if kw != "TRUNCATE" && !has_table_kw {
+        return None;
     }
+    let temporary = caps.get(2).is_some();
+    let head = match kw.as_str() {
+        "CREATE" => FallbackDdlHead::CreateTable { temporary },
+        "DROP" => FallbackDdlHead::DropTable { temporary },
+        "TRUNCATE" => FallbackDdlHead::TruncateTable,
+        "ALTER" => FallbackDdlHead::AlterTable,
+        _ => return None,
+    };
+    let first = unquote_ident(caps.get(3)?.as_str());
+    let (sdb, stbl) = if let Some(second) = caps.get(4) {
+        (first, unquote_ident(second.as_str()))
+    } else {
+        (default_db.to_string(), first)
+    };
+    Some((head, sdb, stbl))
+}
+
+pub(super) fn extract_fallback_ddl_target(sql: &str, default_db: &str) -> Option<(String, String)> {
+    extract_fallback_ddl_head(sql, default_db).map(|(_, db, tbl)| (db, tbl))
 }
 
 fn escape_mysql_single_quoted(val: &str) -> String {
@@ -186,6 +224,14 @@ pub(super) fn format_mysql_alter_default(
     if parse_mysql_bit_literal(trimmed).is_some() {
         return format!(" DEFAULT {}", trimmed);
     }
+    if matches!(target_base, "tinyint" | "bool" | "boolean") {
+        if trimmed.eq_ignore_ascii_case("true") {
+            return " DEFAULT '1'".to_string();
+        }
+        if trimmed.eq_ignore_ascii_case("false") {
+            return " DEFAULT '0'".to_string();
+        }
+    }
     if col.default_is_expr {
         if has_enclosing_parens(trimmed) {
             return format!(" DEFAULT {}", trimmed);
@@ -241,7 +287,10 @@ pub(super) fn escape_ident(s: &str) -> String {
 
 pub(super) fn escape_ident_for_engine(s: &str, target_engine: EngineType) -> String {
     match target_engine {
-        EngineType::Postgres | EngineType::Kingbase | EngineType::Snowflake => {
+        EngineType::Postgres
+        | EngineType::Kingbase
+        | EngineType::Snowflake
+        | EngineType::Rustsql => {
             format!("\"{}\"", s.replace('"', "\"\""))
         }
         EngineType::Sqlserver => format!("[{}]", s.replace(']', "]]")),
@@ -451,6 +500,12 @@ pub(super) fn format_rename_table_sql(
         EngineType::Sqlserver => Some(format_sqlserver_rename_table_sql(
             old_db, old_tbl, new_db, new_tbl,
         )),
+        EngineType::Rustsql => Some(format!(
+            "ALTER TABLE {}.{} RENAME TO {}",
+            escape_ident_for_engine(old_db, EngineType::Rustsql),
+            escape_ident_for_engine(old_tbl, EngineType::Rustsql),
+            escape_ident_for_engine(new_tbl, EngineType::Rustsql)
+        )),
         _ => None,
     }
 }
@@ -483,6 +538,7 @@ pub(super) fn extract_column_from_def(col_def: &sqlparser::ast::ColumnDef) -> (C
     let raw_type = col_def.data_type.to_string();
     let mut col = ColumnSchema::from_raw_type(col_def.name.value.clone(), raw_type);
     let mut default_is_sql_null = false;
+    let mut on_update_expr: Option<String> = None;
     for opt in &col_def.options {
         match &opt.option {
             ColumnOption::Null => col.nullable = true,
@@ -490,14 +546,38 @@ pub(super) fn extract_column_from_def(col_def: &sqlparser::ast::ColumnDef) -> (C
             ColumnOption::Default(expr) => {
                 default_is_sql_null = apply_default_expr_to_column(&mut col, expr);
             }
+            ColumnOption::OnUpdate(expr) => {
+                on_update_expr = Some(expr.to_string());
+            }
             ColumnOption::Comment(cmt) => {
                 col.comment = Some(cmt.clone());
+            }
+            ColumnOption::Unique {
+                is_primary: true, ..
+            } => {
+                col.is_primary_key = true;
+                col.nullable = false;
+            }
+            ColumnOption::DialectSpecific(tokens) => {
+                if tokens
+                    .iter()
+                    .any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT"))
+                {
+                    col.auto_increment = true;
+                }
             }
             o if is_any_generated_option(o) => {
                 col.is_generated = true;
                 col.is_virtual_generated = is_virtual_generated_option(o);
             }
             _ => {}
+        }
+    }
+    if let Some(upd) = on_update_expr {
+        if let Some(ref cur_def) = col.default_value {
+            if !cur_def.to_ascii_uppercase().contains("ON UPDATE") {
+                col.default_value = Some(format!("{} ON UPDATE {}", cur_def, upd));
+            }
         }
     }
     (col, default_is_sql_null)

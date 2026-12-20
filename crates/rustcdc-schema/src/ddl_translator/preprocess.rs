@@ -423,7 +423,7 @@ fn read_paren_group_at(s: &str, pos: usize) -> Option<(&str, usize)> {
 /// Normalizes the leading SQL column data type and its immediately-following numeric modifiers
 /// (`UNSIGNED`, `SIGNED`, `ZEROFILL`) into `sqlparser-0.52`-compatible SQL, without ever touching
 /// trailing column identifiers such as `AFTER zerofill` or `AFTER signed`.
-fn normalize_leading_column_type(tail: &str) -> (String, &str) {
+pub(super) fn normalize_leading_column_type(tail: &str) -> (String, &str) {
     let Some((w1, mut pos)) = read_word_at(tail, 0) else {
         return (String::new(), tail);
     };
@@ -520,7 +520,7 @@ fn normalize_leading_column_type(tail: &str) -> (String, &str) {
 /// Rewrites MySQL bit literals `b'...'` and strips online DDL (`ALGORITHM=...`, `LOCK=...`)
 /// and optional column-level `CHARACTER SET <id>`, `CHARSET <id>`, `COLLATE <id>`
 /// strictly outside single/double quotes (preserving column names, `AFTER <col>`, and quoted string contents).
-fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> String {
+pub(super) fn strip_unsupported_tokens_outside_quotes(s: &str, strip_col_attrs: bool) -> String {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);

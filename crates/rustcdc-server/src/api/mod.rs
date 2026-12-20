@@ -111,6 +111,7 @@ async fn openapi_spec() -> impl IntoResponse {
         ("/api/v1/projects/{pid}/migration/preview", json!({ "post": { "summary": "Convert selected cloud tasks to RustCDC draft previews" } })),
         ("/api/v1/projects/{pid}/migration/import", json!({ "post": { "summary": "Import previewed cloud tasks as unsubmitted RustCDC drafts" } })),
         ("/api/v1/projects/{pid}/transform/preview", json!({ "post": { "summary": "Dry-run field mapping, transform pipelines, and row filters" } })),
+        ("/api/v1/projects/{pid}/parse-json-schema", json!({ "post": { "summary": "Parse sample JSON or JSON Schema into flattened JSONPath field mapping candidates" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/submit", json!({ "post": { "summary": "Publish task version" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/start", json!({ "post": { "summary": "Start realtime CDC task" } })),
         ("/api/v1/projects/{pid}/tasks/{id}/pause", json!({ "post": { "summary": "Pause realtime CDC task" } })),

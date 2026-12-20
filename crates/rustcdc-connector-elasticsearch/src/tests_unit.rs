@@ -588,3 +588,71 @@ async fn es_index_validation_prefix_encoding_and_nested_null_merge() {
     assert_eq!(root.pointer("/profile/city").and_then(|v| v.as_str()), Some("HZ"));
     assert_eq!(root.pointer("/profile/tier").and_then(|v| v.as_str()), Some("vip"));
 }
+
+#[tokio::test]
+async fn review2_es_detect_version_retries_and_unmapped_type_accurate() {
+    use crate::stream::es_unmapped_type_for_column;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use rustcdc_protocol::{DataSourceSpec, EffectiveAdvancedParams, EngineType};
+
+    assert_eq!(es_unmapped_type_for_column(Some("keyword")), "keyword");
+    assert_eq!(es_unmapped_type_for_column(Some("double")), "double");
+    assert_eq!(es_unmapped_type_for_column(Some("long")), "long");
+    assert_eq!(es_unmapped_type_for_column(Some("date_nanos")), "date_nanos");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let get_root_calls = Arc::new(AtomicUsize::new(0));
+    let get_root_srv = get_root_calls.clone();
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let c = get_root_srv.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = if c == 0 {
+                ("503 Service Unavailable", r#"{"error":"transient"}"#)
+            } else {
+                ("200 OK", r#"{"version":{"number":"8.12.0"}}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut extra = BTreeMap::new();
+    extra.insert("search_retry_base_ms".into(), serde_json::json!(10));
+    let ds = DataSourceSpec {
+        id: 77,
+        name: "es_retry".into(),
+        engine_type: EngineType::Elasticsearch,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port,
+        http_port: Some(port),
+        database: "_default".into(),
+        username: String::new(),
+        password: String::new(),
+        verify_ssl: false,
+        extra_config: extra,
+    };
+    let conn = ElasticsearchConnector::new(&ds, &EffectiveAdvancedParams::default()).unwrap();
+    let ver = conn.detect_version().await.unwrap();
+    assert_eq!(ver, (8, 12));
+    assert_eq!(get_root_calls.load(Ordering::SeqCst), 2);
+    srv.await.unwrap();
+}

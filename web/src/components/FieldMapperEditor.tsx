@@ -10,6 +10,7 @@ import {
   Divider,
   Empty,
   Input,
+  InputNumber,
   Modal,
   Row,
   Segmented,
@@ -56,9 +57,12 @@ export interface SchemaColumnMeta {
 
 interface ExtractedJsonField {
   path: string;
+  suggested_target_column?: string;
   inferred_type: string;
+  recommended_target_type?: string;
   sample_preview: string;
   is_container: boolean;
+  description?: string;
 }
 
 export interface FieldMapperEditorProps {
@@ -129,6 +133,37 @@ const CONSTANT_PRESETS = [
   { value: "template:${first_name} ${last_name}", label: "template:${a}_${b} — 多列派生模板" },
   { value: "NULL", label: "NULL — 空值" },
 ];
+
+const DEFAULT_ARRAY_ENVELOPE_DOC = `{
+  "meta": { "op": "INSERT", "ts": "2026-12-12T08:00:00Z" },
+  "data": [
+    {
+      "order": { "id": 1001, "amount": 199.5, "buyer": { "name": "Alice" } },
+      "tags": ["vip", "online"]
+    },
+    {
+      "order": { "id": 1002, "amount": 88.0, "buyer": { "name": "Bob" } },
+      "tags": ["new"]
+    }
+  ]
+}`;
+
+const DEFAULT_JSON_SCHEMA_DOC = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "event_id": { "type": "string", "description": "事件唯一ID" },
+    "event_time": { "type": "string", "format": "date-time", "description": "业务发生时间" },
+    "order": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer", "description": "订单ID" },
+        "amount": { "type": "number", "description": "订单金额" },
+        "paid": { "type": "boolean", "description": "是否已支付" }
+      }
+    }
+  }
+}`;
 
 const DEFAULT_SAMPLE_DOC = `{
   "_id": "65f0a1b2c3d4e5f60718293a",
@@ -329,9 +364,14 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
   }, [projectId, sourceDsId, sourceDb, sourceTable, targetDsId, targetDb, targetTable]);
   const [searchKw, setSearchKw] = useState("");
 
-  // Paste JSON sample modal
+  // Paste JSON sample / JSON Schema modal
   const [jsonModalOpen, setJsonModalOpen] = useState(false);
   const [jsonInputText, setJsonInputText] = useState(DEFAULT_SAMPLE_DOC);
+  const [jsonParseMode, setJsonParseMode] = useState<"auto" | "sample" | "json_schema">("auto");
+  const [jsonRecordsPath, setJsonRecordsPath] = useState("");
+  const [jsonMaxDepth, setJsonMaxDepth] = useState(8);
+  const [jsonDetectedMode, setJsonDetectedMode] = useState<string>("");
+  const [jsonParsing, setJsonParsing] = useState(false);
   const [extractedFields, setExtractedFields] = useState<ExtractedJsonField[]>([]);
   const [selectedExtracted, setSelectedExtracted] = useState<string[]>([]);
   const [flattenDotOnImport, setFlattenDotOnImport] = useState(true);
@@ -493,12 +533,53 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
     );
   };
 
-  const handleParseSampleJson = () => {
+  const handleParseSampleJson = async (overrideText?: string, overrideRecordsPath?: string, overrideMode?: "auto" | "sample" | "json_schema") => {
+    const text = overrideText ?? jsonInputText;
+    const rp = overrideRecordsPath ?? jsonRecordsPath;
+    const mode = overrideMode ?? jsonParseMode;
+    if (!text.trim()) {
+      message.warning("请先粘贴样例 JSON 或 JSON Schema");
+      return;
+    }
+    if (projectId) {
+      setJsonParsing(true);
+      try {
+        const res = await api.post(`/api/v1/projects/${projectId}/parse-json-schema`, {
+          input_text: text,
+          mode,
+          records_path: rp.trim() || null,
+          max_depth: jsonMaxDepth,
+          case_strategy: "keep_source",
+          target_engine: (targetEngine || "doris").toLowerCase(),
+        });
+        const fields: ExtractedJsonField[] = (res?.fields || []).map((f: any) => ({
+          path: f.path,
+          suggested_target_column: f.suggested_target_column,
+          inferred_type: f.inferred_source_type || "string",
+          recommended_target_type: f.recommended_target_type,
+          sample_preview: f.sample_value ?? "",
+          is_container: !f.is_leaf,
+          description: f.description || "",
+        }));
+        setJsonDetectedMode(res?.detected_mode || mode);
+        setExtractedFields(fields);
+        setSelectedExtracted(fields.filter((f) => !f.is_container).map((f) => f.path));
+        return;
+      } catch (e: any) {
+        message.error(e?.message || "JSON / JSON Schema 解析失败");
+        return;
+      } finally {
+        setJsonParsing(false);
+      }
+    }
     try {
-      const parsed = JSON.parse(jsonInputText);
-      const fields = extractFieldsFromJsonSample(parsed);
+      const parsed = JSON.parse(text);
+      const fields = extractFieldsFromJsonSample(parsed).map((f) => ({
+        ...f,
+        path: f.path.startsWith("$") ? f.path : `$.${f.path}`,
+      }));
+      setJsonDetectedMode("sample");
       setExtractedFields(fields);
-      // Pre-select all leaf fields automatically
       setSelectedExtracted(fields.filter((f) => !f.is_container).map((f) => f.path));
     } catch (e: any) {
       message.error(`JSON 解析失败: ${e.message || "请检查语法"}`);
@@ -539,14 +620,16 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
       const targetCol = match
         ? match.name
         : flattenDotOnImport
-          ? flattenTargetName(path)
-          : path;
+          ? meta?.suggested_target_column || flattenTargetName(path)
+          : path.replace(/^\$\.?/, "");
       newRows.push({
         source_column: path,
         source_type: meta?.inferred_type || null,
         constant_expr: "",
         target_column: targetCol,
-        target_type: match ? colTypeText(match) || null : null,
+        target_type: match
+          ? colTypeText(match) || null
+          : meta?.recommended_target_type || null,
         transform: "",
       });
     }
@@ -756,22 +839,14 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
             size="small"
             icon={<CodeOutlined />}
             onClick={() => {
-              const fields = (() => {
-                try {
-                  return extractFieldsFromJsonSample(JSON.parse(jsonInputText));
-                } catch {
-                  return [];
-                }
-              })();
-              setExtractedFields(fields);
-              setSelectedExtracted(fields.filter((f) => !f.is_container).map((f) => f.path));
               setFlattenDotOnImport(
                 !(targetEngine && ["elasticsearch", "mongodb"].includes(targetEngine.toLowerCase())),
               );
               setJsonModalOpen(true);
+              void handleParseSampleJson();
             }}
           >
-            从 JSON 样本提取字段
+            导入 JSON / JSON Schema
           </Button>
           <Button
             size="small"
@@ -1121,58 +1196,129 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
         />
       )}
 
-      {/* Paste Sample JSON -> Auto Extract Fields Modal */}
+      {/* Paste Sample JSON / JSON Schema -> Auto Extract Fields Modal */}
       <Modal
-        title="从样例 JSON 自动解析并提取嵌套字段（适合 ES / MongoDB / Kafka）"
+        title="导入样例 JSON / JSON Schema 自动展平提取 JSONPath（适合 Kafka / ES / MongoDB）"
         open={jsonModalOpen}
-        width={820}
+        width={960}
         onCancel={() => setJsonModalOpen(false)}
         onOk={handleConfirmImportJsonFields}
         okText={`导入已选字段 (${selectedExtracted.length})`}
       >
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <Segmented
+              size="small"
+              value={jsonParseMode}
+              onChange={(v) => setJsonParseMode(v as "auto" | "sample" | "json_schema")}
+              options={[
+                { label: "自动识别", value: "auto" },
+                { label: "样例 JSON", value: "sample" },
+                { label: "JSON Schema", value: "json_schema" },
+              ]}
+            />
+            <Input
+              size="small"
+              style={{ width: 260, fontFamily: "monospace", fontSize: 12 }}
+              addonBefore="records_path"
+              placeholder="可选，如 $.data[*] 或 $[*]"
+              value={jsonRecordsPath}
+              onChange={(e) => setJsonRecordsPath(e.target.value)}
+              allowClear
+            />
+            <InputNumber
+              size="small"
+              min={1}
+              max={16}
+              value={jsonMaxDepth}
+              onChange={(v) => setJsonMaxDepth(Number(v || 8))}
+              addonBefore="展开深度"
+              style={{ width: 130 }}
+            />
+            {jsonDetectedMode && (
+              <Tag color="cyan" style={{ margin: 0 }}>
+                模式: {jsonDetectedMode === "json_schema" ? "JSON Schema" : "样例 JSON"}
+              </Tag>
+            )}
+          </div>
           <Row gutter={12}>
-            <Col span={11}>
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
-                <Typography.Text strong>粘贴一条真实文档 JSON</Typography.Text>
+            <Col span={10}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6, flexWrap: "wrap", gap: 4 }}>
+                <Typography.Text strong>粘贴样例 JSON 或 JSON Schema</Typography.Text>
                 <Space size={4}>
                   <Button
                     size="small"
                     type="link"
                     style={{ padding: 0 }}
-                    onClick={() => setJsonInputText(DEFAULT_SAMPLE_DOC)}
+                    onClick={() => {
+                      setJsonInputText(DEFAULT_SAMPLE_DOC);
+                      setJsonRecordsPath("");
+                      setJsonParseMode("auto");
+                      void handleParseSampleJson(DEFAULT_SAMPLE_DOC, "", "auto");
+                    }}
                   >
-                    填入示例
+                    单对象样例
                   </Button>
-                  <Button size="small" type="primary" onClick={handleParseSampleJson}>
-                    解析字段
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0 }}
+                    onClick={() => {
+                      setJsonInputText(DEFAULT_ARRAY_ENVELOPE_DOC);
+                      setJsonRecordsPath("$.data[*]");
+                      setJsonParseMode("sample");
+                      void handleParseSampleJson(DEFAULT_ARRAY_ENVELOPE_DOC, "$.data[*]", "sample");
+                    }}
+                  >
+                    数组包样例
+                  </Button>
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0 }}
+                    onClick={() => {
+                      setJsonInputText(DEFAULT_JSON_SCHEMA_DOC);
+                      setJsonRecordsPath("");
+                      setJsonParseMode("json_schema");
+                      void handleParseSampleJson(DEFAULT_JSON_SCHEMA_DOC, "", "json_schema");
+                    }}
+                  >
+                    JSON Schema
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={jsonParsing}
+                    onClick={() => void handleParseSampleJson()}
+                  >
+                    解析展平
                   </Button>
                 </Space>
               </div>
               <Input.TextArea
-                rows={13}
+                rows={14}
                 style={{ fontFamily: "monospace", fontSize: 12 }}
                 value={jsonInputText}
                 onChange={(e) => setJsonInputText(e.target.value)}
               />
             </Col>
-            <Col span={13}>
+            <Col span={14}>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
                 <Typography.Text strong>
-                  识别出的字段路径（共 {extractedFields.length} 个）
+                  识别出的 JSONPath 路径（共 {extractedFields.length} 个）
                 </Typography.Text>
                 <Checkbox
                   checked={flattenDotOnImport}
                   onChange={(e) => setFlattenDotOnImport(e.target.checked)}
                 >
-                  目标列自动扁平化（a.b → a_b）
+                  目标列自动扁平化（$.a.b → a_b）
                 </Checkbox>
               </div>
               <Table
                 rowKey="path"
                 size="small"
                 pagination={false}
-                scroll={{ y: 270 }}
+                scroll={{ y: 290 }}
                 dataSource={extractedFields}
                 rowSelection={{
                   selectedRowKeys: selectedExtracted,
@@ -1180,7 +1326,7 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
                 }}
                 columns={[
                   {
-                    title: "源路径",
+                    title: "源 JSONPath",
                     dataIndex: "path",
                     render: (p: string, r: ExtractedJsonField) => (
                       <span>
@@ -1192,15 +1338,18 @@ export const FieldMapperEditor: React.FC<FieldMapperEditorProps> = ({
                     ),
                   },
                   {
-                    title: "推断类型",
-                    dataIndex: "inferred_type",
-                    width: 80,
-                    render: (t: string) => <Tag color="blue">{t}</Tag>,
+                    title: "目标推荐类型",
+                    dataIndex: "recommended_target_type",
+                    width: 115,
+                    render: (t: string, r: ExtractedJsonField) => (
+                      <Tag color="blue">{t || r.inferred_type}</Tag>
+                    ),
                   },
                   {
-                    title: "样例值",
+                    title: "样例 / 说明",
                     dataIndex: "sample_preview",
                     ellipsis: true,
+                    render: (v: string, r: ExtractedJsonField) => r.description || v || "-",
                   },
                 ]}
               />

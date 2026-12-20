@@ -36,7 +36,7 @@ struct Cli {
 enum Commands {
     /// Start the RustCDC server (auto-enters visual setup wizard on first launch when unconfigured).
     Server {
-        #[arg(long, env = "RUSTCDC_LISTEN", default_value = "0.0.0.0:8080")]
+        #[arg(long, env = "RUSTCDC_LISTEN", default_value = "0.0.0.0:6081")]
         listen: String,
         /// Path to persisted runtime config file created by the visual installation wizard.
         #[arg(long, env = "RUSTCDC_CONFIG_PATH", default_value = DEFAULT_CONFIG_PATH)]
@@ -556,7 +556,7 @@ fn resolve_rotate_target(
 }
 
 fn derive_default_public_url(listen: &str) -> String {
-    normalize_local_agent_url(listen, "http://127.0.0.1:8080")
+    normalize_local_agent_url(listen, "http://127.0.0.1:6081")
 }
 
 fn validate_task_file(path: &Path) -> Result<()> {
@@ -880,6 +880,15 @@ mod cli_tests {
             derive_default_public_url("[::]:16002"),
             "http://[::1]:16002"
         );
+        assert_eq!(
+            derive_default_public_url("not-a-socket-addr"),
+            "http://127.0.0.1:6081"
+        );
+        let parsed = Cli::try_parse_from(["rustcdc", "server"]).unwrap();
+        match parsed.command {
+            Commands::Server { listen, .. } => assert_eq!(listen, "0.0.0.0:6081"),
+            _ => panic!("expected Server subcommand"),
+        }
     }
 
     #[test]

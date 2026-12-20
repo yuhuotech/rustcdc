@@ -811,3 +811,110 @@ fn doris_columns_header_emits_raw_input_before_derived_exprs_and_guards_copy_int
     assert!(!should_use_copy_into_path(true, false, true, None));
     assert!(!should_use_copy_into_path(true, false, false, Some(&exprs)));
 }
+
+#[test]
+fn doris_redirect_ssrf_guard_2pc_publish_timeout_and_direct_probe_empty_fail() {
+    use super::loader::is_confirmed_direct_be_probe_response;
+    use super::validate_doris_redirect_url;
+
+    // SSRF & credential downgrade protection on Doris redirects / ErrorURLs
+    let ok_be = validate_doris_redirect_url(
+        "http://10.0.0.11:8040/api/db/t/_stream_load",
+        "http",
+        false,
+        "10.0.0.10",
+        None,
+    )
+    .unwrap();
+    assert_eq!(ok_be, "http://10.0.0.11:8040/api/db/t/_stream_load");
+
+    let stripped = validate_doris_redirect_url(
+        "https://evil:pw@10.0.0.11:8040/api/db/t/_stream_load",
+        "https",
+        true,
+        "10.0.0.10",
+        None,
+    )
+    .unwrap();
+    assert_eq!(stripped, "https://10.0.0.11:8040/api/db/t/_stream_load");
+
+    assert!(validate_doris_redirect_url(
+        "http://10.0.0.11:8040/api/db/t/_stream_load",
+        "https",
+        true,
+        "10.0.0.10",
+        None,
+    )
+    .is_err());
+    assert!(validate_doris_redirect_url(
+        "http://169.254.169.254/latest/meta-data",
+        "http",
+        false,
+        "10.0.0.10",
+        None,
+    )
+    .is_err());
+    assert!(validate_doris_redirect_url(
+        "http://100.100.100.200/latest/meta-data",
+        "http",
+        false,
+        "10.0.0.10",
+        None,
+    )
+    .is_err());
+    assert!(validate_doris_redirect_url(
+        "http://[fe80::1]:8040/api",
+        "http",
+        false,
+        "10.0.0.10",
+        None,
+    )
+    .is_err());
+    assert!(validate_doris_redirect_url(
+        "file:///etc/passwd",
+        "http",
+        false,
+        "10.0.0.10",
+        None,
+    )
+    .is_err());
+
+    // Task-level advanced_params["doris.redirect.host"] is ignored
+    let mut adv_map = BTreeMap::new();
+    adv_map.insert(
+        "doris.redirect.host".to_string(),
+        "attacker.example:9000".to_string(),
+    );
+    let eff = rustcdc_protocol::EffectiveAdvancedParams::from_maps(&[&adv_map]);
+    assert_eq!(eff.doris_redirect_host_override, None);
+
+    // 2PC commit must accept `Publish Timeout` as committed success
+    assert!(
+        parse_2pc_response(
+            r#"{"status":"Publish Timeout","msg":"transaction publish timeout"}"#,
+            200,
+            42,
+            "commit",
+            true
+        )
+        .is_ok(),
+        "2PC commit returning Publish Timeout means transaction is already committed"
+    );
+
+    // Direct BE probe returning deterministic 0-byte empty-body Fail is confirmed direct BE
+    let empty_probe_fail = StreamLoadResponse {
+        txn_id: 0,
+        label: "probe".into(),
+        status: "Fail".into(),
+        existing_job_status: None,
+        message: "stream load file is empty".into(),
+        number_total_rows: 0,
+        number_loaded_rows: 0,
+        number_filtered_rows: 0,
+        number_unselected_rows: 0,
+        load_bytes: 0,
+        load_time_ms: 0,
+        error_url: None,
+    };
+    assert!(is_confirmed_direct_be_probe_response(&empty_probe_fail));
+}

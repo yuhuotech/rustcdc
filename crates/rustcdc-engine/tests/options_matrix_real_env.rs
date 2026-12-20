@@ -361,6 +361,9 @@ async fn opt1_offline_mysql_to_doris_mappings_transforms_macros_ratelimit_reconc
             target_where_clause: None,
             primary_keys: vec!["order_id".into()],
             mode_override: None,
+            excluded_columns: vec![],
+            field_mappings: vec![],
+            unisolated_fanin: false,
         }],
         &adv,
     )
@@ -636,6 +639,9 @@ async fn opt3_offline_doris_to_mysql_and_doris_to_doris_plus_real_reconcile_diff
         target_where_clause: None,
         primary_keys: vec!["id".into()],
         mode_override: None,
+        excluded_columns: vec![],
+        field_mappings: vec![],
+        unisolated_fanin: false,
     };
 
     // 3c: Both Checksum and SampleRowDiff must match before tampering
@@ -1270,6 +1276,9 @@ async fn opt6_realtime_mysql_to_doris_incremental_only_gtid_and_reset_checkpoint
         pending_2pc_txns: Vec::new(),
         pending_2pc_target_pos: None,
         pending_2pc_committed_any: false,
+        pending_2pc_committed_keys: Vec::new(),
+        pending_2pc_abort_txns: Vec::new(),
+        snapshot_pending_2pc_txns: Vec::new(),
         source_offset: None,
         tables: BTreeMap::new(),
         shards: BTreeMap::new(),

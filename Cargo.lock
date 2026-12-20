@@ -4578,6 +4578,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustcdc-connector-rustsql"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "hmac 0.12.1",
+ "rustcdc-connector-api",
+ "rustcdc-protocol",
+ "rustcdc-schema",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots 0.26.11",
+ "zstd",
+]
+
+[[package]]
 name = "rustcdc-connector-snowflake"
 version = "0.1.0"
 dependencies = [
@@ -4664,6 +4687,7 @@ dependencies = [
  "rustcdc-connector-objectstore",
  "rustcdc-connector-postgres",
  "rustcdc-connector-redis",
+ "rustcdc-connector-rustsql",
  "rustcdc-connector-snowflake",
  "rustcdc-connector-sqlserver",
  "rustcdc-connector-stream",

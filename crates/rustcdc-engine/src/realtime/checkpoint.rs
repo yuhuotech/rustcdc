@@ -48,6 +48,7 @@ pub(super) fn saved_cols_to_table_schema(
             default_is_expr: false,
             comment: s.comment.clone(),
             is_primary_key: s.is_primary_key,
+            is_doris_key: false,
             pk_ordinal: if s.pk_ordinal > 0 {
                 Some(s.pk_ordinal)
             } else {
@@ -168,7 +169,7 @@ pub(super) async fn finish_doris_2pc_commit_one(
     };
     match res {
         Ok(()) => Ok(()),
-        Err(e) if is_doris_2pc_already_committed_error(&e.to_string()) => Ok(()),
+        Err(e) if is_doris_2pc_already_committed_error(&format!("{:#}", e)) => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -218,6 +219,15 @@ pub(super) fn is_committed_2pc_sentinel(txn: &Pending2PcTxn) -> bool {
 /// any slice committed, every remaining sibling MUST be verified cleanly aborted/uncommitted before
 /// clearing — if any sibling already committed/visible or cannot be confirmed aborted, fail fast!
 #[allow(clippy::too_many_arguments)]
+pub(super) fn is_doris_2pc_already_aborted_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("is aborted")
+        || lower.contains("already aborted")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("unknown transaction")
+}
+
 pub(super) async fn recover_pending_doris_2pc(
     task_id: i64,
     sink_client: &RealtimeSinkClient,
@@ -227,21 +237,59 @@ pub(super) async fn recover_pending_doris_2pc(
     buffers: Option<&SharedBuffers>,
     control_plane: Option<&ControlPlaneClient>,
 ) -> Result<()> {
-    let (pending_txns, pending_pos, initial_committed_any) = {
+    let (pending_txns, pending_aborts, pending_pos, initial_committed_any) = {
         let cp = checkpoint.lock().await;
         (
             cp.pending_2pc_txns.clone(),
+            cp.pending_2pc_abort_txns.clone(),
             cp.pending_2pc_target_pos.clone(),
             cp.pending_2pc_committed_any,
         )
     };
-    if pending_txns.is_empty() {
+    if pending_txns.is_empty() && pending_aborts.is_empty() {
         return Ok(());
     }
     let RealtimeSinkClient::Doris { loader, .. } = sink_client else {
         return Ok(());
     };
     ensure_lease_valid(control_plane)?;
+
+    // First explicitly ABORT any transactions that failed pre-commit abort before crash.
+    // These entries MUST NEVER be committed.
+    if !pending_aborts.is_empty() {
+        info!(
+            "Aborting {} persisted pre-commit-aborted Doris 2PC transaction(s) on task={}",
+            pending_aborts.len(),
+            task_id
+        );
+        for txn in &pending_aborts {
+            ensure_lease_valid(control_plane)?;
+            let ok = finish_doris_2pc_abort_one_checked(
+                loader,
+                &txn.target_db,
+                &txn.target_table,
+                txn.txn_id,
+                &txn.label,
+            )
+            .await
+            .is_ok();
+            if ok {
+                let mut cp = checkpoint.lock().await;
+                if let Some(idx) = cp.pending_2pc_abort_txns.iter().position(|p| {
+                    p.target_db == txn.target_db
+                        && p.txn_id == txn.txn_id
+                        && p.label == txn.label
+                }) {
+                    cp.pending_2pc_abort_txns.remove(idx);
+                }
+            }
+        }
+        persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+    }
+
+    if pending_txns.is_empty() {
+        return Ok(());
+    }
     info!(
         "Recovering {} persisted precommitted Doris 2PC transaction(s) on task={} (committed_any={})",
         pending_txns.len(),
@@ -310,7 +358,8 @@ pub(super) async fn recover_pending_doris_2pc(
                 }
             }
             Err(e) => {
-                let lower = e.to_string().to_ascii_lowercase();
+                let err_chain = format!("{:#}", e);
+                let lower = err_chain.to_ascii_lowercase();
                 let permanently_gone = !committed_any
                     && (lower.contains("is aborted")
                         || lower.contains("already aborted")
@@ -320,7 +369,7 @@ pub(super) async fn recover_pending_doris_2pc(
                 if permanently_gone {
                     warn!(
                         "Persisted 2PC txn_id={} (label={}) was aborted/expired on Doris before any recorded commit ({}); verifying all remaining sibling txns can be cleanly aborted before clearing",
-                        txn.txn_id, txn.label, e
+                        txn.txn_id, txn.label, err_chain
                     );
                     for rem in &pending_txns[txn_idx + 1..] {
                         if is_committed_2pc_sentinel(rem) {
@@ -329,7 +378,7 @@ pub(super) async fn recover_pending_doris_2pc(
                                 task_id,
                                 txn.txn_id,
                                 txn.label,
-                                e
+                                err_chain
                             ));
                         }
                         if let Err(abort_err) = finish_doris_2pc_abort_one_checked(
@@ -341,7 +390,8 @@ pub(super) async fn recover_pending_doris_2pc(
                         )
                         .await
                         {
-                            if is_doris_2pc_already_committed_error(&abort_err.to_string()) {
+                            let abort_chain = format!("{:#}", abort_err);
+                            if is_doris_2pc_already_committed_error(&abort_chain) {
                                 {
                                     let mut cp = checkpoint.lock().await;
                                     cp.pending_2pc_committed_any = true;
@@ -359,10 +409,10 @@ pub(super) async fn recover_pending_doris_2pc(
                                 task_id,
                                 txn.txn_id,
                                 txn.label,
-                                e,
+                                err_chain,
                                 rem.txn_id,
                                 rem.label,
-                                abort_err
+                                abort_chain
                             ));
                         }
                     }
@@ -381,24 +431,24 @@ pub(super) async fn recover_pending_doris_2pc(
                             .await
                     {
                         return Err(anyhow!(
-                            "Doris 2PC recovery failed for txn_id={} label={} ({}) AND strict partial-commit checkpoint persist failed: {}",
+                            "Doris 2PC recovery failed for txn_id={} label={} ({}) AND strict partial-commit checkpoint persist failed: {:#}",
                             txn.txn_id,
                             txn.label,
-                            e,
+                            err_chain,
                             pe
                         ));
                     }
                 }
                 warn!(
                     "Persisted 2PC txn_id={} (label={}, committed_any={}) could not be confirmed on recovery ({}); preserving remaining pending_2pc_txns for retry",
-                    txn.txn_id, txn.label, committed_any, e
+                    txn.txn_id, txn.label, committed_any, err_chain
                 );
                 return Err(anyhow!(
                     "Doris 2PC recovery failed for txn_id={} label={} (committed_any={}): {}",
                     txn.txn_id,
                     txn.label,
                     committed_any,
-                    e
+                    err_chain
                 ));
             }
         }
@@ -426,8 +476,97 @@ pub(super) async fn recover_pending_doris_2pc(
         cp.pending_2pc_txns.clear();
         cp.pending_2pc_target_pos = None;
         cp.pending_2pc_committed_any = false;
+        cp.pending_2pc_committed_keys.clear();
     }
     persist_checkpoint_strict(checkpoint, persist_lock, wal, control_plane).await?;
+    Ok(())
+}
+
+/// Startup-only crash recovery for persisted snapshot Doris 2PC transactions (`snapshot_pending_2pc_txns`).
+/// Kept strictly isolated from incremental `pending_2pc_txns`, `pending_2pc_committed_any`, and `binlog`
+/// so runtime incremental reconnects never interfere with in-flight snapshot pages/chunks.
+pub(super) async fn recover_snapshot_pending_doris_2pc(
+    task_id: i64,
+    sink_client: &RealtimeSinkClient,
+    checkpoint: &Arc<Mutex<CheckpointState>>,
+    persist_lock: &Arc<Mutex<()>>,
+    wal: &LocalCheckpointStore,
+    control_plane: Option<&ControlPlaneClient>,
+) -> Result<()> {
+    let pending_txns = {
+        let cp = checkpoint.lock().await;
+        cp.snapshot_pending_2pc_txns.clone()
+    };
+    if pending_txns.is_empty() {
+        return Ok(());
+    }
+    let RealtimeSinkClient::Doris { loader, .. } = sink_client else {
+        return Ok(());
+    };
+    ensure_lease_valid(control_plane)?;
+    info!(
+        "Recovering {} persisted snapshot Doris 2PC transaction(s) on task={}",
+        pending_txns.len(),
+        task_id
+    );
+    let mut dirty = false;
+    for txn in &pending_txns {
+        ensure_lease_valid(control_plane)?;
+        let deadline = control_plane.map(|api| api.lease_remaining_secs().max(1));
+        match finish_doris_2pc_commit_one(
+            loader,
+            &txn.target_db,
+            &txn.target_table,
+            txn.txn_id,
+            &txn.label,
+            deadline,
+        )
+        .await
+        {
+            Ok(()) => {
+                dirty = true;
+                let mut cp = checkpoint.lock().await;
+                if let Some(idx) = cp.snapshot_pending_2pc_txns.iter().position(|p| {
+                    p.target_db == txn.target_db
+                        && p.txn_id == txn.txn_id
+                        && p.label == txn.label
+                }) {
+                    cp.snapshot_pending_2pc_txns.remove(idx);
+                }
+            }
+            Err(e) if is_doris_2pc_already_aborted_error(&format!("{:#}", e)) => {
+                dirty = true;
+                warn!(
+                    "Snapshot 2PC txn_id={} (label={}) was already aborted/expired on Doris ({:#}); removing from snapshot_pending_2pc_txns so unfinished snapshot resumes cleanly",
+                    txn.txn_id, txn.label, e
+                );
+                let mut cp = checkpoint.lock().await;
+                if let Some(idx) = cp.snapshot_pending_2pc_txns.iter().position(|p| {
+                    p.target_db == txn.target_db
+                        && p.txn_id == txn.txn_id
+                        && p.label == txn.label
+                }) {
+                    cp.snapshot_pending_2pc_txns.remove(idx);
+                }
+            }
+            Err(e) => {
+                if dirty {
+                    let _ =
+                        persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane)
+                            .await;
+                }
+                return Err(anyhow!(
+                    "Doris snapshot 2PC recovery failed for txn_id={} label={}: {}",
+                    txn.txn_id,
+                    txn.label,
+                    e
+                ));
+            }
+        }
+    }
+    if dirty {
+        persist_checkpoint_locked(checkpoint, persist_lock, wal, control_plane).await?;
+    }
     Ok(())
 }
 
@@ -553,7 +692,12 @@ pub(super) fn verify_legacy_schema_matches_target(
 ) -> std::result::Result<(), String> {
     if !matches!(
         target_engine,
-        EngineType::Doris | EngineType::Mysql | EngineType::Postgres
+        EngineType::Doris
+            | EngineType::Mysql
+            | EngineType::Oceanbase
+            | EngineType::Postgres
+            | EngineType::Kingbase
+            | EngineType::Rustsql
     ) {
         return Err(format!(
             "目标引擎 {:?} 无表结构元数据可用于一致性校验",
@@ -565,19 +709,55 @@ pub(super) fn verify_legacy_schema_matches_target(
     }
 
     let eff_mappings = effective_realtime_table_mappings(config, override_cfg);
-    let ddl_schema = if !eff_mappings.is_empty() {
-        project_realtime_single_table_schema(source_schema, eff_mappings)
-    } else {
-        source_schema.clone()
-    };
     let excluded: &[String] = override_cfg
         .map(|o| o.excluded_columns.as_slice())
         .unwrap_or(&[]);
+    // Strip excluded_columns by SOURCE column name BEFORE applying field mappings.
+    // Virtual generated columns are optional on target: Oracle MySQL/TXSQL & auto-created targets
+    // include them, while MariaDB / pre-created targets may omit them.
+    let filtered_source = TableSchema {
+        columns: source_schema
+            .columns
+            .iter()
+            .filter(|c| !excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&c.name)))
+            .cloned()
+            .collect(),
+        primary_keys: source_schema.primary_keys.clone(),
+        ..source_schema.clone()
+    };
+    let filtered_mappings: Vec<FieldMappingItem> = eff_mappings
+        .iter()
+        .filter(|m| {
+            !m.source_column
+                .as_deref()
+                .is_some_and(|sc| excluded.iter().any(|ex| ex.eq_ignore_ascii_case(sc)))
+        })
+        .cloned()
+        .collect();
+    let projected_schema = if !filtered_mappings.is_empty() {
+        project_realtime_single_table_schema(&filtered_source, &filtered_mappings)
+    } else {
+        filtered_source
+    };
+    let ddl_schema = TableSchema {
+        columns: projected_schema
+            .columns
+            .iter()
+            .filter(|c| {
+                if !c.is_virtual_generated {
+                    return true;
+                }
+                let tgt_name = apply_case(&c.name, config.target.case_strategy);
+                target_schema.column(&tgt_name).is_some()
+            })
+            .cloned()
+            .collect(),
+        ..projected_schema
+    };
 
     let expected_source_order: Vec<String> = ddl_schema
         .columns
         .iter()
-        .filter(|c| !excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&c.name)))
         .map(|c| apply_case(&c.name, config.target.case_strategy).to_ascii_lowercase())
         .collect();
     if expected_source_order.is_empty() {

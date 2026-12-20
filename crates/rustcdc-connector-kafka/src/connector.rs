@@ -1,4 +1,4 @@
-use crate::codec::{decode_kafka_message, KafkaMessageFormat};
+use crate::codec::{decode_kafka_message_with_config, KafkaDecodeConfig, KafkaMessageFormat};
 use crate::config::{is_loopback_host, parse_host_port_entry, KAFKA_BROKER_POOL_MAX_PER_HOST};
 use crate::connection::KafkaConn;
 use crate::protocol::ClusterMetadata;
@@ -26,7 +26,10 @@ pub(crate) type BrokerConnPool =
 pub struct KafkaConnector {
     pub(crate) ds: DataSourceSpec,
     pub(crate) format: KafkaMessageFormat,
-    timeout: Duration,
+    pub(crate) decode_config: KafkaDecodeConfig,
+    pub(crate) auto_offset_reset: String,
+    connect_timeout: Duration,
+    rpc_timeout: Duration,
     pub(crate) rr_counter: Arc<AtomicUsize>,
     pub(crate) broker_pool: BrokerConnPool,
     meta_cache: Arc<Mutex<BTreeMap<String, (tokio::time::Instant, ClusterMetadata)>>>,
@@ -34,20 +37,51 @@ pub struct KafkaConnector {
 
 impl KafkaConnector {
     pub fn new(ds: &DataSourceSpec, adv: &EffectiveAdvancedParams) -> Result<Self> {
-        let format = KafkaMessageFormat::from_opt(
-            ds.extra_config
-                .get("format")
-                .or_else(|| ds.extra_config.get("codec"))
-                .and_then(|v| v.as_str()),
-        );
+        let decode_config = KafkaDecodeConfig::from_sources(ds, adv)?;
+        let format = decode_config.format;
+        let raw_reset = adv
+            .kafka_auto_offset_reset
+            .as_deref()
+            .or_else(|| ds.extra_config.get("auto_offset_reset").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("earliest")
+            .to_ascii_lowercase();
+        if !matches!(raw_reset.as_str(), "earliest" | "latest" | "none" | "error") {
+            return Err(anyhow!(
+                "FATAL_POLICY_ERROR: 不支持的 Kafka auto_offset_reset '{}'（仅支持 earliest / latest / none）",
+                raw_reset
+            ));
+        }
+        let connect_timeout = Duration::from_secs(adv.connect_timeout_secs.clamp(3, 60));
+        let rpc_timeout_secs = ds
+            .extra_config
+            .get("request_timeout_secs")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .map(|s| s.clamp(5, 120))
+            .unwrap_or_else(|| adv.query_timeout_secs.clamp(10, 30));
         Ok(Self {
             ds: ds.clone(),
             format,
-            timeout: Duration::from_secs(adv.query_timeout_secs.clamp(10, 120)),
+            decode_config,
+            auto_offset_reset: raw_reset,
+            connect_timeout,
+            rpc_timeout: Duration::from_secs(rpc_timeout_secs),
             rr_counter: Arc::new(AtomicUsize::new(0)),
             broker_pool: Arc::new(Mutex::new(BTreeMap::new())),
             meta_cache: Arc::new(Mutex::new(BTreeMap::new())),
         })
+    }
+
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
     }
 
     pub(crate) async fn take_or_connect_broker(&self, host: &str, port: u16) -> Result<KafkaConn> {
@@ -100,7 +134,11 @@ impl KafkaConnector {
             .topics
             .iter()
             .find(|t| t.name == topic)
-            .is_some_and(|tm| !tm.partitions.is_empty() && tm.partitions.iter().all(|p| p.is_healthy()));
+            .is_some_and(|tm| {
+                tm.is_healthy()
+                    && !tm.partitions.is_empty()
+                    && tm.partitions.iter().all(|p| p.is_healthy())
+            });
         if is_complete {
             self.meta_cache
                 .lock()
@@ -231,7 +269,8 @@ impl KafkaConnector {
             sasl_mech.as_deref(),
             user,
             pass,
-            self.timeout,
+            self.connect_timeout,
+            self.rpc_timeout,
         )
         .await
     }
@@ -320,7 +359,7 @@ impl CatalogClient for KafkaConnector {
         let mut topics: Vec<String> = meta
             .topics
             .into_iter()
-            .filter(|t| !t.is_internal && !t.name.starts_with("__"))
+            .filter(|t| t.is_healthy() && !t.is_internal && !t.name.starts_with("__"))
             .map(|t| t.name)
             .collect();
         topics.sort();
@@ -354,8 +393,8 @@ impl CatalogClient for KafkaConnector {
                     {
                         for rec in fetched.records.iter().take(20usize.saturating_sub(sampled_records)) {
                             if let Some(ref payload) = rec.value {
-                                if let Ok(evs) = decode_kafka_message(
-                                    self.format,
+                                if let Ok(evs) = decode_kafka_message_with_config(
+                                    &self.decode_config,
                                     "_default",
                                     topic,
                                     payload,

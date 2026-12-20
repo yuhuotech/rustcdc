@@ -397,6 +397,15 @@ pub fn parse_delimited_with_options(
     data: &[u8],
     opts: &TextFormatOptions,
 ) -> Result<Vec<RowRecord>> {
+    let (_, rows) = parse_delimited_headers_and_rows_with_options(data, opts)?;
+    Ok(rows)
+}
+
+/// Variant of `parse_delimited_with_options` that also returns detected headers even when 0 data rows exist.
+pub fn parse_delimited_headers_and_rows_with_options(
+    data: &[u8],
+    opts: &TextFormatOptions,
+) -> Result<(Vec<String>, Vec<RowRecord>)> {
     let decoded = rustcdc_connector_api::split_util::decode_bytes_with_encoding(
         data,
         &opts.encoding,
@@ -509,7 +518,7 @@ pub fn parse_delimited_with_options(
         raw_rows.push(cur_row);
     }
     if raw_rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let (headers, data_start) = if opts.has_header {
@@ -549,7 +558,7 @@ pub fn parse_delimited_with_options(
             values: vals,
         });
     }
-    Ok(out)
+    Ok((headers, out))
 }
 
 pub fn encode_delimited(rows: &[RowRecord], delimiter: char, include_header: bool) -> Vec<u8> {

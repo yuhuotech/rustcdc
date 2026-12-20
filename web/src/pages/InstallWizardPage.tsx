@@ -155,9 +155,9 @@ function generateClientHexKey(): string {
 }
 
 function resolveDefaultPublicUrl(serverDefault: string): string {
-  if (typeof window === "undefined") return serverDefault || "http://127.0.0.1:8080";
+  if (typeof window === "undefined") return serverDefault || "http://127.0.0.1:6081";
   try {
-    const parsed = new URL(serverDefault || "http://127.0.0.1:8080");
+    const parsed = new URL(serverDefault || "http://127.0.0.1:6081");
     const browserHost = window.location.hostname;
     if (
       (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "0.0.0.0") &&
@@ -194,7 +194,7 @@ export const InstallWizardPage: React.FC = () => {
   // Step 3: System & Admin state
   const [sysForm] = Form.useForm();
   const [sysValues, setSysValues] = useState<any>({
-    public_url: "http://127.0.0.1:8080",
+    public_url: "http://127.0.0.1:6081",
     wal_dir: "./wal",
     master_key: "",
     embedded_agent: true,
@@ -783,7 +783,7 @@ export const InstallWizardPage: React.FC = () => {
                       ]}
                       style={{ marginBottom: 12 }}
                     >
-                      <Input placeholder="http://192.168.1.10:8080" />
+                      <Input placeholder="http://192.168.1.10:6081" />
                     </Form.Item>
                   </Col>
                   <Col xs={24} sm={10}>

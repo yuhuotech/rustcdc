@@ -21,12 +21,12 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "8080:8080"
+      - "6081:6081"
     environment:
-      RUSTCDC_LISTEN: "0.0.0.0:8080"
+      RUSTCDC_LISTEN: "0.0.0.0:6081"
       RUSTCDC_DATABASE_URL: "postgres://rustcdc:rustcdc_change_me@postgres:5432/rustcdc"
       RUSTCDC_MASTER_KEY: "change-me-to-a-strong-random-master-key"
-      RUSTCDC_PUBLIC_URL: "http://127.0.0.1:8080"
+      RUSTCDC_PUBLIC_URL: "http://127.0.0.1:6081"
       RUSTCDC_WAL_DIR: "/var/lib/rustcdc/wal"
       RUSTCDC_EMBEDDED_AGENT: "true"
     volumes:

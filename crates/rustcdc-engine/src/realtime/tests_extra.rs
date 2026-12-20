@@ -867,7 +867,16 @@ fn realtime_pure_helpers_self_loop_schema_projection_roundtrip_and_ddl_idempoten
     );
     assert!(is_non_ignorable_write_error("FENCING_CONFLICT: stale"));
     assert!(is_non_ignorable_write_error("FATAL_POLICY_ERROR: mismatch"));
-    assert!(!is_non_ignorable_write_error("transient timeout"));
+    assert!(is_non_ignorable_write_error("transient timeout"));
+    assert!(!is_non_ignorable_write_error("Data truncated for column 'x'"));
+    assert_eq!(
+        effective_batch_write_policy(WriteErrorPolicy::Restart, "Data truncated for column 'x'"),
+        WriteErrorPolicy::Restart
+    );
+    assert_eq!(
+        effective_batch_write_policy(WriteErrorPolicy::Ignore, "HTTP 503 Service Unavailable"),
+        WriteErrorPolicy::Restart
+    );
 }
 
 #[test]
@@ -1954,4 +1963,1624 @@ fn doris_watermark_advances_monotonically_without_regression() {
         advance_watermark_monotonic(Some("2026-04-02 10:00:00"), Some("2026-04-02 10:00:01")),
         Some("2026-04-02 10:00:01".to_string())
     );
+}
+
+#[test]
+fn doris_watermark_sql_literal_escapes_backslashes_and_quotes() {
+    use super::doris_watermark::format_doris_sql_literal;
+
+    assert_eq!(
+        format_doris_sql_literal(r"D:\data\", false).unwrap(),
+        r"'D:\\data\\'"
+    );
+    assert_eq!(
+        format_doris_sql_literal(r"\' OR 1=1 -- ", false).unwrap(),
+        r"'\\'' OR 1=1 -- '"
+    );
+}
+
+#[test]
+fn max_binlog_pos_joins_incomparable_gtids_and_preserves_nonempty_file_on_tie() {
+    use rustcdc_protocol::gtid_set_is_subset;
+
+    let floor = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 1000,
+        gtid_set: Some("u1:1-10,u2:1-5".into()),
+    };
+    let master_now = BinlogPosition {
+        file: "mysql-bin.000011".into(),
+        pos: 200,
+        gtid_set: Some("u1:1-10,u3:1-3".into()),
+    };
+    let joined = max_binlog_pos(None, &master_now, &floor);
+    let g = joined.gtid_set.as_deref().unwrap_or("");
+    assert!(
+        gtid_set_is_subset("u1:1-10,u2:1-5", g) && gtid_set_is_subset("u1:1-10,u3:1-3", g),
+        "incomparable GTID join must preserve BOTH u2:1-5 and u3:1-3, got: {:?}",
+        joined
+    );
+
+    let populated = BinlogPosition {
+        file: "mysql-bin.000012".into(),
+        pos: 500,
+        gtid_set: Some("u1:1-20".into()),
+    };
+    let empty_file = BinlogPosition {
+        file: String::new(),
+        pos: 0,
+        gtid_set: Some("u1:1-20".into()),
+    };
+    let tied = max_binlog_pos(Some(&empty_file), &empty_file, &populated);
+    assert_eq!(tied.file, "mysql-bin.000012");
+    assert_eq!(tied.pos, 500);
+
+    assert!(should_skip_live_ddl_for_table_stage(TableStage::Recovering, false));
+    assert!(should_skip_live_ddl_for_table_stage(TableStage::Streaming, true));
+    assert!(!should_skip_live_ddl_for_table_stage(TableStage::Streaming, false));
+
+    let wm = BinlogPosition {
+        file: "mysql-bin.000001".into(),
+        pos: 500,
+        gtid_set: None,
+    };
+    let p_old = BinlogPosition {
+        file: "mysql-bin.000001".into(),
+        pos: 400,
+        gtid_set: None,
+    };
+    let p_new1 = BinlogPosition {
+        file: "mysql-bin.000001".into(),
+        pos: 600,
+        gtid_set: None,
+    };
+    let p_new2 = BinlogPosition {
+        file: "mysql-bin.000001".into(),
+        pos: 750,
+        gtid_set: None,
+    };
+    let empty_row = || RowRecord {
+        columns: vec![],
+        values: vec![],
+    };
+    let (kept, max_p) = filter_deferred_after_watermark_with_max_pos(
+        vec![
+            (None, Some(p_old), DmlOp::Insert, empty_row()),
+            (None, Some(p_new1), DmlOp::Insert, empty_row()),
+            (None, Some(p_new2.clone()), DmlOp::Update, empty_row()),
+        ],
+        &wm,
+    );
+    assert_eq!(kept.len(), 2);
+    assert_eq!(max_p, Some(p_new2));
+}
+
+#[tokio::test]
+async fn precommit_abort_failure_never_turns_into_commit_on_recovery() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_addr = cp_listener.local_addr().unwrap();
+    let cp_srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = cp_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let fe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fe_addr = fe_listener.local_addr().unwrap();
+    let fe_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fe_reqs_c = fe_reqs.clone();
+    let fail_first_n = Arc::new(std::sync::atomic::AtomicUsize::new(4));
+    let fail_c = fail_first_n.clone();
+    let fe_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = fe_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            fe_reqs_c.lock().await.push(req);
+            let rem = fail_c.load(std::sync::atomic::Ordering::SeqCst);
+            if rem > 0 {
+                fail_c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let body = r#"{"status":"Success","msg":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let api = ControlPlaneClient::new(format!("http://{}", cp_addr), "nk".into(), "ns".into()).unwrap();
+    let doris_ds = DataSourceSpec {
+        id: 2,
+        name: "doris".into(),
+        engine_type: EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(fe_addr.port()),
+        database: "ods".into(),
+        username: "root".into(),
+        password: "".into(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let adv = EffectiveAdvancedParams {
+        sink_max_retries: 1,
+        ..Default::default()
+    };
+    let loader = DorisStreamLoader::new(doris_ds.clone(), &adv).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal = LocalCheckpointStore::new(dir.path().join("task_2pc_abort_fail.wal.json"));
+    let persist_lock = Arc::new(Mutex::new(()));
+    let cp_arc = Arc::new(Mutex::new(CheckpointState::new(605, 1)));
+    let buffers: SharedBuffers = Arc::new(Mutex::new(PendingBufferState::default()));
+
+    let precommitted = vec![Precommitted2PcTable {
+        key: "app.orders".into(),
+        txns: vec![("ods".into(), "orders".into(), 9101, "lbl_abort_fail".into())],
+        events: vec![],
+    }];
+    let pos = Some(BinlogPosition {
+        file: "mysql-bin.000001".into(),
+        pos: 600,
+        gtid_set: None,
+    });
+    let mut committed_tables = Vec::new();
+    let mut failed_restore = Vec::new();
+    let mut first_err = None;
+
+    commit_precommitted_2pc_batch(
+        &loader,
+        precommitted,
+        &pos,
+        true,
+        2,
+        &buffers,
+        None,
+        &cp_arc,
+        &persist_lock,
+        &wal,
+        Some(&api),
+        &mut committed_tables,
+        &mut failed_restore,
+        &mut first_err,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        cp_arc.lock().await.pending_2pc_txns.is_empty(),
+        "aborted txn must NEVER remain in commit WAL pending_2pc_txns"
+    );
+
+    fail_first_n.store(0, std::sync::atomic::Ordering::SeqCst);
+    let disk_cp = wal.load().unwrap().expect("local WAL should exist");
+    assert!(
+        disk_cp.pending_2pc_txns.is_empty(),
+        "on-disk WAL commit list must be empty after pre-commit abort"
+    );
+    let rec_cp = Arc::new(Mutex::new(disk_cp));
+    let sql_client = rustcdc_connector_doris::DorisSqlClient::connect(&doris_ds, &adv).unwrap();
+    let sink = RealtimeSinkClient::Doris {
+        sql: sql_client,
+        loader,
+    };
+    recover_pending_doris_2pc(605, &sink, &rec_cp, &persist_lock, &wal, None, None)
+        .await
+        .unwrap();
+
+    fe_srv.abort();
+    cp_srv.abort();
+
+    let reqs = fe_reqs.lock().await;
+    assert!(
+        !reqs
+            .iter()
+            .any(|r| r.to_ascii_lowercase().contains("txn_operation: commit")),
+        "recovery must NEVER send COMMIT for a pre-commit aborted txn; reqs={:?}",
+        reqs
+    );
+}
+
+#[tokio::test]
+async fn snapshot_2pc_recovery_is_strictly_isolated_from_incremental_2pc() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let fe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fe_addr = fe_listener.local_addr().unwrap();
+    let fe_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fe_reqs_c = fe_reqs.clone();
+    let fe_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = fe_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            fe_reqs_c.lock().await.push(req);
+            let body = r#"{"status":"Success","msg":"ok"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let doris_ds = DataSourceSpec {
+        id: 21,
+        name: "doris_iso".into(),
+        engine_type: EngineType::Doris,
+        protocol: Some("http".into()),
+        host: "127.0.0.1".into(),
+        port: 9030,
+        http_port: Some(fe_addr.port()),
+        database: "ods".into(),
+        username: "root".into(),
+        password: String::new(),
+        verify_ssl: false,
+        extra_config: BTreeMap::new(),
+    };
+    let adv = EffectiveAdvancedParams::default();
+    let loader = DorisStreamLoader::new(doris_ds.clone(), &adv).unwrap();
+    let sql_client = rustcdc_connector_doris::DorisSqlClient::connect(&doris_ds, &adv).unwrap();
+    let sink = RealtimeSinkClient::Doris {
+        sql: sql_client,
+        loader,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal = LocalCheckpointStore::new(dir.path().join("task_snap_2pc_iso.wal.json"));
+    let persist_lock = Arc::new(Mutex::new(()));
+
+    let mut cp = CheckpointState::new(606, 1);
+    cp.binlog = Some(BinlogPosition {
+        file: "mysql-bin.000001".into(),
+        pos: 500,
+        gtid_set: None,
+    });
+    cp.snapshot_pending_2pc_txns.push(Pending2PcTxn {
+        target_db: "ods".into(),
+        target_table: "orders".into(),
+        txn_id: 7777,
+        label: "snap_lbl_1".into(),
+        source_key: None,
+    });
+    let cp_arc = Arc::new(Mutex::new(cp));
+
+    recover_pending_doris_2pc(606, &sink, &cp_arc, &persist_lock, &wal, None, None)
+        .await
+        .unwrap();
+    assert_eq!(cp_arc.lock().await.snapshot_pending_2pc_txns.len(), 1);
+    assert!(fe_reqs.lock().await.is_empty());
+
+    recover_snapshot_pending_doris_2pc(606, &sink, &cp_arc, &persist_lock, &wal, None)
+        .await
+        .unwrap();
+    fe_srv.abort();
+
+    let after = cp_arc.lock().await;
+    assert!(after.snapshot_pending_2pc_txns.is_empty());
+    assert!(!after.pending_2pc_committed_any);
+    assert_eq!(after.binlog.as_ref().map(|b| b.pos), Some(500));
+    assert_eq!(fe_reqs.lock().await.len(), 1);
+}
+
+#[test]
+fn review2_engine_virtual_gen_col_reconcile_ds_id_generic_wal_and_pre_sql_truncate() {
+    use rustcdc_protocol::{FieldMappingItem, TableMappingOverride};
+
+    let mut id_col = ColumnSchema::from_raw_type("id", "bigint");
+    id_col.is_primary_key = true;
+    let mut vgen_col = ColumnSchema::from_raw_type("full_label", "varchar(64)");
+    vgen_col.is_generated = true;
+    vgen_col.is_virtual_generated = true;
+    let src = TableSchema {
+        database: "app".into(),
+        table: "users".into(),
+        columns: vec![
+            id_col.clone(),
+            ColumnSchema::from_raw_type("name", "varchar(64)"),
+            vgen_col,
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("MYSQL".into()),
+    };
+    let tgt_with_vgen = TableSchema {
+        database: "ods".into(),
+        table: "users".into(),
+        columns: vec![
+            id_col.clone(),
+            ColumnSchema::from_raw_type("name", "varchar(192)"),
+            ColumnSchema::from_raw_type("full_label", "varchar(192)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("UNIQUE".into()),
+    };
+    let cfg: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+        "task_type": "whole_db",
+        "source": { "engine_type": "mysql", "data_source_id": 1 },
+        "target": { "engine_type": "doris", "data_source_id": 2 }
+    }))
+    .unwrap();
+    let adv = EffectiveAdvancedParams::default();
+    assert!(
+        verify_legacy_schema_matches_target(
+            &src,
+            &tgt_with_vgen,
+            EngineType::Doris,
+            true,
+            &cfg,
+            &adv,
+            None,
+        )
+        .is_ok(),
+        "Oracle MySQL/TXSQL target having virtual generated column must pass legacy schema check"
+    );
+
+    let multi_cfg: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+        "task_type": "whole_db",
+        "source": {
+            "engine_type": "mysql",
+            "data_source_id": 10,
+            "extra_data_source_ids": [11]
+        },
+        "target": {
+            "engine_type": "doris",
+            "data_source_id": 20,
+            "system_metadata": {
+                "enabled": true,
+                "include_processing_time": true,
+                "include_source_ds_id": false
+            }
+        }
+    }))
+    .unwrap();
+    let meta = TableRuntimeMeta {
+        source_db: "shop".into(),
+        source_table: "orders".into(),
+        target_db: "ods".into(),
+        target_table: "orders".into(),
+        source_schema: src.clone(),
+        target_schema: tgt_with_vgen.clone(),
+        target_is_unique: true,
+        override_cfg: None::<TableMappingOverride>,
+        effective_field_mappings: Vec::<FieldMappingItem>::new(),
+        row_filter: None,
+        last_ddl_pos: None,
+    };
+    let pairs = build_realtime_reconcile_pairs(10, EngineType::Doris, &[meta], &multi_cfg);
+    assert_eq!(pairs.len(), 1);
+    assert!(
+        pairs[0]
+            .target_where_clause
+            .as_deref()
+            .is_none_or(|w| !w.contains("__src_ds_id__")),
+        "must not reference __src_ds_id__ when include_source_ds_id=false, got {:?}",
+        pairs[0].target_where_clause
+    );
+    assert!(pairs[0].unisolated_fanin);
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("generic_stale_reset.wal.json");
+    let local_wal = LocalCheckpointStore::new(&wal_path);
+    let mut local_cp = CheckpointState::new(700, 10);
+    local_cp.source_offset = Some(serde_json::json!({"offset": 999}));
+    local_wal.save(&local_cp).unwrap();
+
+    let mut stale_reset = CheckpointState::new(700, 5);
+    stale_reset.reset = true;
+    stale_reset.phase = TaskPhase::Reset;
+    let resolved = crate::generic_pipeline::resolve_generic_initial_checkpoint(
+        &wal_path,
+        700,
+        11,
+        Some(stale_reset),
+    )
+    .unwrap();
+    assert_eq!(
+        resolved.source_offset,
+        Some(serde_json::json!({"offset": 999})),
+        "stale lower-fencing reset sentinel must not wipe newer local WAL"
+    );
+
+    assert!(crate::offline::is_single_target_truncate_sql(
+        "TRUNCATE TABLE `ods`/*comment*/.`orders`;",
+        "ods",
+        "orders"
+    ));
+    assert!(crate::offline::is_single_target_truncate_sql(
+        "TRUNCATE TABLE `ods` .`orders`",
+        "ods",
+        "orders"
+    ));
+    let (_, skipped) = crate::offline::filter_atomic_pre_sql_statements(
+        "ALTER TABLE `ods`.`orders` ADD PARTITION IF NOT EXISTS p2026 VALUES LESS THAN ('2027-01-01'); TRUNCATE TABLE `ods`/*c*/.`orders`;",
+        "ods",
+        "orders",
+    );
+    assert_eq!(skipped.len(), 1);
+}
+
+#[test]
+fn ddl_error_chain_preserves_root_cause_for_diagnostics_and_idempotent_replay() {
+    let dup_err = Err::<(), anyhow::Error>(anyhow!(
+        "Server error: `ERROR HY000 (1105): errCode = 2, detailMessage = Duplicate column name 'business_line_scope_mode''"
+    ))
+    .with_context(|| {
+        "Doris SQL failed: ALTER TABLE `app_ods`.`user_account` ADD COLUMN `business_line_scope_mode` VARCHAR(64) NOT NULL DEFAULT \"CUSTOM\""
+    })
+    .unwrap_err();
+
+    let chained = format_ddl_error_chain(&dup_err);
+    assert!(chained.contains("Doris SQL failed: ALTER TABLE"));
+    assert!(chained.contains("Duplicate column name 'business_line_scope_mode'"));
+    assert!(is_idempotent_ddl_replay_error(&DdlEventKind::AddColumn, &chained));
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, &chained),
+        DdlErrorDecision::Ignore
+    );
+
+    // Doris singular wording ("already exist") must also match idempotent replay
+    let singular_exist_err = Err::<(), anyhow::Error>(anyhow!(
+        "errCode = 2, detailMessage = Column 'c1' already exist in table 't1'"
+    ))
+    .with_context(|| "Doris SQL failed: ALTER TABLE `ods`.`t1` ADD COLUMN `c1` INT NULL")
+    .unwrap_err();
+    let singular_chained = format_ddl_error_chain(&singular_exist_err);
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::AddColumn,
+        &singular_chained
+    ));
+
+    // Permission errors must NEVER be misclassified as idempotent even if SQL comment mentions "already exists"
+    let perm_err = Err::<(), anyhow::Error>(anyhow!(
+        "Server error: `ERROR 42000 (1142): Access denied for user 'sync'@'%'`"
+    ))
+    .with_context(|| {
+        "Doris SQL failed: ALTER TABLE `ods`.`t1` ADD COLUMN `c1` INT NULL COMMENT \"already exists\""
+    })
+    .unwrap_err();
+    let perm_chained = format_ddl_error_chain(&perm_err);
+    assert!(perm_chained.contains("Access denied"));
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::AddColumn,
+        &perm_chained
+    ));
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, &perm_chained),
+        DdlErrorDecision::Fail
+    );
+}
+
+#[test]
+fn doris_modify_column_nullable_fallback_and_noop_idempotency() {
+    // 1. Rewrites only the column constraint NOT NULL -> NULL
+    assert_eq!(
+        relax_doris_modify_not_null_to_null(
+            "ALTER TABLE `app_ods`.`auth_external_identity` MODIFY COLUMN `external_user_id` VARCHAR(1024) NOT NULL"
+        )
+        .as_deref(),
+        Some(
+            "ALTER TABLE `app_ods`.`auth_external_identity` MODIFY COLUMN `external_user_id` VARCHAR(1024) NULL"
+        )
+    );
+
+    // 2. Quoted DEFAULT / COMMENT strings containing "NOT NULL" must remain untouched
+    assert_eq!(
+        relax_doris_modify_not_null_to_null(
+            "ALTER TABLE `ods`.`t1` MODIFY COLUMN `c` VARCHAR(256) NOT NULL DEFAULT \"NOT NULL\" COMMENT \"must be NOT NULL\""
+        )
+        .as_deref(),
+        Some(
+            "ALTER TABLE `ods`.`t1` MODIFY COLUMN `c` VARCHAR(256) NULL DEFAULT \"NOT NULL\" COMMENT \"must be NOT NULL\""
+        )
+    );
+
+    // 3. Already-NULL column with "NOT NULL" in comment returns None (no rewrite)
+    assert_eq!(
+        relax_doris_modify_not_null_to_null(
+            "ALTER TABLE `ods`.`t1` MODIFY COLUMN `not_null_col` VARCHAR(256) NULL COMMENT \"NOT NULL\""
+        ),
+        None
+    );
+
+    // 4. Doris error matcher & ModifyColumn "Nothing is changed" idempotent replay
+    let err = Err::<(), anyhow::Error>(anyhow!(
+        "Server error: `ERROR HY000 (1105): errCode = 2, detailMessage = Can not change from nullable to non-nullable'"
+    ))
+    .with_context(|| "Doris SQL failed: ALTER TABLE `ods`.`t1` MODIFY COLUMN `c` VARCHAR(1024) NOT NULL")
+    .unwrap_err();
+    assert!(is_doris_nullable_to_not_null_error(&format_ddl_error_chain(&err)));
+
+    let noop_err = Err::<(), anyhow::Error>(anyhow!(
+        "Server error: `ERROR HY000 (1105): errCode = 2, detailMessage = Nothing is changed'"
+    ))
+    .with_context(|| "Doris SQL failed: ALTER TABLE `ods`.`t1` MODIFY COLUMN `c` VARCHAR(1024) NULL")
+    .unwrap_err();
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::ModifyColumn,
+        &format_ddl_error_chain(&noop_err)
+    ));
+}
+
+#[test]
+fn doris_ddl_fallback_rewrites_not_normal_rename_and_fatal_auto_create() {
+    // 1. Strip / replace / insert DEFAULT clause without touching quoted COMMENT text
+    assert_eq!(
+        strip_or_replace_doris_default_clause(
+            "ALTER TABLE `ods`.`t` MODIFY COLUMN `c` VARCHAR(256) NULL DEFAULT \"NEW\" COMMENT \"DEFAULT 123\"",
+            None
+        )
+        .as_deref(),
+        Some("ALTER TABLE `ods`.`t` MODIFY COLUMN `c` VARCHAR(256) NULL COMMENT \"DEFAULT 123\"")
+    );
+    assert_eq!(
+        strip_or_replace_doris_default_clause(
+            "ALTER TABLE `ods`.`t` MODIFY COLUMN `c` VARCHAR(256) NULL DEFAULT \"NEW\" COMMENT \"x\"",
+            Some(" DEFAULT \"OLD\"")
+        )
+        .as_deref(),
+        Some("ALTER TABLE `ods`.`t` MODIFY COLUMN `c` VARCHAR(256) NULL DEFAULT \"OLD\" COMMENT \"x\"")
+    );
+    assert_eq!(
+        strip_or_replace_doris_default_clause(
+            "ALTER TABLE `ods`.`t` MODIFY COLUMN `c` VARCHAR(256) NULL COMMENT \"x\"",
+            Some(" DEFAULT \"OLD\"")
+        )
+        .as_deref(),
+        Some("ALTER TABLE `ods`.`t` MODIFY COLUMN `c` VARCHAR(256) NULL DEFAULT \"OLD\" COMMENT \"x\"")
+    );
+
+    // 2. ADD COLUMN default fallback drops CURRENT_TIMESTAMP(3) and relaxes NOT NULL -> NULL
+    assert_eq!(
+        relax_doris_add_column_default_to_null(
+            "ALTER TABLE `ods`.`t` ADD COLUMN `ts` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT \"created\""
+        )
+        .as_deref(),
+        Some("ALTER TABLE `ods`.`t` ADD COLUMN `ts` DATETIME(3) NULL COMMENT \"created\"")
+    );
+
+    // 3. Column name & RENAME COLUMN pair extraction
+    assert_eq!(
+        extract_modify_column_name(
+            "ALTER TABLE `ods`.`t` MODIFY COLUMN `external_user_id` VARCHAR(1024) NULL"
+        )
+        .as_deref(),
+        Some("external_user_id")
+    );
+    assert_eq!(
+        extract_rename_column_pair("ALTER TABLE `ods`.`t` RENAME COLUMN `old_c` `new_c`"),
+        Some(("old_c".to_string(), "new_c".to_string()))
+    );
+    assert_eq!(
+        extract_rename_column_pair("ALTER TABLE `ods`.`t` RENAME COLUMN `old_c` TO `new_c`"),
+        Some(("old_c".to_string(), "new_c".to_string()))
+    );
+
+    // 4. Error matchers
+    assert!(is_doris_cannot_change_default_error(
+        "errCode = 2, detailMessage = Can not change default value"
+    ));
+    assert!(is_doris_table_not_normal_error(
+        "errCode = 2, detailMessage = Table[t1]'s state(SCHEMA_CHANGE) is not NORMAL"
+    ));
+    assert!(is_doris_add_column_default_error(
+        "errCode = 2, detailMessage = Invalid default value for 'ts'"
+    ));
+    assert!(is_rename_column_replay_error(
+        "errCode = 2, detailMessage = Column 'old_c' does not exist"
+    ));
+    assert!(is_rename_column_replay_error(
+        "errCode = 2, detailMessage = Column name[create_by] is already used"
+    ));
+    assert!(!is_rename_column_replay_error(
+        "ERROR 42000 (1142): Access denied; Unknown table 't1'"
+    ));
+
+    // 5. Deterministic auto-create schema failures classify as fatal (code 42), while transient BE issues stay retryable
+    assert!(is_fatal_realtime_error(
+        "Auto-create Doris table failed for dw.t1 -> ods.t1: Server error: `ERROR HY000 (1105): errCode = 2, detailMessage = Incorrect column name 'a400号码''"
+    ));
+    assert!(is_fatal_realtime_error(
+        "Auto-create Doris table failed for dw.t1 -> ods.t1: Syntax error in line 2"
+    ));
+    assert!(!is_fatal_realtime_error(
+        "Auto-create Doris table failed for dw.t1 -> ods.t1: replication num is 3, available backend num is 1"
+    ));
+    assert!(!is_fatal_realtime_error(
+        "Auto-create Doris table failed for dw.t1 -> ods.t1: Connection refused (os error 111)"
+    ));
+    // Generic pipeline deterministic target creation failures must also classify as fatal (code 42)
+    assert!(is_fatal_realtime_error(
+        "目标资源建表/初始化失败 (Doris ods_analytics._schema_migrations): Doris SQL failed: ... Incorrect table name '_schema_migrations'"
+    ));
+    assert!(is_fatal_realtime_error(
+        "目标资源建表/初始化失败 (Doris ods_analytics.call_mirror_rejects): Doris SQL failed: ... The olap table first column could not be float, double, string or array, struct, map, please use decimal or varchar instead."
+    ));
+    assert!(!is_fatal_realtime_error(
+        "目标资源建表/初始化失败 (Doris ods_analytics.t1): Connection refused (os error 111)"
+    ));
+}
+
+#[test]
+fn idempotent_ddl_replay_blocks_key_column_drop_and_confirms_column_level_state() {
+    // 1. DropColumn must NEVER misclassify illegal key/all-column drops or missing table/db as idempotent
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        "errCode = 2, detailMessage = Can't drop key column 'id'"
+    ));
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        "Can't delete all columns with ALTER TABLE"
+    ));
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        "Table 'ods.t1' doesn't exist"
+    ));
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        "Unknown database 'ods'"
+    ));
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        "Can't DROP 'obsolete_col'; check that column/key exists"
+    ));
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        "Column 'obsolete_col' doesn't exist"
+    ));
+
+    // 2. AddColumn / DropTable / DropPartition / RenameTable error matchers
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::AddColumn,
+        "errCode = 2, detailMessage = Column name[c1] is already used"
+    ));
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::AddColumn,
+        "Table 'ods.t1' doesn't exist"
+    ));
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropTable,
+        "Table 'ods.t1' doesn't exist"
+    ));
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropTable,
+        "errCode = 2, detailMessage = Table 't1' not exist"
+    ));
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropTable,
+        "Unknown database 'ods'"
+    ));
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropPartition,
+        "Error in list of partitions to DROP: partition 'p202601' does not exist"
+    ));
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropPartition,
+        "Table 'ods.t1' doesn't exist"
+    ));
+    assert!(is_rename_table_replay_error("Table 'ods.old_t' does not exist"));
+    assert!(is_rename_table_replay_error("Table 'ods.new_t' already exists"));
+    assert!(!is_rename_table_replay_error("ERROR 42000 (1142): Access denied"));
+    assert!(!is_rename_table_replay_error("Unknown database 'ods'"));
+
+    // 3. Column-level live schema confirmation prevents false-positive idempotent success
+    let schema_with_id_and_new = TableSchema {
+        database: "ods".into(),
+        table: "corp_account".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("create_by", "varchar(64)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("UNIQUE".into()),
+    };
+    assert!(confirm_column_ddl_state_on_schema(
+        &DdlEventKind::AddColumn,
+        "ALTER TABLE `ods`.`corp_account` ADD COLUMN `create_by` VARCHAR(64) NULL",
+        Some(&schema_with_id_and_new)
+    ));
+    assert!(!confirm_column_ddl_state_on_schema(
+        &DdlEventKind::AddColumn,
+        "ALTER TABLE `ods`.`corp_account` ADD COLUMN `missing_col` VARCHAR(64) NULL",
+        Some(&schema_with_id_and_new)
+    ));
+    assert!(confirm_column_ddl_state_on_schema(
+        &DdlEventKind::DropColumn,
+        "ALTER TABLE `ods`.`corp_account` DROP COLUMN `legacy_col`",
+        Some(&schema_with_id_and_new)
+    ));
+    assert!(!confirm_column_ddl_state_on_schema(
+        &DdlEventKind::DropColumn,
+        "ALTER TABLE `ods`.`corp_account` DROP COLUMN `id`",
+        Some(&schema_with_id_and_new)
+    ));
+    assert!(confirm_column_ddl_state_on_schema(
+        &DdlEventKind::RenameColumn,
+        "ALTER TABLE `ods`.`corp_account` RENAME COLUMN `created_by` `create_by`",
+        Some(&schema_with_id_and_new)
+    ));
+
+    // When BOTH old and new columns exist, RenameColumn is a real conflict and must NOT confirm idempotent
+    let schema_with_both = TableSchema {
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("created_by", "varchar(64)"),
+            ColumnSchema::from_raw_type("create_by", "varchar(64)"),
+        ],
+        ..schema_with_id_and_new.clone()
+    };
+    assert!(!confirm_column_ddl_state_on_schema(
+        &DdlEventKind::RenameColumn,
+        "ALTER TABLE `ods`.`corp_account` RENAME COLUMN `created_by` `create_by`",
+        Some(&schema_with_both)
+    ));
+}
+
+#[test]
+fn idempotent_ddl_replay_handles_wrapped_alter_table_errors_and_strips_sql_context_cause() {
+    // 1. Doris DROP COLUMN error wrapped by `Doris SQL failed: ALTER TABLE ...`
+    // must NOT be misclassified as `missing_table`.
+    let prod_err = Err::<(), anyhow::Error>(anyhow!(
+        "ERROR HY000 (1105): errCode = 2, detailMessage = Column does not exists: target_user_id"
+    ))
+    .with_context(|| {
+        "Server error: `ERROR HY000 (1105): errCode = 2, detailMessage = Column does not exists: target_user_id'"
+    })
+    .with_context(|| {
+        "Doris SQL failed: ALTER TABLE `ods_dw`.`customer_flow_item` DROP COLUMN `target_user_id`"
+    })
+    .unwrap_err();
+
+    let chained = format_ddl_error_chain(&prod_err);
+    let cause = format_ddl_error_cause(&prod_err);
+    assert!(chained.contains("Doris SQL failed: ALTER TABLE"));
+    assert!(!cause.contains("Doris SQL failed:"));
+    assert!(cause.contains("Column does not exists: target_user_id"));
+
+    // BOTH the stripped cause AND the full chained string must classify as idempotent DropColumn
+    assert!(is_idempotent_ddl_replay_error(&DdlEventKind::DropColumn, &cause));
+    assert!(is_idempotent_ddl_replay_error(&DdlEventKind::DropColumn, &chained));
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, &cause),
+        DdlErrorDecision::Ignore
+    );
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, &chained),
+        DdlErrorDecision::Ignore
+    );
+
+    // Live target schema confirmation confirms `target_user_id` is already absent
+    let live_item_schema = TableSchema {
+        database: "ods_dw".into(),
+        table: "customer_flow_item".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "int"),
+            ColumnSchema::from_raw_type("run_id", "int"),
+            ColumnSchema::from_raw_type("target_pool_id", "int"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("UNIQUE".into()),
+    };
+    assert!(confirm_column_ddl_state_on_schema(
+        &DdlEventKind::DropColumn,
+        "ALTER TABLE `ods_dw`.`customer_flow_item` DROP COLUMN `target_user_id`",
+        Some(&live_item_schema)
+    ));
+
+    // 2. Wrapped DropPartition, PostgreSQL DropColumn, RustSQL DropColumn & RenameColumn
+    let wrapped_drop_part = Err::<(), anyhow::Error>(anyhow!(
+        "Error in list of partitions to DROP: partition 'p202601' does not exist"
+    ))
+    .with_context(|| "Doris SQL failed: ALTER TABLE `ods`.`orders` DROP PARTITION `p202601`")
+    .unwrap_err();
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropPartition,
+        &format_ddl_error_cause(&wrapped_drop_part)
+    ));
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropPartition,
+        &format_ddl_error_chain(&wrapped_drop_part)
+    ));
+
+    let pg_drop_col = Err::<(), anyhow::Error>(anyhow!(
+        "db error: ERROR: column \"legacy\" of relation \"orders\" does not exist"
+    ))
+    .with_context(|| {
+        "PostgreSQL execute_ddl failed: ALTER TABLE \"public\".\"orders\" DROP COLUMN \"legacy\""
+    })
+    .unwrap_err();
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        &format_ddl_error_cause(&pg_drop_col)
+    ));
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        &format_ddl_error_chain(&pg_drop_col)
+    ));
+
+    let rustsql_drop_col = Err::<(), anyhow::Error>(anyhow!("no such column: legacy"))
+        .with_context(|| "RustSQL execute_ddl 失败: ALTER TABLE \"orders\" DROP COLUMN \"legacy\"")
+        .unwrap_err();
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        &format_ddl_error_cause(&rustsql_drop_col)
+    ));
+    assert!(is_rename_column_replay_error(&format_ddl_error_cause(
+        &rustsql_drop_col
+    )));
+
+    // 3. Poisoned SQL comments mentioning "already exists" or "Table x doesn't exist" must NOT
+    // pollute classification when using `format_ddl_error_cause`
+    let poisoned_comment_err = Err::<(), anyhow::Error>(anyhow!("Connection reset by peer"))
+        .with_context(|| {
+            "Doris SQL failed: ALTER TABLE `ods`.`t1` ADD COLUMN `c1` VARCHAR(64) COMMENT 'already exists; Table t1 does not exist'"
+        })
+        .unwrap_err();
+    let poisoned_cause = format_ddl_error_cause(&poisoned_comment_err);
+    assert_eq!(poisoned_cause, "Connection reset by peer");
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::AddColumn,
+        &poisoned_cause
+    ));
+    assert_eq!(
+        evaluate_ddl_error(DdlErrorPolicy::IgnoreIfConsistent, &poisoned_cause),
+        DdlErrorDecision::Fail
+    );
+
+    // Fallback when error has no inner cause besides wrapper
+    let bare_wrapper = anyhow!("Doris SQL failed: connection pool exhausted");
+    assert_eq!(
+        format_ddl_error_cause(&bare_wrapper),
+        "Doris SQL failed: connection pool exhausted"
+    );
+
+    // 4. Real missing table / database wrapped in ALTER TABLE must STILL be blocked on column/partition
+    // DDL and allowed on DropTable / RenameTable
+    let real_missing_tbl = Err::<(), anyhow::Error>(anyhow!(
+        "Server error: `ERROR HY000 (1105): errCode = 2, detailMessage = Table 'ods.t1' doesn't exist'"
+    ))
+    .with_context(|| "Doris SQL failed: ALTER TABLE `ods`.`t1` DROP COLUMN `c1`")
+    .unwrap_err();
+    let mt_cause = format_ddl_error_cause(&real_missing_tbl);
+    let mt_chain = format_ddl_error_chain(&real_missing_tbl);
+    assert!(!is_idempotent_ddl_replay_error(&DdlEventKind::DropColumn, &mt_cause));
+    assert!(!is_idempotent_ddl_replay_error(&DdlEventKind::DropColumn, &mt_chain));
+    assert!(!is_rename_column_replay_error(&mt_cause));
+    assert!(!is_rename_column_replay_error(&mt_chain));
+    assert!(is_idempotent_ddl_replay_error(&DdlEventKind::DropTable, &mt_cause));
+    assert!(is_rename_table_replay_error(&mt_cause));
+
+    let pg_missing_tbl = Err::<(), anyhow::Error>(anyhow!(
+        "db error: ERROR: relation \"public.t1\" does not exist"
+    ))
+    .with_context(|| "PostgreSQL execute_ddl failed: ALTER TABLE \"public\".\"t1\" DROP COLUMN \"c1\"")
+    .unwrap_err();
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        &format_ddl_error_cause(&pg_missing_tbl)
+    ));
+    assert!(!is_rename_column_replay_error(&format_ddl_error_cause(
+        &pg_missing_tbl
+    )));
+
+    let rustsql_missing_tbl = Err::<(), anyhow::Error>(anyhow!("no such table: orders"))
+        .with_context(|| "RustSQL execute_ddl 失败: DROP TABLE \"orders\"")
+        .unwrap_err();
+    assert!(is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropTable,
+        &format_ddl_error_cause(&rustsql_missing_tbl)
+    ));
+    assert!(!is_idempotent_ddl_replay_error(
+        &DdlEventKind::DropColumn,
+        &format_ddl_error_cause(&rustsql_missing_tbl)
+    ));
+
+    let missing_db = anyhow!("Database 'ods' does not exist");
+    assert!(!is_rename_table_replay_error(&format_ddl_error_cause(
+        &missing_db
+    )));
+    assert!(!is_rename_column_replay_error(&format_ddl_error_cause(
+        &missing_db
+    )));
+}
+
+#[tokio::test]
+async fn generic_catalog_ddl_doris_fallbacks_idempotent_confirm_and_ephemeral_table_detection() {
+    use async_trait::async_trait;
+    use rustcdc_protocol::ResourceId;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as StdMutex;
+
+    // 1. Ephemeral source table detection only matches exact `MySQL table {db}.{tbl} not found`
+    assert!(is_mysql_source_table_not_found(
+        &anyhow!("MySQL table app_db.tmp_ephemeral not found"),
+        "app_db",
+        "tmp_ephemeral"
+    ));
+    assert!(!is_mysql_source_table_not_found(
+        &anyhow!("MySQL table app_db.other_table not found"),
+        "app_db",
+        "tmp_ephemeral"
+    ));
+    assert!(!is_mysql_source_table_not_found(
+        &anyhow!("Connection timed out"),
+        "app_db",
+        "tmp_ephemeral"
+    ));
+
+    // 2. `confirm_column_ddl_state_on_schema` checks ModifyColumn existence on live target
+    let live_schema = TableSchema {
+        database: "ods".into(),
+        table: "orders".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            {
+                let mut c = ColumnSchema::from_raw_type("status", "varchar(64)");
+                c.default_value = Some("pending".into());
+                c
+            },
+            ColumnSchema::from_raw_type("create_by", "varchar(64)"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: Some("UNIQUE".into()),
+    };
+    assert!(confirm_column_ddl_state_on_schema(
+        &DdlEventKind::ModifyColumn,
+        "ALTER TABLE `ods`.`orders` MODIFY COLUMN `status` VARCHAR(128) NULL",
+        Some(&live_schema)
+    ));
+    assert!(!confirm_column_ddl_state_on_schema(
+        &DdlEventKind::ModifyColumn,
+        "ALTER TABLE `ods`.`orders` MODIFY COLUMN `ghost_col` VARCHAR(128) NULL",
+        Some(&live_schema)
+    ));
+
+    // 3. MockCatalogClient to test generic realtime Doris fallbacks + idempotent confirmation
+    struct MockCatalog {
+        ddl_results: StdMutex<VecDeque<Result<bool>>>,
+        executed_sqls: StdMutex<Vec<String>>,
+        schemas: StdMutex<HashMap<(String, String), TableSchema>>,
+    }
+
+    #[async_trait]
+    impl CatalogClient for MockCatalog {
+        async fn ping(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn list_namespaces(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn list_resources(&self, _namespace: &str) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn introspect_schema(&self, resource: &ResourceId) -> Result<TableSchema> {
+            self.schemas
+                .lock()
+                .unwrap()
+                .get(&(
+                    resource.namespace.to_ascii_lowercase(),
+                    resource.name.to_ascii_lowercase(),
+                ))
+                .cloned()
+                .ok_or_else(|| anyhow!("table {}.{} not found", resource.namespace, resource.name))
+        }
+        async fn ensure_resource(
+            &self,
+            _resource: &ResourceId,
+            _source_schema: &TableSchema,
+            _opts: &CreateTableOptions,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn execute_ddl(&self, ddl: &str) -> Result<bool> {
+            self.executed_sqls.lock().unwrap().push(ddl.to_string());
+            self.ddl_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(true))
+        }
+    }
+
+    let mut schema_map = HashMap::new();
+    schema_map.insert(("ods".to_string(), "orders".to_string()), live_schema.clone());
+    let target_res = ResourceId::new("ods", "orders");
+
+    // 3a. Doris fallback chain: Table is not NORMAL -> retry -> nullable->NOT NULL -> cannot change default -> Ok
+    let catalog = MockCatalog {
+        ddl_results: StdMutex::new(VecDeque::from([
+            Err(anyhow!("errCode = 2, detailMessage = Table[orders]'s state(SCHEMA_CHANGE) is not NORMAL")
+                .context("Doris SQL failed: ALTER TABLE `ods`.`orders` MODIFY COLUMN `status` VARCHAR(128) NOT NULL DEFAULT \"new\"")),
+            Err(anyhow!("errCode = 2, detailMessage = Can not change from nullable to non-nullable")
+                .context("Doris SQL failed: ALTER TABLE `ods`.`orders` MODIFY COLUMN `status` VARCHAR(128) NOT NULL DEFAULT \"new\"")),
+            Err(anyhow!("errCode = 2, detailMessage = Can not change default value")
+                .context("Doris SQL failed: ALTER TABLE `ods`.`orders` MODIFY COLUMN `status` VARCHAR(128) NULL DEFAULT \"new\"")),
+            Ok(true),
+        ])),
+        executed_sqls: StdMutex::new(Vec::new()),
+        schemas: StdMutex::new(schema_map.clone()),
+    };
+    let (res, final_sql) = execute_catalog_ddl_with_doris_fallbacks_inner(
+        &catalog,
+        EngineType::Doris,
+        &DdlEventKind::ModifyColumn,
+        &target_res,
+        "ALTER TABLE `ods`.`orders` MODIFY COLUMN `status` VARCHAR(128) NOT NULL DEFAULT \"new\"",
+        Duration::from_millis(0),
+        3,
+    )
+    .await;
+    assert!(res.unwrap());
+    assert_eq!(
+        final_sql,
+        "ALTER TABLE `ods`.`orders` MODIFY COLUMN `status` VARCHAR(128) NULL DEFAULT \"pending\""
+    );
+    assert_eq!(catalog.executed_sqls.lock().unwrap().len(), 4);
+
+    // 3b. Doris ADD COLUMN invalid default fallback relaxes DEFAULT + NOT NULL
+    let add_catalog = MockCatalog {
+        ddl_results: StdMutex::new(VecDeque::from([
+            Err(anyhow!("errCode = 2, detailMessage = Invalid default value for 'ts'")
+                .context("Doris SQL failed: ALTER TABLE `ods`.`orders` ADD COLUMN `ts` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)")),
+            Ok(true),
+        ])),
+        executed_sqls: StdMutex::new(Vec::new()),
+        schemas: StdMutex::new(schema_map.clone()),
+    };
+    let (add_res, add_final_sql) = execute_catalog_ddl_with_doris_fallbacks_inner(
+        &add_catalog,
+        EngineType::Doris,
+        &DdlEventKind::AddColumn,
+        &target_res,
+        "ALTER TABLE `ods`.`orders` ADD COLUMN `ts` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+        Duration::from_millis(0),
+        2,
+    )
+    .await;
+    assert!(add_res.unwrap());
+    assert_eq!(
+        add_final_sql,
+        "ALTER TABLE `ods`.`orders` ADD COLUMN `ts` DATETIME(3) NULL"
+    );
+
+    // 3c. Generic catalog idempotent replay confirmation for DropColumn, AddColumn, RenameColumn, RenameTable, DropTable
+    let (drop_ok, drop_ts) = confirm_ddl_idempotent_replay_on_catalog(
+        &catalog,
+        &DdlEventKind::DropColumn,
+        &target_res,
+        None,
+        "ALTER TABLE `ods`.`orders` DROP COLUMN `target_user_id`",
+        "errCode = 2, detailMessage = Column does not exists: target_user_id",
+    )
+    .await;
+    assert!(drop_ok);
+    assert!(drop_ts.is_some());
+
+    // Dropping an existing column must NOT falsely confirm idempotent
+    let (drop_existing_ok, _) = confirm_ddl_idempotent_replay_on_catalog(
+        &catalog,
+        &DdlEventKind::DropColumn,
+        &target_res,
+        None,
+        "ALTER TABLE `ods`.`orders` DROP COLUMN `status`",
+        "errCode = 2, detailMessage = Column does not exists: status",
+    )
+    .await;
+    assert!(!drop_existing_ok);
+
+    let (add_ok, _) = confirm_ddl_idempotent_replay_on_catalog(
+        &catalog,
+        &DdlEventKind::AddColumn,
+        &target_res,
+        None,
+        "ALTER TABLE `ods`.`orders` ADD COLUMN `create_by` VARCHAR(64) NULL",
+        "Duplicate column name 'create_by'",
+    )
+    .await;
+    assert!(add_ok);
+
+    let (ren_col_ok, _) = confirm_ddl_idempotent_replay_on_catalog(
+        &catalog,
+        &DdlEventKind::RenameColumn,
+        &target_res,
+        None,
+        "ALTER TABLE `ods`.`orders` RENAME COLUMN `created_by` `create_by`",
+        "errCode = 2, detailMessage = Column name[create_by] is already used",
+    )
+    .await;
+    assert!(ren_col_ok);
+
+    // RenameTable confirms when old table is absent and new table exists
+    let old_res = ResourceId::new("ods", "orders_old");
+    let (ren_tbl_ok, ren_tbl_ts) = confirm_ddl_idempotent_replay_on_catalog(
+        &catalog,
+        &DdlEventKind::RenameTable,
+        &old_res,
+        Some(&target_res),
+        "ALTER TABLE `ods`.`orders_old` RENAME `orders`",
+        "Table 'ods.orders_old' doesn't exist",
+    )
+    .await;
+    assert!(ren_tbl_ok);
+    assert_eq!(ren_tbl_ts.unwrap().table, "orders");
+
+    // DropTable confirms when table is already gone
+    let (drop_tbl_ok, drop_tbl_ts) = confirm_ddl_idempotent_replay_on_catalog(
+        &catalog,
+        &DdlEventKind::DropTable,
+        &old_res,
+        None,
+        "DROP TABLE `ods`.`orders_old`",
+        "Unknown table 'orders_old'",
+    )
+    .await;
+    assert!(drop_tbl_ok);
+    assert!(drop_tbl_ts.is_none());
+}
+
+#[tokio::test]
+async fn ddl_failure_isolation_classifier_and_state_transition() {
+    // 1. Table-specific incompatible DDL errors under AutoApply MUST isolate only the single table
+    assert!(should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "shop",
+        "goods_warehouse",
+        "Server error: `ERROR HY000 (1105): errCode = 2, detailMessage = Can not change DATETIMEV2 to VARCHAR`",
+        "Doris SQL failed: ALTER TABLE `ods_analytics`.`goods_warehouse` MODIFY COLUMN `UpdateSource` VARCHAR(256) NULL: Can not change DATETIMEV2 to VARCHAR",
+    ));
+    assert!(should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "shop",
+        "goods_warehouse",
+        "Doris schema change cancelled on ods.goods_warehouse: invalid cast",
+        "Doris schema change cancelled on ods.goods_warehouse: invalid cast",
+    ));
+    assert!(should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "shop",
+        "goods_warehouse",
+        "无法解析的 ALTER TABLE 语句",
+        "无法解析的 ALTER TABLE 语句",
+    ));
+
+    // 2. Explicit ErrorStop / Ignore policies, empty table names, fencing, auth, missing DB, and
+    //    connectivity/timeout errors MUST NOT be downgraded to single-table isolation
+    assert!(!should_isolate_table_on_ddl_failure(
+        DdlAction::ErrorStop,
+        "shop",
+        "goods_warehouse",
+        "DDL blocked by ErrorStop policy",
+        "DDL blocked by ErrorStop policy",
+    ));
+    assert!(!should_isolate_table_on_ddl_failure(
+        DdlAction::Ignore,
+        "shop",
+        "goods_warehouse",
+        "Can not change DATETIMEV2 to VARCHAR",
+        "Can not change DATETIMEV2 to VARCHAR",
+    ));
+    assert!(!should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "",
+        "goods_warehouse",
+        "Can not change DATETIMEV2 to VARCHAR",
+        "Can not change DATETIMEV2 to VARCHAR",
+    ));
+    assert!(!should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "shop",
+        "goods_warehouse",
+        "Can not change DATETIMEV2 to VARCHAR",
+        "FENCING_CONFLICT: stale token",
+    ));
+    assert!(!should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "shop",
+        "goods_warehouse",
+        "Access denied for user 'rustcdc'",
+        "Access denied for user 'rustcdc'",
+    ));
+    assert!(!should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "shop",
+        "goods_warehouse",
+        "Unknown database 'ods_analytics'",
+        "Unknown database 'ods_analytics'",
+    ));
+    assert!(!should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "shop",
+        "goods_warehouse",
+        "Connection reset by peer",
+        "Connection reset by peer",
+    ));
+    assert!(!should_isolate_table_on_ddl_failure(
+        DdlAction::AutoApply,
+        "shop",
+        "goods_warehouse",
+        "Timed out waiting for Doris schema change on ods.goods_warehouse",
+        "Timed out waiting for Doris schema change on ods.goods_warehouse",
+    ));
+    assert!(is_global_or_transient_ddl_error("Broken pipe"));
+    assert!(!is_global_or_transient_ddl_error(
+        "errCode = 2, detailMessage = Can not change DATETIMEV2 to VARCHAR"
+    ));
+
+    // 3. `isolate_table_after_ddl_failure` isolates ONLY the affected table (PausedError + row_skip +
+    //    buffer cleanup + paused_at_pos anchored) while leaving sibling Streaming tables untouched
+    let schemas: SharedSchemas = Arc::new(StdRwLock::new(HashMap::new()));
+    let buffers: SharedBuffers = Arc::new(Mutex::new(PendingBufferState::default()));
+    let row_skip: SharedRowSkip = Arc::new(StdRwLock::new(RowSkipSnapshot::default()));
+    let mut cp_init = CheckpointState::new(99, 5);
+    cp_init.phase = TaskPhase::Incremental;
+    let binlog_pos = BinlogPosition {
+        file: "mysql-bin.000100".to_string(),
+        pos: 4096,
+        gtid_set: Some("uuid-1:1-50".to_string()),
+    };
+    cp_init.binlog = Some(binlog_pos.clone());
+    let gw_key = CheckpointState::table_key("shop", "goods_warehouse");
+    let ord_key = CheckpointState::table_key("shop", "orders");
+    cp_init.tables.insert(
+        gw_key.clone(),
+        TableCheckpointState {
+            source_db: "shop".into(),
+            source_table: "goods_warehouse".into(),
+            target_db: "ods_analytics".into(),
+            target_table: "goods_warehouse".into(),
+            stage: TableStage::Streaming,
+            committed_pos: Some(BinlogPosition {
+                file: "mysql-bin.000100".to_string(),
+                pos: 2048,
+                gtid_set: Some("uuid-1:1-40".to_string()),
+            }),
+            ..Default::default()
+        },
+    );
+    cp_init.tables.insert(
+        ord_key.clone(),
+        TableCheckpointState {
+            source_db: "shop".into(),
+            source_table: "orders".into(),
+            target_db: "ods_analytics".into(),
+            target_table: "orders".into(),
+            stage: TableStage::Streaming,
+            committed_pos: Some(binlog_pos.clone()),
+            ..Default::default()
+        },
+    );
+    {
+        let mut b = buffers.lock().await;
+        b.push_event(
+            gw_key.clone(),
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec![],
+                values: vec![],
+            },
+            0,
+        );
+        b.push_event(
+            ord_key.clone(),
+            DmlOp::Insert,
+            RowRecord {
+                columns: vec![],
+                values: vec![],
+            },
+            0,
+        );
+    }
+    let checkpoint = Arc::new(Mutex::new(cp_init));
+
+    let isolated_key = isolate_table_after_ddl_failure(
+        "shop",
+        "goods_warehouse",
+        "ods_analytics",
+        "goods_warehouse",
+        "DDL 失败测试隔离".to_string(),
+        &schemas,
+        &buffers,
+        &row_skip,
+        &checkpoint,
+    )
+    .await;
+    assert_eq!(isolated_key, gw_key);
+    {
+        let cp = checkpoint.lock().await;
+        let gw = cp.tables.get(&gw_key).unwrap();
+        assert_eq!(gw.stage, TableStage::PausedError);
+        assert_eq!(gw.last_error.as_deref(), Some("DDL 失败测试隔离"));
+        assert_eq!(gw.paused_at_pos.as_ref().map(|p| p.pos), Some(2048));
+        let ord = cp.tables.get(&ord_key).unwrap();
+        assert_eq!(ord.stage, TableStage::Streaming);
+        assert!(ord.last_error.is_none());
+    }
+    {
+        let rs = row_skip.read().unwrap();
+        assert!(rs.paused_tables.contains("shop.goods_warehouse"));
+        assert!(!rs.paused_tables.contains("shop.orders"));
+    }
+    {
+        let b = buffers.lock().await;
+        assert!(!b.tables.contains_key(&gw_key));
+        assert!(b.tables.contains_key(&ord_key));
+    }
+
+    // 4. Isolating a brand-new table (e.g. failed CreateTable) inserts a PausedError entry
+    let new_key = isolate_table_after_ddl_failure(
+        "shop",
+        "brand_new_tbl",
+        "ods_analytics",
+        "brand_new_tbl",
+        "CreateTable 失败隔离".to_string(),
+        &schemas,
+        &buffers,
+        &row_skip,
+        &checkpoint,
+    )
+    .await;
+    assert_eq!(new_key, "shop.brand_new_tbl");
+    let cp = checkpoint.lock().await;
+    let nt = cp.tables.get(&new_key).unwrap();
+    assert_eq!(nt.stage, TableStage::PausedError);
+    assert_eq!(nt.paused_at_pos.as_ref().map(|p| p.pos), Some(4096));
+}
+
+#[test]
+fn shadow_rebuild_naming_fanin_catchup_config_and_restart_recovery() {
+    // 1. Shadow & backup names obey MySQL/Doris 64-byte identifier limit including UTF-8 & long names
+    let s1 = build_rebuild_shadow_table_name("goods_warehouse", "a1b2c3d4");
+    assert_eq!(s1, "goods_warehouse__rcdc_rb_a1b2c3d4");
+    assert!(s1.len() <= 64);
+
+    let b1 = build_rebuild_backup_table_name("goods_warehouse", "DEAD_BEEF_99");
+    assert_eq!(b1, "goods_warehouse__rcdc_bk_deadbeef");
+    assert!(b1.len() <= 64);
+
+    let long_name = "a".repeat(80);
+    let s_long = build_rebuild_shadow_table_name(&long_name, "12345678");
+    assert_eq!(s_long.len(), 64);
+    assert!(s_long.ends_with("__rcdc_rb_12345678"));
+    assert_ne!(s_long, long_name);
+
+    let utf8_long = "仓库明细表".repeat(20);
+    let s_utf8 = build_rebuild_shadow_table_name(&utf8_long, "!");
+    assert!(s_utf8.len() <= 64);
+    assert!(s_utf8.ends_with("__rcdc_rb_00000000"));
+
+    // 2. Shared fan-in target detection
+    let mut cfg: RealtimeTaskConfig = serde_json::from_value(serde_json::json!({
+        "task_type": "whole_db",
+        "source": {
+            "engine_type": "mysql",
+            "data_source_id": 1,
+            "scope_mode": "selected_tables",
+            "selected_tables": [{"database": "shop", "table": "goods_warehouse"}]
+        },
+        "target": {
+            "engine_type": "doris",
+            "data_source_id": 2,
+            "db_match_strategy": "custom",
+            "custom_db_name": "ods_analytics"
+        }
+    }))
+    .unwrap();
+    let schemas: SharedSchemas = Arc::new(StdRwLock::new(HashMap::new()));
+    let mut cp = CheckpointState::new(10, 1);
+    cp.tables.insert(
+        "shop.goods_warehouse".into(),
+        TableCheckpointState {
+            source_db: "shop".into(),
+            source_table: "goods_warehouse".into(),
+            target_db: "ods_analytics".into(),
+            target_table: "goods_warehouse".into(),
+            stage: TableStage::Streaming,
+            ..Default::default()
+        },
+    );
+    cp.tables.insert(
+        "shop.orders".into(),
+        TableCheckpointState {
+            source_db: "shop".into(),
+            source_table: "orders".into(),
+            target_db: "ods_analytics".into(),
+            target_table: "orders".into(),
+            stage: TableStage::Streaming,
+            ..Default::default()
+        },
+    );
+    assert!(!is_shared_fanin_target_table(
+        &cfg,
+        &schemas,
+        &cp,
+        "shop",
+        "goods_warehouse",
+        "ods_analytics",
+        "goods_warehouse",
+    ));
+    // Two sharded source tables mapping to the same target table -> MUST detect as shared fan-in
+    cp.tables.insert(
+        "shop_shard2.goods_warehouse".into(),
+        TableCheckpointState {
+            source_db: "shop_shard2".into(),
+            source_table: "goods_warehouse".into(),
+            target_db: "ods_analytics".into(),
+            target_table: "goods_warehouse".into(),
+            stage: TableStage::Streaming,
+            ..Default::default()
+        },
+    );
+    assert!(is_shared_fanin_target_table(
+        &cfg,
+        &schemas,
+        &cp,
+        "shop",
+        "goods_warehouse",
+        "ods_analytics",
+        "goods_warehouse",
+    ));
+    cp.tables.remove("shop_shard2.goods_warehouse");
+    // Multi-source extra_data_source_ids -> MUST detect as shared fan-in
+    cfg.source.extra_data_source_ids = vec![99];
+    assert!(is_shared_fanin_target_table(
+        &cfg,
+        &schemas,
+        &cp,
+        "shop",
+        "goods_warehouse",
+        "ods_analytics",
+        "goods_warehouse",
+    ));
+    cfg.source.extra_data_source_ids.clear();
+
+    // 3. `build_catchup_target_config` redirects DDLs to the shadow table while preserving overrides
+    cfg.target.table_overrides.push(TableMappingOverride {
+        source_db: "shop".into(),
+        source_table: "goods_warehouse".into(),
+        target_db: Some("ods_analytics".into()),
+        target_table: Some("goods_warehouse".into()),
+        custom_primary_keys: vec![],
+        column_type_overrides: BTreeMap::from([("UpdateSource".into(), "VARCHAR(256)".into())]),
+        excluded_columns: vec!["secret_col".into()],
+        buckets: None,
+        where_filter: None,
+        custom_sql: None,
+        custom_sql_pk_column: None,
+        field_mappings: vec![],
+    });
+    let shadow_meta = TableRuntimeMeta {
+        source_db: "shop".into(),
+        source_table: "goods_warehouse".into(),
+        target_db: "ods_analytics".into(),
+        target_table: "goods_warehouse__rcdc_rb_a1b2c3d4".into(),
+        source_schema: TableSchema {
+            database: "shop".into(),
+            table: "goods_warehouse".into(),
+            columns: vec![],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        },
+        target_schema: TableSchema {
+            database: "ods_analytics".into(),
+            table: "goods_warehouse__rcdc_rb_a1b2c3d4".into(),
+            columns: vec![],
+            primary_keys: vec![],
+            unique_keys: vec![],
+            comment: None,
+            table_model: Some("UNIQUE".into()),
+        },
+        target_is_unique: true,
+        override_cfg: None,
+        effective_field_mappings: vec![],
+        row_filter: None,
+        last_ddl_pos: None,
+    };
+    let patched_cfg = build_catchup_target_config(&cfg.target, &shadow_meta);
+    let (r_db, r_tbl) = resolve_target_names("shop", "goods_warehouse", &patched_cfg);
+    assert_eq!(r_db, "ods_analytics");
+    assert_eq!(r_tbl, "goods_warehouse__rcdc_rb_a1b2c3d4");
+    assert_eq!(patched_cfg.table_overrides[0].excluded_columns, vec!["secret_col"]);
+    assert_eq!(
+        patched_cfg.table_overrides[0]
+            .column_type_overrides
+            .get("UpdateSource")
+            .map(String::as_str),
+        Some("VARCHAR(256)")
+    );
+    // Sibling table remains unaffected
+    let (ord_db, ord_tbl) = resolve_target_names("shop", "orders", &patched_cfg);
+    assert_eq!((ord_db.as_str(), ord_tbl.as_str()), ("ods_analytics", "orders"));
+
+    // 4. Restart recovery for interrupted shadow-table rebuilds NEVER promotes before atomic swap
+    //    and ALWAYS routes to Phase-2 background resume (even for a 1-table task!)
+    let mut cp_1tbl = CheckpointState::new(77, 2);
+    cp_1tbl.phase = TaskPhase::Incremental;
+    let gb = BinlogPosition {
+        file: "mysql-bin.000010".into(),
+        pos: 500,
+        gtid_set: None,
+    };
+    cp_1tbl.binlog = Some(gb.clone());
+    cp_1tbl.tables.insert(
+        "shop.goods_warehouse".into(),
+        TableCheckpointState {
+            source_db: "shop".into(),
+            source_table: "goods_warehouse".into(),
+            target_db: "ods_analytics".into(),
+            target_table: "goods_warehouse".into(),
+            stage: TableStage::Recovering,
+            paused_at_pos: Some(BinlogPosition {
+                file: "mysql-bin.000010".into(),
+                pos: 900,
+                gtid_set: None,
+            }),
+            rebuild_shadow_table: Some("goods_warehouse__rcdc_rb_a1b2c3d4".into()),
+            ..Default::default()
+        },
+    );
+    let auto_rec = reconcile_interrupted_recovering_tables(&mut cp_1tbl);
+    assert!(auto_rec.is_empty());
+    let entry = cp_1tbl.tables.get("shop.goods_warehouse").unwrap();
+    assert_eq!(entry.stage, TableStage::Snapshotting);
+    assert_eq!(
+        entry.rebuild_shadow_table.as_deref(),
+        Some("goods_warehouse__rcdc_rb_a1b2c3d4")
+    );
+    let (phase1, bg_resume) = partition_startup_snapshot_tables(&cp_1tbl);
+    assert!(phase1.is_empty(), "shadow rebuild must never run in Phase 1");
+    assert_eq!(bg_resume, vec!["shop.goods_warehouse".to_string()]);
+
+    // Missing paused_at_pos on interrupted shadow Recovering falls back safely to PausedError
+    let mut cp_missing = CheckpointState::new(78, 2);
+    cp_missing.phase = TaskPhase::Incremental;
+    cp_missing.binlog = Some(gb);
+    cp_missing.tables.insert(
+        "shop.bad".into(),
+        TableCheckpointState {
+            source_db: "shop".into(),
+            source_table: "bad".into(),
+            target_db: "ods".into(),
+            target_table: "bad".into(),
+            stage: TableStage::Recovering,
+            paused_at_pos: None,
+            rebuild_shadow_table: Some("bad__rcdc_rb_11111111".into()),
+            ..Default::default()
+        },
+    );
+    let _ = reconcile_interrupted_recovering_tables(&mut cp_missing);
+    let bad = cp_missing.tables.get("shop.bad").unwrap();
+    assert_eq!(bad.stage, TableStage::PausedError);
+    assert!(bad.rebuild_shadow_table.is_none());
+    assert!(bad.last_error.is_some());
 }

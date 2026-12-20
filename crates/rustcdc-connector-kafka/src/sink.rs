@@ -71,6 +71,14 @@ impl BatchSink for KafkaConnector {
                 .ok_or_else(|| {
                     anyhow!("Kafka target topic '{}' not found in broker metadata", topic)
                 })?;
+            if !tmeta.is_healthy() {
+                return Err(KafkaProtocolError::new(
+                    "Metadata",
+                    tmeta.error_code,
+                    Some(format!("target topic '{}'", topic)),
+                )
+                .into());
+            }
             let mut p = tmeta.partitions.clone();
             p.sort_by_key(|x| x.partition_id);
             p

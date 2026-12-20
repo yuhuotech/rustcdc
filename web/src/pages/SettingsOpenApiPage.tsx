@@ -40,7 +40,7 @@ export const SettingsOpenApiPage: React.FC = () => {
   const [migrationInfo, setMigrationInfo] = useState<any | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:6081";
 
   const load = useCallback(async () => {
     setLoading(true);

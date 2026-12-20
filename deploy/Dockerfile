@@ -22,12 +22,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=rust-builder /src/target/release/rustcdc /usr/local/bin/rustcdc
 COPY --from=rust-builder /src/target/release/rustcdc-agent /usr/local/bin/rustcdc-agent
 RUN mkdir -p /var/lib/rustcdc/wal
-ENV RUSTCDC_LISTEN="0.0.0.0:8080" \
+ENV RUSTCDC_LISTEN="0.0.0.0:6081" \
     RUSTCDC_CONFIG_PATH="/var/lib/rustcdc/rustcdc.config.json" \
     RUSTCDC_WAL_DIR="/var/lib/rustcdc/wal" \
     RUSTCDC_EMBEDDED_AGENT="true" \
     MIMALLOC_PURGE_DELAY="1000" \
     MALLOC_ARENA_MAX="2"
-EXPOSE 8080
+EXPOSE 6081
 ENTRYPOINT ["/usr/local/bin/rustcdc"]
 CMD ["server"]

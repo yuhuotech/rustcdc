@@ -10,13 +10,13 @@ use rustcdc_connector_mysql::MysqlClient;
 use rustcdc_connector_postgres::PostgresConnector;
 use rustcdc_connector_sqlserver::SqlServerConnector;
 use rustcdc_protocol::{
-    DataSourceSpec, EffectiveAdvancedParams, EngineType, ReconcileFieldDiffRow,
+    DataSourceSpec, EffectiveAdvancedParams, EngineType, FieldMappingItem, ReconcileFieldDiffRow,
     ReconcileKeyDiffDetail, ReconcileMode, ReconcileReportRequest, ReconcileTableResult,
     ResourceId,
 };
 use rustcdc_schema::{to_canonical, TableIndexMeta, TableSchema};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ReconcileTablePair {
     pub source_db: String,
     pub source_table: String,
@@ -26,6 +26,61 @@ pub struct ReconcileTablePair {
     pub target_where_clause: Option<String>,
     pub primary_keys: Vec<String>,
     pub mode_override: Option<ReconcileMode>,
+    #[serde(default)]
+    pub excluded_columns: Vec<String>,
+    #[serde(default)]
+    pub field_mappings: Vec<FieldMappingItem>,
+    /// True when multiple source tables/instances merge into the same target table without
+    /// isolating system metadata columns (`__src_ds_id__`/`__src_db__`/`__src_table__`).
+    #[serde(default)]
+    pub unisolated_fanin: bool,
+}
+
+/// Aggregates row-count results across un-isolated fan-in groups sharing the same target table
+/// (`sum(source_count) == target_count`) and returns `(matched_tables, diff_tables)`.
+pub fn finalize_unisolated_fanin_row_counts(
+    results: &mut [ReconcileTableResult],
+    fanin_flags: &[bool],
+    mode: ReconcileMode,
+) -> (usize, usize) {
+    if mode == ReconcileMode::RowCount && results.len() == fanin_flags.len() {
+        let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        for (idx, res) in results.iter().enumerate() {
+            if fanin_flags[idx] {
+                groups
+                    .entry((
+                        res.target_db.to_ascii_lowercase(),
+                        res.target_table.to_ascii_lowercase(),
+                    ))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        for indices in groups.into_values() {
+            if indices.len() < 2 {
+                continue;
+            }
+            let all_ok = indices.iter().all(|&i| {
+                results[i].error.is_none()
+                    && results[i].source_count >= 0
+                    && results[i].target_count >= 0
+            });
+            if !all_ok {
+                continue;
+            }
+            let sum_src: i64 = indices.iter().map(|&i| results[i].source_count).sum();
+            let tgt_cnt = results[indices[0]].target_count;
+            let agg_diff = sum_src - tgt_cnt;
+            let agg_matched = agg_diff == 0;
+            for idx in indices {
+                results[idx].diff_count = agg_diff;
+                results[idx].matched = agg_matched;
+            }
+        }
+    }
+    let matched_tables = results.iter().filter(|r| r.matched).count();
+    let diff_tables = results.len().saturating_sub(matched_tables);
+    (matched_tables, diff_tables)
 }
 
 /// Executes cross-engine data reconciliation (`RowCount` / `Checksum` / `SampleRowDiff`)
@@ -318,17 +373,12 @@ pub async fn run_reconciliation_full_with_tz(
     }
 
     let mut results = Vec::with_capacity(pairs.len());
-    let mut matched_tables = 0usize;
-    let mut diff_tables = 0usize;
+    let fanin_flags: Vec<bool> = pairs.iter().map(|p| p.unisolated_fanin).collect();
     for h in handles {
-        let item = h.await?;
-        if item.matched {
-            matched_tables += 1;
-        } else {
-            diff_tables += 1;
-        }
-        results.push(item);
+        results.push(h.await?);
     }
+    let (matched_tables, diff_tables) =
+        finalize_unisolated_fanin_row_counts(&mut results, &fanin_flags, mode);
 
     let status = if diff_tables == 0 {
         "matched".to_string()
@@ -365,8 +415,20 @@ fn validate_reconcile_where_clause(
         return Ok(None);
     };
     // Lexical check (dialect-aware via sqlparser Tokenizer): reject any semicolon or SQL comment
-    // (`--`, `/* */`, and MySQL/Doris `#`) outside quoted literals while preserving dialect
-    // operators like PostgreSQL JSONB `#>>` / `#>` and PG/MSSQL backslash-terminated literals `'C:\'`.
+    // (`--`, `/* */`, and MySQL/Doris `#`) outside quoted literals, reject unquoted `DIV` (which
+    // panics inside `sqlparser 0.52.0` on incomplete input), and reject backslash-quote escapes on
+    // MySQL/Doris/ClickHouse where `NO_BACKSLASH_ESCAPES` alters string literal boundaries, while
+    // preserving PG JSONB `#>>`/`#>` and PG/MSSQL backslash-terminated literals `'C:\'`.
+    if matches!(
+        dialect,
+        ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse
+    ) && (s.contains("\\'") || s.contains("\\\""))
+    {
+        return Err(anyhow!(
+            "非法的{}对账过滤条件：禁止在字符串中使用反斜杠转义引号，请改用标准双写单引号 ('')",
+            side
+        ));
+    }
     let lex_tokens = match dialect {
         ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse => {
             sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::MySqlDialect {}, s).tokenize()
@@ -392,6 +454,64 @@ fn validate_reconcile_where_clause(
                     side
                 ));
             }
+            sqlparser::tokenizer::Token::Word(w)
+                if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("div") =>
+            {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：不支持的二元运算符 (DIV)",
+                    side
+                ));
+            }
+            sqlparser::tokenizer::Token::Word(w) if w.value.starts_with('@') => {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：禁止访问系统或用户变量 ({})",
+                    side,
+                    w.value
+                ));
+            }
+            sqlparser::tokenizer::Token::AtSign
+            | sqlparser::tokenizer::Token::AtAt
+            | sqlparser::tokenizer::Token::AtQuestion => {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：禁止访问系统或用户变量 ({})",
+                    side,
+                    tok
+                ));
+            }
+            sqlparser::tokenizer::Token::Word(w)
+                if matches!(dialect, ReconcileDialect::Postgres) && w.quote_style == Some('`') =>
+            {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：PostgreSQL 不允许反引号标识符 ({})",
+                    side,
+                    w.value
+                ));
+            }
+            sqlparser::tokenizer::Token::Char('`')
+                if matches!(dialect, ReconcileDialect::Postgres) =>
+            {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：PostgreSQL 不允许反引号标识符",
+                    side
+                ));
+            }
+            sqlparser::tokenizer::Token::DoubleQuotedString(_)
+                if matches!(dialect, ReconcileDialect::Mysql | ReconcileDialect::Doris) =>
+            {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：MySQL/Doris 不允许双引号字符串或标识符",
+                    side
+                ));
+            }
+            sqlparser::tokenizer::Token::EscapedStringLiteral(_)
+            | sqlparser::tokenizer::Token::DollarQuotedString(_)
+                if matches!(dialect, ReconcileDialect::Postgres) =>
+            {
+                return Err(anyhow!(
+                    "非法的{}对账过滤条件：PostgreSQL 不允许 E'...' 或 $$...$$ 字符串字面量",
+                    side
+                ));
+            }
             _ => {}
         }
     }
@@ -406,23 +526,28 @@ fn validate_reconcile_where_clause(
         }
     }
     // ENG-14 / HIGH-SEC-1g: Harden WHERE predicate via sqlparser AST (`SELECT 1 FROM _t WHERE ({s})`),
+    // wrapped in `catch_unwind` as defense-in-depth against sqlparser panics on malformed SQL,
     // asserting a single plain `SetExpr::Select` whose selection remains a single parenthesized
     // `Expr::Nested` with no UNION, INTO, GROUP BY, HAVING, QUALIFY, ORDER BY, LIMIT/OFFSET, or locks.
     let probe = format!("SELECT 1 FROM _t WHERE ({})", s);
-    let stmts = match dialect {
-        ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse => {
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, &probe)
+    let stmts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match dialect {
+            ReconcileDialect::Mysql | ReconcileDialect::Doris | ReconcileDialect::Clickhouse => {
+                sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, &probe)
+            }
+            ReconcileDialect::Postgres => sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::PostgreSqlDialect {},
+                &probe,
+            ),
+            ReconcileDialect::Sqlserver => {
+                sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MsSqlDialect {}, &probe)
+            }
         }
-        ReconcileDialect::Postgres => {
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &probe)
-        }
-        ReconcileDialect::Sqlserver => {
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MsSqlDialect {}, &probe)
-        }
-    }
-    .or_else(|_| {
-        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, &probe)
-    })
+        .or_else(|_| {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, &probe)
+        })
+    }))
+    .map_err(|_| anyhow!("非法的{}对账过滤条件：表达式解析异常", side))?
     .map_err(|e| anyhow!("非法的{}对账过滤条件 SQL 语法错误: {}", side, e))?;
 
     if stmts.len() != 1 {
@@ -516,7 +641,7 @@ async fn reconcile_single_pair(
         src_client.dialect(),
     ) {
         Ok(w) => w,
-        Err(e) => return make_err_res(e.to_string()),
+        Err(e) => return make_err_res(format!("{:#}", e)),
     };
     let validated_tgt_where = match validate_reconcile_where_clause(
         pair.target_where_clause.as_deref(),
@@ -524,7 +649,7 @@ async fn reconcile_single_pair(
         tgt_client.dialect(),
     ) {
         Ok(w) => w,
-        Err(e) => return make_err_res(e.to_string()),
+        Err(e) => return make_err_res(format!("{:#}", e)),
     };
 
     let src_cnt_res = src_client
@@ -553,164 +678,237 @@ async fn reconcile_single_pair(
 
             match mode {
                 ReconcileMode::RowCount => {}
+                ReconcileMode::Checksum if pair.unisolated_fanin => {
+                    matched = false;
+                    err_detail = Some(format!(
+                        "合流目标表 {}.{} 未启用区分源库/源表/数据源的系统元数据隔离列，无法执行逐表 Checksum 对账，请启用系统元数据列或改用 RowCount 对账",
+                        pair.target_db, pair.target_table
+                    ));
+                }
+                ReconcileMode::SampleRowDiff if pair.unisolated_fanin => {
+                    matched = false;
+                    err_detail = Some(format!(
+                        "合流目标表 {}.{} 未启用区分源库/源表/数据源的系统元数据隔离列，无法执行逐表 SampleRowDiff 对账，请启用系统元数据列或改用 RowCount 对账",
+                        pair.target_db, pair.target_table
+                    ));
+                }
                 ReconcileMode::Checksum => {
-                    let resolved = resolve_checksum_columns(src_client, tgt_client, pair).await;
-                    compared_columns = resolved.compared_names;
-                    skipped_columns = resolved.skipped_names;
-                    if !resolved.missing_on_target.is_empty() {
-                        matched = false;
-                        err_detail = Some(format!(
-                            "target table missing source column(s): {}",
-                            resolved.missing_on_target.join(", ")
-                        ));
-                    }
-                    let use_md5 = src_client.requires_md5_hash() || tgt_client.requires_md5_hash();
-                    if !resolved.src_cols.is_empty() && resolved.src_cols.len() == resolved.tgt_cols.len() {
-                        match (
-                            compute_pk_checksum(
-                                src_client,
-                                &pair.source_db,
-                                &pair.source_table,
-                                &resolved.src_cols,
-                                validated_src_where.as_deref(),
-                                use_md5,
-                            )
+                    let (src_schema_res, tgt_schema_res) = (
+                        src_client
+                            .introspect(&pair.source_db, &pair.source_table)
                             .await,
-                            compute_pk_checksum(
-                                tgt_client,
-                                &pair.target_db,
-                                &pair.target_table,
-                                &resolved.tgt_cols,
-                                validated_tgt_where.as_deref(),
-                                use_md5,
-                            )
+                        tgt_client
+                            .introspect(&pair.target_db, &pair.target_table)
                             .await,
-                        ) {
-                            (Ok(cs), Ok(ct)) => {
-                                if cs != ct {
-                                    matched = false;
-                                }
-                                checksum_source = Some(cs);
-                                checksum_target = Some(ct);
-                            }
-                            (s_res, t_res) => {
-                                matched = false;
-                                let qerr = format!(
-                                    "checksum query failed: src={:?}, tgt={:?}",
-                                    s_res.err().map(|e| e.to_string()),
-                                    t_res.err().map(|e| e.to_string())
-                                );
-                                err_detail = Some(match err_detail {
-                                    Some(prev) => format!("{}; {}", prev, qerr),
-                                    None => qerr,
-                                });
-                            }
+                    );
+                    let (src_schema, tgt_schema) = match (src_schema_res, tgt_schema_res) {
+                        (Ok(s), Ok(t)) => (Some(s), Some(t)),
+                        (s_res, t_res) => {
+                            matched = false;
+                            err_detail = Some(format!(
+                                "schema introspection failed: src={:?}, tgt={:?}",
+                                s_res.err().map(|e| format!("{:#}", e)),
+                                t_res.err().map(|e| format!("{:#}", e))
+                            ));
+                            (None, None)
                         }
-                    } else {
-                        matched = false;
-                        if err_detail.is_none() {
-                            err_detail = Some(
-                                "checksum skipped: no comparable common columns or primary keys found"
-                                    .to_string(),
-                            );
+                    };
+                    if err_detail.is_none() {
+                        let resolved = resolve_checksum_columns_from_schemas(
+                            src_schema.as_ref(),
+                            tgt_schema.as_ref(),
+                            pair,
+                        );
+                        compared_columns = resolved.compared_names;
+                        skipped_columns = resolved.skipped_names;
+                        if !resolved.missing_on_target.is_empty() {
+                            matched = false;
+                            err_detail = Some(format!(
+                                "target table missing source column(s): {}",
+                                resolved.missing_on_target.join(", ")
+                            ));
+                        }
+                        let use_md5 =
+                            src_client.requires_md5_hash() || tgt_client.requires_md5_hash();
+                        if !resolved.src_cols.is_empty()
+                            && resolved.src_cols.len() == resolved.tgt_cols.len()
+                        {
+                            match (
+                                compute_pk_checksum(
+                                    src_client,
+                                    &pair.source_db,
+                                    &pair.source_table,
+                                    &resolved.src_cols,
+                                    validated_src_where.as_deref(),
+                                    use_md5,
+                                )
+                                .await,
+                                compute_pk_checksum(
+                                    tgt_client,
+                                    &pair.target_db,
+                                    &pair.target_table,
+                                    &resolved.tgt_cols,
+                                    validated_tgt_where.as_deref(),
+                                    use_md5,
+                                )
+                                .await,
+                            ) {
+                                (Ok(cs), Ok(ct)) => {
+                                    if cs != ct {
+                                        matched = false;
+                                    }
+                                    checksum_source = Some(cs);
+                                    checksum_target = Some(ct);
+                                }
+                                (s_res, t_res) => {
+                                    matched = false;
+                                    let qerr = format!(
+                                        "checksum query failed: src={:?}, tgt={:?}",
+                                        s_res.err().map(|e| format!("{:#}", e)),
+                                        t_res.err().map(|e| format!("{:#}", e))
+                                    );
+                                    err_detail = Some(match err_detail {
+                                        Some(prev) => format!("{}; {}", prev, qerr),
+                                        None => qerr,
+                                    });
+                                }
+                            }
+                        } else {
+                            matched = false;
+                            if err_detail.is_none() {
+                                err_detail = Some(
+                                    "checksum skipped: no comparable common columns or primary keys found"
+                                        .to_string(),
+                                );
+                            }
                         }
                     }
                 }
                 ReconcileMode::SampleRowDiff => {
-                    let (src_pks, tgt_pks) =
-                        resolve_pk_columns(src_client, tgt_client, pair).await;
-                    if !src_pks.is_empty() {
-                        resolved_pk_columns = src_pks.clone();
-                    }
-                    let resolved = resolve_checksum_columns(src_client, tgt_client, pair).await;
-                    compared_columns = resolved.compared_names;
-                    skipped_columns = resolved.skipped_names;
-                    if !resolved.missing_on_target.is_empty() {
-                        matched = false;
-                        err_detail = Some(format!(
-                            "target table missing source column(s): {}",
-                            resolved.missing_on_target.join(", ")
-                        ));
-                    }
-                    let use_md5 = src_client.requires_md5_hash() || tgt_client.requires_md5_hash();
-                    if !src_pks.is_empty() && src_pks.len() == tgt_pks.len() {
-                        match (
-                            fetch_sample_row_digests(
-                                src_client,
-                                &pair.source_db,
-                                &pair.source_table,
-                                &src_pks,
-                                &resolved.src_cols,
-                                validated_src_where.as_deref(),
-                                500,
-                                use_md5,
-                            )
+                    let (src_schema_res, tgt_schema_res) = (
+                        src_client
+                            .introspect(&pair.source_db, &pair.source_table)
                             .await,
-                            fetch_sample_row_digests(
-                                tgt_client,
-                                &pair.target_db,
-                                &pair.target_table,
-                                &tgt_pks,
-                                &resolved.tgt_cols,
-                                validated_tgt_where.as_deref(),
-                                500,
-                                use_md5,
-                            )
+                        tgt_client
+                            .introspect(&pair.target_db, &pair.target_table)
                             .await,
-                        ) {
-                            (Ok(s_map), Ok(t_map)) => {
-                                let s_keys: BTreeSet<&String> = s_map.keys().collect();
-                                let t_keys: BTreeSet<&String> = t_map.keys().collect();
-                                let mut diffs: Vec<String> = Vec::new();
-                                for k in s_keys.difference(&t_keys) {
-                                    if diffs.len() >= 50 {
-                                        break;
-                                    }
-                                    diffs.push(format!("src_only:{}", k));
-                                }
-                                for k in t_keys.difference(&s_keys) {
-                                    if extra_target_keys.len() < 50 {
-                                        extra_target_keys.push((*k).clone());
-                                    }
-                                    if diffs.len() >= 50 {
-                                        break;
-                                    }
-                                    diffs.push(format!("tgt_only:{}", k));
-                                }
-                                // Compare row-level content digests for all shared sampled primary keys (F-1)
-                                for k in s_keys.intersection(&t_keys) {
-                                    if diffs.len() >= 50 {
-                                        break;
-                                    }
-                                    if s_map.get(*k) != t_map.get(*k) {
-                                        diffs.push(format!("val_diff:{}", k));
-                                    }
-                                }
-                                if !diffs.is_empty() {
-                                    matched = false;
-                                }
-                                sample_diff_keys.append(&mut diffs);
-                            }
-                            (s_res, t_res) => {
-                                matched = false;
-                                let qerr = format!(
-                                    "sample_row_diff failed: src={:?}, tgt={:?}",
-                                    s_res.err().map(|e| e.to_string()),
-                                    t_res.err().map(|e| e.to_string())
-                                );
-                                err_detail = Some(match err_detail {
-                                    Some(prev) => format!("{}; {}", prev, qerr),
-                                    None => qerr,
-                                });
-                            }
+                    );
+                    let (src_schema, tgt_schema) = match (src_schema_res, tgt_schema_res) {
+                        (Ok(s), Ok(t)) => (Some(s), Some(t)),
+                        (s_res, t_res) => {
+                            matched = false;
+                            err_detail = Some(format!(
+                                "schema introspection failed: src={:?}, tgt={:?}",
+                                s_res.err().map(|e| format!("{:#}", e)),
+                                t_res.err().map(|e| format!("{:#}", e))
+                            ));
+                            (None, None)
                         }
-                    } else {
-                        matched = false;
-                        if err_detail.is_none() {
-                            err_detail = Some(
-                                "sample_row_diff skipped: no matching primary key columns found"
-                                    .to_string(),
-                            );
+                    };
+                    if err_detail.is_none() {
+                        let (src_pks, tgt_pks) = resolve_pk_columns_from_schemas(
+                            src_schema.as_ref(),
+                            tgt_schema.as_ref(),
+                            pair,
+                        );
+                        if !src_pks.is_empty() {
+                            resolved_pk_columns = src_pks.clone();
+                        }
+                        let resolved = resolve_checksum_columns_from_schemas(
+                            src_schema.as_ref(),
+                            tgt_schema.as_ref(),
+                            pair,
+                        );
+                        compared_columns = resolved.compared_names;
+                        skipped_columns = resolved.skipped_names;
+                        if !resolved.missing_on_target.is_empty() {
+                            matched = false;
+                            err_detail = Some(format!(
+                                "target table missing source column(s): {}",
+                                resolved.missing_on_target.join(", ")
+                            ));
+                        }
+                        let use_md5 =
+                            src_client.requires_md5_hash() || tgt_client.requires_md5_hash();
+                        if !src_pks.is_empty() && src_pks.len() == tgt_pks.len() {
+                            match (
+                                fetch_sample_row_digests(
+                                    src_client,
+                                    &pair.source_db,
+                                    &pair.source_table,
+                                    &src_pks,
+                                    &resolved.src_cols,
+                                    validated_src_where.as_deref(),
+                                    500,
+                                    use_md5,
+                                )
+                                .await,
+                                fetch_sample_row_digests(
+                                    tgt_client,
+                                    &pair.target_db,
+                                    &pair.target_table,
+                                    &tgt_pks,
+                                    &resolved.tgt_cols,
+                                    validated_tgt_where.as_deref(),
+                                    500,
+                                    use_md5,
+                                )
+                                .await,
+                            ) {
+                                (Ok(s_map), Ok(t_map)) => {
+                                    let s_keys: BTreeSet<&String> = s_map.keys().collect();
+                                    let t_keys: BTreeSet<&String> = t_map.keys().collect();
+                                    let mut diffs: Vec<String> = Vec::new();
+                                    for k in s_keys.difference(&t_keys) {
+                                        if diffs.len() >= 50 {
+                                            break;
+                                        }
+                                        diffs.push(format!("src_only:{}", k));
+                                    }
+                                    for k in t_keys.difference(&s_keys) {
+                                        if extra_target_keys.len() < 50 {
+                                            extra_target_keys.push((*k).clone());
+                                        }
+                                        if diffs.len() >= 50 {
+                                            break;
+                                        }
+                                        diffs.push(format!("tgt_only:{}", k));
+                                    }
+                                    // Compare row-level content digests for all shared sampled primary keys (F-1)
+                                    for k in s_keys.intersection(&t_keys) {
+                                        if diffs.len() >= 50 {
+                                            break;
+                                        }
+                                        if s_map.get(*k) != t_map.get(*k) {
+                                            diffs.push(format!("val_diff:{}", k));
+                                        }
+                                    }
+                                    if !diffs.is_empty() {
+                                        matched = false;
+                                    }
+                                    sample_diff_keys.append(&mut diffs);
+                                }
+                                (s_res, t_res) => {
+                                    matched = false;
+                                    let qerr = format!(
+                                        "sample_row_diff failed: src={:?}, tgt={:?}",
+                                        s_res.err().map(|e| format!("{:#}", e)),
+                                        t_res.err().map(|e| format!("{:#}", e))
+                                    );
+                                    err_detail = Some(match err_detail {
+                                        Some(prev) => format!("{}; {}", prev, qerr),
+                                        None => qerr,
+                                    });
+                                }
+                            }
+                        } else {
+                            matched = false;
+                            if err_detail.is_none() {
+                                err_detail = Some(
+                                    "sample_row_diff skipped: no matching primary key columns found"
+                                        .to_string(),
+                                );
+                            }
                         }
                     }
                 }
@@ -741,8 +939,8 @@ async fn reconcile_single_pair(
         (src_r, tgt_r) => {
             let err_msg = format!(
                 "src={:?}, tgt={:?}",
-                src_r.err().map(|e| e.to_string()),
-                tgt_r.err().map(|e| e.to_string())
+                src_r.err().map(|e| format!("{:#}", e)),
+                tgt_r.err().map(|e| format!("{:#}", e))
             );
             ReconcileTableResult {
                 source_db: pair.source_db.clone(),
@@ -853,8 +1051,8 @@ async fn reconcile_metadata_pair(
                 (sr, tr) => {
                     err_detail = Some(format!(
                         "schema_diff introspect failed: src={:?}, tgt={:?}",
-                        sr.err().map(|e| e.to_string()),
-                        tr.err().map(|e| e.to_string())
+                        sr.err().map(|e| format!("{:#}", e)),
+                        tr.err().map(|e| format!("{:#}", e))
                     ));
                 }
             }
@@ -911,8 +1109,8 @@ async fn reconcile_metadata_pair(
                 (sr, tr) => {
                     err_detail = Some(format!(
                         "index_diff failed: src={:?}, tgt={:?}",
-                        sr.err().map(|e| e.to_string()),
-                        tr.err().map(|e| e.to_string())
+                        sr.err().map(|e| format!("{:#}", e)),
+                        tr.err().map(|e| format!("{:#}", e))
                     ));
                 }
             }
@@ -1063,55 +1261,148 @@ fn is_checksum_comparable_type(data_type: &str) -> bool {
     )
 }
 
-async fn resolve_checksum_columns(
-    src_client: &ReconcileClient,
-    tgt_client: &ReconcileClient,
+fn is_excluded_column(pair: &ReconcileTablePair, col_name: &str) -> bool {
+    pair.excluded_columns
+        .iter()
+        .any(|ex| ex.eq_ignore_ascii_case(col_name))
+}
+
+fn mapped_target_col_name<'a>(pair: &'a ReconcileTablePair, src_col: &'a str) -> &'a str {
+    pair.field_mappings
+        .iter()
+        .find(|fm| {
+            fm.source_column
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(src_col))
+        })
+        .map(|fm| fm.target_column.as_str())
+        .unwrap_or(src_col)
+}
+
+fn resolve_checksum_columns_from_schemas(
+    src_schema_opt: Option<&TableSchema>,
+    tgt_schema_opt: Option<&TableSchema>,
     pair: &ReconcileTablePair,
 ) -> ResolvedCompareCols {
-    if let (Ok(src_schema), Ok(tgt_schema)) = (
-        src_client.introspect(&pair.source_db, &pair.source_table).await,
-        tgt_client.introspect(&pair.target_db, &pair.target_table).await,
-    ) {
-        let mut pairs: Vec<(String, String, String, String, String)> = Vec::new();
+    if let (Some(src_schema), Some(tgt_schema)) = (src_schema_opt, tgt_schema_opt) {
+        let mut pairs: Vec<(String, String, String, String, String, String)> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         let mut missing_on_target: Vec<String> = Vec::new();
-        for sc in &src_schema.columns {
-            let low = sc.name.to_ascii_lowercase();
-            if low.starts_with("__") || low == "processing_time" || low.starts_with("processing_time_") {
-                continue;
-            }
-            let sc_dt = unwrap_reconcile_column_type(&sc.data_type, &sc.raw_column_type);
-            if !is_checksum_comparable_type(&sc_dt) {
-                skipped.push(format!("{}({})", sc.name, sc.data_type));
-                continue;
-            }
-            if let Some(tc) = tgt_schema
-                .columns
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(&sc.name))
-            {
-                let tc_dt = unwrap_reconcile_column_type(&tc.data_type, &tc.raw_column_type);
-                if is_checksum_comparable_type(&tc_dt) {
-                    pairs.push((
-                        low,
-                        sc.name.clone(),
-                        sc_dt,
-                        tc.name.clone(),
-                        tc_dt,
-                    ));
-                } else {
-                    skipped.push(format!("{}({}->{})", sc.name, sc.data_type, tc.data_type));
+
+        if !pair.field_mappings.is_empty() {
+            for fm in &pair.field_mappings {
+                let Some(src_col_name) = fm
+                    .source_column
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if is_excluded_column(pair, src_col_name) {
+                    skipped.push(format!("{}(excluded)", src_col_name));
+                    continue;
                 }
-            } else {
-                skipped.push(format!("{}(missing_on_target)", sc.name));
-                missing_on_target.push(sc.name.clone());
+                if fm
+                    .transform
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|t| !t.is_empty())
+                {
+                    skipped.push(format!("{}(transformed)", src_col_name));
+                    continue;
+                }
+                let low = src_col_name.to_ascii_lowercase();
+                if low.starts_with("__")
+                    || low == "processing_time"
+                    || low.starts_with("processing_time_")
+                {
+                    continue;
+                }
+                let Some(sc) = src_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(src_col_name))
+                else {
+                    skipped.push(format!("{}(missing_on_source)", src_col_name));
+                    continue;
+                };
+                let sc_dt = unwrap_reconcile_column_type(&sc.data_type, &sc.raw_column_type);
+                if !is_checksum_comparable_type(&sc_dt) {
+                    skipped.push(format!("{}({})", sc.name, sc.data_type));
+                    continue;
+                }
+                if let Some(tc) = tgt_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&fm.target_column))
+                {
+                    let tc_dt = unwrap_reconcile_column_type(&tc.data_type, &tc.raw_column_type);
+                    if is_checksum_comparable_type(&tc_dt) {
+                        let label = if sc.name.eq_ignore_ascii_case(&tc.name) {
+                            sc.name.clone()
+                        } else {
+                            format!("{}->{}", sc.name, tc.name)
+                        };
+                        pairs.push((low, sc.name.clone(), sc_dt, tc.name.clone(), tc_dt, label));
+                    } else {
+                        skipped.push(format!("{}({}->{})", sc.name, sc.data_type, tc.data_type));
+                    }
+                } else {
+                    skipped.push(format!(
+                        "{}->{}(missing_on_target)",
+                        sc.name, fm.target_column
+                    ));
+                    missing_on_target.push(fm.target_column.clone());
+                }
+            }
+        } else {
+            for sc in &src_schema.columns {
+                let low = sc.name.to_ascii_lowercase();
+                if low.starts_with("__")
+                    || low == "processing_time"
+                    || low.starts_with("processing_time_")
+                {
+                    continue;
+                }
+                if is_excluded_column(pair, &sc.name) {
+                    skipped.push(format!("{}(excluded)", sc.name));
+                    continue;
+                }
+                let sc_dt = unwrap_reconcile_column_type(&sc.data_type, &sc.raw_column_type);
+                if !is_checksum_comparable_type(&sc_dt) {
+                    skipped.push(format!("{}({})", sc.name, sc.data_type));
+                    continue;
+                }
+                if let Some(tc) = tgt_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&sc.name))
+                {
+                    let tc_dt = unwrap_reconcile_column_type(&tc.data_type, &tc.raw_column_type);
+                    if is_checksum_comparable_type(&tc_dt) {
+                        pairs.push((
+                            low,
+                            sc.name.clone(),
+                            sc_dt,
+                            tc.name.clone(),
+                            tc_dt,
+                            sc.name.clone(),
+                        ));
+                    } else {
+                        skipped.push(format!("{}({}->{})", sc.name, sc.data_type, tc.data_type));
+                    }
+                } else {
+                    skipped.push(format!("{}(missing_on_target)", sc.name));
+                    missing_on_target.push(sc.name.clone());
+                }
             }
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         if !pairs.is_empty() {
-            let compared_names = pairs.iter().map(|(_, s, _, _, _)| s.clone()).collect();
-            let src_cols = pairs.iter().map(|(_, s, st, _, _)| (s.clone(), st.clone())).collect();
-            let tgt_cols = pairs.iter().map(|(_, _, _, t, tt)| (t.clone(), tt.clone())).collect();
+            let compared_names = pairs.iter().map(|(_, _, _, _, _, lbl)| lbl.clone()).collect();
+            let src_cols = pairs.iter().map(|(_, s, st, _, _, _)| (s.clone(), st.clone())).collect();
+            let tgt_cols = pairs.iter().map(|(_, _, _, t, tt, _)| (t.clone(), tt.clone())).collect();
             return ResolvedCompareCols {
                 src_cols,
                 tgt_cols,
@@ -1120,26 +1411,31 @@ async fn resolve_checksum_columns(
                 missing_on_target,
             };
         }
-        // Match PK columns by name (case-insensitive) instead of blind positional zip so
-        // reordered or augmented target PKs never compare unrelated columns.
+        // Match PK columns by name (case-insensitive, honoring field_mappings renames) instead of
+        // blind positional zip so reordered or augmented target PKs never compare unrelated columns.
         if !src_schema.primary_keys.is_empty() {
             let mut src_cols = Vec::new();
             let mut tgt_cols = Vec::new();
             let mut compared_names = Vec::new();
             for spk in &src_schema.primary_keys {
+                if is_excluded_column(pair, spk) {
+                    continue;
+                }
+                let tgt_name = mapped_target_col_name(pair, spk);
                 if let Some(tc) = tgt_schema
                     .columns
                     .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(spk))
+                    .find(|c| c.name.eq_ignore_ascii_case(tgt_name))
                 {
                     let sdt = src_schema
                         .columns
                         .iter()
                         .find(|c| c.name.eq_ignore_ascii_case(spk))
-                        .map(|c| c.data_type.clone())
+                        .map(|c| unwrap_reconcile_column_type(&c.data_type, &c.raw_column_type))
                         .unwrap_or_else(|| "varchar".to_string());
+                    let tdt = unwrap_reconcile_column_type(&tc.data_type, &tc.raw_column_type);
                     src_cols.push((spk.clone(), sdt));
-                    tgt_cols.push((tc.name.clone(), tc.data_type.clone()));
+                    tgt_cols.push((tc.name.clone(), tdt));
                     compared_names.push(spk.clone());
                 }
             }
@@ -1192,15 +1488,12 @@ fn is_xsync_system_metadata_col(name: &str) -> bool {
     ) || lower.starts_with("processing_time_")
 }
 
-async fn resolve_pk_columns(
-    src_client: &ReconcileClient,
-    tgt_client: &ReconcileClient,
+fn resolve_pk_columns_from_schemas(
+    src_schema_opt: Option<&TableSchema>,
+    tgt_schema_opt: Option<&TableSchema>,
     pair: &ReconcileTablePair,
 ) -> (Vec<String>, Vec<String>) {
-    if let (Ok(src_schema), Ok(tgt_schema)) = (
-        src_client.introspect(&pair.source_db, &pair.source_table).await,
-        tgt_client.introspect(&pair.target_db, &pair.target_table).await,
-    ) {
+    if let (Some(src_schema), Some(tgt_schema)) = (src_schema_opt, tgt_schema_opt) {
         let non_meta_pks: Vec<&String> = pair
             .primary_keys
             .iter()
@@ -1210,9 +1503,22 @@ async fn resolve_pk_columns(
             let mut src_matched = Vec::new();
             let mut tgt_matched = Vec::new();
             for pk in &non_meta_pks {
+                let mapped_src = pair
+                    .field_mappings
+                    .iter()
+                    .find(|fm| fm.target_column.eq_ignore_ascii_case(pk))
+                    .and_then(|fm| fm.source_column.as_deref())
+                    .unwrap_or(pk.as_str());
+                let mapped_tgt = mapped_target_col_name(pair, mapped_src);
                 if let (Some(sc), Some(tc)) = (
-                    src_schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(pk)),
-                    tgt_schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(pk)),
+                    src_schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(mapped_src)),
+                    tgt_schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(mapped_tgt)),
                 ) {
                     src_matched.push(sc.name.clone());
                     tgt_matched.push(tc.name.clone());
@@ -1226,10 +1532,11 @@ async fn resolve_pk_columns(
             let mut src_matched = Vec::new();
             let mut tgt_matched = Vec::new();
             for spk in &src_schema.primary_keys {
+                let tgt_name = mapped_target_col_name(pair, spk);
                 if let Some(tc) = tgt_schema
                     .columns
                     .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(spk))
+                    .find(|c| c.name.eq_ignore_ascii_case(tgt_name))
                 {
                     src_matched.push(spk.clone());
                     tgt_matched.push(tc.name.clone());
@@ -1743,6 +2050,14 @@ fn build_single_pk_filter(engine: EngineType, col: &str, key_val: &str) -> Strin
             format!(
                 "CAST([{}] AS NVARCHAR(MAX)) = N'{}'",
                 col.replace(']', "]]"),
+                escaped
+            )
+        }
+        EngineType::Rustsql => {
+            let escaped = key_val.replace('\'', "''");
+            format!(
+                "CAST(\"{}\" AS TEXT) = '{}'",
+                col.replace('"', "\"\""),
                 escaped
             )
         }
@@ -2599,5 +2914,84 @@ mod tests {
             ReconcileDialect::Mysql
         )
         .is_err());
+        // DIV panic guard, system variable guard, and MySQL backslash-escape/double-quote guards
+        for bad in [
+            "1 DIV",
+            "1 DIV )",
+            "@@version = '8.0'",
+            "@user_var = 1",
+            r"status = 'abc\' OR 1=1'",
+            r#"status = "abc""#,
+        ] {
+            assert!(
+                validate_reconcile_where_clause(Some(bad), "源端", ReconcileDialect::Mysql)
+                    .is_err(),
+                "unsafe MySQL predicate must be rejected without panic: {}",
+                bad
+            );
+        }
+        for pg_bad in ["1 DIV", "@@version = '16'", "`status` = 1", "name = $$secret$$"] {
+            assert!(
+                validate_reconcile_where_clause(Some(pg_bad), "目标端", ReconcileDialect::Postgres)
+                    .is_err(),
+                "unsafe Postgres predicate must be rejected: {}",
+                pg_bad
+            );
+        }
+    }
+
+    #[test]
+    fn review2_unisolated_fanin_row_count_aggregates_sum_across_shards() {
+        let mut results = vec![
+            ReconcileTableResult {
+                source_db: "shop_0".into(),
+                source_table: "orders_0".into(),
+                target_db: "ods".into(),
+                target_table: "orders".into(),
+                source_count: 500,
+                target_count: 1200,
+                diff_count: -700,
+                matched: false,
+                pk_columns: vec![],
+                checksum_source: None,
+                checksum_target: None,
+                sample_diff_keys: vec![],
+                extra_target_keys: vec![],
+                schema_diffs: vec![],
+                index_diffs: vec![],
+                compared_columns: vec![],
+                skipped_columns: vec![],
+                error: None,
+            },
+            ReconcileTableResult {
+                source_db: "shop_1".into(),
+                source_table: "orders_1".into(),
+                target_db: "ods".into(),
+                target_table: "orders".into(),
+                source_count: 700,
+                target_count: 1200,
+                diff_count: -500,
+                matched: false,
+                pk_columns: vec![],
+                checksum_source: None,
+                checksum_target: None,
+                sample_diff_keys: vec![],
+                extra_target_keys: vec![],
+                schema_diffs: vec![],
+                index_diffs: vec![],
+                compared_columns: vec![],
+                skipped_columns: vec![],
+                error: None,
+            },
+        ];
+        let (matched, diff) = finalize_unisolated_fanin_row_counts(
+            &mut results,
+            &[true, true],
+            ReconcileMode::RowCount,
+        );
+        assert_eq!((matched, diff), (2, 0));
+        assert!(results[0].matched && results[1].matched);
+        assert_eq!(results[0].diff_count, 0);
+        assert_eq!(results[1].diff_count, 0);
     }
 }

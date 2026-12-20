@@ -3,7 +3,7 @@ use super::types::{
 };
 use super::url_label::{
     build_probe_label, build_retry_label, redact_url_credentials, rewrite_be_url_with_base,
-    sanitize_doris_label, truncate_chars,
+    sanitize_doris_label, truncate_chars, validate_doris_redirect_url,
 };
 use super::encoding::{format_doris_delimiter_header, unescape_doris_delimiter};
 use super::{validate_partial_columns_homogeneous_refs, DorisStreamLoader};
@@ -43,7 +43,7 @@ fn probe_response_has_unexpected_2pc(probe_text: &str, parsed: &StreamLoadRespon
 }
 
 pub(super) fn is_confirmed_direct_be_probe_response(parsed: &StreamLoadResponse) -> bool {
-    parsed.status.eq_ignore_ascii_case("Success")
+    if parsed.status.eq_ignore_ascii_case("Success")
         || parsed.status.eq_ignore_ascii_case("Publish Timeout")
         || (parsed.status.eq_ignore_ascii_case("Label Already Exists")
             && parsed.existing_job_status.as_deref().is_some_and(|s| {
@@ -52,6 +52,22 @@ pub(super) fn is_confirmed_direct_be_probe_response(parsed: &StreamLoadResponse)
                     || s.eq_ignore_ascii_case("COMMITTED")
                     || s.eq_ignore_ascii_case("PRECOMMITTED")
             }))
+    {
+        return true;
+    }
+    // Some Doris BE versions reject the 0-byte direct probe with a deterministic empty-payload Fail
+    // response (FE itself never parses Stream Load bodies, so this confirms direct BE reachability).
+    if parsed.status.eq_ignore_ascii_case("Fail") {
+        let msg = parsed.message.to_ascii_lowercase();
+        return msg.contains("file is empty")
+            || msg.contains("empty file")
+            || msg.contains("empty body")
+            || msg.contains("content length is 0")
+            || msg.contains("data size is 0")
+            || msg.contains("load file size is 0")
+            || msg.contains("no data");
+    }
+    false
 }
 
 pub(super) fn compute_remaining_deadline_secs(
@@ -161,10 +177,17 @@ pub(super) fn is_retryable_doris_load_error(status: &str, msg: &str) -> bool {
 const RESERVED_STREAM_LOAD_HEADERS: &[&str] = &[
     "authorization",
     "expect",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "content-encoding",
+    "connection",
     "label",
     "format",
     "read_json_by_line",
     "strip_outer_array",
+    "jsonpaths",
+    "json_root",
     "column_separator",
     "line_delimiter",
     "row_delimiter",
@@ -435,24 +458,30 @@ impl DorisStreamLoader {
 
         let use_delete_sign =
             target_is_unique && matches!(write_mode, WriteMode::Upsert | WriteMode::Replace);
-        // Enable streaming GZIP when batch has >= 100 rows OR estimated payload >= 64 KB (wide rows)
-        let est_bytes: usize = rows
-            .iter()
-            .map(|r| {
-                r.values
-                    .iter()
-                    .map(|v| match v {
+        // Enable streaming GZIP when batch has >= 100 rows OR estimated payload >= 64 KB (wide rows).
+        // Short-circuit immediately when rows.len() >= 100 or once 64 KB is reached so large batches
+        // never pay redundant per-row Json serialization just to estimate payload size.
+        let use_gzip = if rows.len() >= 100 {
+            true
+        } else {
+            let mut est_bytes: usize = 0;
+            'est: for r in rows {
+                for v in r.values {
+                    est_bytes += match v {
                         CellValue::String(s) | CellValue::Decimal(s) => s.len() + 4,
                         CellValue::Bytes(b) => b.len() * 2 + 4,
                         CellValue::Json(j) => j.to_string().len() + 4,
                         CellValue::Array(a) => a.len() * 24 + 8,
                         CellValue::Map(m) => m.len() * 32 + 8,
                         _ => 12,
-                    })
-                    .sum::<usize>()
-            })
-            .sum();
-        let use_gzip = rows.len() >= 100 || est_bytes >= 64 * 1024;
+                    };
+                    if est_bytes >= 64 * 1024 {
+                        break 'est;
+                    }
+                }
+            }
+            est_bytes >= 64 * 1024
+        };
 
         // D-5: COPY INTO always declares `'file.type' = 'json'` and does not support 2PC,
         // `partial_columns`, or derived `special_column_exprs`; fall back to Stream Load when needed.
@@ -497,6 +526,9 @@ impl DorisStreamLoader {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "\\x02".to_string());
 
+        // Under `partial_columns=true`, omitting a NULL column causes Doris to retain the old
+        // column value instead of updating it to NULL! Always emit explicit `"col": null` there.
+        let effective_omit_null = self.omit_null_fields && !partial_columns;
         let (raw_body, columns) = if use_csv {
             let col_sep_bytes = unescape_doris_delimiter(&csv_col_sep_raw);
             let row_delim_bytes = unescape_doris_delimiter(&csv_row_delim_raw);
@@ -533,7 +565,7 @@ impl DorisStreamLoader {
             Self::encode_json_lines_gzip_refs_with_modes(
                 rows,
                 use_delete_sign,
-                self.omit_null_fields,
+                effective_omit_null,
                 self.binary_handling_mode,
                 self.decimal_handling_mode,
             )?
@@ -541,7 +573,7 @@ impl DorisStreamLoader {
             Self::encode_json_lines_refs_with_modes(
                 rows,
                 use_delete_sign,
-                self.omit_null_fields,
+                effective_omit_null,
                 self.binary_handling_mode,
                 self.decimal_handling_mode,
             )?
@@ -735,7 +767,16 @@ impl DorisStreamLoader {
                         Some(&fe_url),
                         &self.ds.host,
                         self.redirect_host_override.as_deref(),
-                    )?;
+                    )
+                    .and_then(|u| {
+                        validate_doris_redirect_url(
+                            &u,
+                            self.scheme(),
+                            self.ds.verify_ssl,
+                            &self.ds.host,
+                            self.redirect_host_override.as_deref(),
+                        )
+                    })?;
                     let safe_be_url = redact_url_credentials(&target_be_url);
                     debug!(
                         "Doris direct_mode encountered redirect; reset direct_mode=false and redirected to BE: {}",
@@ -826,7 +867,16 @@ impl DorisStreamLoader {
                         Some(&fe_url),
                         &self.ds.host,
                         self.redirect_host_override.as_deref(),
-                    )?;
+                    )
+                    .and_then(|u| {
+                        validate_doris_redirect_url(
+                            &u,
+                            self.scheme(),
+                            self.ds.verify_ssl,
+                            &self.ds.host,
+                            self.redirect_host_override.as_deref(),
+                        )
+                    })?;
                     let safe_be_url = redact_url_credentials(&target_be_url);
                     debug!("Doris Stream Load redirected to BE: {}", safe_be_url);
 
@@ -968,7 +1018,16 @@ impl DorisStreamLoader {
                     Some(&fe_url),
                     &self.ds.host,
                     self.redirect_host_override.as_deref(),
-                ) {
+                )
+                .and_then(|u| {
+                    validate_doris_redirect_url(
+                        &u,
+                        self.scheme(),
+                        self.ds.verify_ssl,
+                        &self.ds.host,
+                        self.redirect_host_override.as_deref(),
+                    )
+                }) {
                     parsed.error_url = Some(redact_url_credentials(&rewritten));
                     if let Ok(mut resp) = self.http.get(&rewritten).timeout(Duration::from_secs(5)).send().await {
                         const MAX_ERR_DETAIL_BYTES: usize = 16 * 1024;
@@ -1129,7 +1188,16 @@ impl DorisStreamLoader {
                 Some(&upload_url),
                 &self.ds.host,
                 self.redirect_host_override.as_deref(),
-            )?
+            )
+            .and_then(|u| {
+                validate_doris_redirect_url(
+                    &u,
+                    self.scheme(),
+                    self.ds.verify_ssl,
+                    &self.ds.host,
+                    self.redirect_host_override.as_deref(),
+                )
+            })?
         } else {
             let txt = stage_resp.text().await.unwrap_or_default();
             return Err(anyhow!(

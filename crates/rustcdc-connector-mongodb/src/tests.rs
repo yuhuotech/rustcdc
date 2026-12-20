@@ -1050,3 +1050,64 @@ fn mongo_uri_override_and_exact_single_index_guard_work() {
         "user_id"
     ));
 }
+
+#[test]
+fn review2_mongo_datetime_retryable_reply_and_id_field_override() {
+    use std::collections::BTreeMap;
+
+    let ts_schema = TableSchema {
+        database: "ods".into(),
+        table: "orders".into(),
+        columns: vec![
+            ColumnSchema::from_raw_type("id", "bigint"),
+            ColumnSchema::from_raw_type("created_at", "datetime(3)"),
+            ColumnSchema::from_raw_type("biz_date", "date"),
+        ],
+        primary_keys: vec!["id".into()],
+        unique_keys: vec![],
+        comment: None,
+        table_model: None,
+    };
+    let row = RowRecord {
+        columns: vec!["id".into(), "created_at".into(), "biz_date".into()],
+        values: vec![
+            CellValue::Int(1),
+            CellValue::String("2026-01-02 03:04:05.678".into()),
+            CellValue::String("2026-01-02".into()),
+        ],
+    };
+    let (doc, _) = prepare_mongo_write_doc_with_schema(
+        &row,
+        &["id".into()],
+        false,
+        Some(&ts_schema),
+        mongodb::bson::spec::BinarySubtype::Uuid,
+    )
+    .unwrap();
+    assert!(
+        matches!(doc.get("created_at"), Some(Bson::DateTime(_))),
+        "datetime(3) column should serialize as Bson::DateTime, got: {:?}",
+        doc.get("created_at")
+    );
+    assert!(
+        matches!(doc.get("biz_date"), Some(Bson::DateTime(_))),
+        "date column should serialize as Bson::DateTime, got: {:?}",
+        doc.get("biz_date")
+    );
+
+    assert!(crate::sink::is_mongo_reply_retryable(
+        &doc! { "ok": 1, "writeConcernError": { "code": 10107i32, "errmsg": "not primary" } }
+    ));
+    assert!(crate::sink::is_mongo_reply_retryable(
+        &doc! { "ok": 1, "writeErrors": [{ "index": 0i32, "code": 189i32, "errmsg": "PrimarySteppedDown" }] }
+    ));
+    assert!(!crate::sink::is_mongo_reply_retryable(
+        &doc! { "ok": 1, "writeErrors": [{ "index": 0i32, "code": 11000i32, "errmsg": "dup" }] }
+    ));
+
+    let extra = BTreeMap::from([("id_field".to_string(), serde_json::json!("tenant_id,order_id"))]);
+    assert_eq!(
+        crate::sink::resolve_mongo_primary_keys(&extra, Some(&ts_schema)),
+        vec!["tenant_id", "order_id"]
+    );
+}

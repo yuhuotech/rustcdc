@@ -43,6 +43,7 @@ import { useAuth } from "../context/AuthContext";
 import { useI18n, type MessageKey } from "../i18n";
 import { AdvancedParamEditor } from "./AdvancedParamEditor";
 import { FieldMapperEditor, type FieldMappingRow } from "./FieldMapperEditor";
+import { KafkaDecodeConfigCard, type KafkaDecodeKey } from "./KafkaDecodeConfigCard";
 import { DateTimeSecondPicker } from "./DateTimeSecondPicker";
 import { SourceTablePicker } from "./SourceTablePicker";
 
@@ -127,6 +128,9 @@ const WIZARD_STEPS: { id: number; titleKey: MessageKey }[] = [
 
 const QUICK_LINKS = [
   { src: "mysql", dst: "doris", label: "MySQL → Doris / StarRocks", tag: "常用入仓" },
+  { src: "mysql", dst: "rustsql", label: "MySQL → RustSQL", tag: "实时入湖" },
+  { src: "rustsql", dst: "doris", label: "RustSQL → Doris", tag: "原生 CDC" },
+  { src: "rustsql", dst: "mysql", label: "RustSQL → MySQL", tag: "双向回流" },
   { src: "mysql", dst: "clickhouse", label: "MySQL → ClickHouse", tag: "实时数仓" },
   { src: "postgres", dst: "doris", label: "PostgreSQL → Doris", tag: "PG 入仓" },
   { src: "kingbase", dst: "doris", label: "人大金仓 → Doris", tag: "信创同步" },
@@ -145,6 +149,7 @@ const ENGINE_LABELS: Record<string, string> = {
   kingbase: "人大金仓 KingbaseES",
   oceanbase: "OceanBase (MySQL 模式)",
   sqlserver: "Microsoft SQL Server",
+  rustsql: "RustSQL",
   doris: "Apache Doris / StarRocks",
   clickhouse: "ClickHouse",
   mongodb: "MongoDB",
@@ -162,6 +167,7 @@ const SOURCE_ENGINE_LIST = [
   "kingbase",
   "oceanbase",
   "sqlserver",
+  "rustsql",
   "mongodb",
   "kafka",
   "doris",
@@ -175,6 +181,7 @@ const TARGET_ENGINE_LIST = [
   "kingbase",
   "oceanbase",
   "sqlserver",
+  "rustsql",
   "elasticsearch",
   "kafka",
   "mongodb",
@@ -1748,6 +1755,32 @@ export const RealtimeTaskWizard: React.FC<RealtimeTaskWizardProps> = ({
                   />
                 </Form.Item>
               </div>
+
+              {srcDsObj?.engine_type === "kafka" && (
+                <div className="ddp-row">
+                  <label className="ddp-label">Kafka 解析</label>
+                  <div style={{ minWidth: 0, width: "100%" }}>
+                    <KafkaDecodeConfigCard
+                      mode="realtime"
+                      dsDefaultFormat={srcDsObj?.extra_config?.format || srcDsObj?.extra_config?.codec || "json"}
+                      params={Object.fromEntries(
+                        advParams
+                          .filter((r) => r.scope === "source" && r.key.trim())
+                          .map((r) => [r.key.trim(), r.value]),
+                      )}
+                      onChangeKey={(key: KafkaDecodeKey, val: string) => {
+                        setAdvParams((prev) => {
+                          const trimmed = val.trim();
+                          const rest = prev.filter(
+                            (r) => !(r.scope === "source" && r.key.trim() === key),
+                          );
+                          return trimmed ? [...rest, { scope: "source", key, value: trimmed }] : rest;
+                        });
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="ddp-row ddp-row--center">
                 <label className="ddp-label">gh-ost 表</label>

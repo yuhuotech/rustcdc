@@ -4,9 +4,10 @@ pub mod sigv4;
 use crate::formats::{
     compress_bytes, decompress_bounded, encode_delimited_with_options, encode_jsonl_with_encoding,
     encode_parquet_with_schema_and_compression, estimate_row_record_bytes,
-    introspect_parquet_schema, parse_delimited_with_options, parse_delimiter_escapes,
-    parse_jsonl_with_encoding, parse_parquet, truncate_delimited_head_sample_with_delim,
-    FileCompression, ObjectFileFormat, TextFormatOptions,
+    introspect_parquet_schema, parse_delimited_headers_and_rows_with_options,
+    parse_delimiter_escapes, parse_jsonl_with_encoding,
+    parse_parquet, truncate_delimited_head_sample_with_delim, FileCompression, ObjectFileFormat,
+    TextFormatOptions,
 };
 use crate::sigv4::{
     parse_list_objects_v2_xml, sha256_hex, sign_s3_request_with_extra_headers,
@@ -1047,26 +1048,35 @@ impl ObjectStoreConnector {
     }
 
     fn parse_object_bytes(&self, key: &str, raw: Vec<u8>) -> Result<Vec<RowRecord>> {
+        self.parse_object_bytes_with_headers(key, raw)
+            .map(|(_, rows)| rows)
+    }
+
+    fn parse_object_bytes_with_headers(
+        &self,
+        key: &str,
+        raw: Vec<u8>,
+    ) -> Result<(Vec<String>, Vec<RowRecord>)> {
         if raw.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let fmt = ObjectFileFormat::detect(self.configured_format.as_deref(), key);
         let max_uncompressed = self.max_object_bytes() as u64;
         match fmt {
-            ObjectFileFormat::Parquet => parse_parquet(raw),
+            ObjectFileFormat::Parquet => Ok((Vec::new(), parse_parquet(raw)?)),
             ObjectFileFormat::Jsonl => {
                 let bytes = decompress_bounded(key, raw, max_uncompressed)?;
-                parse_jsonl_with_encoding(&bytes, &self.encoding)
+                Ok((Vec::new(), parse_jsonl_with_encoding(&bytes, &self.encoding)?))
             }
             ObjectFileFormat::Csv => {
                 let bytes = decompress_bounded(key, raw, max_uncompressed)?;
                 let opts = self.text_format_options(",");
-                parse_delimited_with_options(&bytes, &opts)
+                parse_delimited_headers_and_rows_with_options(&bytes, &opts)
             }
             ObjectFileFormat::Tsv => {
                 let bytes = decompress_bounded(key, raw, max_uncompressed)?;
                 let opts = self.text_format_options("\t");
-                parse_delimited_with_options(&bytes, &opts)
+                parse_delimited_headers_and_rows_with_options(&bytes, &opts)
             }
         }
     }
@@ -1231,7 +1241,7 @@ impl CatalogClient for ObjectStoreConnector {
             ObjectFileFormat::Jsonl => !is_compressed && utf8_safe,
             ObjectFileFormat::Parquet => false,
         };
-        let raw = if can_head_sample {
+        let (raw, was_truncated) = if can_head_sample {
             let (mut sample, truncated) = self
                 .get_object_head_sample(&bucket, first_key, INTROSPECT_SAMPLE_BYTES)
                 .await?;
@@ -1239,8 +1249,11 @@ impl CatalogClient for ObjectStoreConnector {
                 if FileCompression::detect_from_key_and_magic(first_key, &sample)
                     != FileCompression::None
                 {
-                    self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
-                        .await?
+                    (
+                        self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
+                            .await?,
+                        false,
+                    )
                 } else {
                     match fmt {
                         ObjectFileFormat::Csv | ObjectFileFormat::Tsv => {
@@ -1257,54 +1270,90 @@ impl CatalogClient for ObjectStoreConnector {
                                 truncate_delimited_head_sample_with_delim(&sample, delim_byte)
                             {
                                 sample.truncate(cut);
-                                sample
+                                (sample, true)
                             } else {
                                 // Single record exceeded 64 KiB head sample; fall back to bounded full download
-                                self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
-                                    .await?
+                                (
+                                    self.get_object_bounded(
+                                        &bucket,
+                                        first_key,
+                                        self.max_object_bytes(),
+                                    )
+                                    .await?,
+                                    false,
+                                )
                             }
                         }
                         _ => {
                             if let Some(last_nl) = sample.iter().rposition(|&b| b == b'\n') {
                                 sample.truncate(last_nl + 1);
-                                sample
+                                (sample, true)
                             } else {
                                 // Single JSONL record exceeded 64 KiB head sample; fall back to bounded full download
-                                self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
-                                    .await?
+                                (
+                                    self.get_object_bounded(
+                                        &bucket,
+                                        first_key,
+                                        self.max_object_bytes(),
+                                    )
+                                    .await?,
+                                    false,
+                                )
                             }
                         }
                     }
                 }
             } else {
-                sample
+                (sample, false)
             }
         } else {
-            self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
-                .await?
+            (
+                self.get_object_bounded(&bucket, first_key, self.max_object_bytes())
+                    .await?,
+                false,
+            )
         };
         let cols = if fmt == ObjectFileFormat::Parquet {
             introspect_parquet_schema(raw)?
         } else {
-            let rows = self.parse_object_bytes(first_key, raw)?;
-            let mut col_names: Vec<String> = Vec::new();
-            for r in &rows {
-                for cname in &r.columns {
-                    if !col_names.iter().any(|existing| existing == cname) {
-                        col_names.push(cname.clone());
+            let (mut headers, mut rows) = self.parse_object_bytes_with_headers(first_key, raw)?;
+            if rows.is_empty() && was_truncated {
+                let full_raw = self
+                    .get_object_bounded(&bucket, first_key, self.max_object_bytes())
+                    .await?;
+                let (full_headers, full_rows) =
+                    self.parse_object_bytes_with_headers(first_key, full_raw)?;
+                headers = full_headers;
+                rows = full_rows;
+            }
+            if !rows.is_empty() {
+                let mut col_names: Vec<String> = Vec::new();
+                for r in &rows {
+                    for cname in &r.columns {
+                        if !col_names.iter().any(|existing| existing == cname) {
+                            col_names.push(cname.clone());
+                        }
                     }
                 }
+                let mut cols = Vec::with_capacity(col_names.len());
+                for cname in &col_names {
+                    let sample = rows
+                        .iter()
+                        .filter_map(|r| r.get(cname))
+                        .find(|v| !v.is_null());
+                    let dt = sample.map(infer_cell_sql_type).unwrap_or("string");
+                    cols.push(ColumnSchema::from_raw_type(cname.clone(), dt));
+                }
+                cols
+            } else if !headers.is_empty() {
+                // Preserve CSV/TSV column headers even for header-only (0-row) files
+                headers
+                    .into_iter()
+                    .map(|h| ColumnSchema::from_raw_type(h, "string"))
+                    .collect()
+            } else {
+                Vec::new()
             }
-            let mut cols = Vec::with_capacity(col_names.len());
-            for cname in &col_names {
-                let sample = rows
-                    .iter()
-                    .filter_map(|r| r.get(cname))
-                    .find(|v| !v.is_null());
-                let dt = sample.map(infer_cell_sql_type).unwrap_or("string");
-                cols.push(ColumnSchema::from_raw_type(cname.clone(), dt));
-            }
-            cols
         };
         Ok(TableSchema {
             database: bucket,
@@ -1386,12 +1435,21 @@ impl BatchSource for ObjectStoreConnector {
         let mut buf: Vec<RowRecord> = Vec::with_capacity(batch_size.clamp(1, 10_000));
 
         let max_obj_bytes = self.max_object_bytes();
+        let eff_batch_size = batch_size.max(1);
 
         for key in &spec.keys {
             let raw = self
                 .get_object_bounded(&spec.bucket, key, max_obj_bytes)
                 .await?;
-            let rows = self.parse_object_bytes(key, raw)?;
+            if raw.is_empty() {
+                continue;
+            }
+            // Offload CPU/decompression/parsing onto the blocking pool so large objects never stall Tokio workers.
+            let this = self.clone();
+            let key_owned = key.clone();
+            let rows = tokio::task::spawn_blocking(move || this.parse_object_bytes(&key_owned, raw))
+                .await
+                .map_err(|je| anyhow!("ObjectStore decoder task panicked: {}", je))??;
             for row in rows {
                 let projected = if columns.is_empty() {
                     row
@@ -1407,7 +1465,7 @@ impl BatchSource for ObjectStoreConnector {
                 };
                 buf.push(projected);
                 total += 1;
-                if buf.len() >= batch_size.max(1) {
+                if buf.len() >= eff_batch_size {
                     let b = std::mem::take(&mut buf);
                     on_batch(b).await?;
                 }
@@ -1656,7 +1714,7 @@ mod tests {
     use super::*;
     use crate::formats::{
         encode_delimited, encode_jsonl, encode_parquet, maybe_gunzip, maybe_gzip, parse_delimited,
-        parse_jsonl,
+        parse_delimited_with_options, parse_jsonl,
     };
     use crate::sigv4::{sign_s3_request, unescape_xml};
     use std::collections::BTreeMap;

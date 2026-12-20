@@ -234,15 +234,100 @@ pub async fn preview_table_mappings(
     let mut items = Vec::with_capacity(tables.len());
     for (src_db, src_tbl) in tables.iter().take(200) {
         let res = ResourceId::new(src_db, src_tbl);
-        let schema = src_cat
-            .introspect_schema(&res)
-            .await
-            .map_err(|e| ApiError::bad_request(format!("读取源表 {}.{} 失败: {}", src_db, src_tbl, e)))?;
+        let schema = match src_cat.introspect_schema(&res).await {
+            Ok(s) => s,
+            Err(_) if !source_spec.engine_type.is_relational_sql() => TableSchema {
+                database: src_db.clone(),
+                table: src_tbl.clone(),
+                columns: Vec::new(),
+                primary_keys: Vec::new(),
+                unique_keys: Vec::new(),
+                comment: None,
+                table_model: None,
+            },
+            Err(e) => {
+                return Err(ApiError::bad_request(format!(
+                    "读取源表 {}.{} 失败: {}",
+                    src_db, src_tbl, e
+                )));
+            }
+        };
         let (target_db, target_table) = resolve_target_names(src_db, src_tbl, target_cfg);
         let ov = target_cfg
             .table_overrides
             .iter()
             .find(|o| o.source_db == *src_db && o.source_table == *src_tbl);
+
+        let eff_mappings = ov
+            .filter(|o| !o.field_mappings.is_empty())
+            .map(|o| o.field_mappings.as_slice())
+            .unwrap_or(target_cfg.field_mappings.as_slice());
+        let mut merged_type_overrides = ov
+            .map(|o| o.column_type_overrides.clone())
+            .unwrap_or_default();
+        for m in eff_mappings {
+            if let Some(tt) = m
+                .target_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !merged_type_overrides
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(&m.target_column))
+                {
+                    merged_type_overrides.insert(m.target_column.clone(), tt.to_string());
+                }
+            }
+        }
+        let ddl_schema = if !eff_mappings.is_empty() {
+            let mut cols = Vec::with_capacity(eff_mappings.len());
+            for m in eff_mappings {
+                let explicit_tt = m
+                    .target_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let explicit_st = m
+                    .source_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(sc_name) = m.source_column.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(src_col) = schema.column(sc_name) {
+                        let mut c = if let Some(tt) = explicit_tt {
+                            let mut nc = ColumnSchema::from_raw_type(m.target_column.clone(), tt);
+                            nc.nullable = src_col.nullable;
+                            nc.comment = src_col.comment.clone();
+                            nc
+                        } else {
+                            let mut nc = src_col.clone();
+                            nc.name = m.target_column.clone();
+                            nc
+                        };
+                        c.is_primary_key = false;
+                        c.pk_ordinal = None;
+                        cols.push(c);
+                        continue;
+                    }
+                }
+                let ty = explicit_tt.or(explicit_st).unwrap_or("varchar(512)");
+                let mut c = ColumnSchema::from_raw_type(m.target_column.clone(), ty);
+                c.nullable = true;
+                cols.push(c);
+            }
+            TableSchema {
+                database: schema.database.clone(),
+                table: schema.table.clone(),
+                columns: cols,
+                primary_keys: vec![],
+                unique_keys: vec![],
+                comment: schema.comment.clone(),
+                table_model: schema.table_model.clone(),
+            }
+        } else {
+            schema.clone()
+        };
 
         let opts = CreateTableOptions {
             source_engine: source_spec.engine_type,
@@ -261,13 +346,11 @@ pub async fn preview_table_mappings(
             sync_default_value: true,
             timestamp_precision_override: None,
             custom_primary_keys: ov.map(|o| o.custom_primary_keys.clone()).unwrap_or_default(),
-            column_type_overrides: ov
-                .map(|o| o.column_type_overrides.clone())
-                .unwrap_or_default(),
+            column_type_overrides: merged_type_overrides,
             excluded_columns: ov.map(|o| o.excluded_columns.clone()).unwrap_or_default(),
         };
 
-        let built = build_create_table_ddl(&schema, &opts);
+        let built = build_create_table_ddl(&ddl_schema, &opts);
         let target_exists = tgt_cat
             .introspect_schema(&ResourceId::new(&target_db, &target_table))
             .await
@@ -279,11 +362,11 @@ pub async fn preview_table_mappings(
             target_db,
             target_table,
             target_model: built.target_model,
-            primary_keys: schema.primary_keys.clone(),
-            column_count: schema.columns.len(),
+            primary_keys: ddl_schema.primary_keys.clone(),
+            column_count: ddl_schema.columns.len(),
             ddl: built.ddl,
             target_exists,
-            columns: schema.columns,
+            columns: ddl_schema.columns,
         });
     }
     Ok(items)

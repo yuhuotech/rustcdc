@@ -12,12 +12,13 @@ use rustcdc_connector_mysql::{MysqlConnectorFactory, OceanbaseConnectorFactory};
 use rustcdc_connector_objectstore::ObjectStoreConnectorFactory;
 use rustcdc_connector_postgres::{KingbaseConnectorFactory, PostgresConnectorFactory};
 use rustcdc_connector_redis::RedisConnectorFactory;
+use rustcdc_connector_rustsql::RustSqlConnectorFactory;
 use rustcdc_connector_snowflake::SnowflakeConnectorFactory;
 use rustcdc_connector_sqlserver::SqlServerConnectorFactory;
 use rustcdc_connector_stream::StreamConnectorFactory;
 use rustcdc_protocol::{DataSourceSpec, EffectiveAdvancedParams};
 
-/// Builds the default `ConnectorRegistry` containing all 16 compiled-in pure-Rust connectors.
+/// Builds the default `ConnectorRegistry` containing all 17 compiled-in pure-Rust connectors.
 pub fn build_default_registry() -> ConnectorRegistry {
     let mut reg = ConnectorRegistry::new();
     reg.register(Arc::new(MysqlConnectorFactory));
@@ -30,6 +31,7 @@ pub fn build_default_registry() -> ConnectorRegistry {
     reg.register(Arc::new(KingbaseConnectorFactory));
     reg.register(Arc::new(MongoDbConnectorFactory));
     reg.register(Arc::new(RedisConnectorFactory));
+    reg.register(Arc::new(RustSqlConnectorFactory));
     reg.register(Arc::new(ClickhouseConnectorFactory));
     reg.register(Arc::new(HdfsConnectorFactory));
     reg.register(Arc::new(SnowflakeConnectorFactory));
@@ -54,9 +56,9 @@ mod tests {
     use rustcdc_protocol::EngineType;
 
     #[test]
-    fn default_registry_registers_all_sixteen_engines() {
+    fn default_registry_registers_all_seventeen_engines() {
         let reg = build_default_registry();
-        assert_eq!(reg.registered_engines().len(), 16);
+        assert_eq!(reg.registered_engines().len(), 17);
         assert!(reg.get(EngineType::Mysql).unwrap().capabilities().streaming_source);
         assert!(reg.get(EngineType::Oceanbase).unwrap().capabilities().streaming_source);
         assert!(reg.get(EngineType::Doris).unwrap().capabilities().batch_sink);
@@ -80,5 +82,15 @@ mod tests {
         assert!(stream_cap.batch_source && stream_cap.batch_sink);
         let file_cap = reg.get(EngineType::File).unwrap().capabilities();
         assert!(file_cap.batch_source && file_cap.batch_sink);
+        let rs_cap = reg.get(EngineType::Rustsql).unwrap().capabilities();
+        assert!(
+            rs_cap.batch_source
+                && rs_cap.batch_sink
+                && rs_cap.streaming_source
+                && rs_cap.streaming_sink
+                && rs_cap.supports_ddl
+                && rs_cap.supports_upsert
+                && rs_cap.supports_delete
+        );
     }
 }

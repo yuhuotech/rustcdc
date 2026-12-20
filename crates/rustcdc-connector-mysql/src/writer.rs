@@ -118,7 +118,7 @@ pub(crate) fn build_targeted_partial_update_sql(
             format!(
                 "{} = {}",
                 escape_ident(pk),
-                col_placeholder(pk, target_schema)
+                col_predicate_placeholder(pk, target_schema)
             )
         })
         .collect::<Vec<_>>()
@@ -223,7 +223,7 @@ pub(crate) fn build_delete_where_clause_and_params(
                 conds.push(format!(
                     "{} = {}",
                     escape_ident(kc),
-                    col_placeholder(kc, target_schema)
+                    col_predicate_placeholder(kc, target_schema)
                 ));
                 push_col_mysql_params(&mut params, kc, v, target_schema);
             }
@@ -264,6 +264,27 @@ fn col_placeholder(col_name: &str, target_schema: Option<&TableSchema>) -> &'sta
         return "ST_GeomFromWKB(?, ?)";
     }
     "?"
+}
+
+/// Predicate placeholder for `WHERE` / `IN (...)` comparisons.
+/// Wraps `DECIMAL`/`NUMERIC` columns in `CAST(? AS DECIMAL(p, s))` so >15-digit decimal keys
+/// bound as strings are never implicitly coerced to lossy IEEE-754 DOUBLE by MySQL.
+fn col_predicate_placeholder(
+    col_name: &str,
+    target_schema: Option<&TableSchema>,
+) -> std::borrow::Cow<'static, str> {
+    if col_is_geometry(col_name, target_schema) {
+        return std::borrow::Cow::Borrowed("ST_GeomFromWKB(?, ?)");
+    }
+    if let Some(cs) = target_schema.and_then(|ts| ts.column(col_name)) {
+        let dt = cs.data_type.to_ascii_lowercase();
+        if matches!(dt.as_str(), "decimal" | "numeric" | "dec" | "fixed") {
+            let p = cs.numeric_precision.unwrap_or(65).clamp(1, 65);
+            let s = cs.numeric_scale.unwrap_or(0).min(30).min(p);
+            return std::borrow::Cow::Owned(format!("CAST(? AS DECIMAL({}, {}))", p, s));
+        }
+    }
+    std::borrow::Cow::Borrowed("?")
 }
 
 /// Splits MySQL's internal 4-byte little-endian SRID prefix + WKB payload into `(wkb, srid)`
@@ -1076,8 +1097,9 @@ async fn flush_grouped_deletes_in_tx(
                 tx.query_drop("SAVEPOINT xsync_grp").await?;
             }
             let mut batch_err: Option<mysql_async::Error> = None;
+            let pk_ph = col_predicate_placeholder(pk, target_schema);
             for chunk in rows.chunks(1_000) {
-                let ph = vec!["?"; chunk.len()].join(", ");
+                let ph = vec![pk_ph.as_ref(); chunk.len()].join(", ");
                 let sql = format!("DELETE FROM {} WHERE {} IN ({})", fq, pk_esc, ph);
                 let params: Vec<Value> = chunk
                     .iter()
@@ -1775,6 +1797,54 @@ mod tests {
             matches!(read_res, Ok(Ok(0))),
             "expected EOF after boxed write future was dropped, got {:?}",
             read_res
+        );
+    }
+
+    #[test]
+    fn decimal_pk_predicates_cast_to_exact_decimal_avoiding_double_truncation() {
+        let mut pk_col = rustcdc_schema::ColumnSchema::from_raw_type("id", "decimal(20,0)");
+        pk_col.is_primary_key = true;
+        pk_col.numeric_precision = Some(20);
+        pk_col.numeric_scale = Some(0);
+        let val_col = rustcdc_schema::ColumnSchema::from_raw_type("name", "varchar(64)");
+        let schema = TableSchema {
+            database: "app".into(),
+            table: "snowflake_orders".into(),
+            columns: vec![pk_col, val_col],
+            primary_keys: vec!["id".into()],
+            unique_keys: vec![],
+            comment: None,
+            table_model: None,
+        };
+        let non_pk = ["name".to_string()];
+        let non_pk_refs: Vec<&String> = non_pk.iter().collect();
+        let upd = build_targeted_partial_update_sql(
+            "app",
+            "snowflake_orders",
+            &non_pk_refs,
+            &["id".into()],
+            Some(&schema),
+        );
+        assert!(
+            upd.contains("WHERE `id` = CAST(? AS DECIMAL(20, 0))"),
+            "partial UPDATE WHERE must CAST decimal PK param, got: {upd}"
+        );
+
+        let row = RowRecord {
+            columns: vec!["id".into()],
+            values: vec![CellValue::Decimal("12345678901234567891".into())],
+        };
+        let (del_sql, _) = build_delete_where_clause_and_params(
+            "app",
+            "snowflake_orders",
+            &row,
+            &["id".into()],
+            Some(&schema),
+        )
+        .unwrap();
+        assert!(
+            del_sql.contains("`id` = CAST(? AS DECIMAL(20, 0))"),
+            "DELETE WHERE must CAST decimal PK param, got: {del_sql}"
         );
     }
 }

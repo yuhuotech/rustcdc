@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tracing::warn;
 use url::Url;
 use uuid::Uuid;
 use rustcdc_protocol::{
@@ -94,12 +95,19 @@ pub struct ControlPlaneClient {
     /// so repeated `/checkpoint` POSTs omit unchanged `source_columns` arrays only when both version
     /// and column content match (and dropped tables are evicted immediately).
     uploaded_schema_versions: Arc<StdMutex<HashMap<String, (u64, u64)>>>,
-    /// Tracks last successfully uploaded table statuses + full-reconcile timestamp so periodic
-    /// active `/status` heartbeats only send changed tables (with full reconciliation every 60s).
+    /// Tracks `(last_full_reconcile_at, last_sent_per_table, current_full_sweep_synced_keys)` so
+    /// periodic active `/status` heartbeats send deltas and >5000-table full sweeps paginate cleanly
+    /// across ticks without starving tail tables.
     last_table_status_state: Arc<StdMutex<LastTableStatusState>>,
 }
 
-type LastTableStatusState = (Option<Instant>, HashMap<(String, String), TableStatusReportItem>);
+type LastTableStatusState = (
+    Option<Instant>,
+    HashMap<(String, String), TableStatusReportItem>,
+    HashSet<(String, String)>,
+);
+
+const MAX_TABLE_STATUSES_PER_REPORT: usize = 5000;
 
 /// Threshold above which compressible control-plane JSON POST bodies (`/checkpoint`, `/status`)
 /// are GZIP-compressed (`Content-Encoding: gzip`) so 500+ table whole-DB checkpoints (~2.4 MB JSON
@@ -136,7 +144,11 @@ impl ControlPlaneClient {
             suppress_pause_reports: Arc::new(AtomicBool::new(false)),
             server_supports_schema_merge: Arc::new(AtomicBool::new(false)),
             uploaded_schema_versions: Arc::new(StdMutex::new(HashMap::new())),
-            last_table_status_state: Arc::new(StdMutex::new((None, HashMap::new()))),
+            last_table_status_state: Arc::new(StdMutex::new((
+                None,
+                HashMap::new(),
+                HashSet::new(),
+            ))),
         })
     }
 
@@ -567,6 +579,9 @@ impl ControlPlaneClient {
                     pending_2pc_txns: shard_cp.pending_2pc_txns.clone(),
                     pending_2pc_target_pos: shard_cp.pending_2pc_target_pos.clone(),
                     pending_2pc_committed_any: shard_cp.pending_2pc_committed_any,
+                    pending_2pc_committed_keys: shard_cp.pending_2pc_committed_keys.clone(),
+                    pending_2pc_abort_txns: shard_cp.pending_2pc_abort_txns.clone(),
+                    snapshot_pending_2pc_txns: shard_cp.snapshot_pending_2pc_txns.clone(),
                     source_offset: shard_cp.source_offset.clone(),
                     tables: compact_tables(sk, &shard_cp.tables),
                     shards: std::collections::BTreeMap::new(),
@@ -584,6 +599,9 @@ impl ControlPlaneClient {
             pending_2pc_txns: cp.pending_2pc_txns.clone(),
             pending_2pc_target_pos: cp.pending_2pc_target_pos.clone(),
             pending_2pc_committed_any: cp.pending_2pc_committed_any,
+            pending_2pc_committed_keys: cp.pending_2pc_committed_keys.clone(),
+            pending_2pc_abort_txns: cp.pending_2pc_abort_txns.clone(),
+            snapshot_pending_2pc_txns: cp.snapshot_pending_2pc_txns.clone(),
             source_offset: cp.source_offset.clone(),
             tables,
             shards,
@@ -684,7 +702,23 @@ impl ControlPlaneClient {
             let merged = agg.lock().await.clone();
             return self.post_checkpoint_payload(&merged).await;
         }
+        let _send_guard = self.shard_send_lock.lock().await;
         self.post_checkpoint_payload(cp).await
+    }
+
+    fn table_status_priority(item: &TableStatusReportItem) -> u8 {
+        if item.last_error.is_some()
+            || matches!(
+                item.stage.as_str(),
+                "failed" | "paused_error" | "recovering"
+            )
+        {
+            0
+        } else if matches!(item.stage.as_str(), "snapshotting" | "pending_snapshot") {
+            1
+        } else {
+            2
+        }
     }
 
     pub async fn report_status(
@@ -699,22 +733,24 @@ impl ControlPlaneClient {
         {
             return Ok(());
         }
-        // Only active status reports renew the server-side task lease (CORE-P0-08).
-        let is_active = !matches!(
+        // Only allowlisted active status reports renew the server-side task lease (CORE-P0-08).
+        let is_active = matches!(
             report.status.as_str(),
-            "stopped" | "paused" | "failed" | "success" | "cancelled" | "recovering"
+            "running" | "running_snapshot" | "running_incremental"
         );
         // Delta table_statuses optimization: for large multi-table tasks (>10 tables), send only
         // changed tables on active periodic ticks and perform a full reconciliation every 60s
         // (or on terminal/phase reports), slashing DB lock time under 15+ whole-DB tasks.
+        // Local incremental updates (<=10 tables) never reset the 60s full-reconciliation timer.
         let mut wire_report_opt: Option<TaskStatusReport> = None;
         let mut sent_full_reconcile = false;
+        let mut truncated = false;
         if is_active && report.table_statuses.len() > 10 {
             let guard = self
                 .last_table_status_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let (last_full_opt, prev_map) = &*guard;
+            let (last_full_opt, prev_map, full_synced) = &*guard;
             let due_full = last_full_opt
                 .map(|t| t.elapsed() >= Duration::from_secs(60))
                 .unwrap_or(true);
@@ -736,9 +772,67 @@ impl ControlPlaneClient {
                 wire_report_opt = Some(compact);
             } else {
                 sent_full_reconcile = true;
+                if report.table_statuses.len() > MAX_TABLE_STATUSES_PER_REPORT {
+                    // Paginate >5000-table full sweeps across consecutive ticks: exclude tables
+                    // already synced unchanged in the current sweep so tail tables are never starved.
+                    let mut remaining: Vec<TableStatusReportItem> = report
+                        .table_statuses
+                        .iter()
+                        .filter(|item| {
+                            let k = (
+                                item.source_db.to_ascii_lowercase(),
+                                item.source_table.to_ascii_lowercase(),
+                            );
+                            !full_synced.contains(&k) || prev_map.get(&k) != Some(*item)
+                        })
+                        .cloned()
+                        .collect();
+                    remaining.sort_by_key(|item| {
+                        let k = (
+                            item.source_db.to_ascii_lowercase(),
+                            item.source_table.to_ascii_lowercase(),
+                        );
+                        let unchanged_in_cache = prev_map.get(&k) == Some(item);
+                        (Self::table_status_priority(item), unchanged_in_cache)
+                    });
+                    if remaining.len() > MAX_TABLE_STATUSES_PER_REPORT {
+                        warn!(
+                            task_id = report.task_id,
+                            total_tables = remaining.len(),
+                            cap = MAX_TABLE_STATUSES_PER_REPORT,
+                            "Paginating status report table_statuses to control-plane cap to preserve lease renewal"
+                        );
+                        remaining.truncate(MAX_TABLE_STATUSES_PER_REPORT);
+                        truncated = true;
+                    }
+                    let mut paged = report.clone();
+                    paged.table_statuses = remaining;
+                    wire_report_opt = Some(paged);
+                }
             }
-        } else if !report.table_statuses.is_empty() {
+        } else if !is_active && report.table_statuses.len() > 10 {
             sent_full_reconcile = true;
+        }
+
+        // Guard against >5000 table_statuses triggering control-plane 422 and blocking lease renewal.
+        let current_len = wire_report_opt
+            .as_ref()
+            .map(|r| r.table_statuses.len())
+            .unwrap_or(report.table_statuses.len());
+        if current_len > MAX_TABLE_STATUSES_PER_REPORT {
+            let mut capped = wire_report_opt.unwrap_or_else(|| report.clone());
+            capped
+                .table_statuses
+                .sort_by_key(Self::table_status_priority);
+            warn!(
+                task_id = report.task_id,
+                total_tables = current_len,
+                cap = MAX_TABLE_STATUSES_PER_REPORT,
+                "Truncating status report table_statuses to control-plane cap to preserve lease renewal"
+            );
+            capped.table_statuses.truncate(MAX_TABLE_STATUSES_PER_REPORT);
+            wire_report_opt = Some(capped);
+            truncated = true;
         }
 
         let payload_ref = wire_report_opt.as_ref().unwrap_or(report);
@@ -751,15 +845,30 @@ impl ControlPlaneClient {
                 .last_table_status_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if sent_full_reconcile {
-                guard.0 = Some(Instant::now());
-            }
-            for item in &report.table_statuses {
+            for item in &payload_ref.table_statuses {
                 let k = (
                     item.source_db.to_ascii_lowercase(),
                     item.source_table.to_ascii_lowercase(),
                 );
-                guard.1.insert(k, item.clone());
+                guard.1.insert(k.clone(), item.clone());
+                if sent_full_reconcile && truncated {
+                    guard.2.insert(k);
+                }
+            }
+            if sent_full_reconcile && !truncated {
+                guard.0 = Some(Instant::now());
+                guard.2.clear();
+                let current_keys: HashSet<(String, String)> = report
+                    .table_statuses
+                    .iter()
+                    .map(|item| {
+                        (
+                            item.source_db.to_ascii_lowercase(),
+                            item.source_table.to_ascii_lowercase(),
+                        )
+                    })
+                    .collect();
+                guard.1.retain(|k, _| current_keys.contains(k));
             }
         }
         Ok(())
@@ -1157,5 +1266,122 @@ mod tests {
         let msg = client.local_lease_expired_message("test context");
         assert!(msg.contains("FENCING_CONFLICT"));
         assert!(msg.contains("[LOCAL_LEASE_EXPIRED]"));
+    }
+
+    #[tokio::test]
+    async fn review2_status_report_over_5000_tables_drains_remaining_without_starvation() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen_tables: HashSet<String> = HashSet::new();
+            let mut counts: Vec<usize> = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap();
+                let hdr_str = String::from_utf8_lossy(&buf[..he]);
+                let is_gzip = hdr_str.lines().any(|l| {
+                    l.to_ascii_lowercase().starts_with("content-encoding:")
+                        && l.to_ascii_lowercase().contains("gzip")
+                });
+                let raw_body = &buf[he..he + content_len];
+                let parsed: TaskStatusReport = if is_gzip {
+                    let mut dec = GzDecoder::new(raw_body);
+                    let mut out = String::new();
+                    dec.read_to_string(&mut out).unwrap();
+                    serde_json::from_str(&out).unwrap()
+                } else {
+                    serde_json::from_slice(raw_body).unwrap()
+                };
+                counts.push(parsed.table_statuses.len());
+                for item in parsed.table_statuses {
+                    seen_tables.insert(item.source_table);
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            (counts, seen_tables.len())
+        });
+
+        let client =
+            ControlPlaneClient::new(format!("http://{}", addr), "k".into(), "s".into()).unwrap();
+        let items: Vec<TableStatusReportItem> = (0..5010)
+            .map(|i| TableStatusReportItem {
+                source_db: "app".into(),
+                source_table: format!("t_{:04}", i),
+                target_db: "ods".into(),
+                target_table: format!("t_{:04}", i),
+                stage: "streaming".into(),
+                snapshot_total_rows: 10,
+                snapshot_done_rows: 10,
+                snapshot_total_bytes: 100,
+                snapshot_done_bytes: 100,
+                snapshot_eta_secs: None,
+                inc_rows: 1,
+                last_event_at: None,
+                last_error: None,
+            })
+            .collect();
+        let rep = TaskStatusReport {
+            task_id: 19,
+            run_id: 19,
+            fencing_token: 1,
+            worker_pid: None,
+            status: "running_incremental".into(),
+            rows_read: 0,
+            rows_written: 0,
+            bytes_written: 0,
+            dirty_rows: 0,
+            business_lag_ms: 0,
+            transport_lag_ms: 0,
+            backpressure_pct: 0.0,
+            rss_mb: 0.0,
+            error_summary: None,
+            table_statuses: items,
+            telemetry: None,
+        };
+
+        // Tick 1: first 5000 tables; Tick 2: remaining 10 tables; Tick 3: delta mode = 0 tables
+        client.report_status(&rep).await.unwrap();
+        client.report_status(&rep).await.unwrap();
+        client.report_status(&rep).await.unwrap();
+
+        let (counts, unique_seen) = server.await.unwrap();
+        assert_eq!(counts, vec![5000, 10, 0]);
+        assert_eq!(
+            unique_seen, 5010,
+            "all 5010 tables must be reported without starving tail tables"
+        );
     }
 }
