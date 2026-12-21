@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" fill="none">
+  <defs>
+    <linearGradient id="ogBg" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#060A14"/>
+      <stop offset="50%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#0D172A"/>
+    </linearGradient>
+    <radialGradient id="ogRust" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(220 140) scale(460)">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ogCyan" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(980 510) scale(480)">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ogCdc" x1="480" y1="210" x2="760" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="ogLine" x1="120" y1="365" x2="1080" y2="365" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#ogBg)"/>
+  <rect width="1200" height="630" fill="url(#ogRust)"/>
+  <rect width="1200" height="630" fill="url(#ogCyan)"/>
+  <text x="120" y="300" font-family="Inter, system-ui, sans-serif" font-size="112" font-weight="800" letter-spacing="-4">
+    <tspan fill="#F8FAFC">Rust</tspan><tspan fill="url(#ogCdc)">CDC</tspan>
+  </text>
+  <rect x="120" y="340" width="760" height="4" rx="2" fill="url(#ogLine)"/>
+  <text x="120" y="405" font-family="Inter, system-ui, sans-serif" font-size="30" font-weight="600" fill="#CBD5E1">
+    Pure-Rust Real-Time Data Integration &amp; CDC Platform
+  </text>
+  <text x="120" y="458" font-family="JetBrains Mono, monospace" font-size="22" fill="#94A3B8">
+    &lt; 60 MB Idle RAM  ·  17 Pure-Rust Engines  ·  Single Binary  ·  Zero JVM
+  </text>
+</svg>

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN" suppressHydrationWarning>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>RustCDC — Pure-Rust Real-Time Data Integration &amp; CDC Platform</title>
+    <meta
+      name="description"
+      content="RustCDC is a pure-Rust real-time CDC and heterogeneous data integration platform. Under 60 MB idle memory, 17 pure-Rust engines, single-binary deployment with embedded Web Console."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="RustCDC — Pure-Rust Real-Time Data Integration & CDC" />
+    <meta
+      property="og:description"
+      content="Zero JVM. Under 60 MB idle RAM. 17 pure-Rust connectors, process-isolated workers, atomic table swap, and full Web Console in a single binary."
+    />
+    <meta property="og:image" content="/og-cover.svg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("rustcdc-www-theme") || "auto";
+          var prefersDark =
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var resolved =
+            pref === "dark" || pref === "light"
+              ? pref
+              : prefersDark
+                ? "dark"
+                : "light";
+          var root = document.documentElement;
+          root.setAttribute("data-theme", resolved);
+          root.setAttribute("data-theme-mode", pref);
+          if (resolved === "dark") {
+            root.classList.add("dark");
+          } else {
+            root.classList.remove("dark");
+          }
+          var savedLang = localStorage.getItem("rustcdc-www-lang");
+          var queryLang = new URLSearchParams(window.location.search).get("lang");
+          var lang =
+            queryLang === "en" || queryLang === "zh"
+              ? queryLang
+              : savedLang === "en" || savedLang === "zh"
+                ? savedLang
+                : (navigator.language || "").toLowerCase().startsWith("zh")
+                  ? "zh"
+                  : "en";
+          root.setAttribute("lang", lang === "zh" ? "zh-CN" : "en");
+        } catch (e) {
+          document.documentElement.setAttribute("data-theme", "dark");
+          document.documentElement.classList.add("dark");
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
