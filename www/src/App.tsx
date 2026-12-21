@@ -12,8 +12,8 @@ import { useLatestRelease } from "./lib/release";
 import { useTheme } from "./lib/theme";
 
 export function App() {
-  const { locale, setLocale } = useLocale();
-  const { mode, setMode } = useTheme();
+  const { locale, toggleLocale } = useLocale();
+  const { mode, cycleMode } = useTheme();
   const release = useLatestRelease();
   const content = SITE_CONTENT[locale];
 
@@ -22,9 +22,9 @@ export function App() {
       <Navbar
         content={content}
         locale={locale}
-        onLocaleChange={setLocale}
+        onToggleLocale={toggleLocale}
         themeMode={mode}
-        onThemeModeChange={setMode}
+        onCycleThemeMode={cycleMode}
         release={release}
       />
       <main>

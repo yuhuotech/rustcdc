@@ -46,18 +46,22 @@ describe("RustCDC Website App end-to-end interactions", () => {
     expect(screen.getByText("单二进制驱动的")).toBeInTheDocument();
     expect(document.documentElement.getAttribute("lang")).toBe("zh-CN");
 
-    fireEvent.click(screen.getByRole("button", { name: "EN" }));
+    const localeToggle = screen.getByTestId("locale-toggle");
+    expect(localeToggle).toHaveTextContent("中文");
+
+    fireEvent.click(localeToggle);
     expect(screen.getByText("Pure-Rust Real-Time")).toBeInTheDocument();
     expect(document.documentElement.getAttribute("lang")).toBe("en");
+    expect(localeToggle).toHaveTextContent("EN");
 
-    fireEvent.click(screen.getByRole("button", { name: "中" }));
+    fireEvent.click(localeToggle);
     expect(screen.getByText("单二进制驱动的")).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByTestId("hero-release-pill")).toHaveTextContent("v1.2.0");
     });
   });
 
-  it("switches theme between auto, light, and dark modes including mobile menu", async () => {
+  it("cycles theme between auto, light, and dark via a single button and toggles mobile menu", async () => {
     window.localStorage.setItem(LANG_STORAGE_KEY, "en");
     mockReleaseFetch("v1.2.0");
 
@@ -67,21 +71,27 @@ describe("RustCDC Website App end-to-end interactions", () => {
       expect(screen.getByTestId("hero-release-pill")).toHaveTextContent("v1.2.0");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Light" }));
-    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
-    expect(document.documentElement.classList.contains("dark")).toBe(false);
-
-    fireEvent.click(screen.getByRole("button", { name: "Dark" }));
-    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
-    expect(document.documentElement.classList.contains("dark")).toBe(true);
-
-    // Toggle mobile menu open and click theme control inside it
-    const menuBtn = screen.getByRole("button", { name: "Open menu" });
-    fireEvent.click(menuBtn);
-    const autoButtons = screen.getAllByRole("button", { name: "Auto" });
-    fireEvent.click(autoButtons[autoButtons.length - 1]);
+    const themeToggle = screen.getByTestId("theme-toggle");
     expect(document.documentElement.getAttribute("data-theme-mode")).toBe("auto");
 
+    // auto -> light
+    fireEvent.click(themeToggle);
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+    expect(document.documentElement.getAttribute("data-theme-mode")).toBe("light");
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+
+    // light -> dark
+    fireEvent.click(themeToggle);
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    expect(document.documentElement.getAttribute("data-theme-mode")).toBe("dark");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+
+    // dark -> auto
+    fireEvent.click(themeToggle);
+    expect(document.documentElement.getAttribute("data-theme-mode")).toBe("auto");
+
+    // Toggle mobile menu open & close
+    fireEvent.click(screen.getByRole("button", { name: "Open menu" }));
     fireEvent.click(screen.getByRole("button", { name: "Close menu" }));
   });
 

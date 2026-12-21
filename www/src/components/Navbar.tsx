@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   ArrowUpRight,
   Github,
+  Languages,
   Menu,
   Monitor,
   Moon,
@@ -11,36 +12,43 @@ import {
 import type { SiteContent } from "../data/content";
 import type { Locale } from "../lib/i18n";
 import type { ReleaseInfo } from "../lib/release";
-import type { ThemeMode } from "../lib/theme";
+import { nextThemeMode, type ThemeMode } from "../lib/theme";
 import { BrandMark } from "./BrandMark";
 
 interface NavbarProps {
   content: SiteContent;
   locale: Locale;
-  onLocaleChange: (locale: Locale) => void;
+  onToggleLocale: () => void;
   themeMode: ThemeMode;
-  onThemeModeChange: (mode: ThemeMode) => void;
+  onCycleThemeMode: () => void;
   release: ReleaseInfo;
 }
 
-const THEME_OPTIONS: Array<{
-  mode: ThemeMode;
-  icon: typeof Monitor;
-}> = [
-  { mode: "auto", icon: Monitor },
-  { mode: "light", icon: Sun },
-  { mode: "dark", icon: Moon },
-];
+const THEME_ICONS: Record<ThemeMode, typeof Monitor> = {
+  auto: Monitor,
+  light: Sun,
+  dark: Moon,
+};
 
 export function Navbar({
   content,
   locale,
-  onLocaleChange,
+  onToggleLocale,
   themeMode,
-  onThemeModeChange,
+  onCycleThemeMode,
   release,
 }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const ThemeIcon = THEME_ICONS[themeMode];
+  const currentThemeLabel = content.themeLabels[themeMode];
+  const nextThemeLabel = content.themeLabels[nextThemeMode(themeMode)];
+  const themeButtonTitle =
+    locale === "zh"
+      ? `外观：${currentThemeLabel}（点击切换为${nextThemeLabel}）`
+      : `Theme: ${currentThemeLabel} (click for ${nextThemeLabel})`;
+  const langButtonTitle =
+    locale === "zh" ? "Switch to English" : "切换为中文";
 
   return (
     <header className="surface-glass sticky top-0 z-50">
@@ -68,76 +76,40 @@ export function Navbar({
           ))}
         </nav>
 
-        {/* Controls */}
+        {/* Compact Single-Button Controls */}
         <div className="flex items-center gap-2">
-          {/* Language Switch */}
-          <div
-            role="group"
+          {/* Single Language Toggle Button */}
+          <button
+            type="button"
+            onClick={onToggleLocale}
+            title={langButtonTitle}
             aria-label={content.langAriaLabel}
-            className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-xs font-semibold"
+            data-testid="locale-toggle"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]"
           >
-            <button
-              type="button"
-              onClick={() => onLocaleChange("zh")}
-              aria-pressed={locale === "zh"}
-              className={`rounded-md px-2 py-1 transition ${
-                locale === "zh"
-                  ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-xs"
-                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              }`}
-            >
-              中
-            </button>
-            <button
-              type="button"
-              onClick={() => onLocaleChange("en")}
-              aria-pressed={locale === "en"}
-              className={`rounded-md px-2 py-1 transition ${
-                locale === "en"
-                  ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-xs"
-                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              }`}
-            >
-              EN
-            </button>
-          </div>
+            <Languages className="h-3.5 w-3.5 text-[var(--accent-cyan)]" />
+            <span>{locale === "zh" ? "中文" : "EN"}</span>
+          </button>
 
-          {/* 3-State Theme Switch (Auto / Light / Dark) */}
-          <div
-            role="group"
-            aria-label={content.themeLabels.ariaLabel}
-            className="hidden items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 sm:inline-flex"
+          {/* Single Theme Mode Cycle Button (Auto -> Light -> Dark) */}
+          <button
+            type="button"
+            onClick={onCycleThemeMode}
+            title={themeButtonTitle}
+            aria-label={`${content.themeLabels.ariaLabel}: ${currentThemeLabel}`}
+            data-testid="theme-toggle"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]"
           >
-            {THEME_OPTIONS.map(({ mode, icon: Icon }) => {
-              const active = themeMode === mode;
-              const label = content.themeLabels[mode];
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => onThemeModeChange(mode)}
-                  aria-pressed={active}
-                  title={label}
-                  aria-label={label}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
-                    active
-                      ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  <span className="hidden xl:inline">{label}</span>
-                </button>
-              );
-            })}
-          </div>
+            <ThemeIcon className="h-3.5 w-3.5 text-[var(--accent-rust)]" />
+            <span className="hidden sm:inline">{currentThemeLabel}</span>
+          </button>
 
           {/* GitHub */}
           <a
             href="https://github.com/yuhuotech/rustcdc"
             target="_blank"
             rel="noreferrer"
-            className="hidden items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:border-[var(--border-strong)] sm:inline-flex"
+            className="hidden h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--ink-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] sm:inline-flex"
           >
             <Github className="h-3.5 w-3.5" />
             <span>{content.githubLabel}</span>
@@ -146,7 +118,7 @@ export function Navbar({
           {/* Primary CTA */}
           <a
             href="#quickstart"
-            className="btn-forged hidden items-center gap-1 rounded-lg px-3.5 py-1.5 text-xs font-semibold md:inline-flex"
+            className="btn-forged hidden h-8 items-center gap-1 rounded-lg px-3.5 text-xs font-semibold md:inline-flex"
           >
             <span>{content.navCta}</span>
             <ArrowUpRight className="h-3.5 w-3.5" />
@@ -158,9 +130,13 @@ export function Navbar({
             aria-label={mobileOpen ? "Close menu" : "Open menu"}
             aria-expanded={mobileOpen}
             onClick={() => setMobileOpen((prev) => !prev)}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] lg:hidden"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] lg:hidden"
           >
-            {mobileOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            {mobileOpen ? (
+              <X className="h-4 w-4" />
+            ) : (
+              <Menu className="h-4 w-4" />
+            )}
           </button>
         </div>
       </div>
@@ -181,42 +157,23 @@ export function Navbar({
             ))}
           </nav>
 
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-4">
-            <div
-              role="group"
-              aria-label={content.themeLabels.ariaLabel}
-              className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
-            >
-              {THEME_OPTIONS.map(({ mode, icon: Icon }) => {
-                const active = themeMode === mode;
-                const label = content.themeLabels[mode];
-                return (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => onThemeModeChange(mode)}
-                    aria-pressed={active}
-                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                      active
-                        ? "bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-xs"
-                        : "text-[var(--ink-muted)]"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
+          <div className="mt-4 flex items-center gap-2 border-t border-[var(--border-hairline)] pt-4">
             <a
               href="https://github.com/yuhuotech/rustcdc"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)]"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--ink-primary)]"
             >
               <Github className="h-3.5 w-3.5" />
               <span>{content.githubLabel}</span>
+            </a>
+            <a
+              href="#quickstart"
+              onClick={() => setMobileOpen(false)}
+              className="btn-forged inline-flex h-8 items-center gap-1 rounded-lg px-3.5 text-xs font-semibold"
+            >
+              <span>{content.navCta}</span>
+              <ArrowUpRight className="h-3.5 w-3.5" />
             </a>
           </div>
         </div>
