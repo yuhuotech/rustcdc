@@ -162,9 +162,12 @@ export function BrandMark({
       </svg>
 
       {showWordmark && (
-        <span className="font-display text-lg font-bold tracking-tight text-[var(--ink-primary)]">
+        <span
+          style={{ fontSize: Math.max(19, Math.round(size * 0.62)) }}
+          className="font-black leading-none tracking-[-0.035em] text-[var(--ink-primary)]"
+        >
           Rust
-          <span className="bg-gradient-to-r from-sky-500 to-cyan-400 bg-clip-text text-transparent dark:from-sky-300 dark:to-sky-500">
+          <span className="bg-gradient-to-r from-[#0ea5e9] via-[#0284c7] to-[#0369a1] bg-clip-text text-transparent dark:from-[#7dd3fc] dark:via-[#38bdf8] dark:to-[#0ea5e9]">
             CDC
           </span>
         </span>
